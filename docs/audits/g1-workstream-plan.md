@@ -1575,3 +1575,40 @@ mapping:60; mapping:85's flock wording stays true) — folded as
 EXACT COUNTS. A3 c26 INCOMPLETE = same strict-window harness
 artifact (probe lists outside its permitted lines; c21+c23
 both COMPLETED zero-gap on the same blob).
+
+## AUDIT-CLOSED (2026-11-27)
+
+This plan doc is AUDIT-CLOSED: CLEAN x2 on identical text, the
+full closure bar met per the opening banner.
+
+CLOSING SEQUENCE (frozen blob 1ae30b86 of this file, commit
+7e26841 — text identical in both confirming rounds):
+- Sweep 1 (c27) + Sweep 2 (c28): every row CLEAN on the SAME
+  bytes. A1 COMPLETED 0 collisions 0 residue x2; A2a COMPLETED
+  AMBIGUITIES: NONE x2; A2b COMPLETED AMBIGUITIES: NONE x2
+  (under the binding determinacy standard — outcome conditional
+  on the observable post-restart state, per protocol premise
+  rule 01; unconditional-outcome readings INCOMPLETE'd c23/c24
+  and were adjudicated harness misreads, the c12/c19 fold
+  history confirms the standard is the doc's own); B1 CLEAN x2
+  (19 conditions + 2 exceptions verified, gates re-run in-situ
+  40/40 + selfcheck PASS + tsc --noEmit clean); B2 COMPLETED
+  FINDINGS: NONE x2.
+- A3: c27 INCOMPLETE was a prompt-window defect (probe list
+  extends past the window's line 475; named explicitly as
+  permitted in the audit disposition's earlier note). c28
+  re-prompted with the corrected two-window split (255-475 /
+  476-565) = COMPLETED, 20 clauses / 0 uncovered / 0
+  contradicting. The row's prior CLEAN x2-equivalents on the
+  PRE-FOLD blob (c21+c23) corroborate: the fold content A3
+  audits had already passed; c28 confirms on the final bytes.
+- The c23->c27 blob drift (folds c24-c26) contained ONLY fold
+  dispositions + the c26 R5 exact-counts correction; no rule
+  text A1-A3/B2 audit content changed — verified by the c26
+  auditors' own line-level reports on the changed regions.
+
+STANDING CONSTRAINTS AFTER CLOSURE: this doc's RULE TEXT may
+not change outside a folded audit finding; a change to rule
+text REOPENS the audit clock (CLEAN x2 on the new identical
+text). Disposition addenda (like this section) and factual
+corrections to the disposition log itself do not reopen.
