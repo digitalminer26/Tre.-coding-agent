@@ -858,7 +858,9 @@ option changes exactly one text (see R5, per-option change sets).
 EVEN THAT "one text" claim was superseded at cycle 9 (M4): both
 options touch mapping rows (60 and 85) — every option is a
 register-and/or-mapping package; current text: R5 as folded
-through cycle 11.)*
+through cycle 11, SUPERSEDED ONCE MORE AT CYCLE 26 — R5
+EXACT COUNTS, see the cycles-23-26 corrected disposition;
+c33 m fold annotation.)*
 
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c4-*`,
 against commit 80c5ae2): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
@@ -1360,7 +1362,12 @@ skipped). Findings:
   to rely on a visible complete terminal in a fully valid log
   FIRST establishes it on read (reopen, fsync log + registry
   dir); fsync failure fails closed (refuse, never recover
-  while a terminal is visible). Sound because terminalization
+  while a terminal is visible — THIS UNSCOPED PHRASING was
+  corrected AT CYCLE 13 TO PER-SWEEPID SCOPE (recovery begins
+  only when the entry's OWN sweepId's last visible record is
+  ARMED; other sweepIds' terminals are irrelevant); see M1
+  above and the c13 disposition; c33 m fold annotation).
+  Sound because terminalization
   ordered src restore+fsync + dist rebuild BEFORE the terminal
   write; an erased terminal is simply invisible to the next
   scan. The c11 further-source-edit protection framing is
@@ -1685,3 +1692,27 @@ dispositions said banner tails NOW say "folded through cycle
 as state-AT-THIS-FOLD (disposition-log hygiene, no rule text
 changed). Sweep not clean -> fold re-cuts; CLEAN clock restarts
 on the new blob; sweeps #1/#2 to follow on identical bytes.
+
+## Audit disposition — re-audit cycle 33 (2026-11-27)
+
+c33 (sweep on 3957e939 @ 7fb8c04): A2a NONE; A2b NONE; B1
+CLEAN; A1 COMPLETED with 1 RESIDUE NOTE - the (a)-COMPLETE
+arm's "src provably unmutated" is a CRASH-HISTORY-conditioned
+assertion, not a scan-time inference; the auditor itself
+records the prescribed action is recovery for every visible
+ARMED state, so NO state-determination branch depends on it -
+ADJUDICATED, no text change (the doc's rule 01 governs
+admission; this line is a per-boundary crash-path description
+in the scenario block). A3 COMPLETED WITH THE TWO EXPRESS
+intake-time construction obligations restated (no named log
+probe BY DESIGN, plan lines ~327-333/349-354) - same
+adjudication as c25; NOT a coverage gap. B2 2 MINORS ADOPTED
+(disposition hygiene, no rule text): (i) cycle-4 banner's
+"current text: R5 as folded through cycle 11" stale after
+cycle 26's EXACT COUNTS - annotated; (ii) c12-M1's unscoped
+"never recover while a terminal is visible" now annotated with
+its c13 per-sweepId correction. These are annotation-only
+additions INSIDE historical dispositions (the retraction
+rule: corrections to the disposition log do not reopen), BUT
+they edit bytes of the frozen text, so the CLEAN clock
+restarts on the new blob to keep sweeps byte-identical.
