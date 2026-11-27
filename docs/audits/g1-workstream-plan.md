@@ -1843,11 +1843,13 @@ text: the post-this-commit blob is the NEW sweep target;
 Terra six-row sweeps c37 + c38 on identical bytes of THIS
 blob, zero findings and zero harness re-runs, close the audit
 — recorded outside the doc.
-(SUPERSEDED AT C38: the named cycle numbers were a
-staleness bug — c37 found minors and re-cut this target. The
-protocol-form rule stands and is all that is needed: closure
-= CLEAN ×2 on the LATEST post-fold blob, recorded outside the
-audited bytes. Do not name future cycles in this doc again.)
+(SUPERSEDED by the sweep disposition that adopted two minors
+against the blob named above: the named cycle numbers were a
+staleness bug — that sweep found minors and re-cut this
+target. The protocol-form rule stands and is all that is
+needed: closure = CLEAN ×2 on the LATEST post-fold blob,
+recorded outside the audited bytes. Do not name future cycles
+in this doc again.)
 
 ## Audit disposition — cycle 37: six-row sweep on blob 285f83c6 (2026-11-27)
 
@@ -1887,8 +1889,8 @@ harness re-runs) on identical bytes of the new blob closes the
 audit — recorded OUTSIDE the audited bytes (empty commit +
 tag), per the c36 protocol fix. (No future cycle numbers are
 named here: naming them goes stale the moment a sweep finds
-anything — see the c38 annotation above the c36 protocol's
-closing paragraph.)
+anything — see the supersession annotation above the c36
+protocol's closing paragraph, recorded by this fold.)
 
 ## Audit disposition — cycle 39: sweep on the c37-fold blob (2026-11-27)
 
@@ -1925,3 +1927,28 @@ This fold (annotation-only) re-cuts the frozen text: the
 post-this-commit blob is the new sweep target — two
 consecutive CLEAN full six-row sweeps on its identical bytes
 close the audit.
+
+## Audit disposition — cycle 42: fold of the cycle-41 sweep finding (2026-11-27)
+
+Sweeps on commit `be8ed0b` / blob `18668722ffcc5064659e063106c11e9e350d9ee3`:
+the first full six-row sweep (artifacts `-c40-`) returned ALL
+rows clean; the SECOND six-row sweep on the identical bytes
+(`-c41-`) found 1 MINOR — two annotations attributed the
+"do not name future cycles" correction to cycle numbers, and
+one of them named the wrong cycle (the correction was recorded
+by the sweep disposition numbered 39). ADOPTED: both
+annotations re-worded to reference the adopting fold
+structurally ("the sweep disposition that adopted ...",
+"recorded by this fold") instead of by cycle number — the
+same class of bug the annotations themselves warned about.
+
+CONSECUTIVE-CLEAN NOTE: the earlier all-clean sweep on this
+blob does NOT count as sweep #1 of the closing CLEAN ×2 — a
+later sweep on the same bytes found a defect, so the
+consecutive-clean sequence is broken and restarts on the blob
+cut by this fold.
+
+This fold (annotation-only) re-cuts the frozen text: the
+post-this-commit blob is the new sweep target — two
+consecutive CLEAN full six-row sweeps on its identical bytes
+close the audit (recorded outside the audited bytes).
