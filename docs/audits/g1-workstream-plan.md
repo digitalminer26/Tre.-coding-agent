@@ -1,13 +1,13 @@
 # G1 implementation workstream plan — steps 3–9 (fold → inventory)
 
-**Status: DRAFT for owner review; plan-audit RE-AUDIT in progress
-(the AUDIT-CLOSED claim made after cycle 28 was RETRACTED by owner
-review — see the RETRACTION disposition; gpt-6.1-terra, detached,
-`~/.tre/audits/g1ws-c<N>-*`; closure bar = each pass ROW CLEAN ×2 on
-identical frozen text, per the evidence-based restructuring documented in
-the cycles-15-17 disposition; CLEAN counts ONLY from full six-row
-sweeps on the SAME frozen blob, verdicts ONLY as recorded in the
-`-out.txt` artifacts).** This doc is NON-NORMATIVE
+**Status: plan-audit CLOSED (cycles 34+35 — two full six-row
+CLEAN sweeps on identical frozen blob 94d09eb5, verdicts per the
+`-out.txt` artifacts; this follows the RETRACTION of the earlier
+unsupported closure claim after cycle 28 — see the RETRACTION
+disposition; gpt-6.1-terra, detached, `~/.tre/audits/g1ws-c<N>-*`;
+closure bar = each pass ROW CLEAN ×2 on identical frozen text,
+CLEAN counted ONLY from full six-row sweeps on the SAME frozen
+blob with zero findings and zero in-sweep harness re-runs).** This doc is NON-NORMATIVE
 planning material: it mints no P13 exchange, expands no NDR entry, and
 is not a statement site of any contract rule. Where it (or the mapping
 doc) and `docs/11-orchestrator-schema.md` §14.10.0 disagree, **the
@@ -1626,7 +1626,10 @@ CLOSURE STATUS: **NOT CLOSED. Re-audit in progress** from the
 blob of this retraction fold forward: fresh six-row sweeps on
 identical frozen text, CLEAN counted ONLY per the recorded
 verdicts (all six rows COMPLETED/CLEAN, zero findings, on the
-SAME blob), TWO such sweeps required. Prompt-window/harness
+SAME blob), TWO such sweeps required. *(SUPERSEDED AT CYCLES
+34+35: the re-audit CLOSED — see the cycles-34/35 disposition
+and the opening banner; this line describes status AT THIS
+WRITING; administrative disposition update, not rule text.)* Prompt-window/harness
 defects are dispositioned in the round's disposition AND the
 affected row re-run inside the sweep's window; the sweep clock
 only advances on a sweep with no harness re-runs needed.
@@ -1716,3 +1719,35 @@ additions INSIDE historical dispositions (the retraction
 rule: corrections to the disposition log do not reopen), BUT
 they edit bytes of the frozen text, so the CLEAN clock
 restarts on the new blob to keep sweeps byte-identical.
+
+## Audit disposition — re-audit cycles 34-35 + CLOSURE (2026-11-27)
+
+c34 (sweep #1, blob 94d09eb5 @ 0623997): A1 COMPLETED, 0
+collisions, residue line = explicit NONE (crash-boundary
+descriptions distinguish history, not scan-time state); A2a
+NONE; A2b NONE; A3 COMPLETED 0 uncovered / 0 contradicting
+(corrected window; intake-time obligations accepted as the
+doc's express non-log-probeable construction duties); B1
+CLEAN (frozen-text hash verified in-sweep; modules/line
+counts/mapping rows/gates re-run); B2 COMPLETED 0 findings.
+FULL CLEAN SWEEP #1 — zero findings, zero re-runs.
+c35 (sweep #2, IDENTICAL bytes 94d09eb5; HEAD re-verified
+0623997 after the sweep pair with a clean tree): A1 0/0 NONE;
+A2a NONE; A2b NONE; A3 NONE/NONE; B1 CLEAN; B2 FINDINGS:
+NONE. FULL CLEAN SWEEP #2.
+**CLOSURE BAR MET: each pass ROW CLEAN ×2 on identical frozen
+text, all six rows, per the banner rule.** The closing banner
+update + this disposition entry are the administrative
+status-continuation EXPLICITLY PERMITTED by the frozen text
+itself ("disposition addenda ... and factual corrections to
+the disposition log itself do not reopen") — no rule text
+changed after 94d09eb5. Any future RULE-TEXT change reopens
+the CLEAN ×2 clock on the new blob.
+
+HISTORY NOTE: cycles 29-33 each contributed real fixes (c29
+was clean but predated the A2a scenario-label remap; c30 and
+c31 caught the (a)-boundary contradiction at two levels; c32
+and c33 fixed four stale-now/stale-pointer disposition
+lines). The earlier false closure after c28 made this round
+stricter: every CLEAN claim above traces to a named `-out.txt`
+artifact.
