@@ -1,7 +1,7 @@
 # G1 implementation workstream plan — steps 3–9 (fold → inventory)
 
 **Status: DRAFT for owner review; plan-audit round in progress (folded
-through cycle 8; gpt-6.1-terra, detached,
+through cycle 9; gpt-6.1-terra, detached,
 `~/.tre/audits/g1ws-c<N>-*`; closure bar CLEAN ×2 on identical
 text).** This doc is NON-NORMATIVE
 planning material: it mints no P13 exchange, expands no NDR entry, and
@@ -197,24 +197,57 @@ test; nothing consumes what a later step defines.
           test, ALL of: every line parses as JSON; every record
           has all six fields with valid types (sweepId non-empty
           string, module a known module name, src an absolute
-          path, snapshot non-empty, op in {ARMED, DONE,
-          RECOVERED}, ts a number); per-sweepId the op sequence
-          is legal (first record for a sweepId is ARMED; a
-          terminal record only follows that ARMED; at most one
-          terminal per ARMED; a new ARMED only after a terminal).
-          ANY violation => the WHOLE log is not fully valid =>
-          same handling as a torn line (quarantine + refuse
-          sweep AND recovery).
+          path, snapshot non-empty EXCEPT terminal records
+          (DONE/RECOVERED carry snapshot ""), op in {ARMED,
+          DONE, RECOVERED}, ts a number); per-sweepId the op
+          sequence is legal (first record for a sweepId is
+          ARMED; a terminal record only follows that ARMED; at
+          most one terminal per ARMED). RECOVERY-RELEVANT
+          INVARIANTS (c9 M1 - validity must be strong enough
+          that recovery can safely USE a record): MODULE-SRC
+          BINDING - src MUST equal the canonical source path
+          registered for that module name (the module registry
+          is the only source of this mapping; any other path =>
+          not fully valid, so no valid log can direct recovery
+          to write arbitrary bytes to an unrelated path);
+          SNAPSHOT REPRESENTATION - snapshot is the exact full
+          pre-mutation content of src as one base64 string
+          (engine's intake-journal shape), ARMED snapshots
+          decode non-empty; TERMINAL CONSISTENCY - a terminal
+          record's module and src match its ARMED record's;
+          SWEEPID UNIQUENESS - sweepIds are fresh at every
+          sweep start (UUID) and NEVER reused: a sweepId
+          appears under at most one ARMED in the log's
+          lifetime (replaces c8's "a new ARMED only after a
+          terminal", which wrongly permitted reuse of an
+          identity). ANY violation => the WHOLE log is not
+          fully valid => same handling as a torn line
+          (quarantine + refuse sweep AND recovery).
         - **QUARANTINE SCAN (c7 M2 - engine precedent :943-969
           scans for prior quarantines and refuses on a hit AND on
           an unprovable scan; this is the step that makes
           quarantine an admission input):** BEFORE either
           migration or admission, every path (sweep AND recovery)
           scans `.sweep-registry/` for `entries.log.corrupt.*`;
-          ANY match, or a scan error, REFUSES - quarantine is
+          ANY match, or a scan error on an EXISTING directory,
+          REFUSES; the registry directory ITSELF absent is a
+          CLEAN SCAN (no quarantine can exist under a
+          nonexistent dir; the engine makes the same missing-
+          directory distinction - :952-963), which is exactly
+          what lets state (1) first-use reach migration instead
+          of literal-follow refusing fresh checkouts (c9 m1) - quarantine is
           cleared ONLY by an explicit operator act, so a
           subsequent MARKER loss can NEVER route a quarantined
-          checkout through state (1) migration.
+          checkout through state (1) migration. DURABLE
+          QUARANTINE (c9 M3): the corrupt-rename is ESTABLISHED
+          (rename, fsync registry dir) BEFORE the refusal is
+          returned; if establishing fails the checkout STILL
+          refuses (a corrupt log that refuses and an
+          established quarantine that refuses behave alike -
+          nothing admits on either path); probes pin crash
+          before/after the rename and before/after the dir
+          fsync: every outcome is refusal via quarantine-
+          visible or log-corrupt, none admits.
         - **Admission (a SWEEP request):** after the quarantine
           scan, fails closed when the log is corrupt (above) or
           unreadable, or any sweepId's last record (in a fully
@@ -235,16 +268,27 @@ test; nothing consumes what a later step defines.
           genuine first time: discovery over the known LEGACY
           targets (intake /tmp hash-keyed pattern + compact
           root) under the lock, recover-or-refuse, then create,
-          IN ORDER, each fsynced before the next step (c8 m2
-          durability chain): create the directory (fsync dir) ->
-          create + write + fsync the EMPTY LOG (fsync dir) ->
-          create + fsync MARKER (fsync dir) -> log-first, then
-          MARKER (c7 M3 fold - so the ONLY init-intermediate
-          state is (2), DESIGNED to complete init; (3) is then
-          never an init artifact, only loss); (2) MARKER absent, log PRESENT -> NOT first
+          IN ORDER, with ESTABLISHMENT (c9 M2: every creation
+          step ends by fsyncing the created file AND fsyncing
+          its PARENT directory - an fsync of a fresh dir does
+          not persist the entry IN that dir): mkdir + fsync
+          PARENT dir -> create + write + fsync the EMPTY LOG +
+          fsync registry dir -> create + fsync MARKER + fsync
+          registry dir; log-first, then MARKER (c7 M3 fold -
+          the ONLY init-intermediate state is (2), DESIGNED to
+          complete init; (3) is then never an init artifact,
+          only loss OF ESTABLISHED objects); (2) MARKER absent, log PRESENT -> NOT first
           use (THE init-intermediate state, and MARKER loss):
           parse the log - fully valid AND no outstanding entry
-          -> complete init (create MARKER, fsync dir); invalid
+          -> complete init ONLY AFTER ESTABLISHING the log's
+          durability NOW (c9 M2: reopen + fsync the log +
+          fsync the registry dir - a crash between the log's
+          creation and its original fsync can leave a visible-
+          but-undurable empty log; establishing here closes
+          the window in which MARKER could then be created
+          over a log that vanishes, yielding (3) as an init
+          artifact); then create MARKER + fsync + fsync dir;
+          invalid
           log -> FAIL CLOSED like (4); VALID log WITH an
           outstanding entry (c8 M1: MARKER loss over a live
           sweep) -> SWEEP admission still fails closed, but the
@@ -272,11 +316,16 @@ test; nothing consumes what a later step defines.
           corrupt-log -> refusal (sweep AND recovery); torn
           ARMED AND torn DONE AND torn RECOVERED (three probes)
           -> quarantine + refusal of sweep AND recovery;
-          crash at EACH of (a)-(f) -> per the tri-state: ABSENT
-          outcomes converge via idempotent recovery, TORN
-          outcomes quarantine-refuse, COMPLETE-(a) yields an
-          ARMED entry recovery converges (each asserted per
-          boundary AND per tri-state branch, not generically);
+          crash at EACH of (a)-(f) -> tri-state branches apply
+          ONLY to the APPEND boundaries (a), (f), and recovery
+          terminal-append (c9 m2): (a) -> {ABSENT clean |
+          COMPLETE ARMED-outstanding, recovery converges |
+          TORN corrupt-refuse}; (f) -> {ABSENT stays ARMED,
+          retry converges | COMPLETE done | TORN corrupt-
+          refuse}; the NON-APPEND boundaries (b)-(e) have their
+          per-boundary outcomes above (entry ARMED, recovery
+          converges; no tri-state asserted where nothing is
+          being appended);
           crashes DURING recovery at restore / fsync / destroy /
           rebuild -> stays ARMED, refuses, retry converges;
           crash at recovery TERMINAL-APPEND -> tri-state:
@@ -416,15 +465,23 @@ TA cited by ≥1 site — completes at step 9 alongside check-10).
   amendment (s5log row re-worded for the chosen split of roles)
   AND a targeted mapping re-audit of that row (the mapping is a
   CLOSED CLEAN×2 doc; it is not silently edited). PER-OPTION
-  CHANGE SET (c5 m1 fold — which document changes under WHICH
-  option): option (i) changes the REGISTER (docs/11 NDR-i fold of
-  the mechanism word; the mapping's s5log row already prescribes
-  the registry and needs no change) — one doc change; option (ii)
-  keeps NDR-i's literal word UNCHANGED (no docs/11 fold) and
-  changes the MAPPING (s5log-row amendment + targeted re-audit of
-  that row) — one doc change plus the re-audit. Each option is ONE
-  coherent text-change package; neither changes both texts, and no
-  option leaves an unfixed divergence between them. Until then R5
+  CHANGE SET (c5 m1 fold; CORRECTED c9 M4 — the c5 claim that
+  each option changes exactly ONE text was WRONG: the mapping has
+  TWO flock-relevant rows, the s5log row "not flock"
+  (mapping:60) AND the NDR-i row saying "one flock section"
+  (mapping:85), so): option (i) — register amended to registry
+  ownership — leaves mapping:85 ("one flock section")
+  INCONSISTENT with the amended register, so it too is a
+  register fold PLUS a mapping amendment (NDR-i row re-worded;
+  s5log row already matches) PLUS a targeted mapping re-audit of
+  the amended row; option (ii) — NDR-i's literal flock word kept
+  (no docs/11 fold) — requires the s5log-row amendment + targeted
+  re-audit of that row. EVERY option is therefore a register-and/
+  or-mapping package whose FULL change set (all affected mapping
+  rows) and re-audit scope must be enumerated at the step-6
+  kickoff before implementation; no option is single-text, and
+  the kickoff checklist names mapping:60 and mapping:85
+  explicitly. Until then R5
   states the requirement in mechanism-neutral terms (continuous
   exclusive ownership) and flags the open wording conflict rather
   than claiming fidelity to either mechanism as the other's
@@ -690,8 +747,11 @@ first confirming attempt on this text.
 claimed boundary" claim below was OVERSTATED and corrected by the
 cycle-7 fold (explicit per-op torn probes, recovery-phase crash
 probes); the M1 four-state wording it describes was refined at
-cycle 7 (log-first creation order). Current mechanism: Gate-ladder
-item 2 requirement 2, as folded through cycle 8.)*
+cycle 7 (log-first creation order); the M3 text below's claim
+that ANY mid-recovery crash leaves the entry ARMED was NARROWED
+at cycle 8 (a COMPLETE terminal append during recovery is
+honestly visible - tri-state governs). Current mechanism:
+Gate-ladder item 2 requirement 2, as folded through cycle 9.)*
 
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c6-*`,
 against commit 92605b1): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
@@ -743,8 +803,10 @@ first confirming attempt on this text.
 below was PRECISED at cycle 8: the crash-(a) branch gained its
 COMPLETE case, recovery-terminal-append probes are tri-state
 (TORN does NOT retry-converge), and state (2) gained a recovery
-path for MARKER loss. Current mechanism: Gate-ladder item 2
-requirement 2, as folded through cycle 8.)*
+path for MARKER loss; the M-fold line "mutation begins only
+after (a) is COMPLETE" below is TIGHTENED in current text to
+after (a)'s fsync (c9 m3). Current mechanism: Gate-ladder item 2
+requirement 2, as folded through cycle 9.)*
 
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c7-*`,
 against commit 67338ef): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
@@ -830,3 +892,61 @@ finish — no findings asserted there). Findings:
 Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck
 PASS, findings suites green. CLEAN ×2 clock reset; cycle 9 is the
 first confirming attempt on this text.
+
+## Audit disposition — plan-audit cycle 9 (2026-11-27)
+
+Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c9-*`,
+against commit b09ebd6): CHANGES REQUESTED — 0 blockers / 4 MAJOR /
+3 MINOR, ALL ADOPTED (c8 folds fixed-ok; questions 1-2 fixed-ok
+with rows completed). Findings:
+- **M1** — FULL VALIDITY did not establish recovery can safely
+  USE a record (any-absolute-path src, untyped snapshot, sweepId
+  reuse permitted despite being the entry identity). Folded:
+  recovery-relevant invariants INSIDE the validity test —
+  module-src binding via the canonical module registry (a
+  foreign src path makes the log invalid, so no valid log can
+  direct recovery to write arbitrary bytes anywhere else);
+  snapshot = base64 of the full pre-mutation src content
+  (engine intake-journal shape; ARMED decodes non-empty,
+  terminals carry ""); terminal consistency (module/src match
+  their ARMED); sweepId = fresh UUID, NEVER reused (at most one
+  ARMED per sweepId in the log's lifetime; c8's "new ARMED
+  after a terminal" reuse rule deleted).
+- **M2** — the init durability chain didn't prove its claimed
+  outcomes: fsyncing a fresh directory doesn't persist its
+  entry in the PARENT, and state (2) could create MARKER over
+  a visible-but-undurable empty log — making state (3) an init
+  artifact after all. Folded: ESTABLISHMENT defined as fsync
+  file + fsync parent dir at every creation step (chain
+  rewritten), and state-(2) init completion must
+  reopen+fsync the log and registry dir BEFORE creating
+  MARKER; probes pin each pre/post-fsync boundary.
+- **M3** — quarantine protection assumed a bare rename
+  survives a crash. Folded: DURABLE QUARANTINE — rename +
+  registry-dir fsync established before refusal returns;
+  failed establishment still refuses (both paths refuse,
+  nothing admits); probes pin crash before/after rename and
+  dir fsync.
+- **M4** — R5's option-(i) "mapping needs no change" was FALSE:
+  mapping:85 (NDR-i row, "one flock section") contradicts a
+  registry-ownership register amend. Folded: per-option change
+  sets rewritten — (i) docs/11 fold + mapping:85-row amendment
+  + re-audit; (ii) mapping:60-row amendment + re-audit; every
+  option is a register-and/or-mapping package; step-6 kickoff
+  must enumerate full change sets naming mapping:60 and :85
+  explicitly.
+- **m1** — the quarantine scan as written refused genuinely
+  fresh checkouts (scan error before the registry dir exists).
+  Folded: nonexistent registry directory = CLEAN SCAN (engine
+  makes the same missing-directory distinction, :952-963).
+- **m2** — the probe instruction applied tri-state to (b)-(e),
+  which append nothing. Folded: tri-state branches ONLY at
+  append boundaries (a), (f), recovery terminal-append;
+  non-append (b)-(e) keep their per-boundary outcomes.
+- **m3** — c6 banner omitted its superseded "any mid-recovery
+  crash leaves ARMED"; c7 banner omitted that "(a) COMPLETE"
+  is tightened to "(a) fsync". Fixed: both banners extended;
+  banner tails now say "folded through cycle 9".
+Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck
+PASS, findings suites green. CLEAN ×2 clock reset; cycle 10 is
+the first confirming attempt on this text.
