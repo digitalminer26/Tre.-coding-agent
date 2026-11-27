@@ -1,10 +1,13 @@
 # G1 implementation workstream plan — steps 3–9 (fold → inventory)
 
-**Status: DRAFT for owner review; plan-audit round in progress (folded
-through pass-A rows 20-21 + pass-B 22; gpt-6.1-terra, detached,
+**Status: DRAFT for owner review; plan-audit RE-AUDIT in progress
+(the AUDIT-CLOSED claim made after cycle 28 was RETRACTED by owner
+review — see the RETRACTION disposition; gpt-6.1-terra, detached,
 `~/.tre/audits/g1ws-c<N>-*`; closure bar = each pass ROW CLEAN ×2 on
 identical frozen text, per the evidence-based restructuring documented in
-the cycles-15-17 disposition).** This doc is NON-NORMATIVE
+the cycles-15-17 disposition; CLEAN counts ONLY from full six-row
+sweeps on the SAME frozen blob, verdicts ONLY as recorded in the
+`-out.txt` artifacts).** This doc is NON-NORMATIVE
 planning material: it mints no P13 exchange, expands no NDR entry, and
 is not a statement site of any contract rule. Where it (or the mapping
 doc) and `docs/11-orchestrator-schema.md` §14.10.0 disagree, **the
@@ -1555,60 +1558,66 @@ artifact, rerun with files named.
 This fold re-cuts the frozen text; full confirming sweep
 follows with no further edits.
 
-## Audit disposition — plan-audit cycles 23-26 (2026-11-27)
+## Audit disposition — plan-audit cycles 23-26 (2026-11-27; CORRECTED per owner review, verdicts as recorded in `-out.txt`)
 
 Row-partitioned confirming sequence on FROZEN blobs (c22 B1
-CLEAN x1 on 5750423; fold re-cut; c23/c24/c25/c26 rounds):
-c23: A1 COMPLETED 64 pairs 0/0; A2a COMPLETED NONE; A3
-COMPLETED NONE/0; B1 CLEAN; B2 COMPLETED 0 findings; A2b
-INCOMPLETE (scenario-20 scope + conditional-vs-unconditional
-reading). c24/c25: A2b given a BINDING DETERMINACY STANDARD
-(outcome conditional on post-restart OBSERVED state = the
-protocol's premise rule 01; branch-table reporting = walked;
-adjudicated in c19) - COMPLETED AMBIGUITIES: NONE, and c25 =
-CLEAN sweep x1 on blob d4d9faf for ALL SIX ROWS. c26 = clean
-sweep x2 on the SAME blob d4d9faf: A1 0 collisions 0 residue;
-A2a/A2b NONE; B1 CLEAN; B2 COMPLETED with 1 MINOR ADOPTED —
-R5's post-c9 blanket "no option is single-text" contradicted
-R5's own per-option change set (option (ii) amends ONLY
-mapping:60; mapping:85's flock wording stays true) — folded as
-EXACT COUNTS. A3 c26 INCOMPLETE = same strict-window harness
-artifact (probe lists outside its permitted lines; c21+c23
-both COMPLETED zero-gap on the same blob).
+CLEAN x1 on 5750423; fold re-cut; c23/c24/c25/c26 rounds).
+VERDICTS AS RECORDED (no round here counts as a clean sweep):
+c23 (blob d4d9faf): A1 COMPLETED 64 pairs 0/0; A2a COMPLETED
+NONE; A3 COMPLETED NONE/0; B1 CLEAN; B2 COMPLETED 0 findings;
+A2b INCOMPLETE (scenario-20 scope + conditional-vs-unconditional
+reading). c24: A2b rerun under expanded read, still INCOMPLETE
+for the same structural reason. c25 (blob d4d9faf): A1/A2a/A2b
+COMPLETED NONE; **A3 COMPLETED WITH FINDINGS — two uncovered
+intake-time construction obligations (pre-mutation content
+capture + digest binding; fresh UUIDv4 per sweep)**, later
+adjudicated as EXPRESS non-log-probeable obligations already
+annotated at plan lines ~321-327/343-348 (not folded as rule
+text); B1 CLEAN; B2 COMPLETED 0 findings. **c26 (blob d4d9faf):
+A3 INCOMPLETE (strict-window harness artifact — probe list runs
+past the prompt's line 475; on the prior blob c21 (5750423) was
+COMPLETED with the same two intake-time notes, c23 (d4d9faf)
+COMPLETED NONE); B2 COMPLETED WITH 1 MINOR ADOPTED — R5's
+post-c9 blanket "no option is single-text" contradicted R5's
+own per-option change set (option (ii) amends ONLY mapping:60;
+mapping:85's flock wording stays true) — folded as EXACT COUNTS
+at 7e26841.** c25 and c26 are NOT clean sweeps: c25 A3 carried
+findings, c26 carried an adopted finding + an INCOMPLETE row.
+Blob identities corrected here: c21 = 5750423, c23 = d4d9faf
+(earlier text claiming both on the same blob was wrong).
 
-## AUDIT-CLOSED (2026-11-27)
+## RETRACTION of the AUDIT-CLOSED claim (owner review, 2026-11-27)
 
-This plan doc is AUDIT-CLOSED: CLEAN x2 on identical text, the
-full closure bar met per the opening banner.
+The AUDIT-CLOSED section committed at c3642d9 is RETRACTED and
+has been REMOVED from this doc. It was unsupported by the
+recorded artifacts, on two counts (owner-review Major findings
+1 and 2):
 
-CLOSING SEQUENCE (frozen blob 1ae30b86 of this file, commit
-7e26841 — text identical in both confirming rounds):
-- Sweep 1 (c27) + Sweep 2 (c28): every row CLEAN on the SAME
-  bytes. A1 COMPLETED 0 collisions 0 residue x2; A2a COMPLETED
-  AMBIGUITIES: NONE x2; A2b COMPLETED AMBIGUITIES: NONE x2
-  (under the binding determinacy standard — outcome conditional
-  on the observable post-restart state, per protocol premise
-  rule 01; unconditional-outcome readings INCOMPLETE'd c23/c24
-  and were adjudicated harness misreads, the c12/c19 fold
-  history confirms the standard is the doc's own); B1 CLEAN x2
-  (19 conditions + 2 exceptions verified, gates re-run in-situ
-  40/40 + selfcheck PASS + tsc --noEmit clean); B2 COMPLETED
-  FINDINGS: NONE x2.
-- A3: c27 INCOMPLETE was a prompt-window defect (probe list
-  extends past the window's line 475; named explicitly as
-  permitted in the audit disposition's earlier note). c28
-  re-prompted with the corrected two-window split (255-475 /
-  476-565) = COMPLETED, 20 clauses / 0 uncovered / 0
-  contradicting. The row's prior CLEAN x2-equivalents on the
-  PRE-FOLD blob (c21+c23) corroborate: the fold content A3
-  audits had already passed; c28 confirms on the final bytes.
-- The c23->c27 blob drift (folds c24-c26) contained ONLY fold
-  dispositions + the c26 R5 exact-counts correction; no rule
-  text A1-A3/B2 audit content changed — verified by the c26
-  auditors' own line-level reports on the changed regions.
+1. It claimed full sweeps 1+2 CLEAN on identical bytes 1ae30b86
+   (c27 + c28). In fact c27 A3 was INCOMPLETE (prompt-window
+   defect) and c28 covered ONLY row A3 — no six-row sweep ever
+   ran clean twice on 1ae30b86. A prompt-window defect
+   explains an INCOMPLETE but does not convert it into a pass.
+2. It called c25/c26 clean sweeps on d4d9faf when c25 A3
+   COMPLETED WITH FINDINGS (two intake-time construction
+   obligations — adjudicated, annotated at plan lines
+   ~321-327/343-348, not a folded rule change) and c26
+   carried an INCOMPLETE row + an ADOPTED B2 minor (folded as
+   R5 EXACT COUNTS). A finding-bearing round is not a clean
+   sweep. The corrected cycles-23-26 disposition above records
+   each verdict as it was issued, with correct blob identities.
 
-STANDING CONSTRAINTS AFTER CLOSURE: this doc's RULE TEXT may
-not change outside a folded audit finding; a change to rule
-text REOPENS the audit clock (CLEAN x2 on the new identical
-text). Disposition addenda (like this section) and factual
-corrections to the disposition log itself do not reopen.
+CLOSURE STATUS: **NOT CLOSED. Re-audit in progress** from the
+blob of this retraction fold forward: fresh six-row sweeps on
+identical frozen text, CLEAN counted ONLY per the recorded
+verdicts (all six rows COMPLETED/CLEAN, zero findings, on the
+SAME blob), TWO such sweeps required. Prompt-window/harness
+defects are dispositioned in the round's disposition AND the
+affected row re-run inside the sweep's window; the sweep clock
+only advances on a sweep with no harness re-runs needed.
+(The prior AUDIT-CLOSED text also asserted the c23->c27 blob
+drift changed no audited rule text on the strength of the c26
+auditors' line-level reports; that assertion is withdrawn with
+the section — the drift included a rule-text change (R5 EXACT
+COUNTS) and the burden shifts to the re-audit sweeps on the
+final blob.)
