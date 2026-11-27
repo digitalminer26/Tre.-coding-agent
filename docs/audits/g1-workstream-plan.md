@@ -1,7 +1,7 @@
 # G1 implementation workstream plan — steps 3–9 (fold → inventory)
 
 **Status: DRAFT for owner review; plan-audit round in progress (folded
-through cycle 10; gpt-6.1-terra, detached,
+through cycle 11; gpt-6.1-terra, detached,
 `~/.tre/audits/g1ws-c<N>-*`; closure bar CLEAN ×2 on identical
 text).** This doc is NON-NORMATIVE
 planning material: it mints no P13 exchange, expands no NDR entry, and
@@ -79,8 +79,11 @@ test; nothing consumes what a later step defines.
    currently SRC-bound to `src/findings/intake.ts` (single-SRC design,
    65-mutant registry — counted via AST). EXTENSION DECISION (owner-visible): follow the
    `compact-mutate.py` precedent — a per-module mutate driver wrapper
-   rebinding SRC/DIST/SUITES/MUTS + own journal root + own duplicate-
-   name registry — rather than generalizing findings-mutate.py in
+   rebinding SRC/DIST/SUITES/MUTS + own duplicate-name registry
+   (NOT own journal root — the c1 M-fold wording predates the
+   c5 single-artifact design: journaling for ALL sweeps is the
+   single `.sweep-registry/entries.log` below, requirement 2.2)
+   — rather than generalizing findings-mutate.py in
    place (the g1s7 arc hardened the latter into a trust anchor; do not
    churn it). TWO CONDITIONS ON THE WRAPPER (plan-audit c1 M2/M3
    folds — "wrapper rebind only" is NOT sufficient as a blanket
@@ -102,7 +105,9 @@ test; nothing consumes what a later step defines.
      attribution. Requirements, all three:
      1. **ALL entry points, not just new wrappers (c2 M1):** the
         shared checkout-level sweep-exclusion lock (covering build +
-        sweep for the whole checkout; per-module journals beneath it)
+        sweep for the whole checkout; journaling for every sweep
+        goes to the single `.sweep-registry/entries.log` — no
+        per-module journals, c5 single-artifact design)
         is taken by EVERY sweep — the existing findings and compact
         sweeps are RETROFITTED to it in the step-3 commit family
         (the engine gains the lock acquisition itself, so wrappers
@@ -122,8 +127,13 @@ test; nothing consumes what a later step defines.
           are RETIRED by the retrofit; their formats
           (`findings-mutate.py:857-876, 1195-1227, 1428-1456`;
           `compact-mutate.py:70-73`) live on only in the migration
-          discovery below). Records: append-only JSONL
-          `{sweepId, module, src, snapshot, op, ts}`; op ∈ {ARMED
+          discovery below). Records: append-only JSONL with the
+          CONDITIONAL SHAPE (c11 m3): base fields `{sweepId,
+          module, src, snapshot, op, ts}`; an ARMED record ALSO
+          carries `snapshotBytes` + `snapshotSha256` (see
+          SNAPSHOT REPRESENTATION under FULL VALIDITY — six
+          mandatory base fields plus these two ARMED-only
+          integrity fields); op ∈ {ARMED
           (embeds the FULL pre-mutation source snapshot, as the
           intake journal does today), DONE, RECOVERED}; entry
           identity = sweepId, CURRENT STATE = op of the sweepId's
@@ -146,18 +156,37 @@ test; nothing consumes what a later step defines.
           1048` - and dist destroyed+rebuilt) AND the append is
           ESTABLISHED (c10 M1: write + fsync log + fsync
           registry dir) BEFORE the sweep/recovery is reported
-          complete - a visible-but-unfsynced terminal must
-          never be relied on for admission (a later power loss
-          could erase it and re-expose its ARMED, letting
-          recovery overwrite post-sweep edits with the stale
-          snapshot); a crash before establishment leaves the
-          terminal ABSENT -> entry stays ARMED, idempotent
-          retry re-appends; probes: crash after append-write
-          before log fsync / before dir fsync, then power-loss
-          restart, then further source edits, then recovery ->
-          either an honest established terminal or ARMED
-          recovery over a pristine-then-restored src, never a
-          stale-snapshot overwrite of post-sweep edits; any step failing
+          complete. RESTART PROTOCOL FOR TERMINALS (c11 M1 —
+          closes the "visible but unestablished" ambiguity):
+          ONLY an established terminal may attest work; the
+          restarted process CANNOT distinguish an established
+          terminal from a crash-surviving unestablished one
+          (both are COMPLETE records in the log), so the rule
+          is DURATION-BASED, never visibility-based: a sweep
+          that crashed BEFORE establishing its terminal makes
+          NO promise that its work or post-crash source edits
+          survive — after such a crash the entry is OUTSTANDING
+          (its ARMED is the last attested fact, whether or not
+          an ephemeral terminal is also visible), admission
+          refuses, and recovery runs to completion (restore-
+          if-needed from the snapshot — CORRECT behavior, the
+          sweep was never reported done; recovery then
+          re-appends its terminal and establishes it, or re-
+          crashes into the same rule — idempotent, converging
+          either way). No sequence in which a sweep failed to
+          report complete can produce a stale-overwrite
+          finding: edits to a module with an outstanding
+          entry have NO protection contract, and admission
+          will not let other sweeps proceed until recovery
+          converges. ESTABLISHMENT-ONLY PROBES (c11 M1):
+          crash after (f) write before log fsync / after log
+          fsync before dir fsync -> after restart the entry is
+          OUTSTANDING (whether or not a terminal is visible) ->
+          admission refuses -> recovery converges; NO further
+          source-edit protection is claimed or probed for
+          that window (no contract exists there); a separate
+          probe asserts an ESTABLISHED terminal survives a
+          restart and its module admits without recovery; any step failing
           leaves the entry ARMED (refusing), and a crash during
           recovery leaves it ARMED UNLESS the terminal append
           completed (then the record is honestly visible - see
@@ -209,7 +238,9 @@ test; nothing consumes what a later step defines.
           FULLY VALID log. A torn tail yields NO sweepId identity
           or op assumption. FULL VALIDITY (c8 m1) is a closed
           test, ALL of: every line parses as JSON; every record
-          has all six fields with valid types (sweepId non-empty
+          has all base fields with valid types — the six plus
+          the ARMED-only `snapshotBytes`/`snapshotSha256 where
+          required (c11 m3) (sweepId non-empty
           string, module a known module name, src an absolute
           path, snapshot non-empty EXCEPT terminal records
           (DONE/RECOVERED carry snapshot ""), op in {ARMED,
@@ -251,18 +282,31 @@ test; nothing consumes what a later step defines.
           identity). ANY violation => the WHOLE log is not
           fully valid => same handling as a torn line
           (quarantine + refuse sweep AND recovery). SUSPECT-
-          DIST DESTRUCTION ON REFUSAL (c10 M3, engine precedent
-          `findings-mutate.py:2213-2223` destroys suspect
-          output even when recovery refuses so a later plain
-          test run cannot execute a possible mutant): on ANY
-          corrupt/invalid-log refusal in a checkout with a
-          module that could have been mutated, the refusal
-          destroys that module's `dist` (best-effort: a
-          destruction failure still refuses - the probe asserts
-          dist is gone or provably pre-existing-clean, never
-          silently present-and-executable); probes: corrupt
-          log + existing dist -> refusal AND dist destroyed;
-          destroy fails -> still refuses.
+          DIST DESTRUCTION ON REFUSAL (c10 M3, CORRECTED c11
+          M2 for scope + achievability — engine precedent
+          catches BOTH corrupt and recover-failed and attempts
+          destruction on every refusal, `findings-mutate.py:
+          943-969, 2213-2225`, so a dead sweep's mutant output
+          is never left executable): EVERY refusal path —
+          corrupt/invalid log, quarantine-scan HIT, scan ERROR,
+          recovery failure, refusal to admit — attempts
+          destruction of the `dist` of every module that could
+          have been mutated by the refused sweep's entry (from
+          its ARMED record when readable; when the log itself
+          cannot name modules, the refusal destroys ALL
+          registry-known modules' dists — best-effort, never
+          blocks the refusal). GUARANTEE SHAPE (c11 M2: a
+          failed destroy cannot be promised away): the probe
+          asserts refusal + destroy ATTEMPTED + dist gone OR
+          (destroy failed) a loud operator warning naming the
+          module and its dist path; the checkout remains
+          refusing regardless, and no CI job consumes dist
+          from a refusing checkout (consumers gate on sweep
+          success), so a surviving dist is unreachable-by-
+          execution while refusal stands; probes: corrupt log
+          + dist -> refusal + dist destroyed; destroy fails ->
+          refusal + warning + entry stays outstanding;
+          quarantine hit + dist -> refusal + dist destroyed.
         - **QUARANTINE SCAN (c7 M2 - engine precedent :943-969
           scans for prior quarantines and refuses on a hit AND on
           an unprovable scan; this is the step that makes
@@ -376,7 +420,16 @@ test; nothing consumes what a later step defines.
           terminal-mismatch (terminal module or src differs
           from its ARMED) / duplicate-ARMED sweepId (second
           ARMED for one sweepId) / non-numeric ts / unknown
-          module name / empty ARMED snapshot / non-JSON line;
+          module name / empty ARMED snapshot / non-JSON line /
+          MISSING REQUIRED FIELD (any of the six absent) /
+          sweepId empty or non-string / src not absolute / op
+          outside {ARMED,DONE,RECOVERED} / terminal-before-
+          ARMED (first record for a sweepId is DONE) / second
+          terminal for one ARMED / snapshotBytes wrong
+          (decoded length != declared) / snapshotSha256 wrong
+          (decoded length OK, digest differs) — one probe per
+          clause, each asserting quarantine + refusal of
+          sweep AND recovery;
           QUARANTINE-SCAN PROBES: missing registry dir ->
           CLEAN SCAN (fresh checkout reaches migration, c9 m1);
           scan error on existing dir (chmod 000) -> refusal;
@@ -676,7 +729,11 @@ crash-ordering between its two durable objects and was REPLACED
 requirement 2. ALSO SUPERSEDED: the m1 wording below ("mapping
 amendment alongside the NDR-i fold") was corrected by the cycle-5
 fold — under option (ii) there is NO NDR-i/docs/11 fold; each
-option changes exactly one text (see R5, per-option change sets).)*
+option changes exactly one text (see R5, per-option change sets).
+EVEN THAT "one text" claim was superseded at cycle 9 (M4): both
+options touch mapping rows (60 and 85) — every option is a
+register-and/or-mapping package; current text: R5 as folded
+through cycle 11.)*
 
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c4-*`,
 against commit 80c5ae2): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
@@ -803,6 +860,8 @@ contradictory). Findings:
   under option (ii), which keeps NDR-i's word. Folded: explicit
   per-option change sets — (i) = docs/11 fold only; (ii) = mapping
   amendment + row re-audit only; neither changes both texts.
+  (SUPERSEDED at c9 M4: option (i) ALSO amends mapping:85 — the
+  "neither changes both texts" claim is gone from current R5.)
 - **m2** — historical dispositions described superseded
   formulations as current. Folded: HISTORICAL RECORD AS ISSUED
   banners on the c2/c3/c4 dispositions, each naming the superseded
@@ -821,7 +880,7 @@ cycle 7 (log-first creation order); the M3 text below's claim
 that ANY mid-recovery crash leaves the entry ARMED was NARROWED
 at cycle 8 (a COMPLETE terminal append during recovery is
 honestly visible - tri-state governs). Current mechanism:
-Gate-ladder item 2 requirement 2, as folded through cycle 10.)*
+Gate-ladder item 2 requirement 2, as folded through cycle 11.)*
 
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c6-*`,
 against commit 92605b1): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
@@ -876,7 +935,7 @@ COMPLETE case, recovery-terminal-append probes are tri-state
 path for MARKER loss; the M-fold line "mutation begins only
 after (a) is COMPLETE" below is TIGHTENED in current text to
 after (a)'s fsync (c9 m3). Current mechanism: Gate-ladder item 2
-requirement 2, as folded through cycle 10.)*
+requirement 2, as folded through cycle 11.)*
 
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c7-*`,
 against commit 67338ef): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
@@ -929,7 +988,7 @@ sweepId rule permitted identity reuse (deleted at c9 M1; sweepIds
 are never-reused UUIDs) and the init fsync chain "each fsynced
 before the next" omitted parent-dir persistence (rewritten as
 ESTABLISHMENT at c9 M2). Current mechanism: Gate-ladder item 2
-requirement 2, as folded through cycle 10.)*
+requirement 2, as folded through cycle 11.)*
 
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c8-*`,
 against commit 2bc7dad): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
@@ -1076,4 +1135,63 @@ Findings:
   "folded through cycle 10".
 Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck
 PASS, findings suites green. CLEAN ×2 clock reset; cycle 11 is
+the first confirming attempt on this text.
+
+## Audit disposition — plan-audit cycle 11 (2026-11-27)
+
+Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c11-*`,
+against commit 44bb3fc): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
+3 MINOR, ALL ADOPTED (Q1/Q2/Q4 fixed-ok with limited-check notes;
+the auditor flagged the cycle as NOT a complete confirming audit —
+unverified portions (full walkthroughs, all-disposition citation
+spot-checks) are scheduled for completion in the next cycles).
+Findings:
+- **M1** — terminal establishment promised an unimplementable
+  restart distinction (a crashed process cannot distinguish an
+  established from a crash-surviving-unestablished COMPLETE
+  terminal; further-edit protection was claimed for a window
+  with no contract). Folded: RESTART PROTOCOL FOR TERMINALS —
+  duration-based, never visibility-based: a sweep that crashed
+  before establishing its terminal makes NO survival promise;
+  after such a crash the entry is OUTSTANDING (ARMED is the
+  last attested fact), admission refuses, recovery runs
+  restore-if-needed and re-terminalizes — idempotent; stale-
+  overwrite scenarios were never reachable (edits to a module
+  with an outstanding entry have no protection contract and
+  admission blocks other work until recovery converges);
+  probes rewritten to establishment-only (restart ->
+  outstanding -> refusal -> convergence; established terminal
+  survives restart, module admits).
+- **M2** — destruction scoped only to corrupt/invalid refusal
+  (quarantine-hit / scan-error / recovery-failure refusals
+  leave a possible mutant dist executable — the engine catches
+  corrupt AND recover-failed and destroys on every refusal,
+  :943-969, 2213-2225), and destroy-failure was promised a
+  proof it cannot deliver. Folded: EVERY refusal path attempts
+  destruction of the possibly-mutated module dists (all
+  registry-known modules when the log can't name them);
+  guarantee shape = refusal + attempted + dist gone OR loud
+  operator warning naming module+path, refusal stands
+  regardless, no CI consumes dist from a refusing checkout
+  (consumers gate on sweep success); three probes per shape.
+- **M3** — the per-clause probe list omitted validity clauses
+  (missing field, sweepId empty/non-string, non-absolute src,
+  unknown op, terminal-before-ARMED, second terminal,
+  snapshotBytes-wrong, snapshotSha256-wrong). Folded: those
+  eight probes named explicitly, one per clause.
+- **m1** — c4 banner/c5 disposition kept the superseded
+  "each option changes exactly one text" claim. Folded: c4
+  banner extended with the c9 M4 supersession; c5 m1 bullet
+  annotated (SUPERSEDED at c9 M4).
+- **m2** — two sites still carried pre-c5 journal wording
+  ("own journal root", "per-module journals beneath it") a
+  literal implementer could build. Folded: both rewritten to
+  the single-artifact design (wrapper rebinds no journal root;
+  all journaling goes to .sweep-registry/entries.log).
+- **m3** — record definition said "six fields" after the two
+  ARMED integrity fields joined. Folded: CONDITIONAL SHAPE
+  stated at the record definition and in FULL VALIDITY (six
+  base + snapshotBytes/snapshotSha256 on ARMED only).
+Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck
+PASS, findings suites green. CLEAN ×2 clock reset; cycle 12 is
 the first confirming attempt on this text.
