@@ -1,7 +1,7 @@
 # G1 implementation workstream plan — steps 3–9 (fold → inventory)
 
 **Status: DRAFT for owner review; plan-audit round in progress (folded
-through cycle 7; gpt-6.1-terra, detached,
+through cycle 8; gpt-6.1-terra, detached,
 `~/.tre/audits/g1ws-c<N>-*`; closure bar CLEAN ×2 on identical
 text).** This doc is NON-NORMATIVE
 planning material: it mints no P13 exchange, expands no NDR entry, and
@@ -164,8 +164,13 @@ test; nothing consumes what a later step defines.
           TORN -> whole-log corrupt (next bullet): quarantine +
           refuse sweep AND recovery until operator act.
           Per-boundary outcomes: crash during (a) -> {ABSENT:
-          clean | TORN: corrupt-refuse} - never a silent mutant
-          ((b) only starts after (a)'s fsync); (a)-(c) -> ARMED,
+          clean | COMPLETE: an ARMED record exists and the entry
+          is outstanding like any ARMED -> recovery processes it
+          (src provably unmutated since (b) starts only after
+          (a) fsync; recovery converges via the snapshot-equals-
+          current route to RECOVERED) | TORN: corrupt-refuse} -
+          never a silent mutant ((b) only starts after (a)'s
+          fsync); (a)-(c) -> ARMED,
           src possibly mutant -> recovery restores; at (d) -> src
           state unknown -> recovery restores-if-needed, fsyncs,
           (e), RECOVERED; at (e) -> src restored, dist
@@ -188,7 +193,18 @@ test; nothing consumes what a later step defines.
           explicit operator act. NO record-level fallback
           derivation exists; state derivation runs only on a
           FULLY VALID log. A torn tail yields NO sweepId identity
-          or op assumption.
+          or op assumption. FULL VALIDITY (c8 m1) is a closed
+          test, ALL of: every line parses as JSON; every record
+          has all six fields with valid types (sweepId non-empty
+          string, module a known module name, src an absolute
+          path, snapshot non-empty, op in {ARMED, DONE,
+          RECOVERED}, ts a number); per-sweepId the op sequence
+          is legal (first record for a sweepId is ARMED; a
+          terminal record only follows that ARMED; at most one
+          terminal per ARMED; a new ARMED only after a terminal).
+          ANY violation => the WHOLE log is not fully valid =>
+          same handling as a torn line (quarantine + refuse
+          sweep AND recovery).
         - **QUARANTINE SCAN (c7 M2 - engine precedent :943-969
           scans for prior quarantines and refuses on a hit AND on
           an unprovable scan; this is the step that makes
@@ -218,16 +234,27 @@ test; nothing consumes what a later step defines.
           `.sweep-registry/`: (1) MARKER absent, log ABSENT ->
           genuine first time: discovery over the known LEGACY
           targets (intake /tmp hash-keyed pattern + compact
-          root) under the lock, recover-or-refuse, then create
-          the EMPTY LOG FIRST (fsynced), then MARKER (c7 M3 fold
-          - reverses the c6 order so the ONLY init-intermediate
-          state is (2), which is DESIGNED to complete init;
-          (3) is then never an init artifact, only loss); (2) MARKER absent, log PRESENT -> NOT first
+          root) under the lock, recover-or-refuse, then create,
+          IN ORDER, each fsynced before the next step (c8 m2
+          durability chain): create the directory (fsync dir) ->
+          create + write + fsync the EMPTY LOG (fsync dir) ->
+          create + fsync MARKER (fsync dir) -> log-first, then
+          MARKER (c7 M3 fold - so the ONLY init-intermediate
+          state is (2), DESIGNED to complete init; (3) is then
+          never an init artifact, only loss); (2) MARKER absent, log PRESENT -> NOT first
           use (THE init-intermediate state, and MARKER loss):
           parse the log - fully valid AND no outstanding entry
-          -> complete init (create MARKER, fsync dir); any
-          outstanding entry or invalid log -> FAIL CLOSED like
-          (4);
+          -> complete init (create MARKER, fsync dir); invalid
+          log -> FAIL CLOSED like (4); VALID log WITH an
+          outstanding entry (c8 M1: MARKER loss over a live
+          sweep) -> SWEEP admission still fails closed, but the
+          RECOVERY path (lock-holder, fully-valid required)
+          processes the outstanding ARMED record exactly as in
+          state (4) - restore / dist / RECOVERED per the
+          terminalization rule - after which the log is terminal
+          and the next admission completes init (creates
+          MARKER); MARKER loss therefore neither admits a sweep
+          prematurely nor strands the entry;
           (3) MARKER present, log absent -> FAIL CLOSED
           (manifest loss is NOT "nothing outstanding"), clearing
           it is an explicit operator act (move MARKER aside by
@@ -247,21 +274,30 @@ test; nothing consumes what a later step defines.
           -> quarantine + refusal of sweep AND recovery;
           crash at EACH of (a)-(f) -> per the tri-state: ABSENT
           outcomes converge via idempotent recovery, TORN
-          outcomes quarantine-refuse (each asserted per
-          boundary, not generically); crashes DURING recovery at
-          restore / fsync / destroy / rebuild / terminal-append
-          -> stays ARMED (or converges if past-last-step),
-          refuses, retry converges; recovery-step FAILURE
-          (destroy fails) -> stays ARMED, refuses, retry
-          converges; quarantine-scan hit -> refusal even with
+          outcomes quarantine-refuse, COMPLETE-(a) yields an
+          ARMED entry recovery converges (each asserted per
+          boundary AND per tri-state branch, not generically);
+          crashes DURING recovery at restore / fsync / destroy /
+          rebuild -> stays ARMED, refuses, retry converges;
+          crash at recovery TERMINAL-APPEND -> tri-state:
+          ABSENT stays ARMED (retry converges), COMPLETE is
+          done (honest terminal record), TORN quarantines and
+          REFUSES recovery until operator act (c8 M3 - retry
+          convergence is NOT claimed for TORN); recovery-step
+          FAILURE (destroy fails) -> stays ARMED, refuses,
+          retry converges; quarantine-scan hit -> refusal even with
           MARKER+log both absent (no migration past
           quarantine); scan error -> refusal; the four MARKER/
           log states -> (1) migration recover-or-refuse then
-          log-first/MARKER-second creation, (2) valid+none-
-          outstanding completes init / else refuses, (3)
-          refuses; init-crash-after-log-before-MARKER -> state
-          (2) completes init; legacy migration -> recover-or-
-          refuse. Legacy sweeps gain the registry (as their
+          the durability-ordered creation, (2) valid+none-
+          outstanding completes init / valid+outstanding ->
+          recovery processes then next admission creates MARKER
+          / invalid refuses, (3) refuses; crash at EACH init
+          creation/durability step (dir, log-create+fsync,
+          MARKER-create+fsync) -> resulting state re-enters the
+          four-state table and converges or refuses as specified
+          (never a silent admit); legacy migration -> recover-
+          or-refuse. Legacy sweeps gain the registry (as their
           only journal) in the same retrofit commit.
      3. CI today runs findings and compact sweeps as SEPARATE JOBS
         on SEPARATE CHECKOUTS (`.github/workflows/ci.yml`) — that
@@ -606,9 +642,9 @@ confirming attempt on this text.
 were SUPERSEDED by the cycle-6 fold: the torn-ARMED "fallback to
 the previous complete record" derivation (now: torn line =
 whole-log corrupt = quarantine + refuse, no fallback) and the
-MARKER/log migration rule as written (now the four-state
-admission, log-first creation). Current mechanism: Gate-ladder
-item 2 requirement 2.)*
+MARKER/log migration rule as written (four-state admission added
+at cycle 6; log-first creation order is the cycle-7 correction).
+Current mechanism: Gate-ladder item 2 requirement 2.)*
 
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c5-*`,
 against commit e039648): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
@@ -655,7 +691,7 @@ claimed boundary" claim below was OVERSTATED and corrected by the
 cycle-7 fold (explicit per-op torn probes, recovery-phase crash
 probes); the M1 four-state wording it describes was refined at
 cycle 7 (log-first creation order). Current mechanism: Gate-ladder
-item 2 requirement 2, as folded through cycle 7.)*
+item 2 requirement 2, as folded through cycle 8.)*
 
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c6-*`,
 against commit 92605b1): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
@@ -703,6 +739,13 @@ first confirming attempt on this text.
 
 ## Audit disposition — plan-audit cycle 7 (2026-11-27)
 
+*(HISTORICAL RECORD AS ISSUED — the tri-state and probe wording
+below was PRECISED at cycle 8: the crash-(a) branch gained its
+COMPLETE case, recovery-terminal-append probes are tri-state
+(TORN does NOT retry-converge), and state (2) gained a recovery
+path for MARKER loss. Current mechanism: Gate-ladder item 2
+requirement 2, as folded through cycle 8.)*
+
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c7-*`,
 against commit 67338ef): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
 3 MINOR, ALL ADOPTED (c6 folds M1-M3 verified fixed-ok; the c6
@@ -744,4 +787,46 @@ probes/banner and R2 wording newly flagged). Findings:
   M1 four-state refinement).
 Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck
 PASS, findings suites green. CLEAN ×2 clock reset; cycle 8 is the
+first confirming attempt on this text.
+
+## Audit disposition — plan-audit cycle 8 (2026-11-27)
+
+Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c8-*`,
+against commit 2bc7dad): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
+3 MINOR, ALL ADOPTED (c7's tri-state, quarantine scan, and
+creation-order fold re-verified fixed-ok; auditor flagged
+incomplete verification of questions 1/2/4/5 rows it did not
+finish — no findings asserted there). Findings:
+- **M1** — MARKER loss over an outstanding entry left the
+  recovery-vs-refuse question open for state (2). Folded: state
+  (2) with a valid log + outstanding entry keeps SWEEP admission
+  failing closed, while the RECOVERY path (lock-holder,
+  fully-valid log required) processes the ARMED record exactly
+  as in state (4); after RECOVERED the next admission completes
+  init — MARKER loss neither admits prematurely nor strands.
+- **M2** — the crash-during-(a) branch omitted COMPLETE (a
+  complete-but-unfsynced ARMED is outstanding, not clean).
+  Folded: tri-state branch COMPLETE-(a) -> entry outstanding,
+  recovery converges via snapshot-equals-current (src provably
+  unmutated: (b) starts only after (a) fsync); probe pinned.
+- **M3** — recovery-crash probes claimed retry-convergence for
+  ALL outcomes including a TORN terminal append (which
+  quarantines + refuses). Folded: terminal-append crash probe
+  is explicitly tri-state — ABSENT retry-converges, COMPLETE
+  done, TORN quarantine-refuse; no convergence claimed for
+  TORN.
+- **m1** — "fully valid" was not an implementable test. Folded:
+  FULL VALIDITY closed definition (all lines parse; all six
+  fields, valid types; legal per-sweepId op sequences: ARMED
+  first, terminal only after ARMED, at most one terminal per
+  ARMED, new ARMED only after terminal); any violation = whole-
+  log corrupt handling.
+- **m2** — init durability order + per-step crash probes
+  missing. Folded: explicit fsync-chain (dir -> empty log +
+  fsync + dir-fsync -> MARKER + fsync + dir-fsync), crash at
+  EACH step re-enters the four-state table; probe per step.
+- **m3** — c5 banner misattributed log-first to cycle 6. Fixed:
+  banner now says four-state at c6, log-first at c7.
+Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck
+PASS, findings suites green. CLEAN ×2 clock reset; cycle 9 is the
 first confirming attempt on this text.
