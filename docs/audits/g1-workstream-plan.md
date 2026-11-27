@@ -1,7 +1,7 @@
 # G1 implementation workstream plan — steps 3–9 (fold → inventory)
 
 **Status: DRAFT for owner review; plan-audit round in progress (folded
-through cycle 4; gpt-6.1-terra, detached,
+through cycle 5; gpt-6.1-terra, detached,
 `~/.tre/audits/g1ws-c<N>-*`; closure bar CLEAN ×2 on identical
 text).** This doc is NON-NORMATIVE
 planning material: it mints no P13 exchange, expands no NDR entry, and
@@ -109,57 +109,77 @@ test; nothing consumes what a later step defines.
         inherit it — retrofit-by-engine, not by wrapper discipline).
         The two-sweep concurrency probe includes the LEGACY entry
         points (findings+new, compact+new, findings+compact).
-     2. **Cross-module crash recovery (c2 M2, reworked at c3 M1 and
-        c4 M1-M3 — the c3 manifest formulation was not literally
-        followable):** sweep A killed with its mutant applied
-        releases its process-lifetime lock; sweep B must NOT then
-        baseline-build over A's dirty source. The c2 root-scan was
-        unimplementable (shared `/tmp` hash-keyed journals, snapshot
-        bodies — `findings-mutate.py:857-876, 1195-1227, 1428-1446`;
-        compact's differently-shaped local root —
-        `compact-mutate.py:70-73`). THE MANIFEST, FULLY SPECIFIED
-        (c4 fold):
-        - **Location/shape:** one file per checkout,
-          `<checkout>/.sweep-registry/entries.log`, APPEND-ONLY
-          JSONL: `{sweepId, src, journal, op, ts}` with op ∈
-          {ARMED, DONE, RECOVERED}. Entry identity = `sweepId`;
-          a sweep's CURRENT STATE is the op of its LAST record
-          (last-writer-by-append; nothing is ever rewritten — c4 M1).
-        - **Writes:** ARMED appended+fsynced (file + dir) at arm
-          time UNDER the checkout exclusion, before any source
-          mutation; DONE after verified restore+rebuild; RECOVERED
-          by the recovery path. A sweep with no terminal record is
-          NONTERMINAL.
-        - **Admission (a SWEEP request):** fails closed when the
-          manifest holds ANY sweepId whose last record is nonterminal
-          (ARMED-without-terminal), or the manifest/named journal is
-          UNREADABLE/UNPARSEABLE (errors REFUSE; never prove
-          absence), or the named journal sits in `.corrupt.<pid>`
-          quarantine. Journal-existence checks are STATE-DEPENDENT
-          (c4 M2): an ARMED entry REQUIRES its journal to exist
-          (missing ⇒ treat as corrupt ⇒ refuse); a terminal
-          DONE/RECOVERED entry EXPECTS journal removal
-          (`findings-mutate.py:1449-1456` removes on completion) —
-          absent-or-removed is normal there and admits.
-        - **Recovery admission is a DIFFERENT request (c4 m2):**
-          the exclusion LOCK is acquirable by the recovery path
-          directly (lock acquisition ≠ sweep admission); recovery
-          does NOT pass sweep admission — it takes the lock, reads
-          the outstanding ARMED entry, restores, appends RECOVERED.
-        - **Migration (c4 M3):** at first admission after the
-          retrofit, if NO manifest exists yet, discovery runs under
-          the lock over the KNOWN legacy targets (intake's
-          `/tmp/…-<sha1(realpath SRC)>` journal pattern + compact's
-          local root): any outstanding legacy journal is recovered
-          or refuses admission; only then is the manifest created.
-          A probe pins exactly this (pre-existing legacy journal →
-          first-admission discovery → refuse/recover → admit).
-        - **Probes:** kill-A-with-mutant → B-refuses (nonterminal
-          entry) → recovery-under-lock → RECOVERED → B proceeds on
-          a clean baseline; corrupt-manifest → refusal; legacy-
-          migration → discovery-admits/refuses per above. Legacy
-          sweeps (findings/compact) gain manifest write+update in
-          the same retrofit commit.
+     2. **Cross-module crash recovery (c2 M2; rewritten c3 M1,
+        c4 M1-M3, c5 M1-M3 — the two-artifact journal+manifest
+        protocol had unresolvable crash-ordering between its two
+        durable objects, so it is REPLACED BY A SINGLE-ARTIFACT
+        DESIGN; ordering inside one append-only file is the only
+        thing that survives crash analysis):**
+        - **Single artifact:** the checkout-local
+          `.sweep-registry/entries.log` IS the journal — no separate
+          per-sweep journal files (the legacy
+          `/tmp` hash-keyed intake journal and compact's local root
+          are RETIRED by the retrofit; their formats
+          (`findings-mutate.py:857-876, 1195-1227, 1428-1456`;
+          `compact-mutate.py:70-73`) live on only in the migration
+          discovery below). Records: append-only JSONL
+          `{sweepId, module, src, snapshot, op, ts}`; op ∈ {ARMED
+          (embeds the FULL pre-mutation source snapshot, as the
+          intake journal does today), DONE, RECOVERED}; entry
+          identity = sweepId, CURRENT STATE = op of the sweepId's
+          LAST COMPLETE record; the file is never rewritten.
+        - **Durable order (one file, so a total order exists):**
+          (a) append ARMED+snapshot, fsync file+dir, under the
+          checkout exclusion → (b) mutate src → (c) build+test runs
+          → (d) restore src, fsync → (e) destroy suspect `dist`
+          outputs of this sweep and rebuild from restored src
+          (engine precedent: recovery destroys suspect dist BEFORE
+          recovery goes terminal, even when src already matches —
+          `findings-mutate.py:2203-2225`) → (f) append DONE, fsync.
+          Every interruption point recovers from the LAST COMPLETE
+          ARMED record: src pristine (snapshot == current) and dist
+          maybe-tainted → (e)+(f') append RECOVERED; src == mutant
+          → restore-from-snapshot, then (e), RECOVERED; crash after
+          (d) before (f) → (e), RECOVERED. A torn final line is
+          quarantined per the engine's existing torn-suffix pattern
+          (`findings-mutate.py:943-982`); the state derivation uses
+          the last COMPLETE record, so a torn ARMED falls back to
+          the previous complete record for that sweepId.
+        - **Admission (a SWEEP request):** fails closed when any
+          sweepId's last complete record is nonterminal (ARMED with
+          no DONE/RECOVERED after it), or the log is
+          unreadable/unparseable beyond the recoverable torn-suffix
+          case (errors REFUSE; never prove absence). No per-entry
+          journal-existence checks exist any more — the single
+          artifact removes that state entirely (c4 M2).
+        - **Recovery admission (c4 m2):** the exclusion LOCK is
+          directly acquirable by the recovery path; recovery is the
+          remedy, not a customer — it takes the lock, reads the
+          outstanding ARMED record, restores + destroys/rebuilds
+          dist, appends RECOVERED.
+        - **Migration vs loss, durably distinguishable (c5 M3):**
+          the retrofit creates TWO objects: `.sweep-registry/MARKER`
+          (empty, created once at retrofit) + `entries.log`.
+          Admission logic: MARKER ABSENT ⇒ genuine first time ⇒
+          discovery over the known LEGACY targets (intake /tmp
+          hash-keyed pattern + compact root) under the lock —
+          recover-or-refuse — then create MARKER + empty log.
+          MARKER PRESENT but log missing/unreadable ⇒ FAIL CLOSED
+          (manifest loss is NOT "nothing outstanding"); clearing it
+          is an explicit operator act (move MARKER aside by name —
+          documented). Residual ACCEPTED BOUNDARY: an operator who
+          deletes BOTH registry files while a sweep is outstanding
+          re-enters first-time migration whose legacy discovery
+          cannot see the new module's dirt — same class as the
+          C2w-accepted operator-window risks, named here on the
+          record, not audited further.
+        - **Probes:** kill-A-with-mutant → B-refuses → recovery →
+          RECOVERED → B proceeds clean baseline; corrupt-log
+          → refusal; torn-ARMED-last-line → fallback derivation;
+          crash-between-(d)-and-(f) → RECOVERED with dist rebuilt;
+          MARKER-present-log-missing → refusal; legacy migration →
+          recover-or-refuse. Legacy sweeps gain the registry (as
+          their only journal) in the same retrofit commit.
      3. CI today runs findings and compact sweeps as SEPARATE JOBS
         on SEPARATE CHECKOUTS (`.github/workflows/ci.yml`) — that
         isolation stands; new sweeps join on the same rule (own
@@ -270,9 +290,16 @@ TA cited by ≥1 site — completes at step 9 alongside check-10).
   (ii) DEMANDS, as part of the decision itself, a mapping-doc
   amendment (s5log row re-worded for the chosen split of roles)
   AND a targeted mapping re-audit of that row (the mapping is a
-  CLOSED CLEAN×2 doc; it is not silently edited); the NDR-i fold
-  and the mapping amendment are ONE owner decision package, not
-  three independent events. Until then R5
+  CLOSED CLEAN×2 doc; it is not silently edited). PER-OPTION
+  CHANGE SET (c5 m1 fold — which document changes under WHICH
+  option): option (i) changes the REGISTER (docs/11 NDR-i fold of
+  the mechanism word; the mapping's s5log row already prescribes
+  the registry and needs no change) — one doc change; option (ii)
+  keeps NDR-i's literal word UNCHANGED (no docs/11 fold) and
+  changes the MAPPING (s5log-row amendment + targeted re-audit of
+  that row) — one doc change plus the re-audit. Each option is ONE
+  coherent text-change package; neither changes both texts, and no
+  option leaves an unfixed divergence between them. Until then R5
   states the requirement in mechanism-neutral terms (continuous
   exclusive ownership) and flags the open wording conflict rather
   than claiming fidelity to either mechanism as the other's
@@ -348,6 +375,13 @@ confirming attempt on the folded text.
 
 ## Audit disposition — plan-audit cycle 2 (2026-11-27)
 
+*(HISTORICAL RECORD AS ISSUED — the "journal root set" /
+"exclusion fails closed on root scan" formulation in M2 below was
+SUPERSEDED by the cycle-3/4/5 folds; current mechanism:
+Gate-ladder item 2 requirement 2, the single-artifact sweep
+registry. The "first confirming attempt" line below was the clock
+at issue time and is itself superseded.)*
+
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c2-*`,
 against commit e7c28a0): CHANGES REQUESTED — 0 blockers / 2 MAJOR /
 1 MINOR, ALL ADOPTED. The cycle-1 folds M1, M2, m1, m2, m3, m4 were
@@ -382,6 +416,12 @@ findings suites green. CLEAN ×2 clock reset; cycle 4 is the first
 confirming attempt on this text.
 
 ## Audit disposition — plan-audit cycle 4 (2026-11-27)
+
+*(HISTORICAL RECORD AS ISSUED — the two-artifact journal+manifest
+protocol in M1–M3 below was found to have unresolvable
+crash-ordering between its two durable objects and was REPLACED
+(cycle-5 fold) by the single-artifact design at Gate-ladder item 2
+requirement 2.)*
 
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c4-*`,
 against commit 80c5ae2): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
@@ -425,6 +465,11 @@ confirming attempt on this text.
 
 ## Audit disposition — plan-audit cycle 3 (2026-11-27)
 
+*(HISTORICAL RECORD AS ISSUED — the `entries.jsonl` manifest and its
+"state-dependent journal existence checks" in M1/m1 below were
+SUPERSEDED by the cycle-4 and cycle-5 folds; current mechanism:
+Gate-ladder item 2 requirement 2, single-artifact sweep registry.)*
+
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c3-*`,
 against commit f580f97): CHANGES REQUESTED — 0 blockers / 1 MAJOR /
 1 MINOR, ALL ADOPTED. Cycle-2 folds verified: M1 fixed-ok (engine-
@@ -462,3 +507,43 @@ m1 NOT fixed-with-evidence — the fixes themselves:
 Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck PASS,
 findings suites green. CLEAN ×2 clock reset; cycle 4 is the first
 confirming attempt on this text.
+
+## Audit disposition — plan-audit cycle 5 (2026-11-27)
+
+Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c5-*`,
+against commit e039648): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
+2 MINOR, ALL ADOPTED (c3/c4 folds M1/m1 re-verified fixed-ok; c2's
+m1 wording-conflict fold judged structurally right but textually
+contradictory). Findings:
+- **M1** — no crash-safe transition ORDER between the manifest and
+  the journal: ARMED-first leaves unrecoverable missing-journal
+  refusals, journal-first leaves unregistered dirt, and the engine
+  deleting the journal at DONE (`findings-mutate.py:1428-1456,
+  1475-1479, 2203-2213`) strands ARMED-without-journal on a crash
+  between removal and DONE. Folded: the two-artifact protocol is
+  REPLACED by a SINGLE-ARTIFACT registry (entries.log IS the
+  journal; snapshot embedded in ARMED; total durable order
+  (a)-(f) with fsync points; every interruption recovers from the
+  last complete ARMED record; torn-suffix per engine precedent
+  :943-982).
+- **M2** — recovery did not require destroying/rebuilding suspect
+  `dist` before recovery goes terminal (engine does, :2203-2225).
+  Folded: order step (e) — destroy suspect dist + rebuild from
+  restored src — before DONE/RECOVERED is appended.
+- **M3** — missing manifest is indistinguishable from first-time
+  migration (manifest loss over outstanding new-module dirt).
+  Folded: two-object registry (MARKER + log): MARKER absent ⇒
+  first-time legacy discovery; MARKER present, log missing ⇒ FAIL
+  CLOSED; the residual both-files-deleted window is explicitly
+  ACCEPTED on the record (C2w-class operator risk), not hidden.
+- **m1** — R5's "one package" sentence prescribed an NDR-i fold
+  under option (ii), which keeps NDR-i's word. Folded: explicit
+  per-option change sets — (i) = docs/11 fold only; (ii) = mapping
+  amendment + row re-audit only; neither changes both texts.
+- **m2** — historical dispositions described superseded
+  formulations as current. Folded: HISTORICAL RECORD AS ISSUED
+  banners on the c2/c3/c4 dispositions, each naming the superseded
+  formulation and pointing at the current mechanism.
+Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck
+PASS, findings suites green. CLEAN ×2 clock reset; cycle 6 is the
+first confirming attempt on this text.
