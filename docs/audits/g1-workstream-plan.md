@@ -1941,6 +1941,11 @@ annotations re-worded to reference the adopting fold
 structurally ("the sweep disposition that adopted ...",
 "recorded by this fold") instead of by cycle number — the
 same class of bug the annotations themselves warned about.
+*(SUPERSEDED IN PART, OWNER AUDIT 2026-11-28: one of the two
+quoted re-wordings, 'recorded by this fold', was itself a
+mis-attribution and was DROPPED by the cycle-45 fold (see its
+finding 1) — the quoted pair is the state AT THIS FOLD, not
+the final state of those annotations.)*
 
 CONSECUTIVE-CLEAN NOTE: the earlier all-clean sweep on this
 blob does NOT count as sweep #1 of the closing CLEAN ×2 — a
@@ -1972,3 +1977,47 @@ Consecutive-clean sequence: broken by finding; restarts on the
 blob cut by this fold (two consecutive CLEAN full six-row
 sweeps on its identical bytes close the audit — closure
 recorded OUTSIDE the audited bytes).
+
+## Audit disposition — OWNER AUDIT #2 of the c46/c47 closure (2026-11-28)
+
+The c46/c47 closure (empty commit + tag on blob 96877b6b) was
+re-audited by the owner directly (no external sweep row),
+against the artifacts and the frozen text. The two CLEAN
+sweeps are REAL (all twelve `-out.txt` verified; every row
+self-verified commit+blob in-sweep). Three findings, adopted:
+
+- **MAJOR (adopted): B2 row coverage gap.** The c46/c47 B2
+  prompts scoped disposition review to c10-c37 and citation
+  sampling to c8-c37, but the frozen doc then contained
+  disposition entries through cycle 45 — the recent
+  attribution defects had accumulated exactly in the unscoped
+  tail. The CLEAN x2 therefore certifies full coverage only
+  through c37's disposition text.
+  **PROTOCOL FIX (effective now):** every B2 row from here on
+  MUST cover the COMPLETE disposition log (every entry, every
+  cycle, no numeric scoping clauses in the prompt); a sweep
+  whose prompt scopes B2 narrowly cannot count toward the
+  CLEAN x2 bar.
+- **MINOR (adopted): closure-commit evidence slip.** The
+  closure commit for 96877b6b reported c46 A3 as "22 clauses /
+  22 probes"; the artifact reports 21 clauses / 22 probes
+  (UNCOVERED NONE). A future closure commit must reproduce
+  artifact counts exactly.
+- **MINOR (adopted): stale quotation in the c42 disposition.**
+  Its quoted re-wording pair included 'recorded by this fold',
+  which the c45 fold later DROPPED as a mis-attribution.
+  Annotated SUPERSEDED IN PART at the c42 disposition (this
+  fold); the quote is now marked as the state at that fold.
+
+**The tag `audit-closed-g1ws` (pointing at the 96877b6b
+closure commit) is RETIRED as premature** — it certifies a
+CLEAN x2 whose B2 coverage did not span the full disposition
+log. It remains in the repo as a historical marker; the live
+closure is whatever tag the next CLEAN x2 (under this
+disposition's B2 protocol fix) earns.
+
+This fold (annotation + this protocol-rule disposition)
+re-cuts the frozen text: the post-this-commit blob is the new
+sweep target — two consecutive CLEAN full six-row sweeps on
+its identical bytes, B2 covering the COMPLETE disposition log,
+close the audit (recorded OUTSIDE the audited bytes).
