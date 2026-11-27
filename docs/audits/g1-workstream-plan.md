@@ -340,7 +340,11 @@ test; nothing consumes what a later step defines.
           -> log invalid, sweep AND recovery refuse; TERMINAL CONSISTENCY - a terminal
           record's module and src match its ARMED record's;
           SWEEPID UNIQUENESS - sweepIds are fresh at every
-          sweep start (UUID) and NEVER reused: a sweepId
+          sweep start (UUID) and NEVER reused (c18A3: freshness
+          at intake is an INTAKE-TIME CONSTRUCTION OBLIGATION,
+          not log-probeable — the log probe (duplicate-ARMED)
+          tests observable reuse only; intake generates UUIDv4
+          per sweep start): a sweepId
           appears under at most one ARMED in the log's
           lifetime (replaces c8's "a new ARMED only after a
           terminal", which wrongly permitted reuse of an
@@ -466,7 +470,15 @@ test; nothing consumes what a later step defines.
           (manifest loss is NOT "nothing outstanding"), clearing
           it is an explicit operator act (move MARKER aside by
           name - documented); (4) MARKER present, log present ->
-          normal admission. Residual ACCEPTED BOUNDARY (narrowed
+          normal admission AFTER establishing the manifest's
+          durability NOW (c18A2b: a MARKER can be visible with
+          an UN-fsynced registry-dir entry (crash during its
+          creation fsync sequence left it incomplete); before
+          state-(4) admission RELIES on MARKER, fsync MARKER +
+          fsync registry dir (the log's establish-on-read
+          applies per its own rule) — probe: visible MARKER,
+          dir entry unestablished -> admission re-establishes
+          before proceeding). Residual ACCEPTED BOUNDARY (narrowed
           by c6): an operator deleting BOTH registry files while
           a new-module sweep is outstanding re-enters first-time
           migration whose legacy discovery cannot see the new
@@ -1464,3 +1476,22 @@ closure so the text never changed mid-confirmation.
 
 CLEAN x2 clock: frozen text RE-cut at this commit (new blob);
 Pass A rows and Pass B resume on it.
+
+## Audit disposition — plan-audit cycle 18 (pass-A rows, 2026-11-27)
+
+Four parallel row sessions on frozen blob 00d9026 (commit
+5740c96): A1 COMPLETED 62 pairs 0 collisions 0 residue;
+A2a COMPLETED 12 crash-window scenarios, all single-outcome,
+engine crosschecks agree; A2b COMPLETED 20 scenarios, ONE
+AMBIVALENCE ADOPTED — state-(4) admission could rely on a
+visible MARKER whose registry-dir entry was never durable:
+folded (admission now establishes MARKER + registry dir before
+reliance + probe; the auditor's other two notes are design
+facts — outcome determined by post-restart OBSERVED state, and
+the both-files-deleted migration boundary is expressly
+accepted); A3 COMPLETED 22 clauses/22 probes 0 contradictions,
+ONE GAP ADOPTED — UUID freshness at intake named as an
+intake-time construction obligation (log probe covers
+observable reuse only). Pass-A confirming sequence restarts on
+the new frozen blob (no edits during confirmation; Pass B =
+starting state, build order, R1-R6, disposition fidelity).
