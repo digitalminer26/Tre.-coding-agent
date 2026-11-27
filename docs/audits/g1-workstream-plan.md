@@ -186,7 +186,14 @@ test; nothing consumes what a later step defines.
           source-edit protection is claimed or probed for
           that window (no contract exists there); a separate
           probe asserts an ESTABLISHED terminal survives a
-          restart and its module admits without recovery; any step failing
+          restart and its module admits without recovery;
+          PRECEDENCE (c11 follow-up): everywhere below, the
+          APPEND TRI-STATE's COMPLETE branch means COMPLETE AND
+          ESTABLISHED — a crash-surviving COMPLETE record from
+          an interrupted append (the sweep never reported the
+          work complete) is handled by the RESTART PROTOCOL as
+          OUTSTANDING (refusal -> recovery -> re-establish),
+          never by the COMPLETE branch; any step failing
           leaves the entry ARMED (refusing), and a crash during
           recovery leaves it ARMED UNLESS the terminal append
           completed (then the record is honestly visible - see
@@ -1161,7 +1168,11 @@ Findings:
   admission blocks other work until recovery converges);
   probes rewritten to establishment-only (restart ->
   outstanding -> refusal -> convergence; established terminal
-  survives restart, module admits).
+  survives restart, module admits) plus a PRECEDENCE clause:
+  the APPEND TRI-STATE's COMPLETE branch means COMPLETE AND
+  ESTABLISHED; a crash-surviving unestablished COMPLETE record
+  is OUTSTANDING per the RESTART PROTOCOL, never the COMPLETE
+  branch.
 - **M2** — destruction scoped only to corrupt/invalid refusal
   (quarantine-hit / scan-error / recovery-failure refusals
   leave a possible mutant dist executable — the engine catches
