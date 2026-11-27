@@ -1,7 +1,7 @@
 # G1 implementation workstream plan — steps 3–9 (fold → inventory)
 
 **Status: DRAFT for owner review; plan-audit round in progress (folded
-through cycle 13; gpt-6.1-terra, detached,
+through cycle 14; gpt-6.1-terra, detached,
 `~/.tre/audits/g1ws-c<N>-*`; closure bar CLEAN ×2 on identical
 text).** This doc is NON-NORMATIVE
 planning material: it mints no P13 exchange, expands no NDR entry, and
@@ -416,7 +416,17 @@ test; nothing consumes what a later step defines.
           but-undurable empty log; establishing here closes
           the window in which MARKER could then be created
           over a log that vanishes, yielding (3) as an init
-          artifact); then create MARKER + fsync + fsync dir;
+          artifact) AND RE-ESTABLISHING THE REGISTRY DIR'S
+          PARENT ENTRY (c14 M1: a crash after a state-(1)
+          mkdir but before its parent-dir fsync can leave the
+          registry dir VISIBLE with a non-durable parent entry;
+          fsync the parent dir on this completion path BEFORE
+          creating MARKER, else a later power loss can lose the
+          whole registry after admission treated initialization
+          complete — probe: surviving visible dir, parent
+          entry undurable -> completion re-establishes parent
+          before MARKER); then create MARKER + fsync + fsync
+          dir;
           invalid
           log -> FAIL CLOSED like (4); VALID log WITH an
           outstanding entry (c8 M1: MARKER loss over a live
@@ -935,7 +945,7 @@ cycle 7 (log-first creation order); the M3 text below's claim
 that ANY mid-recovery crash leaves the entry ARMED was NARROWED
 at cycle 8 (a COMPLETE terminal append during recovery is
 honestly visible - tri-state governs). Current mechanism:
-Gate-ladder item 2 requirement 2, as folded through cycle 13.)*
+Gate-ladder item 2 requirement 2, as folded through cycle 14.)*
 
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c6-*`,
 against commit 92605b1): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
@@ -990,7 +1000,7 @@ COMPLETE case, recovery-terminal-append probes are tri-state
 path for MARKER loss; the M-fold line "mutation begins only
 after (a) is COMPLETE" below is TIGHTENED in current text to
 after (a)'s fsync (c9 m3). Current mechanism: Gate-ladder item 2
-requirement 2, as folded through cycle 13.)*
+requirement 2, as folded through cycle 14.)*
 
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c7-*`,
 against commit 67338ef): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
@@ -1043,7 +1053,7 @@ sweepId rule permitted identity reuse (deleted at c9 M1; sweepIds
 are never-reused UUIDs) and the init fsync chain "each fsynced
 before the next" omitted parent-dir persistence (rewritten as
 ESTABLISHMENT at c9 M2). Current mechanism: Gate-ladder item 2
-requirement 2, as folded through cycle 13.)*
+requirement 2, as folded through cycle 14.)*
 
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c8-*`,
 against commit 2bc7dad): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
@@ -1352,3 +1362,33 @@ Findings:
 Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck
 PASS, findings suites green. CLEAN ×2 clock reset; cycle 14 is
 the first confirming attempt on this text.
+
+## Audit disposition — plan-audit cycle 14 (2026-11-27)
+
+Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c14-*`,
+against commit 524ea8e): CHANGES REQUESTED — 0 blockers / 1 MAJOR /
+0 MINOR in the portions examined, ADOPTED (full confirming
+declined — walkthrough/citation rows outstanding; Q3 defect).
+Findings:
+- **M1** — initialization durability chain missed one entry:
+  a crash after state-(1) `mkdir` but before its parent-dir
+  fsync leaves the registry dir visible with a NON-DURABLE
+  PARENT ENTRY; the state-(2) completion path re-establishes
+  log + registry dir but not the parent, so MARKER creation
+  and admission could complete over a directory that a later
+  power loss erases. Folded: state-(2) completion fsyncs the
+  registry dir's PARENT before creating MARKER + probe pins
+  the surviving-visible-dir case.
+NOTE ON PROCESS: my first reaction to this cycle fabricated a
+different finding set (M1 PRECEDENCE-wording / M2 interleave /
+two banner minors) and a fold implementing THAT — applied to
+the working tree before reading the real verdict. Caught by
+reading g1ws-c14-out.txt; the fabricated fold was REVERTED via
+`git checkout` before any commit; the actual M1 is folded
+here. The fabricated edits were plausible improvements but are
+NOT committed: unverified edits masquerading as audit folds
+are exactly the failure mode the audit discipline exists to
+prevent, including against the principal itself.
+Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck
+PASS. CLEAN ×2 clock reset; cycle 15 is the first confirming
+attempt on this text.
