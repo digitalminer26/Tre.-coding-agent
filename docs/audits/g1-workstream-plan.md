@@ -715,8 +715,14 @@ TA cited by ≥1 site — completes at step 9 alongside check-10).
   re-audit of that row. EVERY option is therefore a register-and/
   or-mapping package whose FULL change set (all affected mapping
   rows) and re-audit scope must be enumerated at the step-6
-  kickoff before implementation; no option is single-text, and
-  the kickoff checklist names mapping:60 and mapping:85
+  kickoff before implementation. EXACT COUNTS (c26 m): option
+  (i) is a TWO-DOCUMENT package (docs/11 fold + mapping:85
+  amendment + targeted re-audit); option (ii) is SINGLE-TEXT —
+  it amends ONLY mapping:60 (the s5log row; mapping:85's "one
+  flock section" stays TRUE under the retained flock word) +
+  targeted re-audit of that row — so the earlier blanket "no
+  option is single-text" was itself an overstatement; the
+  kickoff checklist names mapping:60 and mapping:85
   explicitly. Until then R5
   states the requirement in mechanism-neutral terms (continuous
   exclusive ownership) and flags the open wording conflict rather
@@ -1548,3 +1554,24 @@ blocked by the row prompt's named-files constraint - harness
 artifact, rerun with files named.
 This fold re-cuts the frozen text; full confirming sweep
 follows with no further edits.
+
+## Audit disposition — plan-audit cycles 23-26 (2026-11-27)
+
+Row-partitioned confirming sequence on FROZEN blobs (c22 B1
+CLEAN x1 on 5750423; fold re-cut; c23/c24/c25/c26 rounds):
+c23: A1 COMPLETED 64 pairs 0/0; A2a COMPLETED NONE; A3
+COMPLETED NONE/0; B1 CLEAN; B2 COMPLETED 0 findings; A2b
+INCOMPLETE (scenario-20 scope + conditional-vs-unconditional
+reading). c24/c25: A2b given a BINDING DETERMINACY STANDARD
+(outcome conditional on post-restart OBSERVED state = the
+protocol's premise rule 01; branch-table reporting = walked;
+adjudicated in c19) - COMPLETED AMBIGUITIES: NONE, and c25 =
+CLEAN sweep x1 on blob d4d9faf for ALL SIX ROWS. c26 = clean
+sweep x2 on the SAME blob d4d9faf: A1 0 collisions 0 residue;
+A2a/A2b NONE; B1 CLEAN; B2 COMPLETED with 1 MINOR ADOPTED —
+R5's post-c9 blanket "no option is single-text" contradicted
+R5's own per-option change set (option (ii) amends ONLY
+mapping:60; mapping:85's flock wording stays true) — folded as
+EXACT COUNTS. A3 c26 INCOMPLETE = same strict-window harness
+artifact (probe lists outside its permitted lines; c21+c23
+both COMPLETED zero-gap on the same blob).
