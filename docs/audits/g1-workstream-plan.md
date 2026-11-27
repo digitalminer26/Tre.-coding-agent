@@ -1,7 +1,7 @@
 # G1 implementation workstream plan — steps 3–9 (fold → inventory)
 
 **Status: DRAFT for owner review; plan-audit round in progress (folded
-through cycle 11; gpt-6.1-terra, detached,
+through cycle 12; gpt-6.1-terra, detached,
 `~/.tre/audits/g1ws-c<N>-*`; closure bar CLEAN ×2 on identical
 text).** This doc is NON-NORMATIVE
 planning material: it mints no P13 exchange, expands no NDR entry, and
@@ -156,44 +156,61 @@ test; nothing consumes what a later step defines.
           1048` - and dist destroyed+rebuilt) AND the append is
           ESTABLISHED (c10 M1: write + fsync log + fsync
           registry dir) BEFORE the sweep/recovery is reported
-          complete. RESTART PROTOCOL FOR TERMINALS (c11 M1 —
-          closes the "visible but unestablished" ambiguity):
-          ONLY an established terminal may attest work; the
-          restarted process CANNOT distinguish an established
-          terminal from a crash-surviving unestablished one
-          (both are COMPLETE records in the log), so the rule
-          is DURATION-BASED, never visibility-based: a sweep
-          that crashed BEFORE establishing its terminal makes
-          NO promise that its work or post-crash source edits
-          survive — after such a crash the entry is OUTSTANDING
-          (its ARMED is the last attested fact, whether or not
-          an ephemeral terminal is also visible), admission
-          refuses, and recovery runs to completion (restore-
-          if-needed from the snapshot — CORRECT behavior, the
-          sweep was never reported done; recovery then
-          re-appends its terminal and establishes it, or re-
-          crashes into the same rule — idempotent, converging
-          either way). No sequence in which a sweep failed to
-          report complete can produce a stale-overwrite
-          finding: edits to a module with an outstanding
-          entry have NO protection contract, and admission
-          will not let other sweeps proceed until recovery
-          converges. ESTABLISHMENT-ONLY PROBES (c11 M1):
-          crash after (f) write before log fsync / after log
-          fsync before dir fsync -> after restart the entry is
-          OUTSTANDING (whether or not a terminal is visible) ->
-          admission refuses -> recovery converges; NO further
-          source-edit protection is claimed or probed for
-          that window (no contract exists there); a separate
-          probe asserts an ESTABLISHED terminal survives a
-          restart and its module admits without recovery;
-          PRECEDENCE (c11 follow-up): everywhere below, the
-          APPEND TRI-STATE's COMPLETE branch means COMPLETE AND
-          ESTABLISHED — a crash-surviving COMPLETE record from
-          an interrupted append (the sweep never reported the
-          work complete) is handled by the RESTART PROTOCOL as
-          OUTSTANDING (refusal -> recovery -> re-establish),
-          never by the COMPLETE branch; any step failing
+          complete. TERMINALS ARE READ-ESTABLISHED, NEVER
+          CRASH-HISTORY-CLASSIFIED (c12 M1 REPLACES the c11
+          duration-based restart protocol, whose flaw c12
+          exposed: after a restart NO process can tell whether
+          a visible terminal was fsynced by its writer, and
+          "duration-based" supplied no restart-persistent
+          evidence — identical observable states would demand
+          opposite outcomes): the distinction is made
+          UNNECESSARY scanner-side. ANY path (admission OR
+          recovery) about to RELY on a COMPLETE terminal record
+          visible in a fully valid log MUST FIRST ESTABLISH IT
+          ON READ — reopen the log, fsync, fsync the registry
+          dir — and only then treat the entry as done; an
+          establishment FAILURE (fsync error) fails closed:
+          REFUSE, never recover-while-a-terminal-is-visible.
+          SOUNDNESS: the terminalization rule put src restore
+          + fsync and dist rebuild BEFORE the terminal write,
+          so a visible complete terminal attests work whose
+          source is ALREADY durable; establishing on read makes
+          the ATTESTATION durable alongside it, so no later
+          power loss can erase a relied-upon terminal. A
+          terminal erased by power loss is simply NOT VISIBLE
+          to the next scan (which sees ARMED -> recovery, or
+          TORN -> refuse). Consequences: ADMISSION DERIVES
+          ENTRY STATE SOLELY FROM THE LAST VISIBLE RECORD of a
+          fully valid log (c12 minor 1): ARMED -> outstanding
+          (refuse + recovery), terminal -> done AFTER
+          establish-on-read — no hidden crash-history state
+          anywhere in the protocol; and RECOVERY NEVER APPENDS
+          A TERMINAL WHILE ONE IS VISIBLE (it begins only on
+          an established scan whose last visible record is
+          ARMED), so "at most one terminal per ARMED" cannot
+          be violated by re-terminalization (c12 M2): a
+          power-loss-erased terminal is ABSENT FROM THE FILE,
+          so the RECOVERED recovery appends is the only
+          terminal visible after its ARMED, and the resulting
+          log (..., ARMED, RECOVERED) is fully valid; PROBES
+          (c12-corrected): crash after (f) write before log
+          fsync / after log fsync before dir fsync, then power
+          loss, then restart — (i) terminal SURVIVED scan ->
+          establish-on-read succeeds -> module ADMITS without
+          recovery, and its now-durable terminal survives a
+          SECOND restart; (ii) terminal ERASED -> scan sees
+          ARMED -> refusal + recovery converges, log holds
+          exactly one terminal for that ARMED; (iii) establish
+          fsync FAILS -> refusal, no reliance, entry unchanged;
+          the c11 "further source-edit protection" framing is
+          WITHDRAWN as unimplementable — a module with an
+          outstanding entry has NO edit-protection contract
+          (admission blocks other sweeps, recovery restores);
+          PRECEDENCE (c12-revised): the APPEND TRI-STATE's
+          COMPLETE branch means a VISIBLE COMPLETE terminal
+          ESTABLISHED ON READ; a COMPLETE record erased by
+          power loss is not visible and reaches no branch —
+          the scan sees ARMED (recovery) or TORN (refuse); any step failing
           leaves the entry ARMED (refusing), and a crash during
           recovery leaves it ARMED UNLESS the terminal append
           completed (then the record is honestly visible - see
@@ -341,9 +358,13 @@ test; nothing consumes what a later step defines.
           visible or log-corrupt, none admits.
         - **Admission (a SWEEP request):** after the quarantine
           scan, fails closed when the log is corrupt (above) or
-          unreadable, or any sweepId's last record (in a fully
-          valid log) is nonterminal (ARMED with no terminal after
-          it); errors REFUSE, never prove absence. No per-entry
+          unreadable, or any sweepId's last VISIBLE record (in
+          a fully valid log) is nonterminal (ARMED with no
+          terminal after it); a sweepId whose last visible
+          record is a terminal counts done ONLY after
+          ESTABLISH-ON-READ (c12 M1 — fsync log+dir before
+          relying; fsync failure = refuse); errors REFUSE,
+          never prove absence. No per-entry
           journal-existence checks exist any more - the single
           artifact removes that state entirely (c4 M2).
         - **Recovery admission (c4 m2):** the exclusion LOCK is
@@ -443,12 +464,17 @@ test; nothing consumes what a later step defines.
           crash DURING corrupt-rename before rename / after
           rename before dir-fsync / after (every outcome
           refuses via quarantine-visible or log-corrupt; none
-          admits, c9 M3); TERMINAL-ESTABLISHMENT PROBES (c10
-          M1): crash after (f) write before log fsync and after
-          log fsync before dir fsync -> then restart + further
-          source edits + recovery -> honest established terminal
-          or ARMED recovery, never stale-snapshot overwrite of
-          post-sweep edits; REFUSAL-PATH DIST PROBES (c10 M3):
+          admits, c9 M3); TERMINAL-ESTABLISHMENT PROBES
+          (c10 M1; REPLACED c12 M3 by the establish-on-read
+          trio — the c10 wording demanded post-sweep-edit
+          protection the c12 protocol explicitly disclaims):
+          crash after (f) write before log fsync / after log
+          fsync before dir fsync, power loss, restart ->
+          (i) terminal visible -> establish-on-read -> admits,
+          survives second restart; (ii) terminal erased ->
+          ARMED -> refusal + recovery, one terminal in log;
+          (iii) establish fsync fails -> refusal unchanged
+          state; REFUSAL-PATH DIST PROBES (c10 M3):
           corrupt log + existing dist -> refusal AND dist
           destroyed; destroy fails -> still refuses; INIT
           PROBES enumerate EACH durability boundary SEPARATELY
@@ -887,7 +913,7 @@ cycle 7 (log-first creation order); the M3 text below's claim
 that ANY mid-recovery crash leaves the entry ARMED was NARROWED
 at cycle 8 (a COMPLETE terminal append during recovery is
 honestly visible - tri-state governs). Current mechanism:
-Gate-ladder item 2 requirement 2, as folded through cycle 11.)*
+Gate-ladder item 2 requirement 2, as folded through cycle 12.)*
 
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c6-*`,
 against commit 92605b1): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
@@ -942,7 +968,7 @@ COMPLETE case, recovery-terminal-append probes are tri-state
 path for MARKER loss; the M-fold line "mutation begins only
 after (a) is COMPLETE" below is TIGHTENED in current text to
 after (a)'s fsync (c9 m3). Current mechanism: Gate-ladder item 2
-requirement 2, as folded through cycle 11.)*
+requirement 2, as folded through cycle 12.)*
 
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c7-*`,
 against commit 67338ef): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
@@ -995,7 +1021,7 @@ sweepId rule permitted identity reuse (deleted at c9 M1; sweepIds
 are never-reused UUIDs) and the init fsync chain "each fsynced
 before the next" omitted parent-dir persistence (rewritten as
 ESTABLISHMENT at c9 M2). Current mechanism: Gate-ladder item 2
-requirement 2, as folded through cycle 11.)*
+requirement 2, as folded through cycle 12.)*
 
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c8-*`,
 against commit 2bc7dad): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
@@ -1158,6 +1184,11 @@ Findings:
   established from a crash-surviving-unestablished COMPLETE
   terminal; further-edit protection was claimed for a window
   with no contract). Folded: RESTART PROTOCOL FOR TERMINALS —
+  (ITSELF SUPERSEDED at c12 M1: duration-based wording still
+  demanded opposite outcomes for identical post-restart
+  states; replaced by READ-ESTABLISHED terminals — establish
+  on read before relying, refuse on fsync failure, derive
+  state solely from last visible record.)
   duration-based, never visibility-based: a sweep that crashed
   before establishing its terminal makes NO survival promise;
   after such a crash the entry is OUTSTANDING (ARMED is the
@@ -1194,7 +1225,11 @@ Findings:
   "each option changes exactly one text" claim. Folded: c4
   banner extended with the c9 M4 supersession; c5 m1 bullet
   annotated (SUPERSEDED at c9 M4).
-- **m2** — two sites still carried pre-c5 journal wording
+- **m2 (annotated at c12 minor 2)** — this disposition claimed
+  the c11 establishment probes REPLACED the c10 probe wording,
+  but the c10-worded probe survived in the probe list until
+  c12 M3 replaced it in place.
+- **m2b** — two sites still carried pre-c5 journal wording
   ("own journal root", "per-module journals beneath it") a
   literal implementer could build. Folded: both rewritten to
   the single-artifact design (wrapper rebinds no journal root;
@@ -1205,4 +1240,52 @@ Findings:
   base + snapshotBytes/snapshotSha256 on ARMED only).
 Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck
 PASS, findings suites green. CLEAN ×2 clock reset; cycle 12 is
+the first confirming attempt on this text.
+
+## Audit disposition — plan-audit cycle 12 (2026-11-27)
+
+Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c12-*`,
+against commit 5add8fb): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
+2 MINOR, ALL ADOPTED (auditor explicitly declined full-confirming
+status; gates passed; npm test aggregate 3,250 passed / 14
+skipped). Findings:
+- **M1** — the c11 restart protocol required a distinction no
+  restarted process can observe (established vs crash-surviving
+  unestablished terminal), with "duration-based" providing no
+  restart-persistent evidence — identical observable states
+  demanding opposite outcomes. Folded: the distinction is made
+  UNNECESSARY — TERMINALS ARE READ-ESTABLISHED: any path about
+  to rely on a visible complete terminal in a fully valid log
+  FIRST establishes it on read (reopen, fsync log + registry
+  dir); fsync failure fails closed (refuse, never recover
+  while a terminal is visible). Sound because terminalization
+  ordered src restore+fsync + dist rebuild BEFORE the terminal
+  write; an erased terminal is simply invisible to the next
+  scan. The c11 further-source-edit protection framing is
+  WITHDRAWN (no edit-protection contract exists for modules
+  with outstanding entries).
+- **M2** — recovery re-appending a terminal under a visible
+  one would violate "at most one terminal per ARMED" (whole-
+  log corruption). Folded: RECOVERY NEVER APPENDS A TERMINAL
+  WHILE ONE IS VISIBLE (it begins only on an established scan
+  whose last visible record is ARMED); a power-loss-erased
+  terminal is absent from the file, so recovery's RECOVERED
+  is the only visible terminal and the resulting log is fully
+  valid.
+- **M3** — the c10-worded terminal-establishment probe
+  (restart + further edits + no stale overwrite) survived in
+  the probe list and contradicted the c11/c12 disclaimers.
+  Folded: replaced IN PLACE by the establish-on-read trio —
+  (i) visible terminal -> establish -> admits, survives second
+  restart; (ii) erased -> ARMED -> refusal + recovery, one
+  terminal in log; (iii) establish fsync fails -> refusal,
+  unchanged state.
+- **minor 1** — admission derived state solely from the last
+  record without the establishment step. Folded: last VISIBLE
+  record; a terminal counts done ONLY after establish-on-read.
+- **minor 2** — c11 disposition's replacement claim vs the
+  surviving probe. Folded: annotated in the c11 disposition
+  body.
+Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck
+PASS, findings suites green. CLEAN ×2 clock reset; cycle 13 is
 the first confirming attempt on this text.
