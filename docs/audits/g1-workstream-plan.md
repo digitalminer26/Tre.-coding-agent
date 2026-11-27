@@ -1,7 +1,7 @@
 # G1 implementation workstream plan — steps 3–9 (fold → inventory)
 
 **Status: DRAFT for owner review; plan-audit round in progress (folded
-through cycle 12; gpt-6.1-terra, detached,
+through cycle 13; gpt-6.1-terra, detached,
 `~/.tre/audits/g1ws-c<N>-*`; closure bar CLEAN ×2 on identical
 text).** This doc is NON-NORMATIVE
 planning material: it mints no P13 exchange, expands no NDR entry, and
@@ -185,14 +185,22 @@ test; nothing consumes what a later step defines.
           (refuse + recovery), terminal -> done AFTER
           establish-on-read — no hidden crash-history state
           anywhere in the protocol; and RECOVERY NEVER APPENDS
-          A TERMINAL WHILE ONE IS VISIBLE (it begins only on
-          an established scan whose last visible record is
-          ARMED), so "at most one terminal per ARMED" cannot
-          be violated by re-terminalization (c12 M2): a
-          power-loss-erased terminal is ABSENT FROM THE FILE,
-          so the RECOVERED recovery appends is the only
-          terminal visible after its ARMED, and the resulting
-          log (..., ARMED, RECOVERED) is fully valid; PROBES
+          A TERMINAL FOR A SWEEPID THAT ALREADY HAS ONE VISIBLE
+          (c13 M1 SCOPING: "at most one terminal per ARMED" is
+          a PER-SWEEPID rule — the append-only log permanently
+          retains every past sweep's terminal, so an unscoped
+          prohibition would wedge the registry after the first
+          successful sweep; terminals of OTHER sweepIds are
+          irrelevant to this one) — recovery begins only when
+          the entry's OWN sweepId's last visible record is
+          ARMED (c12 M2): a power-loss-erased terminal is
+          ABSENT FROM THE FILE, so the RECOVERED recovery
+          appends is the only terminal visible for that
+          sweepId and the resulting log is fully valid; probe:
+          recovery of an outstanding entry with EARLIER
+          unrelated terminals from prior sweeps present in
+          the log -> recovery proceeds and terminalizes
+          normally; PROBES
           (c12-corrected): crash after (f) write before log
           fsync / after log fsync before dir fsync, then power
           loss, then restart — (i) terminal SURVIVED scan ->
@@ -211,10 +219,19 @@ test; nothing consumes what a later step defines.
           ESTABLISHED ON READ; a COMPLETE record erased by
           power loss is not visible and reaches no branch —
           the scan sees ARMED (recovery) or TORN (refuse); any step failing
-          leaves the entry ARMED (refusing), and a crash during
-          recovery leaves it ARMED UNLESS the terminal append
-          completed (then the record is honestly visible - see
-          APPEND TRI-STATE), and recovery is IDEMPOTENT:
+          leaves the entry ARMED (refusing) UNLESS the failure
+          happens AT/AFTER a terminal write that is COMPLETE
+          AND VISIBLE (c13 M2: a writer-side fsync failure is
+          NOT absence — visible means visible: the next scan
+          ESTABLISHES the visible terminal on read (or refuses
+          on establish failure, retrying fsync to durability)
+          and NEVER sweeps it aside as ARMED; probe pins
+          write-succeeded-then-fsync-failed -> restart ->
+          establish-on-read -> admit; if the record turns out
+          TORN the normal corrupt path applies), and a crash
+          during recovery leaves it ARMED UNLESS the terminal
+          append completed (then the record is honestly
+          visible - see APPEND TRI-STATE), and recovery is IDEMPOTENT:
           re-running it
           from any intermediate state converges
           (restore-if-needed, destroy/rebuild-if-needed,
@@ -455,7 +472,12 @@ test; nothing consumes what a later step defines.
           ARMED (first record for a sweepId is DONE) / second
           terminal for one ARMED / snapshotBytes wrong
           (decoded length != declared) / snapshotSha256 wrong
-          (decoded length OK, digest differs) — one probe per
+          (decoded length OK, digest differs) / ARMED MISSING
+          snapshotBytes or snapshotSha256 (c13 m1) / snapshot
+          NOT VALID BASE64 (decode raises) / snapshotBytes or
+          snapshotSha256 present with WRONG TYPE (non-integer /
+          non-string) / NONEMPTY terminal snapshot (a DONE
+          record carrying snapshot content) — one probe per
           clause, each asserting quarantine + refusal of
           sweep AND recovery;
           QUARANTINE-SCAN PROBES: missing registry dir ->
@@ -913,7 +935,7 @@ cycle 7 (log-first creation order); the M3 text below's claim
 that ANY mid-recovery crash leaves the entry ARMED was NARROWED
 at cycle 8 (a COMPLETE terminal append during recovery is
 honestly visible - tri-state governs). Current mechanism:
-Gate-ladder item 2 requirement 2, as folded through cycle 12.)*
+Gate-ladder item 2 requirement 2, as folded through cycle 13.)*
 
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c6-*`,
 against commit 92605b1): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
@@ -968,7 +990,7 @@ COMPLETE case, recovery-terminal-append probes are tri-state
 path for MARKER loss; the M-fold line "mutation begins only
 after (a) is COMPLETE" below is TIGHTENED in current text to
 after (a)'s fsync (c9 m3). Current mechanism: Gate-ladder item 2
-requirement 2, as folded through cycle 12.)*
+requirement 2, as folded through cycle 13.)*
 
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c7-*`,
 against commit 67338ef): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
@@ -1021,7 +1043,7 @@ sweepId rule permitted identity reuse (deleted at c9 M1; sweepIds
 are never-reused UUIDs) and the init fsync chain "each fsynced
 before the next" omitted parent-dir persistence (rewritten as
 ESTABLISHMENT at c9 M2). Current mechanism: Gate-ladder item 2
-requirement 2, as folded through cycle 12.)*
+requirement 2, as folded through cycle 13.)*
 
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c8-*`,
 against commit 2bc7dad): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
@@ -1141,7 +1163,12 @@ Findings:
   ARMED, idempotent re-append; probes cover crash before log
   fsync / before dir fsync then restart + further edits +
   recovery -> established terminal or ARMED recovery, never a
-  stale overwrite.
+  stale overwrite. (SUPERSEDED at c12 M1 / noted c13 m2:
+  post-restart the writer's establishment is unobservable, so
+  "crash-before-establishment -> ABSENT" is false (c11's
+  duration-based framing was itself replaced) — the operative
+  rule is now ESTABLISH-ON-READ; the further-edit protection
+  probe was WITHDRAWN at c12.)
 - **M2** — FULL VALIDITY checked base64 syntax, not integrity;
   the engine verifies length + SHA-256 before restore
   (:1196-1230). Folded: ARMED records carry snapshotBytes +
@@ -1288,4 +1315,40 @@ skipped). Findings:
   body.
 Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck
 PASS, findings suites green. CLEAN ×2 clock reset; cycle 13 is
+the first confirming attempt on this text.
+
+## Audit disposition — plan-audit cycle 13 (2026-11-27)
+
+Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c13-*`,
+against commit 01c99ed): CHANGES REQUESTED — 0 blockers / 2 MAJOR /
+2 MINOR, ALL ADOPTED (Q1/Q2/Q4 partial, no defect; full confirming
+declined again — walkthrough/citation completion outstanding).
+Findings:
+- **M1** — the c12 terminal prohibition was unscoped: the
+  append-only log retains every past sweep's terminal, so
+  "recovery never appends a terminal while one is visible"
+  literally wedges the registry forever after the FIRST
+  successful sweep. Folded: prohibition SCOPED PER SWEEPID
+  (recovery begins only when the entry's own sweepId's last
+  visible record is ARMED; other sweepIds' terminals are
+  irrelevant) + probe: recovery proceeds normally with earlier
+  unrelated terminals present.
+- **M2** — "any step failing leaves the entry ARMED" collides
+  with establish-on-read when the failing step is the fsync
+  AFTER a complete visible terminal write: two rules, one
+  observable state, opposite actions. Folded: visible means
+  visible — the scanner never assumes ARMED past a visible
+  complete terminal; writer-side fsync failure is not absence;
+  the next scan establishes the visible terminal (or refuses
+  on establish failure, retrying fsync to durability); TORN
+  still goes corrupt; probe pins write-succeeded-then-fsync-
+  failed.
+- **m1** — four validity clauses lacked named probes (missing
+  ARMED-only integrity field, invalid base64, integrity-field
+  type errors, nonempty terminal snapshot). Folded: named.
+- **m2** — the c10 disposition presented superseded
+  establishment claims unannotated. Folded: supersession note
+  added to the c10 M1 bullet.
+Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck
+PASS, findings suites green. CLEAN ×2 clock reset; cycle 14 is
 the first confirming attempt on this text.
