@@ -275,7 +275,8 @@ test; nothing consumes what a later step defines.
           (a) fsync; recovery converges via the snapshot-equals-
           current route to RECOVERED) | TORN: corrupt-refuse} -
           never a silent mutant ((b) only starts after (a)'s
-          fsync); (a)-(c) -> ARMED,
+          fsync); AFTER (a)'s FSYNC — i.e. steps (b) and (c),
+          or the COMPLETE arm of (a) above — -> ARMED,
           src possibly mutant -> recovery restores; at (d) -> src
           state unknown -> recovery restores-if-needed, fsyncs,
           (e), RECOVERED; at (e) -> src restored, dist
@@ -1621,3 +1622,31 @@ auditors' line-level reports; that assertion is withdrawn with
 the section — the drift included a rule-text change (R5 EXACT
 COUNTS) and the burden shifts to the re-audit sweeps on the
 final blob.)
+
+## Audit disposition — re-audit cycles 29-30 (2026-11-27)
+
+c29 = full six-row sweep on frozen 4673de3c (@ f623d69): ALL
+SIX CLEAN (A1 COMPLETED 0/0; A2a NONE; A2b NONE; A3 COMPLETED
+NONE/NONE — corrected window through the probe lists, the
+c26/c27 harness defect FIXED in-prompt; B1 CLEAN; B2 FINDINGS:
+NONE). Counts as CLEAN sweep #1 under the retraction's strict
+rule (full sweep, zero findings, zero re-runs).
+c30 = second sweep, same bytes: A1/A2b/A3/B1/B2 clean, but
+A2a COMPLETED WITH 2 AMBIGUITIES -> sweep NOT clean:
+- **(i) MINOR ADOPTED (rule text, folded here):** the per-
+  boundary outcome list said "(a)-(c) -> ARMED" immediately
+  after the (a) tri-state entry — read literally it also
+  covers an ABSENT or TORN initial append, a second (wrong)
+  reading. Now pinned: "AFTER (a)'s FSYNC — i.e. steps (b)
+  and (c), or the COMPLETE arm of (a) above -> ARMED".
+- **(ii) HARNESS ARTIFACT (no text change; dispositioned,
+  not adopted):** the A2a prompt's scenario-2-7 labels
+  ((a) write, (b) log fsync, (c) dir fsync, (d) dist write,
+  (e) rebuild) do not match the plan's (a)-(f) scheme at
+  plan:145-155 (plan (a) = append+fsync file+dir; (b)-(e) =
+  mutate through dist rebuild). The auditor walked the
+  REQUEST's labels. Fixed by mapping the prompt scenarios
+  explicitly onto the plan's (a)-(f); the plan text is the
+  statement site and was not edited for this.
+Fold (i) re-cuts the frozen text -> the CLEAN clock restarts
+per the banner rule; c29's sweep #1 applies to 4673de3c only.
