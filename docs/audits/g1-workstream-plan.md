@@ -1,7 +1,7 @@
 # G1 implementation workstream plan — steps 3–9 (fold → inventory)
 
 **Status: DRAFT for owner review; plan-audit round in progress (folded
-through cycle 9; gpt-6.1-terra, detached,
+through cycle 10; gpt-6.1-terra, detached,
 `~/.tre/audits/g1ws-c<N>-*`; closure bar CLEAN ×2 on identical
 text).** This doc is NON-NORMATIVE
 planning material: it mints no P13 exchange, expands no NDR entry, and
@@ -143,7 +143,21 @@ test; nothing consumes what a later step defines.
           preceding step SUCCEEDED and is durable (src verified
           restored and fsynced - fsync EVEN WHEN src ALREADY
           matches, engine precedent `findings-mutate.py:1020-
-          1048` - and dist destroyed+rebuilt); any step failing
+          1048` - and dist destroyed+rebuilt) AND the append is
+          ESTABLISHED (c10 M1: write + fsync log + fsync
+          registry dir) BEFORE the sweep/recovery is reported
+          complete - a visible-but-unfsynced terminal must
+          never be relied on for admission (a later power loss
+          could erase it and re-expose its ARMED, letting
+          recovery overwrite post-sweep edits with the stale
+          snapshot); a crash before establishment leaves the
+          terminal ABSENT -> entry stays ARMED, idempotent
+          retry re-appends; probes: crash after append-write
+          before log fsync / before dir fsync, then power-loss
+          restart, then further source edits, then recovery ->
+          either an honest established terminal or ARMED
+          recovery over a pristine-then-restored src, never a
+          stale-snapshot overwrite of post-sweep edits; any step failing
           leaves the entry ARMED (refusing), and a crash during
           recovery leaves it ARMED UNLESS the terminal append
           completed (then the record is honestly visible - see
@@ -210,10 +224,24 @@ test; nothing consumes what a later step defines.
           is the only source of this mapping; any other path =>
           not fully valid, so no valid log can direct recovery
           to write arbitrary bytes to an unrelated path);
-          SNAPSHOT REPRESENTATION - snapshot is the exact full
-          pre-mutation content of src as one base64 string
-          (engine's intake-journal shape), ARMED snapshots
-          decode non-empty; TERMINAL CONSISTENCY - a terminal
+          SNAPSHOT REPRESENTATION (c10 M2+m1: base64 syntax
+          alone proves nothing about integrity - the engine's
+          FJ2 journal commits to length AND SHA-256 of the
+          body and verifies BOTH before restore,
+          `findings-mutate.py:1196-1230`, and this registry
+          adopts the same commitment): each ARMED record's
+          snapshot is the full pre-mutation content of src as
+          base64 plus fields `snapshotBytes` (exact decoded
+          byte length) and `snapshotSha256`; FULL VALIDITY
+          verifies the ARMED snapshot DECODES, its decoded
+          length EQUALS snapshotBytes, and its SHA-256 EQUALS
+          snapshotSha256 (a valid-base64 corrupted payload
+          fails here -> whole log invalid); recovery re-verifies
+          the digest before writing and a mismatch refuses
+          (never writes a corrupt snapshot); terminal records
+          carry snapshot "" with no snapshotBytes/snapshotSha256
+          obligation; probe: flip one byte inside valid base64
+          -> log invalid, sweep AND recovery refuse; TERMINAL CONSISTENCY - a terminal
           record's module and src match its ARMED record's;
           SWEEPID UNIQUENESS - sweepIds are fresh at every
           sweep start (UUID) and NEVER reused: a sweepId
@@ -222,7 +250,19 @@ test; nothing consumes what a later step defines.
           terminal", which wrongly permitted reuse of an
           identity). ANY violation => the WHOLE log is not
           fully valid => same handling as a torn line
-          (quarantine + refuse sweep AND recovery).
+          (quarantine + refuse sweep AND recovery). SUSPECT-
+          DIST DESTRUCTION ON REFUSAL (c10 M3, engine precedent
+          `findings-mutate.py:2213-2223` destroys suspect
+          output even when recovery refuses so a later plain
+          test run cannot execute a possible mutant): on ANY
+          corrupt/invalid-log refusal in a checkout with a
+          module that could have been mutated, the refusal
+          destroys that module's `dist` (best-effort: a
+          destruction failure still refuses - the probe asserts
+          dist is gone or provably pre-existing-clean, never
+          silently present-and-executable); probes: corrupt
+          log + existing dist -> refusal AND dist destroyed;
+          destroy fails -> still refuses.
         - **QUARANTINE SCAN (c7 M2 - engine precedent :943-969
           scans for prior quarantines and refuses on a hit AND on
           an unprovable scan; this is the step that makes
@@ -328,6 +368,38 @@ test; nothing consumes what a later step defines.
           being appended);
           crashes DURING recovery at restore / fsync / destroy /
           rebuild -> stays ARMED, refuses, retry converges;
+          NAMED INVALID-LOG PROBES (c10 M4 - one per validity
+          clause, each asserting quarantine + refusal of sweep
+          AND recovery): foreign-src (record whose src is not
+          the module's canonical path) / corrupted-base64
+          (flip a byte, decodes but digest/length mismatch) /
+          terminal-mismatch (terminal module or src differs
+          from its ARMED) / duplicate-ARMED sweepId (second
+          ARMED for one sweepId) / non-numeric ts / unknown
+          module name / empty ARMED snapshot / non-JSON line;
+          QUARANTINE-SCAN PROBES: missing registry dir ->
+          CLEAN SCAN (fresh checkout reaches migration, c9 m1);
+          scan error on existing dir (chmod 000) -> refusal;
+          crash DURING corrupt-rename before rename / after
+          rename before dir-fsync / after (every outcome
+          refuses via quarantine-visible or log-corrupt; none
+          admits, c9 M3); TERMINAL-ESTABLISHMENT PROBES (c10
+          M1): crash after (f) write before log fsync and after
+          log fsync before dir fsync -> then restart + further
+          source edits + recovery -> honest established terminal
+          or ARMED recovery, never stale-snapshot overwrite of
+          post-sweep edits; REFUSAL-PATH DIST PROBES (c10 M3):
+          corrupt log + existing dist -> refusal AND dist
+          destroyed; destroy fails -> still refuses; INIT
+          PROBES enumerate EACH durability boundary SEPARATELY
+          (c10 M4: create-dir-pre-fsync / dir-fsynced; log-
+          create-pre-fsync / log-fsynced / log-dir-entry-pre-
+          fsync / post; MARKER-create-pre-fsync / MARKER-
+          fsynced / MARKER-dir-entry-pre-fsync / post): each
+          crash lands in one of the FOUR states (or the
+          ESTABLISHMENT-respecting state-(2) completion) and
+          converges or refuses as specified - never a silent
+          admit;
           crash at recovery TERMINAL-APPEND -> tri-state:
           ABSENT stays ARMED (retry converges), COMPLETE is
           done (honest terminal record), TORN quarantines and
@@ -341,11 +413,9 @@ test; nothing consumes what a later step defines.
           the durability-ordered creation, (2) valid+none-
           outstanding completes init / valid+outstanding ->
           recovery processes then next admission creates MARKER
-          / invalid refuses, (3) refuses; crash at EACH init
-          creation/durability step (dir, log-create+fsync,
-          MARKER-create+fsync) -> resulting state re-enters the
-          four-state table and converges or refuses as specified
-          (never a silent admit); legacy migration -> recover-
+          / invalid refuses, (3) refuses (crashes at each init
+          durability boundary: per the INIT PROBES enumeration
+          above); legacy migration -> recover-
           or-refuse. Legacy sweeps gain the registry (as their
           only journal) in the same retrofit commit.
      3. CI today runs findings and compact sweeps as SEPARATE JOBS
@@ -751,7 +821,7 @@ cycle 7 (log-first creation order); the M3 text below's claim
 that ANY mid-recovery crash leaves the entry ARMED was NARROWED
 at cycle 8 (a COMPLETE terminal append during recovery is
 honestly visible - tri-state governs). Current mechanism:
-Gate-ladder item 2 requirement 2, as folded through cycle 9.)*
+Gate-ladder item 2 requirement 2, as folded through cycle 10.)*
 
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c6-*`,
 against commit 92605b1): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
@@ -806,7 +876,7 @@ COMPLETE case, recovery-terminal-append probes are tri-state
 path for MARKER loss; the M-fold line "mutation begins only
 after (a) is COMPLETE" below is TIGHTENED in current text to
 after (a)'s fsync (c9 m3). Current mechanism: Gate-ladder item 2
-requirement 2, as folded through cycle 9.)*
+requirement 2, as folded through cycle 10.)*
 
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c7-*`,
 against commit 67338ef): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
@@ -852,6 +922,14 @@ PASS, findings suites green. CLEAN ×2 clock reset; cycle 8 is the
 first confirming attempt on this text.
 
 ## Audit disposition — plan-audit cycle 8 (2026-11-27)
+
+*(HISTORICAL RECORD AS ISSUED — two texts it describes were
+superseded at cycle 9: the "a new ARMED only after a terminal"
+sweepId rule permitted identity reuse (deleted at c9 M1; sweepIds
+are never-reused UUIDs) and the init fsync chain "each fsynced
+before the next" omitted parent-dir persistence (rewritten as
+ESTABLISHMENT at c9 M2). Current mechanism: Gate-ladder item 2
+requirement 2, as folded through cycle 10.)*
 
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c8-*`,
 against commit 2bc7dad): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
@@ -907,7 +985,11 @@ with rows completed). Findings:
   foreign src path makes the log invalid, so no valid log can
   direct recovery to write arbitrary bytes anywhere else);
   snapshot = base64 of the full pre-mutation src content
-  (engine intake-journal shape; ARMED decodes non-empty,
+  (described there as "engine intake-journal shape" — an
+  OVERSTATEMENT corrected at c10 m1: the engine's FJ2 format
+  is a length+SHA-256 header over the body, :1196-1230, which
+  the current text adopts as snapshotBytes/snapshotSha256
+  verified in FULL VALIDITY; ARMED decodes non-empty,
   terminals carry ""); terminal consistency (module/src match
   their ARMED); sweepId = fresh UUID, NEVER reused (at most one
   ARMED per sweepId in the log's lifetime; c8's "new ARMED
@@ -949,4 +1031,49 @@ with rows completed). Findings:
   banner tails now say "folded through cycle 9".
 Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck
 PASS, findings suites green. CLEAN ×2 clock reset; cycle 10 is
+the first confirming attempt on this text.
+
+## Audit disposition — plan-audit cycle 10 (2026-11-27)
+
+Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c10-*`,
+against commit 0e47bfb): CHANGES REQUESTED — 0 blockers / 4 MAJOR /
+2 MINOR, ALL ADOPTED (Q1/Q2/Q4 fixed-ok: starting state, build
+order vs mapping, R1-R6 incl. corrected R5; c9 folds fixed-ok).
+Findings:
+- **M1** — a COMPLETE terminal record visible after a crash in
+  (f) is NOT durable: a later power loss can erase it, re-expose
+  the ARMED, and recovery would overwrite post-sweep edits with
+  the stale snapshot. Folded: TERMINAL ESTABLISHMENT — write +
+  fsync log + fsync registry dir before reporting complete;
+  crash-before-establishment -> terminal ABSENT, entry stays
+  ARMED, idempotent re-append; probes cover crash before log
+  fsync / before dir fsync then restart + further edits +
+  recovery -> established terminal or ARMED recovery, never a
+  stale overwrite.
+- **M2** — FULL VALIDITY checked base64 syntax, not integrity;
+  the engine verifies length + SHA-256 before restore
+  (:1196-1230). Folded: ARMED records carry snapshotBytes +
+  snapshotSha256, validity verifies decode + length + digest,
+  recovery re-verifies before writing; corrupted-base64 probe.
+- **M3** — the corrupt-refusal path left a possible mutant
+  `dist` in place (engine destroys suspect output even on
+  refusal, :2213-2223). Folded: SUSPECT-DIST DESTRUCTION ON
+  REFUSAL + probes (dist destroyed; destroy-fail still
+  refuses).
+- **M4** — required probes were not enumerated per clause:
+  named invalid-log probes (foreign-src, corrupted-base64,
+  terminal-mismatch, duplicate-ARMED, non-numeric ts, unknown
+  module, empty snapshot, non-JSON), quarantine-scan probes
+  (missing-dir clean / scan-error / rename-crash trio),
+  terminal-establishment and refusal-dist probes, and init
+  probes split at EVERY pre/post-fsync boundary. Folded as an
+  explicit named list; the generic init grouping replaced.
+- **m1** — "base64 = engine's intake-journal shape" was false
+  (FJ2 = length+digest header format). Folded into the
+  snapshot representation + noted in the c9 disposition text.
+- **m2** — c8 disposition lacked a historical banner for its
+  two superseded texts. Folded: banner added; banners now say
+  "folded through cycle 10".
+Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck
+PASS, findings suites green. CLEAN ×2 clock reset; cycle 11 is
 the first confirming attempt on this text.
