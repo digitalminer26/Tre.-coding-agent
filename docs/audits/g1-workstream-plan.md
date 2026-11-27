@@ -275,9 +275,11 @@ test; nothing consumes what a later step defines.
           (a) fsync; recovery converges via the snapshot-equals-
           current route to RECOVERED) | TORN: corrupt-refuse} -
           never a silent mutant ((b) only starts after (a)'s
-          fsync); AFTER (a)'s FSYNC — i.e. steps (b) and (c),
-          or the COMPLETE arm of (a) above — -> ARMED,
-          src possibly mutant -> recovery restores; at (d) -> src
+          fsync); DURING (b) or (c) (i.e. strictly AFTER
+          (a)'s fsync returned — the COMPLETE arm of (a)
+          above is NOT this case: its crash preceded (b)
+          starting, so there src is PROVABLY UNMUTATED) ->
+          ARMED, src possibly mutant -> recovery restores; at (d) -> src
           state unknown -> recovery restores-if-needed, fsyncs,
           (e), RECOVERED; at (e) -> src restored, dist
           maybe-tainted -> recovery redoes (e), RECOVERED;
@@ -1650,3 +1652,20 @@ A2a COMPLETED WITH 2 AMBIGUITIES -> sweep NOT clean:
   statement site and was not edited for this.
 Fold (i) re-cuts the frozen text -> the CLEAN clock restarts
 per the banner rule; c29's sweep #1 applies to 4673de3c only.
+
+## Audit disposition — re-audit cycle 31 (2026-11-27)
+
+c31 (sweep on 72a1ea29 @ b2e72f2): A2b/A3/B1/B2 clean; A1
+COMPLETED with 1 residue note + A2a COMPLETED with 1
+ambiguity - SAME ROOT CAUSE, real, folded here: the c30 fold
+(i) over-swept the COMPLETE arm of (a) into "src possibly
+mutant", contradicting the (a) tri-state's own COMPLETE arm
+(src PROVABLY UNMUTATED - the crash preceded (b) starting).
+Both texts routed to recovery so no outcome collision (A1's
+own note), but the boundary CLAIM had two readings. Now
+pinned: "DURING (b) or (c) (strictly after (a)'s fsync
+returned - the COMPLETE arm of (a) is NOT this case...)".
+Scan-time note retained: a next scan cannot INFER which arm
+produced a visible ARMED; recovery's snapshot-equals-current
+check handles both arms identically, so no branch depends on
+the distinction. Clock restarts (rule text re-cut).
