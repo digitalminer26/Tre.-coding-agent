@@ -1377,7 +1377,7 @@ skipped). Findings:
   corrected AT CYCLE 13 TO PER-SWEEPID SCOPE (recovery begins
   only when the entry's OWN sweepId's last visible record is
   ARMED; other sweepIds' terminals are irrelevant); see M1
-  above and the c13 disposition; c33 m fold annotation).
+  below and the c13 disposition; c33 m fold annotation).
   Sound because terminalization
   ordered src restore+fsync + dist rebuild BEFORE the terminal
   write; an erased terminal is simply invisible to the next
@@ -1890,7 +1890,7 @@ audit — recorded OUTSIDE the audited bytes (empty commit +
 tag), per the c36 protocol fix. (No future cycle numbers are
 named here: naming them goes stale the moment a sweep finds
 anything — see the supersession annotation above the c36
-protocol's closing paragraph, recorded by this fold.)
+protocol's closing paragraph.)
 
 ## Audit disposition — cycle 39: sweep on the c37-fold blob (2026-11-27)
 
@@ -1952,3 +1952,23 @@ This fold (annotation-only) re-cuts the frozen text: the
 post-this-commit blob is the new sweep target — two
 consecutive CLEAN full six-row sweeps on its identical bytes
 close the audit (recorded outside the audited bytes).
+
+## Audit disposition — cycle 45: fold of the cycle-44 sweep findings (2026-11-27)
+
+Sweep S1 on commit `9e63410` / blob `9758a73096b08e4c8ccea6fa64217fc6bae2e57b`
+(artifacts `-c43-`): all six rows COMPLETED/CLEAN, hashes
+verified in-sweep. Sweep S2 on the IDENTICAL bytes (`-c44-`):
+five rows clean; B2 found 2 MINOR annotation defects, both
+ADOPTED here:
+1. The c37 disposition's cross-reference claimed the
+   supersession annotation above the c36 closing paragraph was
+   "recorded by this fold" — it was recorded by the later
+   c39 fold. Fixed by DROPPING the attribution clause (the
+   pointer alone is true at every reading position).
+2. A c12-M1 fold annotation pointed to "M1 above"; the c13 M1
+   it means is BELOW. Fixed: "below".
+
+Consecutive-clean sequence: broken by finding; restarts on the
+blob cut by this fold (two consecutive CLEAN full six-row
+sweeps on its identical bytes close the audit — closure
+recorded OUTSIDE the audited bytes).
