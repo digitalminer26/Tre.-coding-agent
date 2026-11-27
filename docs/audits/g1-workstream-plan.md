@@ -1843,6 +1843,11 @@ text: the post-this-commit blob is the NEW sweep target;
 Terra six-row sweeps c37 + c38 on identical bytes of THIS
 blob, zero findings and zero harness re-runs, close the audit
 — recorded outside the doc.
+(SUPERSEDED AT C38: the named cycle numbers were a
+staleness bug — c37 found minors and re-cut this target. The
+protocol-form rule stands and is all that is needed: closure
+= CLEAN ×2 on the LATEST post-fold blob, recorded outside the
+audited bytes. Do not name future cycles in this doc again.)
 
 ## Audit disposition — cycle 37: six-row sweep on blob 285f83c6 (2026-11-27)
 
@@ -1877,6 +1882,46 @@ never re-run as rows).
 Both fixes are annotations only (no rule text changed), but
 under the c36 protocol this fold RE-CUTS the frozen text: the
 post-this-commit blob is the new sweep target; CLEAN ×2
-(c38 + c39) on identical bytes of the new blob closes the
+(two consecutive full six-row sweeps, zero findings, zero
+harness re-runs) on identical bytes of the new blob closes the
 audit — recorded OUTSIDE the audited bytes (empty commit +
-tag), per the c36 protocol fix.
+tag), per the c36 protocol fix. (No future cycle numbers are
+named here: naming them goes stale the moment a sweep finds
+anything — see the c38 annotation above the c36 protocol's
+closing paragraph.)
+
+## Audit disposition — cycle 39: sweep on the c37-fold blob (2026-11-27)
+
+Sweep target: commit `09b50d0`, plan blob
+`7f1fd8f850c0525b850b8c9117f0e27a1444ee8b` (the sweep ran on
+those exact bytes; the fold below adds annotations on top, so
+the closing fold's post-commit blob is the new target). A
+first attempt at
+this sweep is void (not counted, not a harness re-run): the
+prompts carried a FALSE blob hash (cut with `cat-file | shasum`
+instead of git's blob hash), all six rows correctly refused
+with FROZEN-TEXT BROKEN — preserved as `-out-refused1.txt`.
+The relaunched six rows all verified commit+blob in-sweep; no
+row needed a re-run. (Artifacts of the relaunched sweep:
+`~/.tre/audits/g1ws-c38*-out.txt` — the prompts were cut before
+this disposition chose the number 39; verdict text governs.)
+
+- **A1: COMPLETED, 91 rule pairs, COLLISIONS NONE, RESIDUE
+  NONE** (the c37 residue note re-evaluated and not raised).
+- **A2a: COMPLETED, 12 scenarios, AMBIGUITIES NONE.**
+- **A2b: COMPLETED, 20 scenarios, AMBIGUITIES NONE.**
+- **A3: COMPLETED, 22 clauses / 22 probes; UNCOVERED NONE for
+  log-observable clauses (intake-time construction obligations
+  correctly excluded); CONTRADICTING PAIRS NONE.**
+- **B1: CLEAN** — no defects; fresh gates in-sweep.
+- **B2: 1 MINOR FINDING, ADOPTED:** the c36 disposition's
+  closing paragraph named future cycles ("c37 + c38") and went
+  stale the moment c37 found minors — annotated SUPERSEDED in
+  place, and this disposition stops naming future cycles (the
+  protocol-form rule is sufficient: CLEAN ×2 on the latest
+  post-fold blob, closure recorded outside the audited bytes).
+
+This fold (annotation-only) re-cuts the frozen text: the
+post-this-commit blob is the new sweep target — two
+consecutive CLEAN full six-row sweeps on its identical bytes
+close the audit.
