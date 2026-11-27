@@ -1,13 +1,24 @@
 # G1 implementation workstream plan — steps 3–9 (fold → inventory)
 
-**Status: plan-audit CLOSED (cycles 34+35 — two full six-row
-CLEAN sweeps on identical frozen blob 94d09eb5, verdicts per the
-`-out.txt` artifacts; this follows the RETRACTION of the earlier
-unsupported closure claim after cycle 28 — see the RETRACTION
-disposition; gpt-6.1-terra, detached, `~/.tre/audits/g1ws-c<N>-*`;
-closure bar = each pass ROW CLEAN ×2 on identical frozen text,
-CLEAN counted ONLY from full six-row sweeps on the SAME frozen
-blob with zero findings and zero in-sweep harness re-runs).** This doc is NON-NORMATIVE
+**Status: plan-audit RE-AUDIT IN PROGRESS (the cycles-34/35
+closure claim was SUPERSEDED by an owner audit on 2026-11-27:
+both sweeps on 94d09eb5 were real and clean per their `-out.txt`
+artifacts, but the closing fold then edited the doc to a NEW
+blob (e2956a3f) and attributed to the frozen text a 'disposition
+addenda do not reopen' allowance it does not contain (the
+allowance existed only in the c3642d9 closure text, which the
+owner retraction of cycle 28 REMOVED) — so
+the closure was declared on text never swept under the doc's own
+strict rule; see the cycles-36 owner-audit disposition. This
+follows the earlier RETRACTION after cycle 28 — see the
+RETRACTION disposition. Pattern: gpt-6.1-terra, detached,
+`~/.tre/audits/g1ws-c<N>-*`; closure bar = each pass ROW CLEAN
+×2 on identical frozen text, CLEAN counted ONLY from full
+six-row sweeps on the SAME frozen blob with zero findings and
+zero in-sweep harness re-runs — and, per the owner audit, the
+CLOSING FOLD'S OWN EDITS land in a new blob that must itself be
+swept ×2, with closure recorded OUTSIDE the frozen bytes
+(commit message) so the swept text never moves again).** This doc is NON-NORMATIVE
 planning material: it mints no P13 exchange, expands no NDR entry, and
 is not a statement site of any contract rule. Where it (or the mapping
 doc) and `docs/11-orchestrator-schema.md` §14.10.0 disagree, **the
@@ -1627,9 +1638,13 @@ blob of this retraction fold forward: fresh six-row sweeps on
 identical frozen text, CLEAN counted ONLY per the recorded
 verdicts (all six rows COMPLETED/CLEAN, zero findings, on the
 SAME blob), TWO such sweeps required. *(SUPERSEDED AT CYCLES
-34+35: the re-audit CLOSED — see the cycles-34/35 disposition
-and the opening banner; this line describes status AT THIS
-WRITING; administrative disposition update, not rule text.)* Prompt-window/harness
+34+35 — the re-audit was declared CLOSED — AND THE CLOSURE
+ITSELF SUPERSEDED AGAIN BY THE OWNER AUDIT (see the cycles-36
+disposition): the closing fold moved the text off 94d09eb5 and
+misattributed a non-reopening allowance to the frozen bytes.
+Status as this is written: RE-AUDIT IN PROGRESS; this line
+describes status AT EACH WRITING; administrative disposition
+update, not rule text.)* Prompt-window/harness
 defects are dispositioned in the round's disposition AND the
 affected row re-run inside the sweep's window; the sweep clock
 only advances on a sweep with no harness re-runs needed.
@@ -1654,7 +1669,10 @@ A2a COMPLETED WITH 2 AMBIGUITIES -> sweep NOT clean:
   boundary outcome list said "(a)-(c) -> ARMED" immediately
   after the (a) tri-state entry — read literally it also
   covers an ABSENT or TORN initial append, a second (wrong)
-  reading. Now pinned: "AFTER (a)'s FSYNC — i.e. steps (b)
+  reading. Now pinned (AT THIS FOLD ONLY — SUPERSEDED AT
+  CYCLE 31: that wording swept (a)'s COMPLETE arm into
+  "src possibly mutant"; see the c31 disposition and the
+  text now at plan:278-282): "AFTER (a)'s FSYNC — i.e. steps (b)
   and (c), or the COMPLETE arm of (a) above -> ARMED".
 - **(ii) HARNESS ARTIFACT (no text change; dispositioned,
   not adopted):** the A2a prompt's scenario-2-7 labels
@@ -1688,8 +1706,10 @@ the distinction. Clock restarts (rule text re-cut).
 ## Audit disposition — re-audit cycle 32 (2026-11-27)
 
 c32 (sweep on 1aa20c9e @ 6d27fed): A1 0/0; A2a NONE; A2b
-NONE; A3 NONE/NONE; B1 CLEAN (c31 fold verified — the (a)
-arm contradiction resolved); B2 1 MINOR ADOPTED — the c9/c10
+NONE; A3 NONE/NONE; B1 CLEAN (starting-state/mapping row — the
+c31 (a)-arm contradiction's resolution was carried by the A1
+RESIDUE: NONE and A2a AMBIGUITIES: NONE verdicts, not by B1's
+row; owner-audit attribution fix); B2 1 MINOR ADOPTED — the c9/c10
 dispositions said banner tails NOW say "folded through cycle
 9/10"; banners have since moved to 14+; both lines annotated
 as state-AT-THIS-FOLD (disposition-log hygiene, no rule text
@@ -1716,7 +1736,12 @@ cycle 26's EXACT COUNTS - annotated; (ii) c12-M1's unscoped
 "never recover while a terminal is visible" now annotated with
 its c13 per-sweepId correction. These are annotation-only
 additions INSIDE historical dispositions (the retraction
-rule: corrections to the disposition log do not reopen), BUT
+rule: corrections to the disposition log do not reopen —
+ATTRIBUTION FALSE, OWNER-AUDIT m: the retraction rule says
+NO such thing; this phrase descends from the RETRACTED and
+REMOVED c3642d9 closure text's standing constraints. The
+retraction rule as written only governs harness-defect
+re-runs and the sweep clock; see the cycles-36 disposition), BUT
 they edit bytes of the frozen text, so the CLEAN clock
 restarts on the new blob to keep sweeps byte-identical.
 
@@ -1736,11 +1761,23 @@ c35 (sweep #2, IDENTICAL bytes 94d09eb5; HEAD re-verified
 A2a NONE; A2b NONE; A3 NONE/NONE; B1 CLEAN; B2 FINDINGS:
 NONE. FULL CLEAN SWEEP #2.
 **CLOSURE BAR MET: each pass ROW CLEAN ×2 on identical frozen
-text, all six rows, per the banner rule.** The closing banner
-update + this disposition entry are the administrative
-status-continuation EXPLICITLY PERMITTED by the frozen text
-itself ("disposition addenda ... and factual corrections to
-the disposition log itself do not reopen") — no rule text
+text, all six rows, per the banner rule.** *(SUPERSEDED IN
+PART, OWNER AUDIT 2026-11-27: both sweeps above are REAL and
+supported by their `-out.txt` artifacts, but the closure
+DECLARATION built on them was false at one point — the "the
+frozen text EXPLICITLY PERMITTED the closing edits" paragraph
+below quoted the 'disposition addenda ... do not reopen'
+allowance to the frozen text, and blob 94d09eb5 contains NO
+such allowance (verified by grep; the phrase descends only
+from the RETRACTED c3642d9 closure section). The closing fold
+then moved the text to e2956a3f, which no sweep ever saw. The
+sweeps STAND; the closure built on them DOES NOT. See the
+cycles-36 owner-audit disposition.)* The closing banner
+update + this disposition entry were claimed as the admin
+status-continuation "EXPLICITLY PERMITTED" by the frozen text
+("disposition addenda ... and factual corrections to
+the disposition log itself do not reopen") — FALSE per the
+owner audit (that text is NOT in the frozen bytes) — no rule text
 changed after 94d09eb5. Any future RULE-TEXT change reopens
 the CLEAN ×2 clock on the new blob.
 
@@ -1751,3 +1788,50 @@ and c33 fixed four stale-now/stale-pointer disposition
 lines). The earlier false closure after c28 made this round
 stricter: every CLEAN claim above traces to a named `-out.txt`
 artifact.
+
+## Audit disposition — cycle 36: OWNER AUDIT of the closure fold (2026-11-27)
+
+The cycles-34/35 closure (fold 5da5fe6) was audited by the owner
+against the Terra artifacts, not by Terra. Verdict: the two
+CLEAN sweeps on 94d09eb5 are REAL (all twelve row outputs
+verified in `~/.tre/audits/g1ws-c34*/c35*-out.txt`: every row
+COMPLETED/CLEAN, zero findings, hashes verified in-sweep by
+B1). The closure DECLARATION on top of them was not sound:
+
+- **MAJOR (adopted; closure retracted):** the closing text
+  claimed the banner/disposition edits were "EXPLICITLY
+  PERMITTED by the frozen text itself", quoting a 'disposition
+  addenda ... and factual corrections to the disposition log
+  itself do not reopen' allowance. Blob 94d09eb5 contains NO
+  such allowance (grep-verified): the only occurrence of the
+  phrase inside the frozen bytes IS the c33 annotation that
+  cites it to "the retraction rule" — and the retraction
+  section contains no such sentence. The allowance existed
+  only in the c3642d9 AUDIT-CLOSED text, which the owner
+  retraction after cycle 28 REMOVED. The closing fold then
+  moved the doc to e2956a3f — a blob never swept — while
+  claiming covered status. Both false pointers (c33's and
+  c34/35's) are annotated AS ATTRIBUTION FALSE in place.
+- **MINOR (adopted):** the c30 disposition's "Now pinned:
+  AFTER (a)'s FSYNC ... COMPLETE arm" quote stood as current
+  after c31 replaced it — annotated state-at-this-fold.
+- **MINOR (adopted):** the c32 disposition credited B1 with
+  verifying the c31 (a)-arm resolution; B1's row covers
+  starting state/mapping, and its output makes no such
+  report — attribution corrected to the A1/A2a artifacts
+  (c32: RESIDUE NONE / AMBIGUITIES NONE).
+
+**CLOSURE PROTOCOL FIX (owner, effective now):** a closure may
+no longer be recorded by editing the swept doc. The swept text
+is frozen; the CLEAN ×2 verdicts and the CLOSED declaration
+live OUTSIDE the audited bytes (empty commit + annotated tag),
+so the declaration never invalidates the text it certifies.
+Administrative edits inside the doc (disposition entries,
+annotations) remain allowed but always re-cut the frozen text:
+sweeps to follow, clock restarts — no inherited exemption.
+
+This fold (annotation-only, no rule text) re-cuts the frozen
+text: the post-this-commit blob is the NEW sweep target;
+Terra six-row sweeps c37 + c38 on identical bytes of THIS
+blob, zero findings and zero harness re-runs, close the audit
+— recorded outside the doc.
