@@ -1,9 +1,10 @@
 # G1 implementation workstream plan — steps 3–9 (fold → inventory)
 
 **Status: DRAFT for owner review; plan-audit round in progress (folded
-through cycles 14-15 + pass-A rows 17A1/17A3; gpt-6.1-terra, detached,
-`~/.tre/audits/g1ws-c<N>-*`; closure bar CLEAN ×2 on identical
-text).** This doc is NON-NORMATIVE
+through pass-A rows 20-21 + pass-B 22; gpt-6.1-terra, detached,
+`~/.tre/audits/g1ws-c<N>-*`; closure bar = each pass ROW CLEAN ×2 on
+identical frozen text, per the evidence-based restructuring documented in
+the cycles-15-17 disposition).** This doc is NON-NORMATIVE
 planning material: it mints no P13 exchange, expands no NDR entry, and
 is not a statement site of any contract rule. Where it (or the mapping
 doc) and `docs/11-orchestrator-schema.md` §14.10.0 disagree, **the
@@ -1355,7 +1356,10 @@ skipped). Findings:
   whose last visible record is ARMED); a power-loss-erased
   terminal is absent from the file, so recovery's RECOVERED
   is the only visible terminal and the resulting log is fully
-  valid.
+  valid. (SUPERSEDED IN SCOPE at
+  c13 M1: the prohibition is PER SWEEPID — unscoped here it
+  would wedge recovery behind every retained past terminal;
+  the operative text is the scoped version.)
 - **M3** — the c10-worded terminal-establishment probe
   (restart + further edits + no stale overwrite) survived in
   the probe list and contradicted the c11/c12 disclaimers.
@@ -1521,3 +1525,26 @@ COMPLETED with freeze verified:
   ordering lives outside lines 320-563 (it is at 141-172 and
   was walked by A2a).
 Confirming clock: this fold re-cuts the frozen text.
+
+## Audit disposition — plan-audit cycles 20-22 (2026-11-27)
+
+c20 (confirming round on blob 5750423): A1 COMPLETED 91/91
+pairs 0 collisions 0 residue; A2a COMPLETED "AMBIGUITIES:
+NONE"; A2b COMPLETED — notes all previously-adjudicated design
+facts; A3 INCOMPLETE = the row prompt pinned a STALE line
+window and the auditor obeyed it (previously it read on) —
+harness artifact, no text defect.
+c21A3 (corrected window, same blob): COMPLETED — 22 clauses /
+22 named probes, UNCOVERED: only the two EXPRESS intake-time
+obligations, CONTRADICTING: NONE.
+c22 (pass B round 1): B1 **CLEAN ×1** (first clean of any kind:
+starting state + build order + seams + NDR-v + no-sixth-site,
+verified against tree+mapping+manifest). B2 COMPLETED with 2
+MINOR ADOPTED — (i) opening banner stale (omitted c18/c19
+folds): refreshed to actual position + restructured closure
+bar; (ii) c12-disposition M2 bullet lacked its per-sweepId
+supersession note: annotated. B2's 8-cite spot-check was
+blocked by the row prompt's named-files constraint - harness
+artifact, rerun with files named.
+This fold re-cuts the frozen text; full confirming sweep
+follows with no further edits.
