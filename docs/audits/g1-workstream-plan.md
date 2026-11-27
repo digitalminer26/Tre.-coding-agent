@@ -1,7 +1,7 @@
 # G1 implementation workstream plan — steps 3–9 (fold → inventory)
 
 **Status: DRAFT for owner review; plan-audit round in progress (folded
-through cycle 3; gpt-6.1-terra, detached,
+through cycle 4; gpt-6.1-terra, detached,
 `~/.tre/audits/g1ws-c<N>-*`; closure bar CLEAN ×2 on identical
 text).** This doc is NON-NORMATIVE
 planning material: it mints no P13 exchange, expands no NDR entry, and
@@ -109,40 +109,57 @@ test; nothing consumes what a later step defines.
         inherit it — retrofit-by-engine, not by wrapper discipline).
         The two-sweep concurrency probe includes the LEGACY entry
         points (findings+new, compact+new, findings+compact).
-     2. **Cross-module crash recovery (c2 M2, c3 M1 fold — the c2
-        "scan the journal root set" formulation is NOT literally
-        implementable):** sweep A killed with its mutant applied
+     2. **Cross-module crash recovery (c2 M2, reworked at c3 M1 and
+        c4 M1-M3 — the c3 manifest formulation was not literally
+        followable):** sweep A killed with its mutant applied
         releases its process-lifetime lock; sweep B must NOT then
-        baseline-build over A's dirty source. The c2 wording fails
-        because (per the auditor's re-derivation) the intake journal
-        lives in a SHARED `/tmp` root keyed by a hash of the
-        resolved source, its body carries a snapshot not the source
-        path (`findings-mutate.py:857-876, 1195-1227, 1428-1446`),
-        compact's root is checkout-local but differently shaped
-        (`compact-mutate.py:70-73`), so a root scan cannot attribute
-        a stray journal to THIS checkout or locate its source.
-        REPLACEMENT MECHANISM (implementable as written): an
-        explicit **sweep-registry manifest** — one file per
-        checkout (e.g. `<checkout>/.sweep-registry/entries.jsonl`),
-        written-then-fsynced UNDER the checkout exclusion by every
-        sweep at arm time (append: absolute source path + journal
-        path + state ARMED) and updated on completion (state DONE)
-        or recovery (state RECOVERED); entries are append-only with
-        the state transitions durable. Exclusion acquisition
-        FAILS CLOSED when the manifest exists and holds ANY entry
-        not in state DONE/RECOVERED, when ANY named journal path or
-        manifest line is unreadable/UNPARSEABLE (a stat/read error
-        REFUSES admission — it never proves absence), or when any
-        named journal is ARMED-without-DONE or sits in
-        `.corrupt.<pid>` quarantine (states per
-        `findings-mutate.py:943-982, 1428-1455`). Legacy sweeps
-        (findings/compact) gain manifest write+update in the same
-        retrofit commit. Recovery runs UNDER the exclusion and
-        rewrites the entry to RECOVERED. Probe: kill-A-with-mutant
-        → B-refuses (outstanding ARMED entry) → run recovery →
-        entry RECOVERED → B proceeds with a clean baseline; plus a
-        corrupt-manifest probe (unreadable manifest ⇒ refusal, not
-        admission).
+        baseline-build over A's dirty source. The c2 root-scan was
+        unimplementable (shared `/tmp` hash-keyed journals, snapshot
+        bodies — `findings-mutate.py:857-876, 1195-1227, 1428-1446`;
+        compact's differently-shaped local root —
+        `compact-mutate.py:70-73`). THE MANIFEST, FULLY SPECIFIED
+        (c4 fold):
+        - **Location/shape:** one file per checkout,
+          `<checkout>/.sweep-registry/entries.log`, APPEND-ONLY
+          JSONL: `{sweepId, src, journal, op, ts}` with op ∈
+          {ARMED, DONE, RECOVERED}. Entry identity = `sweepId`;
+          a sweep's CURRENT STATE is the op of its LAST record
+          (last-writer-by-append; nothing is ever rewritten — c4 M1).
+        - **Writes:** ARMED appended+fsynced (file + dir) at arm
+          time UNDER the checkout exclusion, before any source
+          mutation; DONE after verified restore+rebuild; RECOVERED
+          by the recovery path. A sweep with no terminal record is
+          NONTERMINAL.
+        - **Admission (a SWEEP request):** fails closed when the
+          manifest holds ANY sweepId whose last record is nonterminal
+          (ARMED-without-terminal), or the manifest/named journal is
+          UNREADABLE/UNPARSEABLE (errors REFUSE; never prove
+          absence), or the named journal sits in `.corrupt.<pid>`
+          quarantine. Journal-existence checks are STATE-DEPENDENT
+          (c4 M2): an ARMED entry REQUIRES its journal to exist
+          (missing ⇒ treat as corrupt ⇒ refuse); a terminal
+          DONE/RECOVERED entry EXPECTS journal removal
+          (`findings-mutate.py:1449-1456` removes on completion) —
+          absent-or-removed is normal there and admits.
+        - **Recovery admission is a DIFFERENT request (c4 m2):**
+          the exclusion LOCK is acquirable by the recovery path
+          directly (lock acquisition ≠ sweep admission); recovery
+          does NOT pass sweep admission — it takes the lock, reads
+          the outstanding ARMED entry, restores, appends RECOVERED.
+        - **Migration (c4 M3):** at first admission after the
+          retrofit, if NO manifest exists yet, discovery runs under
+          the lock over the KNOWN legacy targets (intake's
+          `/tmp/…-<sha1(realpath SRC)>` journal pattern + compact's
+          local root): any outstanding legacy journal is recovered
+          or refuses admission; only then is the manifest created.
+          A probe pins exactly this (pre-existing legacy journal →
+          first-admission discovery → refuse/recover → admit).
+        - **Probes:** kill-A-with-mutant → B-refuses (nonterminal
+          entry) → recovery-under-lock → RECOVERED → B proceeds on
+          a clean baseline; corrupt-manifest → refusal; legacy-
+          migration → discovery-admits/refuses per above. Legacy
+          sweeps (findings/compact) gain manifest write+update in
+          the same retrofit commit.
      3. CI today runs findings and compact sweeps as SEPARATE JOBS
         on SEPARATE CHECKOUTS (`.github/workflows/ci.yml`) — that
         isolation stands; new sweeps join on the same rule (own
@@ -242,11 +259,20 @@ TA cited by ≥1 site — completes at step 9 alongside check-10).
   section) rather than a parallel mutual-exclusion mechanism —
   i.e. exactly one primitive provides mutual exclusion for the
   unit; the other, if present, is admission bookkeeping only
-  (c3 m2 fold: the no-layering rule binds the CHOSEN mechanism —
+  (c3 m1 fold: the no-layering rule binds the CHOSEN mechanism —
   whichever option the owner picks, a second INDEPENDENT
   mutual-exclusion mechanism spanning the same unit is what R5
   prohibits; admission registries that hand out the one
-  exclusion are not "layered locks"). Until then R5
+  exclusion are not "layered locks"). OPTION (ii) IS A MAPPING
+  DEPARTURE, NOT A GLOSS (c4 m1 fold): the CLOSED mapping's s5log
+  row prescribes the sole-claim registry AS the exclusive ownership
+  held across the serialized unit, explicitly "not flock" — choosing
+  (ii) DEMANDS, as part of the decision itself, a mapping-doc
+  amendment (s5log row re-worded for the chosen split of roles)
+  AND a targeted mapping re-audit of that row (the mapping is a
+  CLOSED CLEAN×2 doc; it is not silently edited); the NDR-i fold
+  and the mapping amendment are ONE owner decision package, not
+  three independent events. Until then R5
   states the requirement in mechanism-neutral terms (continuous
   exclusive ownership) and flags the open wording conflict rather
   than claiming fidelity to either mechanism as the other's
@@ -352,7 +378,49 @@ judged fixed-ok. New findings:
   kickoff (docs/11 fold vs literal-flock-in-registry) — the plan
   does not silently rewrite either text.
 Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck PASS,
-findings suites green. CLEAN ×2 clock reset; cycle 3 is the first
+findings suites green. CLEAN ×2 clock reset; cycle 4 is the first
+confirming attempt on this text.
+
+## Audit disposition — plan-audit cycle 4 (2026-11-27)
+
+Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c4-*`,
+against commit 80c5ae2): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
+3 MINOR, ALL ADOPTED (cycle-3 folds M1/m1 judged
+not-fixed-with-evidence — the fixes' own formulations carried
+defects). Findings:
+- **M1** — manifest state machine not literally followable:
+  append-only + "any nonterminal entry refuses" + "recovery REWRITES
+  the entry" are mutually contradictory (an appended terminal record
+  leaves the ARMED record still last-refusing; a rewrite breaks
+  append-only). Folded: entry identity `sweepId`; CURRENT STATE =
+  op of the sweepId's LAST appended record; nothing is ever
+  rewritten; recovery APPENDS RECOVERED.
+- **M2** — journal absence simultaneously normal and blocking: the
+  engine DELETES the journal at DONE (`findings-mutate.py:1449-
+  1456`), so a state-blind existence check refuses the very
+  recover→proceed path it pins. Folded: STATE-DEPENDENT checks —
+  ARMED requires its journal (missing ⇒ corrupt ⇒ refuse);
+  terminal entries expect removal (absent = normal, admits);
+  `.corrupt.<pid>` quarantine refuses.
+- **M3** — retrofit gap: a mutant outstanding from a PRE-retrofit
+  legacy sweep is unregistered, and a manifest-absent first
+  admission would baseline over it. Folded: first-admission
+  MIGRATION discovery over the known legacy targets (intake's
+  /tmp hash-keyed pattern + compact's local root) under the lock —
+  recover-or-refuse before the manifest is created; probe pinned.
+- **m1** — R5 option (ii) recasts the mapping's exclusive registry
+  as bookkeeping without naming it a DEPARTURE from the CLOSED
+  mapping. Folded: option (ii) is explicitly a mapping departure
+  requiring, as one decision package, a mapping s5log-row amendment
+  + targeted mapping re-audit alongside the NDR-i fold.
+- **m2** — recovery admission conflated with sweep admission.
+  Folded: lock acquisition ≠ admission; the recovery path acquires
+  the exclusion lock directly and bypasses sweep admission (it is
+  the remedy, not a customer).
+- **m3** — cross-reference error: the c3 disposition's R5 finding is
+  m1; R5's text said "c3 m2". Folded (label corrected in place).
+Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck PASS,
+findings suites green. CLEAN ×2 clock reset; cycle 5 is the first
 confirming attempt on this text.
 
 ## Audit disposition — plan-audit cycle 3 (2026-11-27)
