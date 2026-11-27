@@ -1,7 +1,7 @@
 # G1 implementation workstream plan — steps 3–9 (fold → inventory)
 
 **Status: DRAFT for owner review; plan-audit round in progress (folded
-through cycle 2; gpt-6.1-terra, detached,
+through cycle 3; gpt-6.1-terra, detached,
 `~/.tre/audits/g1ws-c<N>-*`; closure bar CLEAN ×2 on identical
 text).** This doc is NON-NORMATIVE
 planning material: it mints no P13 exchange, expands no NDR entry, and
@@ -109,14 +109,40 @@ test; nothing consumes what a later step defines.
         inherit it — retrofit-by-engine, not by wrapper discipline).
         The two-sweep concurrency probe includes the LEGACY entry
         points (findings+new, compact+new, findings+compact).
-     2. **Cross-module crash recovery (c2 M2):** sweep A killed with
-        its mutant applied releases its process-lifetime lock; sweep
-        B must NOT then baseline-build over A's dirty source. The
-        checkout-exclusion acquisition FAILS CLOSED while ANY
-        module's journal in that checkout is outstanding-unrecovered
-        (scan the journal root set before admitting); the recovery
-        path runs under the exclusion. Probe: kill-A-with-mutant →
-        B-refuses-then-recovers-then-proceeds, baseline clean.
+     2. **Cross-module crash recovery (c2 M2, c3 M1 fold — the c2
+        "scan the journal root set" formulation is NOT literally
+        implementable):** sweep A killed with its mutant applied
+        releases its process-lifetime lock; sweep B must NOT then
+        baseline-build over A's dirty source. The c2 wording fails
+        because (per the auditor's re-derivation) the intake journal
+        lives in a SHARED `/tmp` root keyed by a hash of the
+        resolved source, its body carries a snapshot not the source
+        path (`findings-mutate.py:857-876, 1195-1227, 1428-1446`),
+        compact's root is checkout-local but differently shaped
+        (`compact-mutate.py:70-73`), so a root scan cannot attribute
+        a stray journal to THIS checkout or locate its source.
+        REPLACEMENT MECHANISM (implementable as written): an
+        explicit **sweep-registry manifest** — one file per
+        checkout (e.g. `<checkout>/.sweep-registry/entries.jsonl`),
+        written-then-fsynced UNDER the checkout exclusion by every
+        sweep at arm time (append: absolute source path + journal
+        path + state ARMED) and updated on completion (state DONE)
+        or recovery (state RECOVERED); entries are append-only with
+        the state transitions durable. Exclusion acquisition
+        FAILS CLOSED when the manifest exists and holds ANY entry
+        not in state DONE/RECOVERED, when ANY named journal path or
+        manifest line is unreadable/UNPARSEABLE (a stat/read error
+        REFUSES admission — it never proves absence), or when any
+        named journal is ARMED-without-DONE or sits in
+        `.corrupt.<pid>` quarantine (states per
+        `findings-mutate.py:943-982, 1428-1455`). Legacy sweeps
+        (findings/compact) gain manifest write+update in the same
+        retrofit commit. Recovery runs UNDER the exclusion and
+        rewrites the entry to RECOVERED. Probe: kill-A-with-mutant
+        → B-refuses (outstanding ARMED entry) → run recovery →
+        entry RECOVERED → B proceeds with a clean baseline; plus a
+        corrupt-manifest probe (unreadable manifest ⇒ refusal, not
+        admission).
      3. CI today runs findings and compact sweeps as SEPARATE JOBS
         on SEPARATE CHECKOUTS (`.github/workflows/ci.yml`) — that
         isolation stands; new sweeps join on the same rule (own
@@ -188,13 +214,15 @@ TA cited by ≥1 site — completes at step 9 alongside check-10).
   landing (register-governs doctrine).
 - **R5 — step-6/7 ownership-section integration (plan-audit c1 m2).**
   Adjudication (step 6) and recovery (step 7) must run their
-  serialized units UNDER ONE CONTINUOUS ownership section — the s5log
-  wrapper's SOLE-CLAIM-ADMISSION directory registry, not a second
-  lock layered on top, and never a release-and-reacquire of
-  ownership between the withdrawal→effect→outcome legs (mapping
-  s5log row; NDR-i one critical section). Layering an independent
-  lock or dropping ownership mid-unit reintroduces exactly the
-  c4-B1/c7-B1 class the registry replaced flock for. TERMINOLOGY
+  serialized units UNDER ONE CONTINUOUS ownership section — never a
+  release-and-reacquire of ownership between the
+  withdrawal→effect→outcome legs (mapping s5log row; NDR-i one
+  critical section). Layering a second INDEPENDENT
+  mutual-exclusion mechanism over the same unit, or dropping
+  ownership mid-unit, reintroduces exactly the c4-B1/c7-B1 class
+  the storage arc closed. (The mechanism itself — registry vs
+  flock — is the TERMINOLOGY DISCREPANCY below, pending owner
+  decision; this requirement binds whichever is chosen.) TERMINOLOGY
   DISCREPANCY, STATED NOT SMOOTHED (plan-audit c2 m1): NDR-i's own
   text says the unit runs "under the same S5 **flock** critical
   section" (docs/11:1894-1896), while the CLOSED mapping's s5log row
@@ -204,10 +232,21 @@ TA cited by ≥1 site — completes at step 9 alongside check-10).
   EXCLUSIVE OWNERSHIP SECTION spanning W→effect→outcome; the
   mechanism WORDING differs, and the register's "flock" is not
   silently rewritten to the mapping's registry. Resolution is an
-  OWNER DECISION at step 6 kickoff: either (i) amend NDR-i's
+  OWNER DECISION at step 6 kickoff, ONE OF: (i) amend NDR-i's
   mechanism word via a docs/11 fold (the register governs, so the
-  fold — not the code — reconciles the text), or (ii) implement
-  literal flock inside the registry-held section. Until then R5
+  fold — not the code — reconciles the text), then the registry is
+  THE section mechanism and NO second lock may be layered at any
+  level; or (ii) keep the literal register word: implement the
+  section as flock, with the sole-claim registry confined to the
+  SWEEP/OWNERSHIP-ADMISSION layer (deciding who may hold the
+  section) rather than a parallel mutual-exclusion mechanism —
+  i.e. exactly one primitive provides mutual exclusion for the
+  unit; the other, if present, is admission bookkeeping only
+  (c3 m2 fold: the no-layering rule binds the CHOSEN mechanism —
+  whichever option the owner picks, a second INDEPENDENT
+  mutual-exclusion mechanism spanning the same unit is what R5
+  prohibits; admission registries that hand out the one
+  exclusion are not "layered locks"). Until then R5
   states the requirement in mechanism-neutral terms (continuous
   exclusive ownership) and flags the open wording conflict rather
   than claiming fidelity to either mechanism as the other's
@@ -314,4 +353,44 @@ judged fixed-ok. New findings:
   does not silently rewrite either text.
 Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck PASS,
 findings suites green. CLEAN ×2 clock reset; cycle 3 is the first
+confirming attempt on this text.
+
+## Audit disposition — plan-audit cycle 3 (2026-11-27)
+
+Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c3-*`,
+against commit f580f97): CHANGES REQUESTED — 0 blockers / 1 MAJOR /
+1 MINOR, ALL ADOPTED. Cycle-2 folds verified: M1 fixed-ok (engine-
+level exclusion, legacy pairings, CI claim matches ci.yml); M2 and
+m1 NOT fixed-with-evidence — the fixes themselves:
+- **M1 (=old M2 formulation)** — "scan the journal root set" is not
+  literally implementable: the intake journal sits in a SHARED /tmp
+  root keyed by a hash of the resolved source, its body carries a
+  snapshot not the source path (`findings-mutate.py:857-876,
+  1195-1227, 1428-1446`), compact's root is checkout-local but
+  differently shaped (`compact-mutate.py:70-73`) — a root scan can
+  neither attribute a stray journal to this checkout nor locate its
+  source; and "outstanding" conflated ARMED / `.corrupt.<pid>` /
+  DONE states, with scan errors needing to refuse, not prove
+  absence. Folded: REPLACED with an explicit checkout-local
+  **sweep-registry manifest** (`<checkout>/.sweep-registry/
+  entries.jsonl`) — append+fsync at arm time under the exclusion
+  (source path, journal path, state ARMED), updated to DONE/
+  RECOVERED; admission fails closed on any non-terminal entry, any
+  unreadable/unparseable manifest or named journal (errors REFUSE —
+  never absence-of-proof), and ARMED-without-DONE / corrupt-
+  quarantine states; legacy sweeps join the manifest in the same
+  retrofit commit; recovery under the exclusion; probes extended
+  (crash-then-refuse-then-recover-then-proceed AND corrupt-
+  manifest-refusal).
+- **m1 (=old R5 internal contradiction)** — R5's categorical "no
+  second lock" conflicted with its own owner-option (ii) literal
+  flock inside the registry section. Folded: the no-layering rule
+  now binds the CHOSEN mechanism — exactly ONE primitive provides
+  mutual exclusion for the unit; an admission registry that hands
+  out the one exclusion is bookkeeping, not a layered lock; the
+  R5 lead paragraph no longer pre-commits to the registry as THE
+  section mechanism (mechanism-neutral until the step-6 owner
+  decision, same decision as the c2 m1 wording discrepancy).
+Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck PASS,
+findings suites green. CLEAN ×2 clock reset; cycle 4 is the first
 confirming attempt on this text.
