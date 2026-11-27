@@ -1,7 +1,7 @@
 # G1 implementation workstream plan — steps 3–9 (fold → inventory)
 
 **Status: DRAFT for owner review; plan-audit round in progress (folded
-through cycle 6; gpt-6.1-terra, detached,
+through cycle 7; gpt-6.1-terra, detached,
 `~/.tre/audits/g1ws-c<N>-*`; closure bar CLEAN ×2 on identical
 text).** This doc is NON-NORMATIVE
 planning material: it mints no P13 exchange, expands no NDR entry, and
@@ -144,18 +144,37 @@ test; nothing consumes what a later step defines.
           restored and fsynced - fsync EVEN WHEN src ALREADY
           matches, engine precedent `findings-mutate.py:1020-
           1048` - and dist destroyed+rebuilt); any step failing
-          or a crash during recovery leaves the entry ARMED
-          (refusing), and recovery is IDEMPOTENT: re-running it
+          leaves the entry ARMED (refusing), and a crash during
+          recovery leaves it ARMED UNLESS the terminal append
+          completed (then the record is honestly visible - see
+          APPEND TRI-STATE), and recovery is IDEMPOTENT:
+          re-running it
           from any intermediate state converges
           (restore-if-needed, destroy/rebuild-if-needed,
-          terminalize-on-success). Per-boundary outcomes: crash
-          before (a) fsync -> no record, nothing mutated, clean;
-          (a)-(c) -> ARMED, src possibly mutant -> recovery
-          restores; at (d) -> src state unknown -> recovery
-          restores-if-needed, fsyncs, (e), RECOVERED; at (e) ->
-          src restored, dist maybe-tainted -> recovery redoes
-          (e), RECOVERED; between (e) and (f) -> recovery
-          verifies all, appends RECOVERED.
+          terminalize-on-success). APPEND TRI-STATE (c7 M1): an
+          interrupted append is observably one of {ABSENT,
+          COMPLETE, TORN} - never assume which: ABSENT -> entry
+          simply not recorded (pre-(a): nothing mutated, clean;
+          pre-(f): entry stays ARMED -> idempotent recovery
+          converges to RECOVERED - RECOVERED is terminal too, no
+          DONE/RECOVERED distinction is load-bearing); COMPLETE
+          -> normal derivation (crash during (f) may leave a
+          complete terminal record visible - that is HONEST, the
+          work it attests was verified durable before append);
+          TORN -> whole-log corrupt (next bullet): quarantine +
+          refuse sweep AND recovery until operator act.
+          Per-boundary outcomes: crash during (a) -> {ABSENT:
+          clean | TORN: corrupt-refuse} - never a silent mutant
+          ((b) only starts after (a)'s fsync); (a)-(c) -> ARMED,
+          src possibly mutant -> recovery restores; at (d) -> src
+          state unknown -> recovery restores-if-needed, fsyncs,
+          (e), RECOVERED; at (e) -> src restored, dist
+          maybe-tainted -> recovery redoes (e), RECOVERED;
+          between (e) and (f) -> recovery verifies all, appends
+          RECOVERED; during recovery terminalization (f') ->
+          {ABSENT: stays ARMED, retry | COMPLETE: done | TORN:
+          corrupt-refuse} - every outcome is either converged or
+          refusing, none admits falsely.
         - **Torn/invalid last line = CORRUPT, engine precedent
           (c6 M2 - the c5 "fallback to previous record" invented
           a pattern the cited engine does NOT have: :943-969
@@ -170,13 +189,23 @@ test; nothing consumes what a later step defines.
           derivation exists; state derivation runs only on a
           FULLY VALID log. A torn tail yields NO sweepId identity
           or op assumption.
-        - **Admission (a SWEEP request):** fails closed when the
-          log is corrupt (above) or unreadable, or any sweepId's
-          last record (in a fully valid log) is nonterminal
-          (ARMED with no terminal after it); errors REFUSE,
-          never prove absence. No per-entry journal-existence
-          checks exist any more - the single artifact removes
-          that state entirely (c4 M2).
+        - **QUARANTINE SCAN (c7 M2 - engine precedent :943-969
+          scans for prior quarantines and refuses on a hit AND on
+          an unprovable scan; this is the step that makes
+          quarantine an admission input):** BEFORE either
+          migration or admission, every path (sweep AND recovery)
+          scans `.sweep-registry/` for `entries.log.corrupt.*`;
+          ANY match, or a scan error, REFUSES - quarantine is
+          cleared ONLY by an explicit operator act, so a
+          subsequent MARKER loss can NEVER route a quarantined
+          checkout through state (1) migration.
+        - **Admission (a SWEEP request):** after the quarantine
+          scan, fails closed when the log is corrupt (above) or
+          unreadable, or any sweepId's last record (in a fully
+          valid log) is nonterminal (ARMED with no terminal after
+          it); errors REFUSE, never prove absence. No per-entry
+          journal-existence checks exist any more - the single
+          artifact removes that state entirely (c4 M2).
         - **Recovery admission (c4 m2):** the exclusion LOCK is
           directly acquirable by the recovery path; recovery is
           the remedy, not a customer - it takes the lock, reads
@@ -190,13 +219,15 @@ test; nothing consumes what a later step defines.
           genuine first time: discovery over the known LEGACY
           targets (intake /tmp hash-keyed pattern + compact
           root) under the lock, recover-or-refuse, then create
-          MARKER FIRST, then the empty log (creation order
-          fixed; interrupted init leaves (2) or (1)-again, both
-          handled); (2) MARKER absent, log PRESENT -> NOT first
-          use (interrupted MARKER creation or MARKER loss):
+          the EMPTY LOG FIRST (fsynced), then MARKER (c7 M3 fold
+          - reverses the c6 order so the ONLY init-intermediate
+          state is (2), which is DESIGNED to complete init;
+          (3) is then never an init artifact, only loss); (2) MARKER absent, log PRESENT -> NOT first
+          use (THE init-intermediate state, and MARKER loss):
           parse the log - fully valid AND no outstanding entry
-          -> complete init (create MARKER); any outstanding
-          entry or invalid log -> FAIL CLOSED like (4);
+          -> complete init (create MARKER, fsync dir); any
+          outstanding entry or invalid log -> FAIL CLOSED like
+          (4);
           (3) MARKER present, log absent -> FAIL CLOSED
           (manifest loss is NOT "nothing outstanding"), clearing
           it is an explicit operator act (move MARKER aside by
@@ -208,20 +239,30 @@ test; nothing consumes what a later step defines.
           module's dirt - same class as the C2w-accepted
           operator-window risks, named on the record, not
           audited further.
-        - **Probes (c6 m3 - cover every claimed boundary):**
-          kill-A-with-mutant -> B-refuses -> recovery ->
-          RECOVERED -> B proceeds clean baseline; corrupt-log ->
-          refusal (sweep AND recovery); torn-last-line ->
-          quarantine + refusal; crash at EACH of (a)-(f) ->
-          idempotent recovery converges, terminal record only
-          after verified durability; recovery-step FAILURE
+        - **Probes (c6 m3, c7 m2 - one per claimed outcome, no
+          generic stand-ins):** kill-A-with-mutant -> B-refuses
+          -> recovery -> RECOVERED -> B proceeds clean baseline;
+          corrupt-log -> refusal (sweep AND recovery); torn
+          ARMED AND torn DONE AND torn RECOVERED (three probes)
+          -> quarantine + refusal of sweep AND recovery;
+          crash at EACH of (a)-(f) -> per the tri-state: ABSENT
+          outcomes converge via idempotent recovery, TORN
+          outcomes quarantine-refuse (each asserted per
+          boundary, not generically); crashes DURING recovery at
+          restore / fsync / destroy / rebuild / terminal-append
+          -> stays ARMED (or converges if past-last-step),
+          refuses, retry converges; recovery-step FAILURE
           (destroy fails) -> stays ARMED, refuses, retry
-          converges; the four MARKER/log states -> (1)
-          migration recover-or-refuse, (2) valid+none-
+          converges; quarantine-scan hit -> refusal even with
+          MARKER+log both absent (no migration past
+          quarantine); scan error -> refusal; the four MARKER/
+          log states -> (1) migration recover-or-refuse then
+          log-first/MARKER-second creation, (2) valid+none-
           outstanding completes init / else refuses, (3)
-          refuses; legacy migration -> recover-or-refuse.
-          Legacy sweeps gain the registry (as their only
-          journal) in the same retrofit commit.
+          refuses; init-crash-after-log-before-MARKER -> state
+          (2) completes init; legacy migration -> recover-or-
+          refuse. Legacy sweeps gain the registry (as their
+          only journal) in the same retrofit commit.
      3. CI today runs findings and compact sweeps as SEPARATE JOBS
         on SEPARATE CHECKOUTS (`.github/workflows/ci.yml`) — that
         isolation stands; new sweeps join on the same rule (own
@@ -255,8 +296,11 @@ TA cited by ≥1 site — completes at step 9 alongside check-10).
   concentration in G1. Mitigation: schema worked vectors ported FIRST
   (red) then implemented; fake-`FaultsIfc` fakes keep faults out of
   step 3's blast radius.
-- **R2 — mutation-harness SRC pattern scale-out.** Multiple per-module
-  journals/drivers multiply the harness surface. ACCEPTED RESIDUAL
+- **R2 — mutation-harness SRC pattern scale-out.** Per-module sweep
+  drivers multiply the harness surface (journals themselves are
+  consolidated into the single-artifact registry log — c7 m3
+  fold; the earlier "multiple per-module journals" wording
+  described the superseded design). ACCEPTED RESIDUAL
   RISKS are precisely the **C2w-F1/F2** pair (power-loss window on the
   backup layer; backup overwrite under PID reuse — recorded only in
   the `findings-mutate.py` docstring "ACCEPTED RESIDUAL RISKS", owner
@@ -558,6 +602,14 @@ confirming attempt on this text.
 
 ## Audit disposition — plan-audit cycle 5 (2026-11-27)
 
+*(HISTORICAL RECORD AS ISSUED — two claims in the M-fold text below
+were SUPERSEDED by the cycle-6 fold: the torn-ARMED "fallback to
+the previous complete record" derivation (now: torn line =
+whole-log corrupt = quarantine + refuse, no fallback) and the
+MARKER/log migration rule as written (now the four-state
+admission, log-first creation). Current mechanism: Gate-ladder
+item 2 requirement 2.)*
+
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c5-*`,
 against commit e039648): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
 2 MINOR, ALL ADOPTED (c3/c4 folds M1/m1 re-verified fixed-ok; c2's
@@ -597,6 +649,13 @@ PASS, findings suites green. CLEAN ×2 clock reset; cycle 6 is the
 first confirming attempt on this text.
 
 ## Audit disposition — plan-audit cycle 6 (2026-11-27)
+
+*(HISTORICAL RECORD AS ISSUED — the m3 "probes cover every
+claimed boundary" claim below was OVERSTATED and corrected by the
+cycle-7 fold (explicit per-op torn probes, recovery-phase crash
+probes); the M1 four-state wording it describes was refined at
+cycle 7 (log-first creation order). Current mechanism: Gate-ladder
+item 2 requirement 2, as folded through cycle 7.)*
 
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c6-*`,
 against commit 92605b1): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
@@ -640,4 +699,49 @@ out as an invented pattern). Findings:
   corrupt log).
 Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck
 PASS, findings suites green. CLEAN ×2 clock reset; cycle 7 is the
+first confirming attempt on this text.
+
+## Audit disposition — plan-audit cycle 7 (2026-11-27)
+
+Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c7-*`,
+against commit 67338ef): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
+3 MINOR, ALL ADOPTED (c6 folds M1-M3 verified fixed-ok; the c6
+probes/banner and R2 wording newly flagged). Findings:
+- **M1** — boundary outcomes contradicted the torn-log rule:
+  "crash before (a) fsync -> clean" assumed ABSENT, but an
+  interrupted append can be TORN (= whole-log corrupt = refuse,
+  not automatic recovery); "crash during recovery leaves ARMED"
+  was too broad (a COMPLETE terminal append during (f) is
+  honestly visible). Folded: APPEND TRI-STATE — interrupted
+  appends resolve to {ABSENT, COMPLETE, TORN}, each with its own
+  determined outcome; mutation begins only after (a) is COMPLETE;
+  every outcome converges or refuses, none admits falsely.
+- **M2** — quarantine was not an admission input: four-state
+  admission checked only MARKER + entries.log; quarantined
+  checkout + MARKER loss could route through state (1)
+  migration. Folded: QUARANTINE SCAN before every migration AND
+  admission AND recovery path — any `entries.log.corrupt.*` hit
+  or scan error refuses (engine precedent :943-969 does exactly
+  this).
+- **M3** — interrupted init contradicted the promised states:
+  MARKER-first leaves state (3) (operator-only) on a crash
+  before the log. Folded: CREATION ORDER FLIPPED — empty log
+  first (fsynced), MARKER last; the only init-intermediate state
+  is (2), designed to complete init; (3) becomes strictly a
+  loss signal with the operator act as its sole remedy.
+- **m1** — the c5 disposition presented superseded fallback and
+  MARKER-absent-first claims as folded. Fixed: HISTORICAL banner
+  on the c5 disposition naming both superseded claims.
+- **m2** — probe list claimed all boundaries with generic
+  stand-ins. Fixed: explicit probes for torn ARMED / torn DONE /
+  torn RECOVERED separately, per-boundary tri-state assertions,
+  recovery-phase crashes at restore/fsync/destroy/rebuild/
+  terminal-append, quarantine-hit-with-both-files-absent, scan
+  error, init-crash-between-log-and-MARKER.
+- **m3** — R2 still said "multiple per-module journals". Fixed:
+  per-module drivers; journals consolidated into the single log.
+- Banner added on the c6 disposition (overstated probe claim,
+  M1 four-state refinement).
+Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck
+PASS, findings suites green. CLEAN ×2 clock reset; cycle 8 is the
 first confirming attempt on this text.
