@@ -1,7 +1,7 @@
 # G1 implementation workstream plan — steps 3–9 (fold → inventory)
 
 **Status: DRAFT for owner review; plan-audit round in progress (folded
-through cycle 14; gpt-6.1-terra, detached,
+through cycles 14-15 + pass-A rows 17A1/17A3; gpt-6.1-terra, detached,
 `~/.tre/audits/g1ws-c<N>-*`; closure bar CLEAN ×2 on identical
 text).** This doc is NON-NORMATIVE
 planning material: it mints no P13 exchange, expands no NDR entry, and
@@ -214,14 +214,27 @@ test; nothing consumes what a later step defines.
           WITHDRAWN as unimplementable — a module with an
           outstanding entry has NO edit-protection contract
           (admission blocks other sweeps, recovery restores);
-          PRECEDENCE (c12-revised): the APPEND TRI-STATE's
-          COMPLETE branch means a VISIBLE COMPLETE terminal
-          ESTABLISHED ON READ; a COMPLETE record erased by
+          PRECEDENCE (c17A1-revised): APPEND TRI-STATE's
+          COMPLETE branch means ONLY "the appended LINE parses
+          as a complete record" — a writer-local observation,
+          applicable at BOTH append sites (the initial ARMED
+          and a recovery's RECOVERED); ESTABLISH-ON-READ is a
+          SEPARATE scan-time rule about RELYING on a VISIBLE
+          TERMINAL and NEVER merges with the tri-state: a
+          complete ARMED line is not a terminal and is never
+          established as one (its scan-time consequence
+          remains outstanding -> recovery); a complete
+          terminal's establishment happens at the next scan
+          before reliance (or refuses); a record erased by
           power loss is not visible and reaches no branch —
           the scan sees ARMED (recovery) or TORN (refuse); any step failing
-          leaves the entry ARMED (refusing) UNLESS the failure
-          happens AT/AFTER a terminal write that is COMPLETE
-          AND VISIBLE (c13 M2: a writer-side fsync failure is
+          leaves the entry ARMED (refusing) — ONLY for steps
+          running AFTER the entry's ARMED record is visible
+          (c17A1: an ABSENT initial ARMED append is no entry
+          recorded, clean — per the tri-state's ABSENT branch,
+          which this clause must not override) — and NOT if
+          the failure happens AT/AFTER a terminal write that
+          is COMPLETE AND VISIBLE (c13 M2: a writer-side fsync failure is
           NOT absence — visible means visible: the next scan
           ESTABLISHES the visible terminal on read (or refuses
           on establish failure, retrying fsync to durability)
@@ -229,9 +242,13 @@ test; nothing consumes what a later step defines.
           write-succeeded-then-fsync-failed -> restart ->
           establish-on-read -> admit; if the record turns out
           TORN the normal corrupt path applies), and a crash
-          during recovery leaves it ARMED UNLESS the terminal
-          append completed (then the record is honestly
-          visible - see APPEND TRI-STATE), and recovery is IDEMPOTENT:
+          during recovery leaves it ARMED UNLESS a terminal
+          record is VISIBLE at the next scan (tri-state
+          observables: COMPLETE -> establish-on-read governs
+          reliance; ABSENT -> still ARMED, idempotent retry
+          converges; TORN -> corrupt path; c17A1 RESIDUE fix:
+          writer-side completion is not evidence of
+          post-restart visibility), and recovery is IDEMPOTENT:
           re-running it
           from any intermediate state converges
           (restore-if-needed, destroy/rebuild-if-needed,
@@ -300,6 +317,13 @@ test; nothing consumes what a later step defines.
           alone proves nothing about integrity - the engine's
           FJ2 journal commits to length AND SHA-256 of the
           body and verifies BOTH before restore,
+          "full pre-mutation content" is an INTAKE-TIME
+          CONSTRUCTION OBLIGATION - the snapshot is taken and
+          digest-bound BEFORE any mutation at ARMED-write, so
+          log-only validity verifies internal consistency
+          (decode/length/digest), never provenance-from-log;
+          c17A3 names this explicitly rather than probing an
+          unprobeable claim,
           `findings-mutate.py:1196-1230`, and this registry
           adopts the same commitment): each ARMED record's
           snapshot is the full pre-mutation content of src as
@@ -487,9 +511,16 @@ test; nothing consumes what a later step defines.
           NOT VALID BASE64 (decode raises) / snapshotBytes or
           snapshotSha256 present with WRONG TYPE (non-integer /
           non-string) / NONEMPTY terminal snapshot (a DONE
-          record carrying snapshot content) — one probe per
-          clause, each asserting quarantine + refusal of
-          sweep AND recovery;
+          record carrying snapshot content) / snapshot NOT A
+          STRING (type violation distinct from decode failure,
+          c17A3) — one probe per clause, each asserting
+          quarantine + refusal of sweep AND recovery; PLUS
+          one POSITIVE probe (c17A3): the interleaved sequence
+          ARMED_1, ARMED_2, DONE_1, RECOVERED_2 is FULLY VALID
+          (per-sweepId filtering: each terminal follows its
+          own sweepId's ARMED among that sweepId's records —
+          file-order interleaving violates nothing) and admits
+          normally;
           QUARANTINE-SCAN PROBES: missing registry dir ->
           CLEAN SCAN (fresh checkout reaches migration, c9 m1);
           scan error on existing dir (chmod 000) -> refusal;
@@ -1392,3 +1423,44 @@ prevent, including against the principal itself.
 Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck
 PASS. CLEAN ×2 clock reset; cycle 15 is the first confirming
 attempt on this text.
+
+## Audit disposition — plan-audit cycles 15-17 (2026-11-27)
+
+**Bar restructuring (owner-transparency note):** c12-c15 all
+declared full-doc completion impossible at 32k context while
+findings decayed to ZERO (c15: 0/0/0, verdict
+not-CLEAN-on-coverage-only). The monolithic CLEAN x2 was thus
+unachievable by construction. Bar restated on EVIDENCE, with
+the text FROZEN during confirmation: Pass A (protocol core,
+split into completable rows A1 rule-pairs / A2 scenarios /
+A3 clause-probe coverage) and Pass B (starting state, build
+order, R1-R6, dispositions/banner fidelity), each required
+CLEAN x2 on identical frozen text. Results live in
+~/.tre/audits/; this disposition is recorded retroactively at
+closure so the text never changed mid-confirmation.
+
+- **c15** (full-doc, cf1c849): 0/0/0 in portions examined;
+  completion declined — coverage-only non-CLEAN. Adopted as
+  evidence for restructuring, folded nothing.
+- **c16A** (Pass A monolith): INCOMPLETE even core-only;
+  verified the freeze (blob af7b7519e321..., clean tree).
+  Split Pass A into rows.
+- **c17A1** (row, COMPLETED, 74 pairs): 2 COLLISIONS ADOPTED —
+  (i) PRECEDENCE defined COMPLETE terminal-only, contradicting
+  tri-state COMPLETE on the initial ARMED append (fixed:
+  COMPLETE = appended line parses, writer-local, both sites;
+  establish-on-read is scan-time/terminal-only, never merge);
+  (ii) "any step failing leaves ARMED" overrode the ABSENT
+  initial-append branch (fixed: qualified to post-visible-ARMED
+  steps). RESIDUE ADOPTED: "honestly visible" crash-during-
+  recovery wording replaced with observable-state terms.
+- **c17A3** (row, COMPLETED, 19 clauses/20 probes): 3 gaps
+  ADOPTED — interleave legality needs a POSITIVE probe (named:
+  ARMED_1, ARMED_2, DONE_1, RECOVERED_2 valid + admits);
+  non-string snapshot type probe named separately from decode
+  failure; "full pre-mutation content" annotated as an
+  intake-time construction obligation, not a log-probeable
+  claim.
+
+CLEAN x2 clock: frozen text RE-cut at this commit (new blob);
+Pass A rows and Pass B resume on it.
