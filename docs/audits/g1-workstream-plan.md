@@ -1493,6 +1493,9 @@ order, R1-R6, dispositions/banner fidelity), each required
 CLEAN x2 on identical frozen text. Results live in
 ~/.tre/audits/; this disposition is recorded retroactively at
 closure so the text never changed mid-confirmation.
+(SUPERSEDED at c36 by the owner audit: the closure this entry
+anticipated never stood — the text changed after it was
+recorded and all later closure claims were retracted.)
 
 - **c15** (full-doc, cf1c849): 0/0/0 in portions examined;
   completion declined — coverage-only non-CLEAN. Adopted as
@@ -1779,7 +1782,12 @@ status-continuation "EXPLICITLY PERMITTED" by the frozen text
 the disposition log itself do not reopen") — FALSE per the
 owner audit (that text is NOT in the frozen bytes) — no rule text
 changed after 94d09eb5. Any future RULE-TEXT change reopens
-the CLEAN ×2 clock on the new blob.
+the CLEAN ×2 clock on the new blob. (ANNOTATED AT C37: this
+sentence is NARROWER than the c36 protocol, which reopens the
+clock for ANY change to the frozen text — disposition addenda
+and annotations included, precisely because no such
+"administrative edits do not reopen" allowance exists in the
+frozen bytes. The c36 protocol governs.)
 
 HISTORY NOTE: cycles 29-33 each contributed real fixes (c29
 was clean but predated the A2a scenario-label remap; c30 and
@@ -1835,3 +1843,40 @@ text: the post-this-commit blob is the NEW sweep target;
 Terra six-row sweeps c37 + c38 on identical bytes of THIS
 blob, zero findings and zero harness re-runs, close the audit
 — recorded outside the doc.
+
+## Audit disposition — cycle 37: six-row sweep on blob 285f83c6 (2026-11-27)
+
+Sweep target: commit `5c3fe9f`, plan blob
+`285f83c6ede32dfe570c4f6143332420e11e603d` (the first blob cut
+under the c36 protocol). Six rows, gpt-6.1-terra, detached,
+`~/.tre/audits/g1ws-c37*-out.txt`. Every row self-verified the
+commit/blob hash in-sweep; working tree clean; no row needed a
+harness re-run (the sandbox blocked the reporters' first
+bash call in three rows; rows re-issued without it and were
+never re-run as rows).
+
+- **A1: COMPLETED, 48 rule pairs, COLLISIONS NONE.** One
+  RESIDUE note (282-292 "provably unmutated" is
+  crash-history-flavored prose): adjudicated non-actionable —
+  both arms converge to the same prescribed outcome.
+- **A2a: COMPLETED, 12 scenarios, AMBIGUITIES NONE.**
+- **A2b: COMPLETED, 20 scenarios, AMBIGUITIES NONE.**
+- **A3: COMPLETED, 21 clauses / 22 probes, UNCOVERED NONE,
+  CONTRADICTING PAIRS NONE.**
+- **B1: CLEAN** (fresh tsc + 22-entry NDR self-check + 40
+  contract checks in-sweep; historical claims flagged
+  UNVERIFIABLE-BY-CHOICE, no inconsistency).
+- **B2: 2 MINOR FINDINGS, BOTH ADOPTED:** (1) the c15-17
+  disposition's "recorded retroactively at closure" stood as
+  an unqualified fact after that closure was retracted —
+  annotated SUPERSEDED in place. (2) the c34/35 line "Any
+  future RULE-TEXT change reopens the clock" is narrower than
+  the c36 protocol (ANY edit re-cuts and restarts) —
+  annotated as superseded by the c36 protocol in place.
+
+Both fixes are annotations only (no rule text changed), but
+under the c36 protocol this fold RE-CUTS the frozen text: the
+post-this-commit blob is the new sweep target; CLEAN ×2
+(c38 + c39) on identical bytes of the new blob closes the
+audit — recorded OUTSIDE the audited bytes (empty commit +
+tag), per the c36 protocol fix.
