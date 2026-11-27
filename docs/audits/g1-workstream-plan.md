@@ -1,7 +1,9 @@
 # G1 implementation workstream plan — steps 3–9 (fold → inventory)
 
-**Status: DRAFT for owner review; plan-audit round open (gpt-6.1-terra,
-detached, `~/.tre/audits/g1ws-c<N>-*`).** This doc is NON-NORMATIVE
+**Status: DRAFT for owner review; plan-audit round in progress (folded
+through cycle 1; gpt-6.1-terra, detached,
+`~/.tre/audits/g1ws-c<N>-*`; closure bar CLEAN ×2 on identical
+text).** This doc is NON-NORMATIVE
 planning material: it mints no P13 exchange, expands no NDR entry, and
 is not a statement site of any contract rule. Where it (or the mapping
 doc) and `docs/11-orchestrator-schema.md` §14.10.0 disagree, **the
@@ -80,11 +82,34 @@ test; nothing consumes what a later step defines.
    rebinding SRC/DIST/SUITES/MUTS + own journal root + own duplicate-
    name registry — rather than generalizing findings-mutate.py in
    place (the g1s7 arc hardened the latter into a trust anchor; do not
-   churn it). Each new module lands WITH its mutant registry, and the
-   module's gate script mirrors `findings-gate.sh` tiering (tests in
-   npm test; sweep out of it, CI-wired on the same changes-filter
-   pattern). This is additive per step 3+; the decision is re-stated
-   at each step commit so the owner can veto.
+   churn it). TWO CONDITIONS ON THE WRAPPER (plan-audit c1 M2/M3
+   folds — "wrapper rebind only" is NOT sufficient as a blanket
+   claim):
+   - **Registry-audit parity (c1 M2):** the hardened driver re-opens
+     and re-parses its OWN source at audit time and fails closed if
+     unreadable/invalid (`findings-mutate.py:2104-2135`); the compact
+     precedent substituted its own dup-name parser instead of
+     inheriting that live-read. Each new wrapper must preserve the
+     live-read, fail-closed registry audit for its OWN MUTS literal
+     and carry a probe pinning it.
+   - **Checkout-wide sweep exclusion (c1 M3):** the engine lock is
+     keyed to the resolved SRC path + journal root
+     (`findings-mutate.py:850-876, 888-890`), so two DIFFERENT
+     module sweeps in one checkout can each hold "their" lock while
+     mutating different sources and rebuilding the SAME `dist` —
+     cross-sweep contamination of the pristine baseline and of kill
+     attribution. Every new sweep takes a shared, CHECKOUT-LEVEL
+     sweep-exclusion lock (covering build + sweep for the whole
+     checkout; per-module journals beneath it) and ships a two-sweep
+     concurrency probe (second sweep refuses or serializes; no
+     mutant applied by A is ever visible to B's baseline). CI runs
+     sweeps serially on one checkout until the probe pins local
+     serialization too.
+   Each new module lands WITH its mutant registry, and the module's
+   gate script mirrors `findings-gate.sh` tiering (tests in npm test;
+   sweep out of it, CI-wired on the same changes-filter pattern).
+   This is additive per step 3+; the decision is re-stated at each
+   step commit so the owner can veto.
 3. **Per audit round (code):** after each step lands, a detached
    terra code-audit of the step commit (fresh session family
    `g1s<step>-c<N>`, read+bash only, `--max-turns 600`) — CHANGES
@@ -108,22 +133,65 @@ TA cited by ≥1 site — completes at step 9 alongside check-10).
   concentration in G1. Mitigation: schema worked vectors ported FIRST
   (red) then implemented; fake-`FaultsIfc` fakes keep faults out of
   step 3's blast radius.
-- **R2 — mutation-harness SRC pattern scale-out.** Eight per-module
-  journals/drivers multiply the g1s7 residual-risk surface
-  (F1/F2 ACCEPTED, do not re-audit). Mitigation: the driver is reused
-  UNCHANGED (wrapper rebind only — the compact-mutate precedent);
-  journal keys must include the module name (the g1s7-C1-F1
-  cross-checkout journal collision class is already fixed for intake;
-  new drivers inherit the fix).
-- **R3 — step-9 totality flips late.** A condition emitted by step 3
-  but registered nowhere fails at step 9, not at step 3. Mitigation:
-  the registration interface is live from step 1 and each step's tests
-  assert `conditions()` grew exactly as its rows claim (incremental
-  self-discipline grep until check 10 goes hard).
+- **R2 — mutation-harness SRC pattern scale-out.** Multiple per-module
+  journals/drivers multiply the harness surface. ACCEPTED RESIDUAL
+  RISKS are precisely the **C2w-F1/F2** pair (power-loss window on the
+  backup layer; backup overwrite under PID reuse — recorded only in
+  the `findings-mutate.py` docstring "ACCEPTED RESIDUAL RISKS", owner
+  ruling cycle 24, no re-audits OF THOSE TWO). They are NOT C1-F1/F2:
+  the cross-checkout journal collision (C1-F1) and the unconditional
+  atexit journal clear (C1-F2) are FIXED regression classes — new
+  wrappers inherit them as requirements, and wrapper integration is
+  NOT exempt from audit. Mitigations per the two wrapper conditions
+  (gate ladder 2): registry-audit parity + checkout-level sweep
+  exclusion, each probe-pinned; journal keys include the module name.
+- **R3 — step-9 totality flips late.** An emission by step 3 that
+  never associates with the shared list fails at step 9, not at step
+  3. Mitigation (plan-audit c1 M1 fold — corrected, the earlier
+  "assert `conditions()` grew" wording was WRONG): the canonical list
+  is ALREADY SEEDED at step 1 (19 conditions incl. `quiesce-stall`,
+  `finding-hold`), and `registerCondition` THROWS on a duplicate
+  code — so a count increase is neither expected nor a proof of
+  emitter coverage, and a literal "grow it" instruction would push
+  implementers toward duplicate registration or invented conditions.
+  The per-step incremental check is instead: the step's tests assert
+  its OWN emissions are ASSOCIATED with the seeded list — every
+  condition the step emits maps to an existing code via
+  `conditionByCode`, and the step registers a NEW condition ONLY
+  when its row/mapping introduces one the seed lacks. Both-direction
+  totality (emitted-without-row / row-without-emitter) stays at the
+  step-9 test (mapping row q). Until check 10 goes hard, each step
+  ALSO runs the mapping's per-step NDR grep self-discipline AND the
+  informational check-10 pass (mapping Q4: informational pre-step-9,
+  hard when `inventory.ts` exists; `quality-check.sh` currently ends
+  at check 9 — the informational check-10 hook lands with step 3).
 - **R4 — docs/11 drift under implementation.** 11,310-line contract;
   steps 3–9 span weeks. If a v36+ fold changes a rule mid-build, the
   affected step re-audits against the new register text before
   landing (register-governs doctrine).
+- **R5 — step-6/7 ownership-section integration (plan-audit c1 m2).**
+  Adjudication (step 6) and recovery (step 7) must run their
+  serialized units UNDER ONE CONTINUOUS ownership section — the s5log
+  wrapper's SOLE-CLAIM-ADMISSION directory registry, not a second
+  lock layered on top, and never a release-and-reacquire of
+  ownership between the withdrawal→effect→outcome legs (mapping
+  s5log row; NDR-i one critical section). Layering an independent
+  flock or dropping ownership mid-unit reintroduces exactly the
+  c4-B1/c7-B1 class the registry replaced flock for. Mitigation:
+  cross-process section-lifetime probes at steps 6 and 7 (a second
+  claimant is refused for the WHOLE section lifetime, including
+  across the append-leg boundaries).
+- **R6 — audit-context and cumulative CI cost (plan-audit c1 m3).**
+  Terra sessions run ~32k context: a step code-audit that must read
+  docs/11 §14.10 + the mapping + a new module can exhaust it (this
+  very round's target docs are 15–40k tokens; c1 itself truncated
+  reads). Mitigation: code-audit prompts name the EXACT §ranges and
+  files to read (not whole-doc cat), with an explicit "you may cite
+  unread regions as unverified" clause. On CI: the compact sweep
+  measures ~18 min, findings ~90-min ceiling jobs today; ~6 new
+  sweeps multiply runner minutes — budget per-module sweep time at
+  step-3 CI wiring and keep sweeps serial on one checkout (gate
+  ladder 2), splitting jobs only with checkout isolation.
 
 ## Audit plan for THIS doc (the plan-audit round, open)
 
@@ -138,6 +206,43 @@ TA cited by ≥1 site — completes at step 9 alongside check-10).
   against the actual tree, gate adequacy, mutation-harness extension
   decision soundness, estimation reasonableness, freshness.
 
-## Audit disposition — plan-audit cycle 1 (…)
+## Audit disposition — plan-audit cycle 1 (2026-11-27)
 
-*(open — to be folded on receipt)*
+Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c1-*`,
+against commit 3565be8): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
+4 MINOR, ALL ADOPTED. Q1 (starting-state truth) fixed-ok (auditor
+re-ran the gates: 286/286, seams present at cited lines, runtime
+condition count 19 confirmed). Folded in place:
+- **M1** — the R3 mitigation's "assert `conditions()` grew exactly as
+  its rows claim" was WRONG against the seeded registry (step 1 seeds
+  19 incl. quiesce-stall/finding-hold; duplicate registration
+  throws): replaced with association-checks against the seeded list
+  (emission → `conditionByCode` hit; new registration only where the
+  row introduces a code the seed lacks); both-direction totality
+  stays at step 9.
+- **M2** — "wrapper rebind only" overstated inheritance: the
+  compact precedent substituted its own dup-name parse rather than
+  inheriting the driver's live-read fail-closed registry audit
+  (`findings-mutate.py:2104-2135`). Wrapper condition added: registry-
+  audit parity for each wrapper's own MUTS literal, probe-pinned.
+- **M3** — per-module journals do NOT serialize sweeps sharing a
+  checkout + `dist` (engine lock keys on resolved SRC + journal root,
+  `findings-mutate.py:850-876`): added a checkout-level
+  sweep-exclusion lock covering build+sweep, a two-sweep concurrency
+  probe, and serial-CI-until-proven.
+- **m1** — the informational check-10 timing was implicit: now
+  explicit (informational hook lands with step 3; hard at step 9 per
+  mapping Q4; quality-check.sh ends at check 9 today).
+- **m2** — new risk R5: step-6/7 one-continuous-ownership-section
+  integration (sole-claim registry, no layered lock, no mid-unit
+  release) + cross-process section-lifetime probes.
+- **m3** — new risk R6: terra ~32k audit-context strategy (exact
+  §ranges in prompts, unverified-region clause) + cumulative CI
+  sweep-minute budgeting.
+- **m4** — R2 corrected the accepted-residual identification: ACCEPTED
+  = **C2w-F1/F2** (backup-layer risks, findings-mutate.py docstring
+  ~87-110); C1-F1/C1-F2 are FIXED regression classes, not accepted
+  risks; wrapper integration is NOT audit-exempt.
+Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck PASS,
+findings suites green. CLEAN ×2 clock reset; cycle 2 is the first
+confirming attempt on the folded text.
