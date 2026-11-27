@@ -1212,7 +1212,10 @@ with rows completed). Findings:
 - **m3** — c6 banner omitted its superseded "any mid-recovery
   crash leaves ARMED"; c7 banner omitted that "(a) COMPLETE"
   is tightened to "(a) fsync". Fixed: both banners extended;
-  banner tails now say "folded through cycle 9".
+  banner tails now say "folded through cycle 9". (SUPERSEDED
+  AS A CURRENT CONDITION: banners were extended by later
+  folds — this line describes the state AT THIS FOLD only;
+  c32 m fold.)
 Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck
 PASS, findings suites green. CLEAN ×2 clock reset; cycle 10 is
 the first confirming attempt on this text.
@@ -1262,7 +1265,9 @@ Findings:
   snapshot representation + noted in the c9 disposition text.
 - **m2** — c8 disposition lacked a historical banner for its
   two superseded texts. Folded: banner added; banners now say
-  "folded through cycle 10".
+  "folded through cycle 10". (SUPERSEDED AS A CURRENT
+  CONDITION: later folds extended them further — state AT
+  THIS FOLD only; c32 m fold.)
 Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck
 PASS, findings suites green. CLEAN ×2 clock reset; cycle 11 is
 the first confirming attempt on this text.
@@ -1669,3 +1674,14 @@ Scan-time note retained: a next scan cannot INFER which arm
 produced a visible ARMED; recovery's snapshot-equals-current
 check handles both arms identically, so no branch depends on
 the distinction. Clock restarts (rule text re-cut).
+
+## Audit disposition — re-audit cycle 32 (2026-11-27)
+
+c32 (sweep on 1aa20c9e @ 6d27fed): A1 0/0; A2a NONE; A2b
+NONE; A3 NONE/NONE; B1 CLEAN (c31 fold verified — the (a)
+arm contradiction resolved); B2 1 MINOR ADOPTED — the c9/c10
+dispositions said banner tails NOW say "folded through cycle
+9/10"; banners have since moved to 14+; both lines annotated
+as state-AT-THIS-FOLD (disposition-log hygiene, no rule text
+changed). Sweep not clean -> fold re-cuts; CLEAN clock restarts
+on the new blob; sweeps #1/#2 to follow on identical bytes.
