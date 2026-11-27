@@ -1,7 +1,7 @@
 # G1 implementation workstream plan — steps 3–9 (fold → inventory)
 
 **Status: DRAFT for owner review; plan-audit round in progress (folded
-through cycle 5; gpt-6.1-terra, detached,
+through cycle 6; gpt-6.1-terra, detached,
 `~/.tre/audits/g1ws-c<N>-*`; closure bar CLEAN ×2 on identical
 text).** This doc is NON-NORMATIVE
 planning material: it mints no P13 exchange, expands no NDR entry, and
@@ -130,56 +130,98 @@ test; nothing consumes what a later step defines.
           LAST COMPLETE record; the file is never rewritten.
         - **Durable order (one file, so a total order exists):**
           (a) append ARMED+snapshot, fsync file+dir, under the
-          checkout exclusion → (b) mutate src → (c) build+test runs
-          → (d) restore src, fsync → (e) destroy suspect `dist`
-          outputs of this sweep and rebuild from restored src
-          (engine precedent: recovery destroys suspect dist BEFORE
-          recovery goes terminal, even when src already matches —
-          `findings-mutate.py:2203-2225`) → (f) append DONE, fsync.
-          Every interruption point recovers from the LAST COMPLETE
-          ARMED record: src pristine (snapshot == current) and dist
-          maybe-tainted → (e)+(f') append RECOVERED; src == mutant
-          → restore-from-snapshot, then (e), RECOVERED; crash after
-          (d) before (f) → (e), RECOVERED. A torn final line is
-          quarantined per the engine's existing torn-suffix pattern
-          (`findings-mutate.py:943-982`); the state derivation uses
-          the last COMPLETE record, so a torn ARMED falls back to
-          the previous complete record for that sweepId.
-        - **Admission (a SWEEP request):** fails closed when any
-          sweepId's last complete record is nonterminal (ARMED with
-          no DONE/RECOVERED after it), or the log is
-          unreadable/unparseable beyond the recoverable torn-suffix
-          case (errors REFUSE; never prove absence). No per-entry
-          journal-existence checks exist any more — the single
-          artifact removes that state entirely (c4 M2).
+          checkout exclusion -> (b) mutate src -> (c) build+test
+          runs -> (d) restore src, fsync src -> (e) destroy
+          suspect `dist` outputs of this sweep and rebuild from
+          restored src (engine precedent: recovery destroys
+          suspect dist BEFORE recovery goes terminal, even when
+          src already matches, and REFUSES to clear its journal
+          if destruction fails - `findings-mutate.py:2203-2225,
+          1020-1048`) -> (f) append DONE (normal) or RECOVERED
+          (after recovery), fsync. TERMINALIZATION RULE (c6 M3):
+          a terminal record is appended ONLY after every
+          preceding step SUCCEEDED and is durable (src verified
+          restored and fsynced - fsync EVEN WHEN src ALREADY
+          matches, engine precedent `findings-mutate.py:1020-
+          1048` - and dist destroyed+rebuilt); any step failing
+          or a crash during recovery leaves the entry ARMED
+          (refusing), and recovery is IDEMPOTENT: re-running it
+          from any intermediate state converges
+          (restore-if-needed, destroy/rebuild-if-needed,
+          terminalize-on-success). Per-boundary outcomes: crash
+          before (a) fsync -> no record, nothing mutated, clean;
+          (a)-(c) -> ARMED, src possibly mutant -> recovery
+          restores; at (d) -> src state unknown -> recovery
+          restores-if-needed, fsyncs, (e), RECOVERED; at (e) ->
+          src restored, dist maybe-tainted -> recovery redoes
+          (e), RECOVERED; between (e) and (f) -> recovery
+          verifies all, appends RECOVERED.
+        - **Torn/invalid last line = CORRUPT, engine precedent
+          (c6 M2 - the c5 "fallback to previous record" invented
+          a pattern the cited engine does NOT have: :943-969
+          QUARANTINES and REFUSES recovery, including subsequent
+          runs):** a final line that is incomplete or
+          unparseable makes the WHOLE log corrupt - quarantine it
+          (rename whole file to `entries.log.corrupt.<pid>`; a
+          rename is not a rewrite of content), REFUSE both sweep
+          admission AND recovery (no recovery exists from an
+          unreadable journal - the engine refuses too), until an
+          explicit operator act. NO record-level fallback
+          derivation exists; state derivation runs only on a
+          FULLY VALID log. A torn tail yields NO sweepId identity
+          or op assumption.
+        - **Admission (a SWEEP request):** fails closed when the
+          log is corrupt (above) or unreadable, or any sweepId's
+          last record (in a fully valid log) is nonterminal
+          (ARMED with no terminal after it); errors REFUSE,
+          never prove absence. No per-entry journal-existence
+          checks exist any more - the single artifact removes
+          that state entirely (c4 M2).
         - **Recovery admission (c4 m2):** the exclusion LOCK is
-          directly acquirable by the recovery path; recovery is the
-          remedy, not a customer — it takes the lock, reads the
-          outstanding ARMED record, restores + destroys/rebuilds
-          dist, appends RECOVERED.
-        - **Migration vs loss, durably distinguishable (c5 M3):**
-          the retrofit creates TWO objects: `.sweep-registry/MARKER`
-          (empty, created once at retrofit) + `entries.log`.
-          Admission logic: MARKER ABSENT ⇒ genuine first time ⇒
-          discovery over the known LEGACY targets (intake /tmp
-          hash-keyed pattern + compact root) under the lock —
-          recover-or-refuse — then create MARKER + empty log.
-          MARKER PRESENT but log missing/unreadable ⇒ FAIL CLOSED
-          (manifest loss is NOT "nothing outstanding"); clearing it
-          is an explicit operator act (move MARKER aside by name —
-          documented). Residual ACCEPTED BOUNDARY: an operator who
-          deletes BOTH registry files while a sweep is outstanding
-          re-enters first-time migration whose legacy discovery
-          cannot see the new module's dirt — same class as the
-          C2w-accepted operator-window risks, named here on the
-          record, not audited further.
-        - **Probes:** kill-A-with-mutant → B-refuses → recovery →
-          RECOVERED → B proceeds clean baseline; corrupt-log
-          → refusal; torn-ARMED-last-line → fallback derivation;
-          crash-between-(d)-and-(f) → RECOVERED with dist rebuilt;
-          MARKER-present-log-missing → refusal; legacy migration →
-          recover-or-refuse. Legacy sweeps gain the registry (as
-          their only journal) in the same retrofit commit.
+          directly acquirable by the recovery path; recovery is
+          the remedy, not a customer - it takes the lock, reads
+          the outstanding ARMED record (log must be fully valid:
+          corrupt => refuse, c6 M2), restores +
+          destroys/rebuilds dist, and per the terminalization
+          rule appends RECOVERED.
+        - **Migration vs loss, durably distinguishable (c5 M3,
+          c6 M1):** admission treats FOUR states of
+          `.sweep-registry/`: (1) MARKER absent, log ABSENT ->
+          genuine first time: discovery over the known LEGACY
+          targets (intake /tmp hash-keyed pattern + compact
+          root) under the lock, recover-or-refuse, then create
+          MARKER FIRST, then the empty log (creation order
+          fixed; interrupted init leaves (2) or (1)-again, both
+          handled); (2) MARKER absent, log PRESENT -> NOT first
+          use (interrupted MARKER creation or MARKER loss):
+          parse the log - fully valid AND no outstanding entry
+          -> complete init (create MARKER); any outstanding
+          entry or invalid log -> FAIL CLOSED like (4);
+          (3) MARKER present, log absent -> FAIL CLOSED
+          (manifest loss is NOT "nothing outstanding"), clearing
+          it is an explicit operator act (move MARKER aside by
+          name - documented); (4) MARKER present, log present ->
+          normal admission. Residual ACCEPTED BOUNDARY (narrowed
+          by c6): an operator deleting BOTH registry files while
+          a new-module sweep is outstanding re-enters first-time
+          migration whose legacy discovery cannot see the new
+          module's dirt - same class as the C2w-accepted
+          operator-window risks, named on the record, not
+          audited further.
+        - **Probes (c6 m3 - cover every claimed boundary):**
+          kill-A-with-mutant -> B-refuses -> recovery ->
+          RECOVERED -> B proceeds clean baseline; corrupt-log ->
+          refusal (sweep AND recovery); torn-last-line ->
+          quarantine + refusal; crash at EACH of (a)-(f) ->
+          idempotent recovery converges, terminal record only
+          after verified durability; recovery-step FAILURE
+          (destroy fails) -> stays ARMED, refuses, retry
+          converges; the four MARKER/log states -> (1)
+          migration recover-or-refuse, (2) valid+none-
+          outstanding completes init / else refuses, (3)
+          refuses; legacy migration -> recover-or-refuse.
+          Legacy sweeps gain the registry (as their only
+          journal) in the same retrofit commit.
      3. CI today runs findings and compact sweeps as SEPARATE JOBS
         on SEPARATE CHECKOUTS (`.github/workflows/ci.yml`) — that
         isolation stands; new sweeps join on the same rule (own
@@ -224,7 +266,10 @@ TA cited by ≥1 site — completes at step 9 alongside check-10).
   wrappers inherit them as requirements, and wrapper integration is
   NOT exempt from audit. Mitigations per the two wrapper conditions
   (gate ladder 2): registry-audit parity + checkout-level sweep
-  exclusion, each probe-pinned; journal keys include the module name.
+  exclusion, each probe-pinned; registry entries are keyed by
+  sweepId in the single-artifact log (c6 m2 fold — the earlier
+  "journal keys include the module name" wording described the
+  superseded per-module-journal design).
 - **R3 — step-9 totality flips late.** An emission by step 3 that
   never associates with the shared list fails at step 9, not at step
   3. Mitigation (plan-audit c1 M1 fold — corrected, the earlier
@@ -421,7 +466,10 @@ confirming attempt on this text.
 protocol in M1–M3 below was found to have unresolvable
 crash-ordering between its two durable objects and was REPLACED
 (cycle-5 fold) by the single-artifact design at Gate-ladder item 2
-requirement 2.)*
+requirement 2. ALSO SUPERSEDED: the m1 wording below ("mapping
+amendment alongside the NDR-i fold") was corrected by the cycle-5
+fold — under option (ii) there is NO NDR-i/docs/11 fold; each
+option changes exactly one text (see R5, per-option change sets).)*
 
 Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c4-*`,
 against commit 80c5ae2): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
@@ -546,4 +594,50 @@ contradictory). Findings:
   formulation and pointing at the current mechanism.
 Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck
 PASS, findings suites green. CLEAN ×2 clock reset; cycle 6 is the
+first confirming attempt on this text.
+
+## Audit disposition — plan-audit cycle 6 (2026-11-27)
+
+Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c6-*`,
+against commit 92605b1): CHANGES REQUESTED — 0 blockers / 3 MAJOR /
+3 MINOR, ALL ADOPTED (c5 folds M1-M3/m1 and c2/c3/c4 banners
+re-verified fixed-ok; the c5 torn-suffix fallback was newly called
+out as an invented pattern). Findings:
+- **M1** — MARKER-absent/log-PRESENT was treated as first-time
+  migration: an interrupted init or lost MARKER could create an
+  empty log over an ARMED-bearing log, erasing evidence. Folded:
+  FOUR-state admission — (1) both absent ⇒ migration, create
+  MARKER first then log; (2) MARKER absent + log present ⇒ NOT
+  first use: valid+none-outstanding completes init, anything
+  else fails closed; (3) MARKER present + log absent ⇒ fail
+  closed; (4) both present ⇒ normal.
+- **M2** — torn-tail handling was unsafe AND the cited engine
+  precedent misdescribed (:943-969 quarantines and REFUSES
+  recovery, incl. subsequent runs — no fallback pattern exists;
+  a new sweepId may have no previous record; a partial line
+  reveals no identity). Folded: torn/invalid last line ⇒ WHOLE
+  log corrupt ⇒ quarantine-by-rename + refuse sweep AND
+  recovery until operator act; NO record-level fallback;
+  derivation runs only on fully valid logs.
+- **M3** — recovery/completion lacked fail-closed durability at
+  all boundaries (no required verified fsync — even when src
+  matches, engine :1020-1048 — and no behavior on recovery-step
+  failure; "every interruption" overpromised). Folded:
+  TERMINALIZATION RULE — terminal record only after every step
+  succeeded+durable; any failure/crash mid-recovery leaves
+  ARMED; recovery IDEMPOTENT, converging from any intermediate
+  state; per-boundary outcomes enumerated for (a)-(f).
+- **m1** — c4 disposition banner qualified the mechanism but not
+  its R5 option-(ii) claim (still said "alongside the NDR-i
+  fold"). Folded: banner extended to name the superseded R5
+  claim.
+- **m2** — R2 kept obsolete "journal keys include the module
+  name". Folded: keyed by sweepId in the single-artifact log.
+- **m3** — probes omitted torn-DONE, log-only init, and
+  recovery-failure/crash boundaries. Folded: probe list now
+  covers every claimed boundary (crash at each of (a)-(f),
+  recovery-step failure, four MARKER/log states, torn line,
+  corrupt log).
+Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck
+PASS, findings suites green. CLEAN ×2 clock reset; cycle 7 is the
 first confirming attempt on this text.
