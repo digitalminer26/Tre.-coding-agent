@@ -1,7 +1,7 @@
 # G1 implementation workstream plan — steps 3–9 (fold → inventory)
 
 **Status: DRAFT for owner review; plan-audit round in progress (folded
-through cycle 1; gpt-6.1-terra, detached,
+through cycle 2; gpt-6.1-terra, detached,
 `~/.tre/audits/g1ws-c<N>-*`; closure bar CLEAN ×2 on identical
 text).** This doc is NON-NORMATIVE
 planning material: it mints no P13 exchange, expands no NDR entry, and
@@ -92,19 +92,36 @@ test; nothing consumes what a later step defines.
      inheriting that live-read. Each new wrapper must preserve the
      live-read, fail-closed registry audit for its OWN MUTS literal
      and carry a probe pinning it.
-   - **Checkout-wide sweep exclusion (c1 M3):** the engine lock is
+   - **Checkout-wide sweep exclusion (c1 M3 + c2 M1/M2 fold — the
+     c1 fix was INSUFFICIENT):** the engine lock is
      keyed to the resolved SRC path + journal root
      (`findings-mutate.py:850-876, 888-890`), so two DIFFERENT
      module sweeps in one checkout can each hold "their" lock while
      mutating different sources and rebuilding the SAME `dist` —
      cross-sweep contamination of the pristine baseline and of kill
-     attribution. Every new sweep takes a shared, CHECKOUT-LEVEL
-     sweep-exclusion lock (covering build + sweep for the whole
-     checkout; per-module journals beneath it) and ships a two-sweep
-     concurrency probe (second sweep refuses or serializes; no
-     mutant applied by A is ever visible to B's baseline). CI runs
-     sweeps serially on one checkout until the probe pins local
-     serialization too.
+     attribution. Requirements, all three:
+     1. **ALL entry points, not just new wrappers (c2 M1):** the
+        shared checkout-level sweep-exclusion lock (covering build +
+        sweep for the whole checkout; per-module journals beneath it)
+        is taken by EVERY sweep — the existing findings and compact
+        sweeps are RETROFITTED to it in the step-3 commit family
+        (the engine gains the lock acquisition itself, so wrappers
+        inherit it — retrofit-by-engine, not by wrapper discipline).
+        The two-sweep concurrency probe includes the LEGACY entry
+        points (findings+new, compact+new, findings+compact).
+     2. **Cross-module crash recovery (c2 M2):** sweep A killed with
+        its mutant applied releases its process-lifetime lock; sweep
+        B must NOT then baseline-build over A's dirty source. The
+        checkout-exclusion acquisition FAILS CLOSED while ANY
+        module's journal in that checkout is outstanding-unrecovered
+        (scan the journal root set before admitting); the recovery
+        path runs under the exclusion. Probe: kill-A-with-mutant →
+        B-refuses-then-recovers-then-proceeds, baseline clean.
+     3. CI today runs findings and compact sweeps as SEPARATE JOBS
+        on SEPARATE CHECKOUTS (`.github/workflows/ci.yml`) — that
+        isolation stands; new sweeps join on the same rule (own
+        checkout, or serialized on a shared one). The local-dev case
+        (one checkout, manual sweeps) is what probes 1-2 pin.
    Each new module lands WITH its mutant registry, and the module's
    gate script mirrors `findings-gate.sh` tiering (tests in npm test;
    sweep out of it, CI-wired on the same changes-filter pattern).
@@ -176,8 +193,25 @@ TA cited by ≥1 site — completes at step 9 alongside check-10).
   lock layered on top, and never a release-and-reacquire of
   ownership between the withdrawal→effect→outcome legs (mapping
   s5log row; NDR-i one critical section). Layering an independent
-  flock or dropping ownership mid-unit reintroduces exactly the
-  c4-B1/c7-B1 class the registry replaced flock for. Mitigation:
+  lock or dropping ownership mid-unit reintroduces exactly the
+  c4-B1/c7-B1 class the registry replaced flock for. TERMINOLOGY
+  DISCREPANCY, STATED NOT SMOOTHED (plan-audit c2 m1): NDR-i's own
+  text says the unit runs "under the same S5 **flock** critical
+  section" (docs/11:1894-1896), while the CLOSED mapping's s5log row
+  prescribes sole-claim-admission directory-registry claims,
+  explicitly "not flock" (storage-arc c4-B1/c7-B1 folds). What is
+  common to both — and what this plan requires — is ONE CONTINUOUS
+  EXCLUSIVE OWNERSHIP SECTION spanning W→effect→outcome; the
+  mechanism WORDING differs, and the register's "flock" is not
+  silently rewritten to the mapping's registry. Resolution is an
+  OWNER DECISION at step 6 kickoff: either (i) amend NDR-i's
+  mechanism word via a docs/11 fold (the register governs, so the
+  fold — not the code — reconciles the text), or (ii) implement
+  literal flock inside the registry-held section. Until then R5
+  states the requirement in mechanism-neutral terms (continuous
+  exclusive ownership) and flags the open wording conflict rather
+  than claiming fidelity to either mechanism as the other's
+  equivalent. Mitigation:
   cross-process section-lifetime probes at steps 6 and 7 (a second
   claimant is refused for the WHOLE section lifetime, including
   across the append-leg boundaries).
@@ -246,3 +280,38 @@ condition count 19 confirmed). Folded in place:
 Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck PASS,
 findings suites green. CLEAN ×2 clock reset; cycle 2 is the first
 confirming attempt on the folded text.
+
+## Audit disposition — plan-audit cycle 2 (2026-11-27)
+
+Auditor gpt-6.1-terra (detached one-shot `~/.tre/audits/g1ws-c2-*`,
+against commit e7c28a0): CHANGES REQUESTED — 0 blockers / 2 MAJOR /
+1 MINOR, ALL ADOPTED. The cycle-1 folds M1, M2, m1, m2, m3, m4 were
+each RE-VERIFIED by the auditor against the cited code sites and
+judged fixed-ok. New findings:
+- **M1 (M3-fold insufficient)** — the c1 fix bound only NEW wrappers
+  to the checkout-level exclusion; the existing findings/compact
+  sweeps stay runnable against the same checkout. Folded: the
+  exclusion moves INTO THE ENGINE (acquired by every sweep,
+  retrofit-by-engine in the step-3 commit family), the two-sweep
+  probe must include the legacy entry points (findings+new,
+  compact+new, findings+compact), and the CI status quo (separate
+  jobs, separate checkouts) is stated accurately.
+- **M2 (cross-module crash recovery)** — sweep A SIGKILLed with its
+  mutant applied releases its lock; B could then baseline over
+  dirty source. Folded: exclusion acquisition FAILS CLOSED while any
+  module journal in the checkout is outstanding-unrecovered (journal
+  roots scanned before admission), recovery runs under the
+  exclusion, probe `kill-A-with-mutant → B-refuses → recover →
+  proceed with clean baseline`.
+- **m1 (R5 terminology vs register)** — NDR-i literally says "same
+  S5 flock critical section" (docs/11:1895-1896 — auditor cited
+  1885-1898) while the closed mapping prescribes "not flock"
+  sole-claim admission. Folded: R5 now REQUIRES the mechanism-neutral
+  property (one continuous exclusive ownership section across
+  W→effect→outcome), states the wording conflict openly, and routes
+  the mechanism reconciliation to an OWNER DECISION at step-6
+  kickoff (docs/11 fold vs literal-flock-in-registry) — the plan
+  does not silently rewrite either text.
+Gates re-run after fold: contract-check 40/40, g1-ndr-selfcheck PASS,
+findings suites green. CLEAN ×2 clock reset; cycle 3 is the first
+confirming attempt on this text.
