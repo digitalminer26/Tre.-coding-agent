@@ -428,7 +428,11 @@ test; nothing consumes what a later step defines.
           IN ORDER, with ESTABLISHMENT (c9 M2: every creation
           step ends by fsyncing the created file AND fsyncing
           its PARENT directory - an fsync of a fresh dir does
-          not persist the entry IN that dir): mkdir + fsync
+          not persist the entry IN that dir; c19A2b: state (1)
+          INCLUDES a surviving registry dir with NEITHER file
+          (crash after mkdir before parent fsync), so the step
+          is mkdir-idempotent - tolerate EEXIST / mkdir -p —
+          then fsync PARENT dir either way): mkdir + fsync
           PARENT dir -> create + write + fsync the EMPTY LOG +
           fsync registry dir -> create + fsync MARKER + fsync
           registry dir; log-first, then MARKER (c7 M3 fold -
@@ -1495,3 +1499,25 @@ intake-time construction obligation (log probe covers
 observable reuse only). Pass-A confirming sequence restarts on
 the new frozen blob (no edits during confirmation; Pass B =
 starting state, build order, R1-R6, disposition fidelity).
+
+## Audit disposition — plan-audit cycle 19 (confirming round 1, 2026-11-27)
+
+Four row sessions on frozen blob 133e664 (commit 9567da1), all
+COMPLETED with freeze verified:
+- A1: 55 pairs, 0 collisions, 0 residue.
+- A2a: 12 scenarios, 0 competing outcomes for any observable
+  state (its two notes are label mismatches, not defects).
+- A3: 22 clauses / 22 probes, UNCOVERED: NONE, CONTRADICTING:
+  NONE (c18's freshness gap closed by the construction-
+  obligation annotation).
+- A2b: 20 scenarios walked; 3 "ambiguities": (i) REAL, FOLDED —
+  the creation chain's mkdir did not specify behavior when the
+  registry dir SURVIVES a crash (state-(1) includes it): chain
+  is now mkdir-idempotent (EEXIST-tolerant), parent fsync
+  either way; (ii) NOT A DEFECT — crash boundaries determine
+  action CONDITIONAL on post-restart observed state: that IS
+  the protocol's premise (rule 01), restated in c18; (iii) NOT
+  A TEXT DEFECT — scope artifact: scenario 20's (a)-(f)
+  ordering lives outside lines 320-563 (it is at 141-172 and
+  was walked by A2a).
+Confirming clock: this fold re-cuts the frozen text.
