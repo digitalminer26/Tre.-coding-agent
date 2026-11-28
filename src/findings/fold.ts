@@ -688,8 +688,100 @@ export function effectiveLiveTip(
   });
   // Effectivization: walk FORWARD along duplicate/superseded edges,
   // visit-once. A repeat visit is the step-4 cycle case.
+  // Terra C1 audit findings 1 & 2: the ONE agreement predicate the
+  // sweeps use — an external row claiming the TIP's id proves
+  // arrival only if it agrees with the tip row on every fact the
+  // sweeps consume: same closure, same survivor, and (C1T-2) the
+  // same `corrects` EDGE WHEN THE TIP ROW DECLARES ONE — a tip row
+  // carrying `corrects:"Y"` is a fact that an arrival claiming
+  // `corrects:"X"` contradicts. Additivity applies only when the
+  // tip row carries NO edge AND the row arrived through the
+  // corrector door (a corrector row legitimately ADDS its own edge;
+  // any other door never manufactures one).
+  const factAgrees = (row: TipMember, tip: TipMember, arrivedViaCorrectorDoor = false): boolean =>
+    row === tip ||
+    (row.id === tip.id &&
+      row.closure === tip.closure &&
+      (row.survivor ?? null) === (tip.survivor ?? null) &&
+      (tip.corrects === undefined
+        ? arrivedViaCorrectorDoor || row.corrects === undefined
+        : row.corrects === tip.corrects));
   const visited = new Set<string>([live.id]);
   let cursor: TipMember = live;
+  // Terra C1 audit finding 1 (HIGH): the bypass sweep ran ONLY in the
+  // successful-tip branch. On the refuted-survivor return (the ONLY
+  // admissible discharge gate), OTHER members' delegations were never
+  // examined: `[B dup→C, G superseded→Z]` with C externally refuted
+  // (valid) and no corrector returned admissible refuted-survivor
+  // flags while G→Z was unresolved — the caller then discharged via
+  // resolveNoLiveTip over a lineage the extraction proved incomplete.
+  // The sweep factored out; the refuted return runs it against the
+  // landed refuted row (a member may never delegate to the cursor —
+  // the walk would have visited it), so any unproven member blocks
+  // the admissibility via bypassedMember.
+  const sweepUnproven = (tip: TipMember, seen: Set<string>): string | null => {
+    for (const m of members) {
+      if (m.closure === "rejected-refuted" || seen.has(m.id)) continue;
+      let d: TipMember | null = m;
+      const dVisited = new Set<string>();
+      let chainUnresolved = false;
+      // Terra C1T-2: was the LAST row acquired through the corrector
+      // door? Only such a row may ADD a `corrects` edge the tip row
+      // does not carry; every other door reports rows by requested
+      // identity and must match the tip's declared edge exactly.
+      let viaCorr = false;
+      while (d !== null && !factAgrees(d, tip, viaCorr)) {
+        if (dVisited.has(d.id)) { chainUnresolved = true; break; } // internal cycle — inconclusive
+        dVisited.add(d.id);
+        if (d.closure === "rejected-refuted") {
+          // C7-F1: the SAME C4-F1 rule the main walk applies — a
+          // refuted row carries NO row outcome, so the chain
+          // continues through its correction lineage (in-set
+          // corrector first, then the caller's resolver; more than
+          // one corrector is undecidable → inconclusive).
+          const cur: TipMember = d;
+          const corr = members.filter((x) => x.corrects === cur.id);
+          if (corr.length > 1) { chainUnresolved = true; break; } // ambiguous — inconclusive
+          let nx: TipMember | null = corr[0] ?? null;
+          viaCorr = nx === null;
+          if (nx === null) nx = resolveCorrection ? resolveCorrection(cur.id) ?? null : null;
+          if (nx === null) { chainUnresolved = true; break; } // refuted chain unresolved — inconclusive
+          // Flash c1 round-3 F2: mirror the main walk's corrector
+          // identity gate — a resolver row declaring a `corrects`
+          // edge to a DIFFERENT record is a mis-wired contract.
+          // Terra C1 cycle F1b: the gate read `corr[0] === null`
+          // to mean "the row came from the resolver" — but on an
+          // EMPTY corr array `corr[0]` is `undefined`, never
+          // `null`, so the gate NEVER fired for exactly the
+          // resolver-sourced rows it guards. `corr.length === 0`
+          // is the actual provenance test.
+          if (corr.length === 0 && nx.corrects !== undefined && nx.corrects !== cur.id) { chainUnresolved = true; break; }
+          d = nx;
+          continue;
+        }
+        if (d.closure !== "rejected-duplicate" && d.closure !== "superseded") { chainUnresolved = true; break; } // live row, not the tip
+        viaCorr = false; // Terra C1T-2: the corrector-door privilege lasts ONE step — a row from the survivor door never adds edges.
+        const surv: string | null = d.survivor ?? null;
+        if (surv === null) { chainUnresolved = true; break; } // dangling — inconclusive
+        if (surv === tip.id) { d = tip; continue; } // chain ends AT the tip
+        const inSet: TipMember | undefined = byId.get(surv);
+        d = inSet !== undefined ? inSet : resolveExternal ? resolveExternal(surv) ?? null : null;
+        // Flash c1 round-3 F2 (LOW): same identity gate as the
+        // main walk's survivor door — a resolver row whose id does
+        // not name the requested survivor is a contract violation
+        // (inconclusive: the chain's fate is unknown, fail CLOSED
+        // as bypassed), never a detour ending at an unrelated row.
+        if (d !== null && inSet === undefined && d.id !== surv) { chainUnresolved = true; break; }
+      }
+      // Terra audit C1r2 finding 2 (HIGH): arrival must be proven
+      // by FACTS, not by an id — `factAgrees` (shared with the
+      // refuted-return sweep, Terra C1 finding 1), with the
+      // corrector-door flag from the last acquisition step.
+      if (!chainUnresolved && d !== null && factAgrees(d, tip, viaCorr)) continue;
+      return m.id;
+    }
+    return null;
+  };
   for (;;) {
     if (!KNOWN_CLOSURES.includes(cursor.closure)) return badExternal(cursor);
     let next: TipMember | null = null;
@@ -747,6 +839,20 @@ export function effectiveLiveTip(
         // C5-F2: resolver ABSENT ≠ resolver proved "no corrector":
         // without a probe the landed member is NOT established
         // tip-most, and the resolveNoLiveTip branch is inadmissible.
+        // Terra C1 audit finding 1 (HIGH): this return is the ONLY
+        // gate-admissible discharge path, so it must carry the SAME
+        // sweep the success branch runs — every other non-refuted
+        // member's delegation must be proven consistent with the
+        // landed refuted row, or the admissible flags would let the
+        // caller discharge (resolveNoLiveTip) over an extraction with
+        // an unproven member (`[B dup→C, G superseded→Z]`, C refuted
+        // + uncorrected, Z unresolved → v1 admitted the discharge
+        // while G's fate was unknown).
+        const unref = sweepUnproven(cursor, visited);
+        if (unref !== null) {
+          const r = noTip(false, false, true, cursor.id, resolveCorrection === undefined);
+          return { ...r, bypassedMember: true, bypassedMemberId: unref };
+        }
         return noTip(false, false, true, cursor.id, resolveCorrection === undefined);
       }
       // Flash c1 round-3 F2 (LOW): identity gate on the correction
@@ -779,90 +885,13 @@ export function effectiveLiveTip(
       // confirm. Either way the extraction holds more than the walk
       // resolved: fail CLOSED, needs-owner. Consistent delegates
       // (an in-set/external chain ending exactly at this tip) pass.
-      for (const m of members) {
-        if (m.closure === "rejected-refuted" || visited.has(m.id)) continue;
-        let d: TipMember | null = m;
-        const dVisited = new Set<string>();
-        // Terra C1 cycle F1a: every `break` below is an UNRESOLVED
-        // chain end (cycle, live non-tip row, dangling edge,
-        // unresolved refuted row, resolver contract violation). The
-        // v1 post-loop test `d.id !== cursor.id` could not tell a
-        // break-apart from a chain that genuinely reached the tip:
-        // a resolver row with a WRONG id that happened to carry the
-        // TIP's id exited through the identity-gate break and was
-        // then ACCEPTED by the post-test (`members [A(open),
-        // G(superseded→X)]`, `resolveExternal(X) → {id:"A"}` yielded
-        // a clean tip A off a contract-violating row). The loop ends
-        // ONLY at the tip when it resolved; every break sets
-        // `chainUnresolved` and the post-test consults it.
-        let chainUnresolved = false;
-        while (d !== null && d.id !== cursor.id) {
-          if (dVisited.has(d.id)) { chainUnresolved = true; break; } // internal cycle — inconclusive
-          dVisited.add(d.id);
-          if (d.closure === "rejected-refuted") {
-            // C7-F1: the SAME C4-F1 rule the main walk applies — a
-            // refuted row carries NO row outcome, so the chain
-            // continues through its correction lineage (in-set
-            // corrector first, then the caller's resolver; more than
-            // one corrector is undecidable → inconclusive).
-            const cur: TipMember = d;
-            const corr = members.filter((m) => m.corrects === cur.id);
-            if (corr.length > 1) { chainUnresolved = true; break; } // ambiguous — inconclusive
-            let nx: TipMember | null = corr[0] ?? null;
-            if (nx === null) nx = resolveCorrection ? resolveCorrection(cur.id) ?? null : null;
-            if (nx === null) { chainUnresolved = true; break; } // refuted chain unresolved — inconclusive
-            // Flash c1 round-3 F2: mirror the main walk's corrector
-            // identity gate — a resolver row declaring a `corrects`
-            // edge to a DIFFERENT record is a mis-wired contract.
-            // Terra C1 cycle F1b: the gate read `corr[0] === null`
-            // to mean "the row came from the resolver" — but on an
-            // EMPTY corr array `corr[0]` is `undefined`, never
-            // `null`, so the gate NEVER fired for exactly the
-            // resolver-sourced rows it guards. `corr.length === 0`
-            // is the actual provenance test.
-            if (corr.length === 0 && nx.corrects !== undefined && nx.corrects !== cur.id) { chainUnresolved = true; break; }
-            d = nx;
-            continue;
-          }
-          if (d.closure !== "rejected-duplicate" && d.closure !== "superseded") { chainUnresolved = true; break; } // live row, not the tip
-          const surv: string | null = d.survivor ?? null;
-          if (surv === null) { chainUnresolved = true; break; } // dangling — inconclusive
-          if (surv === cursor.id) { d = cursor; continue; } // chain ends AT the tip
-          const inSet: TipMember | undefined = byId.get(surv);
-          d = inSet !== undefined ? inSet : resolveExternal ? resolveExternal(surv) ?? null : null;
-          // Flash c1 round-3 F2 (LOW): same identity gate as the
-          // main walk's survivor door — a resolver row whose id does
-          // not name the requested survivor is a contract violation
-          // (inconclusive: the chain's fate is unknown, fail CLOSED
-          // as bypassed), never a detour ending at an unrelated row.
-          if (d !== null && inSet === undefined && d.id !== surv) { chainUnresolved = true; break; }
-        }
-        // Terra audit C1r2 finding 2 (HIGH): arrival must be proven
-        // by FACTS, not by an id. The v1 post-test `d.id ===
-        // cursor.id` accepted ANY row wearing the tip's id: a
-        // corrector resolver answering X with `{id:"A",
-        // closure:"superseded", survivor:"Z", corrects:"X"}` ended
-        // the loop on the id match while its FACTS contradicted the
-        // known tip row (A open) — a contradictory external row was
-        // treated as proof the chain reached the live tip. An
-        // in-set row for the tip's id IS the cursor (ids unique);
-        // any other row claiming that id must AGREE with the cursor
-        // on the facts the sweep consumes — its CLOSURE and
-        // SURVIVOR — or arrival is unproven. `corrects` is
-        // deliberately NOT compared: a corrector row legitimately
-        // ADDS its edge (`{id:"A", open, corrects:"X"}` is the
-        // well-wired answer, Terra-F1b's control) and the cursor
-        // row never denies an edge it does not carry — additive
-        // information contradicts nothing.
-        const arrived =
-          !chainUnresolved && d !== null && d.id === cursor.id &&
-          (d === cursor ||
-            (d.closure === cursor.closure &&
-              (d.survivor ?? null) === (cursor.survivor ?? null)));
-        if (!arrived) {
-          const r = noTip(false, false, false, null);
-          return { ...r, bypassedMember: true, bypassedMemberId: m.id };
-        }
+      // Terra C1 audit finding 1: the sweep is now the SHARED
+      // `sweepUnproven` (also run on the refuted-survivor return);
+      // the success branch calls it against the walked tip.
+      const unprovenId = sweepUnproven(cursor, visited);
+      if (unprovenId !== null) {
+        const r = noTip(false, false, false, null);
+        return { ...r, bypassedMember: true, bypassedMemberId: unprovenId };
       }
       return { effectiveTip: cursor.id, cycleNeedsOwner: false, danglingSurvivor: false, liveTip: live.id, fullyRefuted: false, refutedSurvivor: false, refutedSurvivorId: null, correctionViewMissing: false, ambiguousCorrector: false, ambiguousLiveTip: false, unknownClosure: false, unknownClosureId: null, bypassedMember: false, bypassedMemberId: null };
     }

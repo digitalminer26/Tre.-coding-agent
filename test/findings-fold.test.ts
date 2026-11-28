@@ -951,3 +951,62 @@ test("Terra audit C1r2-F2: bypass sweep — a resolver row WEARING the tip's id 
   assert.equal(ok.bypassedMember, false, "a fact-agreeing same-id row resolves");
   assert.equal(ok.effectiveTip, "A", "the chain resolves through the agreeing corrector to the tip");
 });
+
+test("Terra C1T-1: the refuted-survivor return runs the bypass sweep — an unproven sibling member blocks the discharge-admissible flags", () => {
+  // [B dup→C, G superseded→Z]; C externally refuted (valid, digest
+  // "d") with NO corrector; Z unresolvable. v1 returned admissible
+  // refuted-survivor flags WITHOUT examining G — the caller's gate
+  // (refutedSurvivor && !cvm && !amb) then admitted
+  // resolveNoLiveTip over an extraction with an unresolved
+  // delegation. Post-fix the shared sweep runs on this return too.
+  const B: TipMember = { id: "B", closure: "rejected-duplicate", survivor: "C" };
+  const G: TipMember = { id: "G", closure: "superseded", survivor: "Z" };
+  const r = effectiveLiveTip(
+    [B, G],
+    (sid) => (sid === "C" ? { id: "C", closure: "rejected-refuted", refutationValid: true, reproDigest: "d" } : null),
+    (tid) => (tid === "C" ? null : null),
+  );
+  assert.equal(r.refutedSurvivor, true, "the refuted survivor is still named");
+  assert.equal(r.bypassedMember, true, "the unproven sibling G blocks the return");
+  assert.equal(r.bypassedMemberId, "G", "G is named as the bypassed member");
+  const gateAdmits = r.refutedSurvivor && !r.correctionViewMissing && !r.ambiguousCorrector && !r.bypassedMember;
+  assert.equal(gateAdmits, false, "a caller gate honoring bypassedMember NEVER admits the discharge");
+  // Control: no G — every member was walked, the discharge stays admissible.
+  const ok = effectiveLiveTip(
+    [B],
+    (sid) => (sid === "C" ? { id: "C", closure: "rejected-refuted", refutationValid: true, reproDigest: "d" } : null),
+    () => null,
+  );
+  assert.equal(ok.refutedSurvivor, true);
+  assert.equal(ok.bypassedMember, false, "fully-walked extraction stays admissible");
+  assert.equal(resolveNoLiveTip([{ id: "C", closure: "rejected-refuted", refutationValid: true, reproDigest: "d" }], { dupeReproDigest: "d", machineChecked: true }), "discharged", "control discharge unchanged");
+});
+
+test("Terra C1T-2: arrival must match a tip-declared corrects edge — the additive exception applies only when the TIP row carries no edge", () => {
+  // [A open corrects:"Y", G superseded→X]; X refuted (valid); the
+  // corrector resolver answers {id:"A", open, corrects:"X"} — the
+  // additive rule justified adding an edge to an edge-less tip, but
+  // A DECLARES corrects:"Y": two views of A's single-target edge
+  // contradict (Y vs X). v1's arrival check ignored `corrects`
+  // unconditionally and blessed tip A.
+  const A: TipMember = { id: "A", closure: "open", corrects: "Y" };
+  const G: TipMember = { id: "G", closure: "superseded", survivor: "X" };
+  const r = effectiveLiveTip(
+    [A, G],
+    (sid) => (sid === "X" ? { id: "X", closure: "rejected-refuted", refutationValid: true } : null),
+    (tid) => (tid === "X" ? { id: "A", closure: "open", corrects: "X" } : null),
+  );
+  assert.equal(r.bypassedMember, true, "a contradicted tip edge never proves arrival");
+  assert.equal(r.bypassedMemberId, "G", "the delegating member is named");
+  assert.equal(r.effectiveTip, null, "fail CLOSED");
+  // Control: edge-less tip A — the corrector row legitimately ADDS
+  // its edge and arrival stands (Terra-F1b's rule preserved).
+  const A2: TipMember = { id: "A", closure: "open" };
+  const ok = effectiveLiveTip(
+    [A2, G],
+    (sid) => (sid === "X" ? { id: "X", closure: "rejected-refuted", refutationValid: true } : null),
+    (tid) => (tid === "X" ? { id: "A", closure: "open", corrects: "X" } : null),
+  );
+  assert.equal(ok.bypassedMember, false, "additive corrects onto an edge-less tip still resolves");
+  assert.equal(ok.effectiveTip, "A");
+});
