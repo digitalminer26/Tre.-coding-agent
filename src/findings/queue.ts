@@ -175,6 +175,24 @@ export function p1TransportMatch(
   return null;
 }
 
+/** C10-F1: count of acts carrying the entry's TRIPLE. A conforming
+ * log holds AT MOST ONE act per triple (the S5 transport refuses a
+ * divergent same-id append); >1 means the append protocol was
+ * violated below the queue. `p1TransportMatch` returning the FIRST
+ * match in that case let P2 compare the entry against an ARBITRARY
+ * twin — the twin's receipt/payload divergence was never seen, and
+ * the entry settled against whichever act happened to agree
+ * (fail-open). THE PRE-DRAIN SCAN consumes the count and faults
+ * every twin-carrying entry (`ambiguous-log-match`), so neither the
+ * DRAIN nor any predicate evaluation ever runs against an arbitrary
+ * twin. */
+export function p1MatchCount(entry: QueueEntry, acts: readonly LogActView[]): number {
+  if (entry.voided) return 0;
+  let n = 0;
+  for (const act of acts) if (sameIdentity(entry, act)) n++;
+  return n;
+}
+
 /** P2 integrity: the entry's `queueReceiptId` equals the receipt
  * cited by the P1-matched log act AND its canonical payload is
  * byte-identical to that act's. Drift detected at the PRE-DRAIN SCAN
@@ -337,7 +355,23 @@ export type ScanFault =
    * `channelOpenRecordId` equals the duplicate channel-open's record
    * id are NOT drained (refused per entry, episode stays
    * needs-owner); first-channel entries drain normally. */
-  | { kind: "duplicate-channel-refusal"; seq: number; channelOpenRecordId: ChannelOpenRecordId };
+  | { kind: "duplicate-channel-refusal"; seq: number; channelOpenRecordId: ChannelOpenRecordId }
+  /** C10-F2 (flash audit #1 of this fix): the entry's TRIPLE is
+   * carried by MORE THAN ONE log act — an append-protocol violation
+   * below the queue. The fault MUST fire in the SCAN, not merely in
+   * the classification pass: a fault that does not block the DRAIN
+   * directs the caller to append over an ambiguous match (and lets
+   * the entry's own row settle against an arbitrary twin). Owner
+   * disposition: repair the log. */
+  | { kind: "ambiguous-log-match"; seq: number; identity: ActIdentity; matchCount: number }
+  /** Terra C1 cycle F3 (HIGH): the entry's TRIPLE matches a log act
+   * and the RECEIPTS agree, but the canonical PAYLOADS differ — a
+   * P2 byte-integrity violation visible in the scan. v1's scan
+   * checked only the receipt against the matched act, so a payload
+   * divergence passed the scan (`drainable: true`), the entry got
+   * APPENDED, and P2 failed only later at evaluation — too late to
+   * block the append. Byte integrity is a pre-drain condition. */
+  | { kind: "queue-payload-divergence"; seq: number; identity: ActIdentity };
 
 export interface ScanInput {
   readonly entries: readonly QueueEntry[];
@@ -367,6 +401,21 @@ export interface ScanResult {
   readonly drainable: boolean;
 }
 
+/** Terra C1 cycle F4 (HIGH): WHICH faults freeze the FIFO pass. A
+ * P2/append-protocol fault (drift, append-conflict, ambiguous match,
+ * payload divergence) means the drain may append NOTHING past its
+ * seq — appending a later entry over an unresolved earlier one
+ * breaks the FIFO ordering the boundary's replay determinism rests
+ * on, and `drainable: false` was being computed while the drain loop
+ * ignored it (the probe: fault@seq1, `drainedSeqs: [2]` — a clean
+ * entry overtaking an unresolved fault). A
+ * `duplicate-channel-refusal` is the named EXCEPTION: it is a
+ * per-entry refusal (entries of the FIRST channel drain untouched
+ * regardless of position — C11-M7 pinned), never a pass blocker. */
+export function isPassBlockingFault(f: ScanFault): boolean {
+  return f.kind !== "duplicate-channel-refusal";
+}
+
 export function preDrainScan(input: ScanInput): ScanResult {
   const dupChannels = new Set(input.duplicateChannelOpenRecordIds ?? []);
   // Duplicate-channel detection first (the refusal is per entry, and
@@ -380,6 +429,20 @@ export function preDrainScan(input: ScanInput): ScanResult {
   for (const e of ordered) {
     if (dupChannels.has(e.channelOpenRecordId)) {
       faults.push({ kind: "duplicate-channel-refusal", seq: e.seq, channelOpenRecordId: e.channelOpenRecordId });
+      continue;
+    }
+    // C10-F2 (flash audit #1): a TRIPLE carried by MORE THAN ONE log
+    // act faults the entry IN THE SCAN — v1 of the C10-F1 fix caught
+    // the ambiguity only in the classification pass, AFTER the drain
+    // pass had already queued the entry for append (the result said
+    // BOTH "drain it" AND "owner-held"). A fault that does not block
+    // the drain is not a fault: the ambiguous entry is refused here,
+    // and the classification pass (faulted-seq path) still evaluates
+    // its predicates so a co-occurring class-B owed effect / missing
+    // effect view stays visible alongside the class-O hold.
+    const n = p1MatchCount(e, input.acts);
+    if (n > 1) {
+      faults.push({ kind: "ambiguous-log-match", seq: e.seq, identity: triple(e), matchCount: n });
     }
   }
   // Group live, non-collision entries by TRIPLE.
@@ -415,6 +478,15 @@ export function preDrainScan(input: ScanInput): ScanResult {
           referenceReceiptId: soloMatch.queueReceiptId,
         });
       }
+      // Terra C1 cycle F3 (HIGH): P2 is the receipt AND the payload
+      // — v1's solo check compared only the receipt, so an entry
+      // whose payload differs BYTE-FOR-BYTE from its matched act's
+      // (same triple, same receipt) passed the scan, got APPENDED,
+      // and failed P2 only at evaluation. Byte integrity is a
+      // pre-drain condition, never a post-append surprise.
+      if (soloMatch !== null && solo.payload !== soloMatch.payload) {
+        faults.push({ kind: "queue-payload-divergence", seq: solo.seq, identity: triple(solo) });
+      }
       continue;
     }
     const payloadSet = new Set(group.map((e) => e.payload));
@@ -424,6 +496,26 @@ export function preDrainScan(input: ScanInput): ScanResult {
       // reports the conflict.
       for (const e of group.slice(1)) {
         faults.push({ kind: "append-conflict", seq: e.seq, identity: triple(e) });
+      }
+      // F3: the kept first entry is drained — it must ALSO satisfy
+      // P2 vs the matched act (receipt AND bytes). Terra audit C1r2
+      // finding 1 (HIGH): v1 of this fix compared only the PAYLOAD,
+      // so a kept entry whose RECEIPT drifted from its matched act's
+      // was still APPENDED (fault@seq2-only, drainedSeqs:[1] over a
+      // P2 receipt violation). Same rule as the solo path: both P2
+      // conjuncts are pre-drain conditions.
+      const keptMatch = input.acts.find((a) => sameIdentity(group[0]!, a)) ?? null;
+      if (keptMatch !== null && group[0]!.queueReceiptId !== keptMatch.queueReceiptId) {
+        faults.push({
+          kind: "queue-receipt-divergence",
+          seq: group[0]!.seq,
+          identity: triple(group[0]!),
+          entryReceiptId: group[0]!.queueReceiptId,
+          referenceReceiptId: keptMatch.queueReceiptId,
+        });
+      }
+      if (keptMatch !== null && group[0]!.payload !== keptMatch.payload) {
+        faults.push({ kind: "queue-payload-divergence", seq: group[0]!.seq, identity: triple(group[0]!) });
       }
       continue;
     }
@@ -440,10 +532,20 @@ export function preDrainScan(input: ScanInput): ScanResult {
           referenceReceiptId: reference,
         });
       }
+      // F3 (same rule as the solo path): the group's payloads are
+      // byte-identical to EACH OTHER — a P2 violation vs the matched
+      // act's payload faults EVERY entry of the group (disposition
+      // is per entry, like the receipt drift).
+      if (matched !== null && e.payload !== matched.payload) {
+        faults.push({ kind: "queue-payload-divergence", seq: e.seq, identity: triple(e) });
+      }
     }
   }
   faults.sort((a, b) => a.seq - b.seq);
-  return { faults, drainable: faults.length === 0 };
+  // F4: `drainable` reports PASS-BLOCKING faults only; a
+  // duplicate-channel refusal is a per-entry refusal (the named
+  // non-blocker, see isPassBlockingFault).
+  return { faults, drainable: !faults.some(isPassBlockingFault) };
 }
 
 function triple(e: QueueEntry): ActIdentity {
@@ -524,9 +626,23 @@ export function drain(input: ScanInput, alreadyLoggedReceiptIds: Iterable<QueueR
       continue;
     }
     if (faultedSeqs.has(e.seq)) {
-      // A blocking scan fault never drains (first failure wins).
+      // A blocking scan fault never drains. Terra C1 cycle F4
+      // (HIGH): v1 refused the faulted entry and CONTINUED the loop,
+      // so a clean entry at a LATER seq overtook the unresolved
+      // fault and appended — breaking the FIFO ordering the
+      // boundary's replay determinism rests on (the probe:
+      // fault@seq1 yet drainedSeqs:[2]). This module's own scan
+      // docstring is the rule: "ordered by seq, FIRST FAILURE
+      // WINS". A pass-blocking fault now STOPS the drain at its
+      // seq: the faulted entry is refused, the pass ends, and every
+      // later entry waits unreached (never drained, never refused —
+      // the owner repairs the fault, then the next drain pass
+      // reaches them). `duplicate-channel-refusal` is the named
+      // non-blocker (C11-M7: a per-entry refusal — first-channel
+      // entries drain untouched regardless of position).
       const f = scan.faults.find((x) => x.seq === e.seq)!;
       refused.push({ seq: e.seq, reason: f.kind });
+      if (isPassBlockingFault(f)) break;
       continue;
     }
     const matched = p1TransportMatch(e, input.acts);
@@ -591,6 +707,14 @@ export function drain(input: ScanInput, alreadyLoggedReceiptIds: Iterable<QueueR
       }
       continue;
     }
+    // C10-F1 + flash-audit findings #1/#2: an entry whose TRIPLE is
+    // carried by MORE THAN ONE log act is faulted IN THE SCAN
+    // (`ambiguous-log-match`), so it arrives HERE through the
+    // faultedSeqs path — the class-O hold plus the §14.12.2
+    // co-occurring class-B evaluation are applied by that ONE path
+    // (a local copy would be the second-implementation defect the
+    // audits sweep). No separate branch: the scan owns the
+    // disposition, this loop owns the views.
     const matched = p1TransportMatch(e, input.acts);
     const report = evaluateEntry(e, matched);
     if (report.fails) outstanding.push(e.seq);
@@ -741,6 +865,15 @@ export interface RetireValidation {
  *    strictly ascending (no duplicates) or the retire is malformed.
  */
 export function validateRetire(voidedQueueIds: readonly string[], input: ScanInput): RetireValidation {
+  // Terra C6-F3: the retire MUST name its target. With
+  // `retireChannelOpenRecordId` undefined the expected-filter below
+  // coerces `?? ""`, NOTHING matches, and an empty void list under a
+  // (flag-only) open collision answered `ok: true` — a retire that
+  // designates no channel passed the gate. Fail CLOSED: no target,
+  // no validation.
+  if (input.retireChannelOpenRecordId === undefined || input.retireChannelOpenRecordId === "") {
+    return { ok: false, reason: "not-a-collision-decision" };
+  }
   // Strictly-ascending check FIRST: the wire list must be the sorted
   // list of exactly the affected ids; duplicates are refused here,
   // not silently folded by a Set.

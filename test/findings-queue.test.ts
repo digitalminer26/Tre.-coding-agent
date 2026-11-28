@@ -24,6 +24,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   p1TransportMatch,
+  p1MatchCount as p1MatchCountLocal,
   p2Integrity,
   p3EffectCompletion,
   evaluateEntry,
@@ -446,4 +447,227 @@ test("C6-F1: a missing-effect-view entry NEVER stall-converts, even co-reporting
   assert.equal(report.p3.why, "missing-effect-view");
   assert.equal(report.p2, false, "the P2 fault co-occurs");
   assert.equal(isStallCandidate(report), false, "C6-F1: the wiring clause OUTRANKS the p2 clause — never converts");
+});
+
+test("Terra C6-F3: validateRetire refuses a retire that names NO target channel", () => {
+  // `retireChannelOpenRecordId` undefined + an empty void list +
+  // the collision flag set answered ok:true: the expected-filter
+  // coerced `?? ""`, nothing matched, and NOTHING was checked — a
+  // retire designating no channel passed the gate. Fail CLOSED.
+  const undrained: QueueEntry = {
+    channelOpenRecordId: "cor-2", channelId: "ch-2", actId: "A",
+    seq: 1, queueReceiptId: "r1", payload: "{}", drained: false, voided: false,
+  };
+  const base: ScanInput = { entries: [undrained], acts: [], retireCollisionFaultOpen: true };
+  assert.equal(
+    validateRetire([], base).reason,
+    "not-a-collision-decision",
+    "no named target: refused even with the collision flag set",
+  );
+  assert.equal(
+    validateRetire([], { ...base, retireChannelOpenRecordId: "" }).reason,
+    "not-a-collision-decision",
+    "an empty-string target is the same defect",
+  );
+  // Naming the target keeps the legal empty-list retire working:
+  assert.equal(
+    validateRetire([], { ...base, retireChannelOpenRecordId: "cor-none" }).ok,
+    true,
+    "collision open over a target with no undrained entries: legal empty list",
+  );
+  assert.equal(
+    validateRetire([], { ...base, retireChannelOpenRecordId: "cor-2" }).reason,
+    "missing-undrained-entry",
+    "a live undrained entry of the named channel must be listed",
+  );
+});
+
+test("C10-F1/F2: a TRIPLE carried by two log acts is ambiguous — SCAN-faulted, refused, never drained or settled against an arbitrary twin", () => {
+  // The entry matches BOTH acts; only the SECOND twin's receipt
+  // drifts. `p1TransportMatch` returns the first (agreeing) twin,
+  // so P2 passes and the entry would settle QUIESCENT against it —
+  // the twin divergence below the queue is never seen (fail-open).
+  // Flash audit findings #1/#2: the disposition is a SCAN FAULT
+  // (`ambiguous-log-match`) — the drain refuses the entry (v1 only
+  // classified it AFTER the drain pass had already queued it, so the
+  // result said BOTH "drain it" AND "owner-held") and the
+  // classification pass shows its co-occurring class-B/missing-view
+  // routes (v1 `continue`d past them).
+  const e = entry({ seq: 1 });
+  const twin1 = act({ queueReceiptId: "r1", payload: "{}" });
+  const twin2 = act({ queueReceiptId: "r9", payload: "{\"x\":1}" });
+  assert.equal(p1MatchCountLocal(e, [twin1, twin2]), 2, "the count exposes the violation");
+  const scan = preDrainScan({ entries: [e], acts: [twin1, twin2] });
+  assert.equal(scan.drainable, false, "the ambiguity blocks the drain in the SCAN");
+  const amb = scan.faults.find((f) => f.kind === "ambiguous-log-match");
+  assert.ok(amb !== undefined && amb.seq === 1 && amb.matchCount === 2, "named fault with the count");
+  const res = drain({ entries: [e], acts: [twin1, twin2] }, []);
+  assert.deepEqual(res.drainedSeqs, [], "never drained against an arbitrary twin");
+  assert.deepEqual(
+    res.refused.find((r) => r.seq === 1)?.reason,
+    "ambiguous-log-match",
+    "refused with the fault kind",
+  );
+  assert.deepEqual(res.ownerHeld, [1], "ambiguous match is an owner-only hold (repair the log)");
+  // The entry carries NO effect view here, so its co-occurring P3
+  // route is `missing-effect-view` — visible per §14.12.2 (an O
+  // never waives a co-occurring B); v1 suppressed it entirely.
+  assert.deepEqual(res.outstanding, [1], "the co-occurring class-B route stays visible");
+  assert.deepEqual(res.missingEffectViewSeqs, [1], "and routes to the caller's wiring recovery, not needs-owner");
+  assert.equal(res.quiescent, false, "the ambiguity blocks a CLEAN commit");
+  // Voided entries are excluded from the count (consumed fact):
+  assert.equal(p1MatchCountLocal({ ...e, voided: true }, [twin1, twin2]), 0);
+  // Counter-pin: ONE act per triple still flows to the predicate view.
+  const ok = drain({ entries: [entry({ seq: 2, effect: { effectPresent: true, isUnsettledCure: false, isCancelledCure: false, isEmptyEffectOp: false } })], acts: [twin1] }, []);
+  assert.deepEqual(ok.ownerHeld, [], "single twin: normal predicate evaluation, no ambiguity hold");
+  // Counter-pin 2: twins with the entry's effect PRESENT — the O
+  // hold stands (log repair) and no class-B co-occurrence is added.
+  const ok2 = drain(
+    { entries: [entry({ seq: 3, effect: { effectPresent: true, isUnsettledCure: false, isCancelledCure: false, isEmptyEffectOp: false } })], acts: [twin1, twin2] },
+    [],
+  );
+  assert.deepEqual(ok2.ownerHeld, [3], "effect present does not dissolve the append-protocol fault");
+  assert.deepEqual(ok2.outstanding, [], "no co-occurring B condition");
+  assert.deepEqual(ok2.refused.find((r) => r.seq === 3)?.reason, "ambiguous-log-match");
+});
+
+test("Flash c1 MEDIUM: a twin-carrying act log faults in the SCAN and blocks the drain", () => {
+  // The C10-F2 hardening pin: MORE THAN ONE log act carries the
+  // entry's TRIPLE (an append-protocol violation below the queue).
+  // v1 of the fix caught the ambiguity only in the classification
+  // pass — AFTER the drain had queued the entry for append, so the
+  // result said BOTH "drain it" AND "owner-held". Pinned here:
+  //  1. the scan emits `ambiguous-log-match` with the match count,
+  //  2. the drain REFUSES the entry (a fault that does not block
+  //     the drain is not a fault),
+  //  3. the entry holds as class-O (never drained, never skipped),
+  //  4. a CO-OCCURRING class-B owed effect still surfaces in
+  //     `outstanding` (§14.12.2: an O never waives a B), and
+  //  5. a single-act control is untouched.
+  const twin = [act({}), act({})]; // same TRIPLE twice
+  const scanRes = preDrainScan({ entries: [entry({ seq: 9 })], acts: twin });
+  const f = scanRes.faults.find((x) => x.kind === "ambiguous-log-match");
+  assert.ok(f !== undefined, "the scan faults the twin-carrying entry");
+  if (f?.kind === "ambiguous-log-match") {
+    assert.equal(f.seq, 9);
+    assert.equal(f.matchCount, 2, "the count names the twin multiplicity");
+  }
+  const d = drain({ entries: [entry({ seq: 9 })], acts: twin }, []);
+  assert.deepEqual(d.drainedSeqs, [], "the ambiguous entry NEVER drains");
+  assert.deepEqual(d.refused.map((r) => r.reason), ["ambiguous-log-match"]);
+  assert.deepEqual(d.ownerHeld, [9], "class-O hold");
+  assert.equal(d.quiescent, false, "the fault stands — the queue is NOT quiescent");
+  // Co-occurring owed effect: the class-B view survives the O hold.
+  const owedE = entry({
+    seq: 9,
+    effect: { effectPresent: false, isUnsettledCure: false, isCancelledCure: false, isEmptyEffectOp: false, exceptionClass: "other" },
+  });
+  const d2 = drain({ entries: [owedE], acts: twin }, []);
+  assert.deepEqual(d2.refused.map((r) => r.reason), ["ambiguous-log-match"], "still refused");
+  assert.deepEqual(d2.outstanding, [9], "C5-F1: the co-reported B condition survives in outstanding");
+  assert.deepEqual(d2.ownerHeld, [9], "and the O hold co-exists");
+  // Control: ONE act, no fault, drains normally.
+  const d3 = drain({ entries: [entry({ seq: 9 })], acts: [act({})] }, []);
+  assert.deepEqual(d3.drainedSeqs, [9], "single-act control drains");
+});
+
+/* ── Terra audit cycle (F3 / F4) ────────────────────────────────────── */
+
+test("Terra-F3: an entry whose payload diverges from its MATCHED act is a pre-drain fault — never appended to fail P2 after the fact", () => {
+  // Same TRIPLE, same receipt — the solo drift check compared only
+  // the receipt, so a byte-different payload passed the scan and was
+  // APPENDED, failing P2 only at evaluation (post-append surprise).
+  // Post-fix: `queue-payload-divergence` in the scan, drain blocked.
+  const e = entry({ payload: "PAYLOAD-ENTRY" });
+  const a = act({ payload: "PAYLOAD-ACT-DIFFERENT" });
+  const scan = preDrainScan({ entries: [e], acts: [a] });
+  assert.ok(scan.faults.some((f) => f.kind === "queue-payload-divergence" && f.seq === 1), "the scan names the divergence");
+  assert.equal(scan.drainable, false, "a byte-integrity violation blocks the drain");
+  const res = drain({ entries: [e], acts: [a] }, []);
+  assert.deepEqual(res.drainedSeqs, [], "nothing is appended");
+  assert.deepEqual(res.refused, [{ seq: 1, reason: "queue-payload-divergence" }], "the entry is refused");
+  // Control: identical payloads stay clean.
+  const clean = preDrainScan({ entries: [entry({})], acts: [act({})] });
+  assert.equal(clean.drainable, true, "byte-identical control drains");
+});
+
+test("Terra-F3: byte-identical PAYLOAD groups are checked against the matched act too (P2 faults every member)", () => {
+  // Two queue entries, same triple, byte-identical payloads — the
+  // group rule keeps them both (no append-conflict), but BOTH
+  // diverge from the matched act's bytes: every member faults.
+  const e1 = entry({ seq: 1, payload: "X" });
+  const e2 = entry({ seq: 2, payload: "X" });
+  const scan = preDrainScan({ entries: [e1, e2], acts: [act({ payload: "Y" })] });
+  const diverged = scan.faults.filter((f) => f.kind === "queue-payload-divergence").map((f) => f.seq);
+  assert.deepEqual(diverged.sort((a, b) => a - b), [1, 2], "disposition is per entry, like receipt drift");
+});
+
+test("Terra-F4: a pass-blocking fault at seq 1 freezes the whole drain pass — a clean later entry NEVER overtakes an unresolved fault", () => {
+  // seq 1's triple matches TWO acts (ambiguous-log-match); seq 2 is
+  // clean. v1 refused the faulted entry and CONTINUED: drainedSeqs
+  // came back [2] — replay determinism gone (the scan docstring:
+  // "first failure wins"). Post-fix the pass STOPS at the fault.
+  const e1 = entry({ seq: 1, queueReceiptId: "r1" });
+  const e2 = entry({ seq: 2, queueReceiptId: "r2", actId: "B" });
+  const scan = preDrainScan({
+    entries: [e1, e2],
+    acts: [act({ queueReceiptId: "r1" }), act({ queueReceiptId: "r1-2" })],
+  });
+  assert.equal(scan.drainable, false, "an ambiguous match blocks the pass");
+  const res = drain(
+    { entries: [e1, e2], acts: [act({ queueReceiptId: "r1" }), act({ queueReceiptId: "r1-2" })] },
+    [],
+  );
+  assert.deepEqual(res.drainedSeqs, [], "the clean seq-2 entry does NOT drain");
+  assert.deepEqual(res.refused, [{ seq: 1, reason: "ambiguous-log-match" }], "only the fault is named; seq 2 waits unreached");
+});
+
+test("Terra-F4: duplicate-channel-refusal is the NAMED non-blocker — later first-channel entries drain untouched regardless of position", () => {
+  // C11-M7 pinned: the refusal is PER ENTRY (the collision streams
+  // are kept apart by the TRIPLE), so a refusal at seq 1 must NOT
+  // freeze the pass — unlike every P2/append-protocol fault.
+  const dup = entry({ seq: 1, channelOpenRecordId: "cor-dup", queueReceiptId: "rd" });
+  const clean = entry({ seq: 2, channelOpenRecordId: "cor-1", queueReceiptId: "r2", actId: "B" });
+  const scan = preDrainScan({
+    entries: [dup, clean],
+    acts: [act({ channelOpenRecordId: "cor-1", queueReceiptId: "r2", actId: "B" })],
+    duplicateChannelOpenRecordIds: ["cor-dup"],
+  });
+  assert.equal(scan.drainable, true, "the named non-blocker never clears drainable");
+  const res = drain(
+    {
+      entries: [dup, clean],
+      acts: [act({ channelOpenRecordId: "cor-1", queueReceiptId: "r2", actId: "B" })],
+      duplicateChannelOpenRecordIds: ["cor-dup"],
+    },
+    [],
+  );
+  assert.deepEqual(res.drainedSeqs, [2], "the clean entry drains despite the earlier refusal");
+  assert.deepEqual(res.refused, [{ seq: 1, reason: "duplicate-channel-refusal" }]);
+});
+
+test("Terra audit C1r2-F1: the append-conflict path's KEPT-FIRST entry is P2-checked for receipt drift too — never appended over a drifted receipt", () => {
+  // Same triple, differing payloads => append-conflict keeps seq 1.
+  // v1 of the F3 fix compared only the PAYLOAD of the kept entry,
+  // so a kept entry whose RECEIPT drifted from its matched act's
+  // was still appended (fault@seq2-only, drainedSeqs:[1] over a P2
+  // receipt violation — the solo path's rule was never mirrored).
+  const e1 = entry({ seq: 1, queueReceiptId: "bad", payload: "X" });
+  const e2 = entry({ seq: 2, queueReceiptId: "r2", payload: "Y" });
+  const a = act({ queueReceiptId: "good", payload: "X" });
+  const scan = preDrainScan({ entries: [e1, e2], acts: [a] });
+  assert.ok(
+    scan.faults.some((f) => f.kind === "queue-receipt-divergence" && f.seq === 1),
+    "the kept entry's receipt drift is faulted in the scan",
+  );
+  assert.equal(scan.drainable, false);
+  const res = drain({ entries: [e1, e2], acts: [a] }, []);
+  assert.deepEqual(res.drainedSeqs, [], "seq 1 is NEVER appended over a drifted receipt");
+  assert.equal(res.refused[0]?.seq, 1, "the pass stops at the kept entry's drift");
+  // Control: kept entry agreeing on receipt AND payload with the act
+  // (only the later twin conflicts) — unchanged behavior: seq 1 drains.
+  const okScan = preDrainScan({ entries: [e1, e2], acts: [act({ queueReceiptId: "bad", payload: "X" })] });
+  assert.equal(okScan.faults.some((f) => f.seq === 1), false, "agreeing kept entry stays unfaulted");
+  const okRes = drain({ entries: [e1, e2], acts: [act({ queueReceiptId: "bad", payload: "X" })] }, []);
+  assert.deepEqual(okRes.drainedSeqs, [1], "control unchanged");
 });

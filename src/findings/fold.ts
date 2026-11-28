@@ -337,9 +337,22 @@ export function foldLineage(entries: readonly LineageEntry[], opts: FoldOptions 
       ...(e.supersedes !== null ? [{ from: e.id, to: e.supersedes, kind: "supersedes" as const }] : []),
     ]),
   );
-  const edges: LineageEdge[] = [...edgeSet].sort(
-    (a, b) => canonicalJson(a).localeCompare(canonicalJson(b)),
-  );
+  const edges: LineageEdge[] = [...edgeSet].sort((a, b) => {
+    // C9-F3: the contract says LEXICOGRAPHIC — `localeCompare` is ICU
+    // collation, not code-point order. Two defects: (1) default-
+    // ignorable characters (U+00AD soft hyphen, U+2060 word joiner)
+    // make DISTINCT canonical strings compare EQUAL, leaving the tie
+    // to the input's Set-insertion order; (2) collation tables shift
+    // across ICU/CLDR versions, so punctuation-bearing ids can REORDER
+    // between processes — `intakeLedgerFoldIntact` compares a digest
+    // persisted by an older runtime against a recompute in a newer
+    // one, and a collation flip is a false ledger-corruption report.
+    // Plain UTF-16 code-unit comparison is total, deterministic, and
+    // locale-independent.
+    const ka = canonicalJson(a);
+    const kb = canonicalJson(b);
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  });
   const correctedBy = new Map<string, string[]>();
   for (const e of snapshot) {
     for (const t of e.correctionOf) {
@@ -444,6 +457,18 @@ export interface TipResolution {
    * with no tip-branch applicable, the cycle case, or a DANGLING
    * survivor edge). */
   readonly effectiveTip: string | null;
+  /** C8-F1 (fold audit cycle 6): TRUE when the supplied members hold
+   * MORE THAN ONE live-closure member (open / accepted-fix /
+   * closed-residual). NDR-n defines THE live tip as UNIQUE; with two
+   * live members no member's row is authoritative — the v1
+   * `find(first non-refuted)` silently blessed the FIRST one and
+   * ignored every other live member (arbitrary-pick, same class as
+   * C6-F3). Fail CLOSED: NO effective tip, needs-owner naming the
+   * lineage. This flag bars EVERY discharge branch — it is an
+   * entry-level check (before any walk), so it reports the root
+   * cause even when the same shape also trips the in-walk
+   * corrector-ambiguity check. */
+  readonly ambiguousLiveTip: boolean;
   /** True iff the walk hit the step-4 cycle case (repeat visit) —
    * needs-owner naming the lineage, NO row applied. */
   readonly cycleNeedsOwner: boolean;
@@ -506,6 +531,38 @@ export interface TipResolution {
    * `correctionViewMissing` is false — do not discharge against one
    * arbitrarily-selected refuted row of the ambiguous pair. */
   readonly ambiguousCorrector: boolean;
+  /** C8-F5: TRUE when a supplied member's `closure` is NOT one of the
+   * six MemberClosure labels (a producer bug or a future label the
+   * resolver predates). MemberClosure is a COMPILE-TIME union over
+   * plain mutable objects — at runtime any string arrives, and the v1
+   * `find(closure !== "rejected-refuted")` blessed ANY unrecognized
+   * label as the live tip, then its else-branch returned it as the
+   * EFFECTIVE tip (fail-open on an unknown terminal state — the
+   * module's own TRAP: inputs are consumer-mutable plain objects).
+   * Fail CLOSED: NO effective tip; needs-owner naming the member
+   * (`unknownClosureId`). No branch is admissible under this flag. */
+  readonly unknownClosure: boolean;
+  /** The first member with an unrecognized closure (null unless
+   * `unknownClosure`). */
+  readonly unknownClosureId: string | null;
+  /** C9-F1 (fold audit cycle 7): TRUE when the walk TERMINATED IN
+   * SUCCESS (an effective tip) while some OTHER non-refuted member
+   * of the set was never VISITED — e.g. the set holds both a
+   * delegating row (rejected-duplicate onto an external open
+   * survivor) and a distinct live-closure member: the v-walk started
+   * at whichever `find(first non-refuted)` returned and blessed its
+   * landing, silently ignoring the rest (arbitrary pick — same
+   * family as C8-F1; the entry check only sees LIVE closures, so a
+   * second delegating row or an external landing that bypasses a
+   * live row passed it). NDR-n: a lineage has ONE live tip and the
+   * walk covers its chain — a non-refuted member outside the walk
+   * means the extraction holds a second chain nobody resolved.
+   * Fail CLOSED: NO effective tip, needs-owner naming the member
+   * (`bypassedMemberId`). */
+  readonly bypassedMember: boolean;
+  /** The first non-refuted member the successful walk never visited
+   * (null unless `bypassedMember`). */
+  readonly bypassedMemberId: string | null;
 }
 
 /**
@@ -543,18 +600,98 @@ export function effectiveLiveTip(
   resolveCorrection?: (refutedId: string) => TipMember | null | undefined,
 ): TipResolution {
   const byId = new Map(members.map((m) => [m.id, m]));
+  // C8-F5: MemberClosure is a compile-time union over PLAIN mutable
+  // objects — at runtime any string may arrive (producer bug or a
+  // future label). The v1 `find(closure !== "rejected-refuted")`
+  // blessed ANY unrecognized label as the live tip and its
+  // else-branch returned it as the effective tip (fail-open). Fail
+  // CLOSED: an unrecognized closure yields NO effective tip.
+  const KNOWN_CLOSURES: readonly string[] = [
+    "open", "rejected-refuted", "rejected-duplicate", "superseded", "accepted-fix", "closed-residual",
+  ];
+  const badClosure = members.find((m) => !KNOWN_CLOSURES.includes(m.closure)) ?? null;
+  if (badClosure !== null) {
+    return {
+      effectiveTip: null, cycleNeedsOwner: false, danglingSurvivor: false,
+      liveTip: null, fullyRefuted: false,
+      refutedSurvivor: false, refutedSurvivorId: null, correctionViewMissing: false,
+      ambiguousCorrector: false, ambiguousLiveTip: false,
+      unknownClosure: true, unknownClosureId: badClosure.id,
+      bypassedMember: false, bypassedMemberId: null,
+    };
+  }
+  // Flash re-audit finding (cycle 1, HIGH #4): DUPLICATE member ids
+  // collapse the `byId` map LAST-WRITE-WINS, and BOTH duplicate-row
+  // defenses read only one copy: the C8-F1 entry check counts live
+  // closures over the array (two rows, one live label), and the
+  // C9-F1 sweep marks ids visited and ends chains on `d.id ===
+  // cursor.id` — a duplicate row sharing the walked id passes both
+  // trivially. `[X open, X dup→Y]` with Y externally open returned a
+  // CLEAN tip `X` while the extraction still held the unresolved
+  // chain X→Y; the reversed order returns `Y` — the verdict was
+  // decided by which copy won the map. `foldLineage` THROWS on
+  // duplicate ids (line 266); this entry point fails CLOSED the same
+  // way: a duplicated id has no authoritative row, `ambiguousLiveTip`
+  // (the flag that bars every discharge branch).
+  const memberIds = new Set<string>();
+  for (const m of members) {
+    if (memberIds.has(m.id)) {
+      const noLive = members.find((x) => x.closure !== "rejected-refuted") ?? null;
+      return {
+        effectiveTip: null, cycleNeedsOwner: false, danglingSurvivor: false,
+        liveTip: noLive?.id ?? null, fullyRefuted: false,
+        refutedSurvivor: false, refutedSurvivorId: null, correctionViewMissing: false,
+        ambiguousCorrector: false, ambiguousLiveTip: true, unknownClosure: false, unknownClosureId: null,
+        bypassedMember: false, bypassedMemberId: null,
+      };
+    }
+    memberIds.add(m.id);
+  }
+  const liveMembers = members.filter(
+    (m) => m.closure === "open" || m.closure === "accepted-fix" || m.closure === "closed-residual",
+  );
+  // C8-F1: THE live tip is UNIQUE by NDR-n. More than one live-closure
+  // member = no authoritative row at all; fail CLOSED at the ENTRY
+  // (before any walk) instead of blessing the first (the v1
+  // `find(first non-refuted)` arbitrariness).
+  if (liveMembers.length > 1) {
+    const noLive = members.find((m) => m.closure !== "rejected-refuted") ?? null;
+    return {
+      effectiveTip: null, cycleNeedsOwner: false, danglingSurvivor: false,
+      liveTip: noLive?.id ?? null, fullyRefuted: false,
+      refutedSurvivor: false, refutedSurvivorId: null, correctionViewMissing: false,
+      ambiguousCorrector: false, ambiguousLiveTip: true, unknownClosure: false, unknownClosureId: null,
+      bypassedMember: false, bypassedMemberId: null,
+    };
+  }
   const live = members.find((m) => m.closure !== "rejected-refuted") ?? null;
   const fullyRefuted = live === null;
   const noTip = (cycle: boolean, dangling: boolean, refuted: boolean, refutedId: string | null, corrViewMissing = false, ambiguous = false): TipResolution => ({
     effectiveTip: null, cycleNeedsOwner: cycle, danglingSurvivor: dangling, liveTip: live?.id ?? null, fullyRefuted,
-    refutedSurvivor: refuted, refutedSurvivorId: refutedId, correctionViewMissing: corrViewMissing, ambiguousCorrector: ambiguous,
+    refutedSurvivor: refuted, refutedSurvivorId: refutedId, correctionViewMissing: corrViewMissing, ambiguousCorrector: ambiguous, ambiguousLiveTip: false, unknownClosure: false, unknownClosureId: null, bypassedMember: false, bypassedMemberId: null,
   });
   if (live === null) return noTip(false, false, false, null);
+  // C9-F2: the C8-F5 known-closure gate covered only the SUPPLIED
+  // members; rows acquired from resolveExternal/resolveCorrection
+  // entered the walk ungated. An external row with an unrecognized
+  // runtime closure label matched none of the walk's branches and
+  // fell into the success else-branch — blessed as the effective
+  // tip (the same fail-open C8-F5 closed for the entry set). The
+  // gate now covers EVERY cursor the walk lands on.
+  const badExternal = (m: TipMember): TipResolution => ({
+    effectiveTip: null, cycleNeedsOwner: false, danglingSurvivor: false,
+    liveTip: live?.id ?? null, fullyRefuted,
+    refutedSurvivor: false, refutedSurvivorId: null, correctionViewMissing: false,
+    ambiguousCorrector: false, ambiguousLiveTip: false,
+    unknownClosure: true, unknownClosureId: m.id,
+    bypassedMember: false, bypassedMemberId: null,
+  });
   // Effectivization: walk FORWARD along duplicate/superseded edges,
   // visit-once. A repeat visit is the step-4 cycle case.
   const visited = new Set<string>([live.id]);
   let cursor: TipMember = live;
   for (;;) {
+    if (!KNOWN_CLOSURES.includes(cursor.closure)) return badExternal(cursor);
     let next: TipMember | null = null;
     if (cursor.closure === "rejected-duplicate" || cursor.closure === "superseded") {
       if (cursor.survivor == null) {
@@ -574,6 +711,16 @@ export function effectiveLiveTip(
           // the v1 `break` fell back to it. No tip; needs-owner.
           return noTip(false, true, false, null);
         }
+        // Flash c1 round-3 F2 (LOW): resolver IDENTITY gate. C9-F2
+        // gates the closure LABEL of every external row; this gates
+        // its identity. The walk keys the next cursor by the
+        // caller's ARGUMENT (the survivor id), so a resolver
+        // returning a row for a DIFFERENT id (a producer bug) steers
+        // the walk and that row's closure becomes the effective tip
+        // (`() => ({id:"WRONG", closure:"open"})` used to yield
+        // effectiveTip "WRONG"). A mismatched id is a resolver
+        // contract violation — treated as dangling, fail CLOSED.
+        if (next.id !== cursor.survivor) return noTip(false, true, false, null);
       }
     } else if (cursor.closure === "rejected-refuted") {
       // C4-F1: a refuted member carries NO row outcome of its own —
@@ -602,9 +749,122 @@ export function effectiveLiveTip(
         // tip-most, and the resolveNoLiveTip branch is inadmissible.
         return noTip(false, false, true, cursor.id, resolveCorrection === undefined);
       }
+      // Flash c1 round-3 F2 (LOW): identity gate on the correction
+      // door. Unlike the survivor door (where the row's id IS the
+      // requested id), a corrector legitimately carries a DIFFERENT
+      // id — but if the returned row DECLARES a `corrects` edge it
+      // must name THIS refuted member. A row claiming to correct a
+      // third record is a mis-wired resolver (contract violation):
+      // fail CLOSED like an unresolvable lineage, never bless it.
+      // Terra C1 cycle F2: the mismatch ALSO marks the correction
+      // view UNPROVEN (`corrViewMissing: true`). Returning false
+      // here left the refutedSurvivor discharge gate
+      // (`refutedSurvivor && !correctionViewMissing &&
+      // !ambiguousCorrector`) ADMISSIBLE for resolveNoLiveTip: a
+      // mis-wired resolver row let the machine-checked discharge
+      // proceed although nothing proved the refuted member has no
+      // corrector — the exact C7-F2 defect re-opened through the
+      // identity door. A contract violation proves LESS than an
+      // unprobed call, so it gets the STRICTER flagging.
+      if (next.corrects !== undefined && next.corrects !== cursor.id) {
+        return noTip(false, false, true, cursor.id, true);
+      }
     } else {
       // open / accepted-fix / closed-residual: the effective tip.
-      return { effectiveTip: cursor.id, cycleNeedsOwner: false, danglingSurvivor: false, liveTip: live.id, fullyRefuted: false, refutedSurvivor: false, refutedSurvivorId: null, correctionViewMissing: false, ambiguousCorrector: false };
+      // C9-F1: a SUCCESSFUL walk must carry the row outcome of EVERY
+      // non-refuted member. A member the walk never visited either
+      // (i) is a live-closure row itself (a second chain with its
+      // own authoritative row — `find(first non-refuted)` blessed
+      // the other one) or (ii) delegates somewhere the walk did not
+      // confirm. Either way the extraction holds more than the walk
+      // resolved: fail CLOSED, needs-owner. Consistent delegates
+      // (an in-set/external chain ending exactly at this tip) pass.
+      for (const m of members) {
+        if (m.closure === "rejected-refuted" || visited.has(m.id)) continue;
+        let d: TipMember | null = m;
+        const dVisited = new Set<string>();
+        // Terra C1 cycle F1a: every `break` below is an UNRESOLVED
+        // chain end (cycle, live non-tip row, dangling edge,
+        // unresolved refuted row, resolver contract violation). The
+        // v1 post-loop test `d.id !== cursor.id` could not tell a
+        // break-apart from a chain that genuinely reached the tip:
+        // a resolver row with a WRONG id that happened to carry the
+        // TIP's id exited through the identity-gate break and was
+        // then ACCEPTED by the post-test (`members [A(open),
+        // G(superseded→X)]`, `resolveExternal(X) → {id:"A"}` yielded
+        // a clean tip A off a contract-violating row). The loop ends
+        // ONLY at the tip when it resolved; every break sets
+        // `chainUnresolved` and the post-test consults it.
+        let chainUnresolved = false;
+        while (d !== null && d.id !== cursor.id) {
+          if (dVisited.has(d.id)) { chainUnresolved = true; break; } // internal cycle — inconclusive
+          dVisited.add(d.id);
+          if (d.closure === "rejected-refuted") {
+            // C7-F1: the SAME C4-F1 rule the main walk applies — a
+            // refuted row carries NO row outcome, so the chain
+            // continues through its correction lineage (in-set
+            // corrector first, then the caller's resolver; more than
+            // one corrector is undecidable → inconclusive).
+            const cur: TipMember = d;
+            const corr = members.filter((m) => m.corrects === cur.id);
+            if (corr.length > 1) { chainUnresolved = true; break; } // ambiguous — inconclusive
+            let nx: TipMember | null = corr[0] ?? null;
+            if (nx === null) nx = resolveCorrection ? resolveCorrection(cur.id) ?? null : null;
+            if (nx === null) { chainUnresolved = true; break; } // refuted chain unresolved — inconclusive
+            // Flash c1 round-3 F2: mirror the main walk's corrector
+            // identity gate — a resolver row declaring a `corrects`
+            // edge to a DIFFERENT record is a mis-wired contract.
+            // Terra C1 cycle F1b: the gate read `corr[0] === null`
+            // to mean "the row came from the resolver" — but on an
+            // EMPTY corr array `corr[0]` is `undefined`, never
+            // `null`, so the gate NEVER fired for exactly the
+            // resolver-sourced rows it guards. `corr.length === 0`
+            // is the actual provenance test.
+            if (corr.length === 0 && nx.corrects !== undefined && nx.corrects !== cur.id) { chainUnresolved = true; break; }
+            d = nx;
+            continue;
+          }
+          if (d.closure !== "rejected-duplicate" && d.closure !== "superseded") { chainUnresolved = true; break; } // live row, not the tip
+          const surv: string | null = d.survivor ?? null;
+          if (surv === null) { chainUnresolved = true; break; } // dangling — inconclusive
+          if (surv === cursor.id) { d = cursor; continue; } // chain ends AT the tip
+          const inSet: TipMember | undefined = byId.get(surv);
+          d = inSet !== undefined ? inSet : resolveExternal ? resolveExternal(surv) ?? null : null;
+          // Flash c1 round-3 F2 (LOW): same identity gate as the
+          // main walk's survivor door — a resolver row whose id does
+          // not name the requested survivor is a contract violation
+          // (inconclusive: the chain's fate is unknown, fail CLOSED
+          // as bypassed), never a detour ending at an unrelated row.
+          if (d !== null && inSet === undefined && d.id !== surv) { chainUnresolved = true; break; }
+        }
+        // Terra audit C1r2 finding 2 (HIGH): arrival must be proven
+        // by FACTS, not by an id. The v1 post-test `d.id ===
+        // cursor.id` accepted ANY row wearing the tip's id: a
+        // corrector resolver answering X with `{id:"A",
+        // closure:"superseded", survivor:"Z", corrects:"X"}` ended
+        // the loop on the id match while its FACTS contradicted the
+        // known tip row (A open) — a contradictory external row was
+        // treated as proof the chain reached the live tip. An
+        // in-set row for the tip's id IS the cursor (ids unique);
+        // any other row claiming that id must AGREE with the cursor
+        // on the facts the sweep consumes — its CLOSURE and
+        // SURVIVOR — or arrival is unproven. `corrects` is
+        // deliberately NOT compared: a corrector row legitimately
+        // ADDS its edge (`{id:"A", open, corrects:"X"}` is the
+        // well-wired answer, Terra-F1b's control) and the cursor
+        // row never denies an edge it does not carry — additive
+        // information contradicts nothing.
+        const arrived =
+          !chainUnresolved && d !== null && d.id === cursor.id &&
+          (d === cursor ||
+            (d.closure === cursor.closure &&
+              (d.survivor ?? null) === (cursor.survivor ?? null)));
+        if (!arrived) {
+          const r = noTip(false, false, false, null);
+          return { ...r, bypassedMember: true, bypassedMemberId: m.id };
+        }
+      }
+      return { effectiveTip: cursor.id, cycleNeedsOwner: false, danglingSurvivor: false, liveTip: live.id, fullyRefuted: false, refutedSurvivor: false, refutedSurvivorId: null, correctionViewMissing: false, ambiguousCorrector: false, ambiguousLiveTip: false, unknownClosure: false, unknownClosureId: null, bypassedMember: false, bypassedMemberId: null };
     }
     if (visited.has(next.id)) {
       return noTip(true, false, false, null);
@@ -668,6 +928,20 @@ export type NoLiveTipOutcome =
 export function resolveNoLiveTip(lineage: readonly TipMember[], dupe: NoLiveTipInput): NoLiveTipOutcome {
   const T = lineage[lineage.length - 1];
   if (T === undefined) throw new LineageInputError("no-live-tip branch: empty lineage");
+  // Terra C1 cycle F5 (MEDIUM): this entry point consumes a RAW
+  // lineage array — bypassing effectiveLiveTip's duplicate-id guard
+  // entirely. Two rows with the same id carry CONTRADICTORY facts
+  // (e.g. distinct reproDigests); selecting "the last one" as the
+  // tip-most T is last-write-wins — an arbitrary pick off duplicated
+  // facts (the foldLineage duplicate-id THROW is the sibling
+  // policy). Same input class, same refusal: throw.
+  const seenIds = new Set<string>();
+  for (const m of lineage) {
+    if (seenIds.has(m.id)) {
+      throw new LineageInputError(`no-live-tip branch: duplicate member id '${m.id}' — contradictory rows, refusing to pick`);
+    }
+    seenIds.add(m.id);
+  }
   // C7-F1: "no live tip" means EVERY member is closed by
   // rejected-refuted — live closures refuse (C6-F2) AND
   // duplicate/superseded closures carry an UNANSWERED delegation
@@ -987,9 +1261,22 @@ export interface ChannelActivityView {
   readonly settledIds?: Iterable<string>;
   /** Ids of channel acts whose effect is performed in the world. */
   readonly performedIds?: Iterable<string>;
+  /** C8-F3: obligation key → the CANDIDATE settlement digest produced
+   * for it. Consulted only for settlement obligations that DECLARE a
+   * `settlementValueDigest`: satisfaction requires equality (the same
+   * binding `isFinalizationSatisfiedBy` enforces — the verdict must
+   * not be a second, weaker source of truth where key presence alone
+   * satisfies a digest-bound obligation). */
+  readonly settlementDigests?: ReadonlyMap<string, string>;
 }
 
 export interface ChannelRecordView {
+  /** C8-F4: the record's identity. The v1 unsettled-entry keyed
+   * deferred records as `record:${rec.kind}` — "queued"/"delayed"
+   * only — so a caller with several deferred records could not tell
+   * WHICH one keeps the channel open (and the entries collide). The
+   * entry is `record:${rec.id}`. */
+  readonly id: string;
   /** A channel record's kind as its activity consumes it (queue.ts's
    * ChannelRecordKind is structurally compatible). */
   readonly kind: string;
@@ -1005,10 +1292,59 @@ export function finalizationVerdict(
   view: ChannelActivityView & { channelRecords?: readonly ChannelRecordView[] },
 ): { open: boolean; unsettled: string[] } {
   const unsettled: string[] = [];
+  // Terra C6-F1 (parity with C8-F5): `kind` is a compile-time union
+  // over PLAIN mutable objects — at runtime any string may arrive.
+  // The drain/settlement branches below match ONLY known kinds, so an
+  // unrecognized obligation kind hit NEITHER branch and silently
+  // vanished from the verdict (fail-open: a malformed obligation
+  // never held the channel open). Fail CLOSED: an unknown kind is
+  // itself unsettled work, needs-owner.
+  const KNOWN_OBLIGATION_KINDS: readonly string[] = ["drain", "settlement"];
+  // Terra C6-F2: `decisions` is keyed by act.id, so DUPLICATE act ids
+  // in channelActs collapse last-write-wins — an unfulfilled act
+  // shadowed by a fulfilled same-id act falsely settled the channel
+  // (foldLineage throws on duplicate lineage ids; the verdict is a
+  // second entry point and was silent). Fail CLOSED: every duplicated
+  // id is named as unsettled regardless of which copy fulfills.
+  const seenActIds = new Set<string>();
+  const dupActIds = new Set<string>();
+  for (const a of channelActs) {
+    if (seenActIds.has(a.id)) dupActIds.add(a.id);
+    seenActIds.add(a.id);
+  }
+  for (const id of dupActIds) unsettled.push(`act:${id}:duplicate-id`);
   // Every obligation fulfilled: drain → drained, settlement → settled.
+  // C8-F2: a PERMANENTLY REFUSED obligation is fulfilled by the
+  // refusal itself (NDR-l/§14.12: class B terminal — the same reading
+  // decideFinalization applies via refusedIds and effectException
+  // applies to 'permanently-refused'); it must not hold the channel
+  // open forever.
   for (const o of obligations) {
+    // Flash-audit finding #3 (C10-F3): the KNOWN-kind guard runs
+    // BEFORE the permanent-refusal continue. A permanently refused
+    // obligation of an UNRECOGNIZED kind is a schema violation, not
+    // a terminal fulfillment — v1's ordering let
+    // `{kind:"bogus", refusal:"permanent"}` vanish from the verdict
+    // fail-open (the refusal claimed a terminal class-B state for a
+    // kind whose fulfillment semantics are undefined).
+    if (!KNOWN_OBLIGATION_KINDS.includes(o.kind)) {
+      unsettled.push(`obligation:${o.key}:unknown-kind`);
+      continue;
+    }
+    if (o.refusal === "permanent") continue;
     if (o.kind === "drain" && !has(view.drainedIds, o.key)) unsettled.push(`obligation:${o.key}`);
     if (o.kind === "settlement" && !has(view.settledIds, o.key)) unsettled.push(`obligation:${o.key}`);
+    // C8-F3: a settlement obligation DECLARING a settlementValueDigest
+    // is satisfied only by a candidate whose digest EQUALS it (the
+    // isFinalizationSatisfiedBy binding — key presence alone is not
+    // satisfaction when the obligation names the digest it waits for).
+    if (
+      o.kind === "settlement" &&
+      o.settlementValueDigest != null &&
+      view.settlementDigests?.get(o.key) !== o.settlementValueDigest
+    ) {
+      unsettled.push(`obligation:${o.key}:digest`);
+    }
   }
   // Per-act finalization: performed | refused-permanent | digest-equal derived.
   const decisions = decideFinalization(channelActs, {
@@ -1036,11 +1372,30 @@ export function finalizationVerdict(
   // Deferred effects of channel records that are neither performed nor
   // exempt keep the channel open (the caller enumerates the channel's
   // current record views).
+  // Flash c1 round-3 F1 (LOW): the kind gate was an open continue —
+  // `kind` is a compile-time `string` (caller-supplied plain
+  // objects), and a record carrying a `deferredClass` under an
+  // UNRECOGNIZED lifecycle kind vanished from the verdict fail-open
+  // (the same class C10-F3 closed for obligations): an unrecognized
+  // kind does not prove the deferred effect is no longer pending.
+  // Fail CLOSED: pending kinds are adjudicated as before; EXPLICIT
+  // non-pending kinds are exempt; any OTHER kind with a deferred
+  // effect holds the channel open (`:unknown-kind`), owner-
+  // dispositioned. (Deliberate closed enumeration — a caller adding
+  // a lifecycle kind adds it HERE or the record fails closed; the
+  // pinned test in findings-fold.test.ts owns that contract.)
+  const PENDING_RECORD_KINDS: readonly string[] = ["queued", "delayed"];
+  const NONPENDING_RECORD_KINDS: readonly string[] = ["performed", "cancelled"];
   for (const rec of view.channelRecords ?? []) {
-    if (rec.kind !== "queued" && rec.kind !== "delayed") continue;
-    if (rec.deferredClass === undefined) continue;
+    if (rec.deferredClass === undefined) continue; // nothing owed, any kind
+    if (!PENDING_RECORD_KINDS.includes(rec.kind)) {
+      if (!NONPENDING_RECORD_KINDS.includes(rec.kind)) {
+        unsettled.push(`record:${rec.id}:unknown-kind`);
+      }
+      continue;
+    }
     if (!effectException({ effectKind: "", class: rec.deferredClass, effectDigest: rec.effectDigest, expectedEffectDigest: rec.expectedEffectDigest })) {
-      unsettled.push(`record:${rec.kind}`);
+      unsettled.push(`record:${rec.id}`);
     }
   }
   return { open: unsettled.length > 0, unsettled };
