@@ -156,3 +156,5 @@ staging/
 .g1s7-jtest/
 .mutate-sweep.log
 tmp/
+# Sweep journal root (F5: fixed per-checkout .journal/, env override removed)
+.journal/

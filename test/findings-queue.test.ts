@@ -1,0 +1,449 @@
+/**
+ * G1 step 3 — `src/findings/queue.ts` tests (§14.12.2 step 5 state
+ * machine; NDR-v caller sites).
+ *
+ * Pins the traps (mapping row v + the schema's counterexamples):
+ *   - ndr-v-one-prefix-one-class: P3, the drain excuse and the stall
+ *     candidate re-derive the SAME classification as `fold.ts#
+ *     effectException` against ONE prefix (a caller differing from
+ *     the fold is the v26 BLOCKER);
+ *   - the v15 pre-drain-scan bypass counterexample (two same-act
+ *     entries, drifting receipts, first drained then crash — the scan
+ *     visits both);
+ *   - the TRIPLE identity (C11-M7): a colliding channel-open never
+ *     fuses two streams' acts; its entries are refused, cited by the
+ *     duplicate channel-open record id;
+ *   - voided entries excluded from P1–P3 and from the duplicate
+ *     scan's pair formation (C12-M5 / v20 c13 finding 5);
+ *   - the cancelled cure is terminally cleared for quiescence
+ *     (R5-C20P-3) and is never a stall candidate;
+ *   - the replayable stall anchor (deterministic in
+ *     (anchorTs, nowMs, quiesceWaitMaxMs)).
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  p1TransportMatch,
+  p2Integrity,
+  p3EffectCompletion,
+  evaluateEntry,
+  preDrainScan,
+  drain,
+  stallVerdict,
+  isStallCandidate,
+  validateRetire,
+  sameIdentity,
+  type QueueEntry,
+  type LogActView,
+  type ScanInput,
+} from "../src/findings/queue.js";
+import { effectException } from "../src/findings/fold.js";
+
+const entry = (over: Partial<QueueEntry>): QueueEntry => ({
+  channelOpenRecordId: "cor-1",
+  channelId: "ch-1",
+  actId: "A",
+  seq: 1,
+  queueReceiptId: "r1",
+  payload: "{}",
+  drained: false,
+  voided: false,
+  ...over,
+});
+
+const act = (over: Partial<LogActView>): LogActView => ({
+  channelOpenRecordId: "cor-1",
+  channelId: "ch-1",
+  actId: "A",
+  queueReceiptId: "r1",
+  payload: "{}",
+  ...over,
+});
+
+/* ── P1–P3 basics ───────────────────────────────────────────────────── */
+
+test("P1 matches by the TRIPLE only; receipt equality is NOT a matching condition", () => {
+  const e = entry({ queueReceiptId: "r-entry" });
+  const a = act({ queueReceiptId: "r-act" }); // receipt drift does NOT block P1
+  assert.equal(sameIdentity(e, a), true);
+  assert.notEqual(p1TransportMatch(e, [a]), null, "P1 is act identity alone");
+  // C11-M7: same (channelId, actId) under a DIFFERENT channel-open
+  // is a distinct identity (never fused):
+  const other = act({ channelOpenRecordId: "cor-2" });
+  assert.equal(p1TransportMatch(e, [other]), null);
+});
+
+test("P2 requires receipt equality AND byte-identical canonical payload", () => {
+  const a = act({});
+  assert.equal(p2Integrity(entry({}), a), true);
+  assert.equal(p2Integrity(entry({ queueReceiptId: "drift" }), a), false);
+  assert.equal(p2Integrity(entry({ payload: '{"a":1}' }), a), false);
+});
+
+test("P3: a landed act without its effect is class B owed — never 'unmatched'", () => {
+  const e = entry({ effect: { effectPresent: false, isUnsettledCure: false, isCancelledCure: false, isEmptyEffectOp: false, exceptionClass: "other" } });
+  const r = p3EffectCompletion(e, act({}));
+  assert.equal(r.matched, true, "transport-matched while owed (v15's both-matched-and-not contradiction is gone)");
+  assert.equal(r.settled, false);
+  assert.equal(r.why, "owed");
+  assert.equal(evaluateEntry(e, act({})).fails, true, "an owed effect fails the emptiness test");
+});
+
+/* ── ndr-v-one-prefix-one-class: the caller sweep over ONE prefix ──── */
+
+test("ndr-v-one-prefix-one-class: P3, the drain excuse and the stall site re-derive the fold's classification", () => {
+  // ONE prefix: a confirmed, unsettled residual-cure act whose
+  // derived settlement id is absent. The fold's shared predicate
+  // (class derived-settlement, expected-vs-produced equality) is
+  // the single source; each queue site must agree.
+  const cure = entry({
+    actId: "cure-1",
+    effect: {
+      effectPresent: false,
+      isUnsettledCure: true,
+      isCancelledCure: false,
+      isEmptyEffectOp: false,
+      exceptionClass: "derived-settlement",
+      effectDigest: null,
+      expectedEffectDigest: null,
+    },
+  });
+  const matched = act({ actId: "cure-1" });
+  // The fold classification (the authority): the NDR-v named
+  // exception covers an unsettled cure whose settlement simply does
+  // not exist yet — the schema excuse class (ii). The queue site
+  // routes it as excluded and MUST agree with isStallCandidate.
+  const p3 = p3EffectCompletion(cure, matched);
+  assert.equal(p3.settled, true, "the cure contributes no owed effect");
+  assert.equal(p3.excluded, true);
+  const report = evaluateEntry(cure, matched);
+  assert.equal(isStallCandidate(report), false, "never a quiesce-stall candidate (route vacated per NDR-v)");
+  // And the shared predicate agrees on the digest-equality rule
+  // (the equality a settled-but-mismatched derived act would need):
+  assert.equal(
+    effectException({ effectKind: "residual-cure", class: "derived-settlement", effectDigest: "x", expectedEffectDigest: "y" }),
+    false,
+  );
+  // A drain over this prefix neither owes nor stalls:
+  const res = drain({ entries: [cure], acts: [matched] }, []);
+  assert.deepEqual(res.outstanding, [], "the emptiness test passes with the exclusion");
+  assert.deepEqual(res.drainedSeqs, [1]);
+});
+
+test("R5-C20P-3: a cure exited by residual-cure-cancel passes P1–P3 with the cancellation as clearing evidence", () => {
+  const cancelled = entry({
+    actId: "cure-2",
+    drained: true,
+    effect: { effectPresent: false, isUnsettledCure: true, isCancelledCure: true, isEmptyEffectOp: false },
+  });
+  const r = p3EffectCompletion(cancelled, act({ actId: "cure-2" }));
+  assert.equal(r.settled, true);
+  assert.equal(r.why, "excluded-cancelled", "the vacated settlement id is never an owed effect");
+  // Digest MISMATCH on a candidate settlement value fails closed —
+  // owed (the shared predicate refuses it; the excuse never excuses
+  // a bad digest):
+  const mismatch = entry({
+    seq: 9,
+    actId: "cure-3",
+    effect: {
+      effectPresent: false, isUnsettledCure: true, isCancelledCure: false, isEmptyEffectOp: false,
+      exceptionClass: "derived-settlement", effectDigest: "x", expectedEffectDigest: "y",
+    },
+  });
+  const rm = p3EffectCompletion(mismatch, act({ actId: "cure-3" }));
+  assert.equal(rm.settled, false);
+  assert.equal(rm.why, "owed");
+});
+
+test("the EMPTY-effect ops (lineage-edge-retire / residual-cure-cancel) drain effect-less without an excuse", () => {
+  const retire = entry({
+    actId: "retire-1",
+    effect: { effectPresent: false, isUnsettledCure: false, isCancelledCure: false, isEmptyEffectOp: true },
+  });
+  const r = p3EffectCompletion(retire, act({ actId: "retire-1" }));
+  assert.equal(r.settled, true);
+  assert.equal(r.why, "excluded-empty-ops");
+});
+
+/* ── pre-drain full scan ────────────────────────────────────────────── */
+
+test("v15 counterexample: same act, same payload, drifting receipts, first drained then crash — the scan visits BOTH", () => {
+  const e1 = entry({ seq: 1, queueReceiptId: "r1", drained: true });
+  const e2 = entry({ seq: 2, queueReceiptId: "r2" });
+  const scan = preDrainScan({ entries: [e1, e2], acts: [act({})] });
+  assert.equal(scan.drainable, false);
+  assert.equal(scan.faults.length, 1);
+  assert.equal(scan.faults[0]!.kind, "queue-receipt-divergence");
+  assert.equal(scan.faults[0]!.seq, 2);
+});
+
+test("drift reference is the matched act's receipt when the act exists (§14.12.3 single drift algorithm)", () => {
+  // Act cites r2: the FIRST entry drifts, not the second.
+  const e1 = entry({ seq: 1, queueReceiptId: "r1" });
+  const e2 = entry({ seq: 2, queueReceiptId: "r2" });
+  const scan = preDrainScan({ entries: [e1, e2], acts: [act({ queueReceiptId: "r2" })] });
+  assert.deepEqual(scan.faults.map((f) => f.seq), [1]);
+  // No act at all: reduces to the no-act special case (second drifts).
+  const noAct = preDrainScan({ entries: [e1, e2], acts: [] });
+  assert.deepEqual(noAct.faults.map((f) => f.seq), [2]);
+});
+
+test("differing payloads under one act identity: append-conflict decided by the two entries ALONE (v18 finding 3)", () => {
+  const e1 = entry({ seq: 1, queueReceiptId: "r1", payload: '{"a":1}' });
+  const e2 = entry({ seq: 2, queueReceiptId: "r2", payload: '{"a":2}' });
+  const scan = preDrainScan({ entries: [e1, e2], acts: [] }); // no act exists to consult
+  assert.equal(scan.faults.length, 1);
+  assert.equal(scan.faults[0]!.kind, "append-conflict");
+});
+
+test("channel-id collision: duplicate channel's entries are refused per entry and CITED; first channel drains untouched (C11-M7)", () => {
+  const c1 = entry({ seq: 1, channelOpenRecordId: "cor-first", actId: "A" });
+  const c2 = entry({ seq: 2, channelOpenRecordId: "cor-dup", channelId: "ch-1", actId: "A" });
+  const input: ScanInput = {
+    entries: [c1, c2],
+    acts: [act({ channelOpenRecordId: "cor-first", actId: "A" })],
+    duplicateChannelOpenRecordIds: ["cor-dup"],
+  };
+  const scan = preDrainScan(input);
+  assert.equal(scan.faults.length, 1);
+  const f = scan.faults[0]!;
+  assert.equal(f.kind, "duplicate-channel-refusal");
+  assert.ok(f.kind === "duplicate-channel-refusal" && f.channelOpenRecordId === "cor-dup", "the refusal cites the duplicate channel-open record id");
+  const res = drain(input, []);
+  assert.deepEqual(res.drainedSeqs, [1], "first-channel entries drain normally");
+  assert.deepEqual(res.refused, [{ seq: 2, reason: "duplicate-channel-refusal" }]);
+});
+
+/* ── void-on-retire ─────────────────────────────────────────────────── */
+
+test("voided entries are excluded from P1–P3, from the scan's pair formation, and from the drain (C12-M5)", () => {
+  const dead1 = entry({ seq: 1, queueReceiptId: "r1", voided: true });
+  const dead2 = entry({ seq: 2, queueReceiptId: "r2", voided: true });
+  assert.equal(p1TransportMatch(dead1, [act({})]), null, "voided never matches");
+  const scan = preDrainScan({ entries: [dead1, dead2], acts: [] });
+  assert.equal(scan.drainable, true, "voided entries form no duplicate pair");
+  const live = entry({ seq: 3 });
+  const res = drain({ entries: [dead1, live], acts: [act({})] }, []);
+  assert.deepEqual(res.refused, [{ seq: 1, reason: "voided" }]);
+  assert.deepEqual(res.drainedSeqs, [3]);
+});
+
+test("validateRetire: EXACTLY the undrained collision entries; drained entries are never voided (v21 c14 f3)", () => {
+  const undrained = entry({ seq: 1, queueReceiptId: "r1", channelOpenRecordId: "cor-dup" });
+  const drained = entry({ seq: 2, queueReceiptId: "r2", channelOpenRecordId: "cor-dup", drained: true });
+  const foreign = entry({ seq: 3, queueReceiptId: "r3", channelOpenRecordId: "cor-first" });
+  const input: ScanInput = {
+    entries: [undrained, drained, foreign],
+    acts: [],
+    retireChannelOpenRecordId: "cor-dup",
+    retireCollisionFaultOpen: true, // C3-F4: collision validity is an INPUT
+  };
+  assert.equal(validateRetire(["r1"], input).ok, true, "the exact undrained set");
+  assert.equal(validateRetire(["r1", "r2"], input).reason, "voids-drained-entry");
+  assert.equal(validateRetire([], input).reason, "missing-undrained-entry");
+  assert.equal(validateRetire(["r1", "r3"], input).reason, "voids-foreign-entry");
+  assert.equal(
+    validateRetire(["r3"], { ...input, entries: [foreign], retireChannelOpenRecordId: "cor-none", retireCollisionFaultOpen: false }).reason,
+    "not-a-collision-decision",
+    "no open collision fault over the named channel-open",
+  );
+  // Audit fix F4 (prior cycle): a LISTED id resolving to NO entry at
+  // all is a malformed retire — never silently ignored, checked FIRST:
+  assert.equal(validateRetire(["r1", "r9"], input).reason, "unknown-retire-id");
+  assert.equal(
+    validateRetire(["r9"], { ...input, entries: [foreign], retireChannelOpenRecordId: "cor-none" }).reason,
+    "unknown-retire-id",
+    "unknown id outranks the collision-decision check",
+  );
+  // Terra C1 cycle C3-F4: the schema PERMITS an empty void list when
+  // the collision has no undrained entries — legal, not "not-a-
+  // collision-decision":
+  const allDrained: ScanInput = {
+    entries: [drained],
+    acts: [],
+    retireChannelOpenRecordId: "cor-dup",
+    retireCollisionFaultOpen: true,
+  };
+  assert.equal(validateRetire([], allDrained).ok, true, "empty void list, collision open, nothing undrained");
+  // The wire value is the SORTED list: duplicates / unsorted refused,
+  // never silently folded by a Set:
+  assert.equal(validateRetire(["r1", "r1"], input).reason, "unsorted-or-duplicate-list");
+  assert.equal(validateRetire(["r1", "r3"].slice().sort((a, b) => (a < b ? 1 : -1)), input).reason, "unsorted-or-duplicate-list");
+});
+
+test("C4-F3: a listed entry ALREADY voided is a malformed retire — never a silent extra id", () => {
+  // `expected` excludes voided entries (consumed fact), so without
+  // this check ["r1"] and [] were BOTH "exactly the set to void" —
+  // two different wire lists, same ok:true.
+  const alreadyVoided = entry({ seq: 1, queueReceiptId: "r1", channelOpenRecordId: "cor-dup", voided: true });
+  const input: ScanInput = {
+    entries: [alreadyVoided],
+    acts: [],
+    retireChannelOpenRecordId: "cor-dup",
+    retireCollisionFaultOpen: true,
+  };
+  assert.equal(validateRetire([], input).ok, true, "collision with nothing undrained: the empty list is the legal retire");
+  assert.equal(validateRetire(["r1"], input).reason, "voids-voided-entry", "listing an already-voided id is refused, not silently ignored");
+  // Mixed: a legal undrained id PLUS an already-voided one is refused too.
+  const undrained = entry({ seq: 2, queueReceiptId: "r0", channelOpenRecordId: "cor-dup" });
+  assert.equal(
+    validateRetire(["r0", "r1"], { ...input, entries: [alreadyVoided, undrained] }).reason,
+    "voids-voided-entry",
+  );
+});
+
+/* ── stall anchor ───────────────────────────────────────────────────── */
+
+test("stall anchor is replayable: deterministic in (anchorTs, nowMs, quiesceWaitMaxMs), cleared needs no record", () => {
+  const anchor = { id: "w1", anchorTs: 1000, conditionKey: "effect-owed", cleared: false };
+  assert.deepEqual(stallVerdict(anchor, 1050, 100), { state: "waiting", waitedMs: 50 });
+  assert.deepEqual(stallVerdict(anchor, 1100, 100), { state: "convert-to-needs-owner", waitedMs: 100 });
+  assert.deepEqual(stallVerdict(anchor, 5000, 100), { state: "convert-to-needs-owner", waitedMs: 4000 });
+  assert.deepEqual(stallVerdict({ ...anchor, cleared: true }, 9_999_999, 100), { state: "cleared" });
+  // Every replay at the same (anchor, instant) agrees — no hidden
+  // wall-clock state (crash-window determinism):
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual(stallVerdict(anchor, 1200, 100), { state: "convert-to-needs-owner", waitedMs: 200 });
+  }
+});
+
+test("owed class-B work IS a stall candidate; exclusions and passes are not", () => {
+  const owed = evaluateEntry(
+    entry({ effect: { effectPresent: false, isUnsettledCure: false, isCancelledCure: false, isEmptyEffectOp: false } }),
+    act({}),
+  );
+  assert.equal(isStallCandidate(owed), true);
+  // C4 audit (terra cycle-2 test note): the old "settled" case was
+  // `entry({})` — NO effect view, which after the C3-F1 polarity is
+  // OWED-missing-view, not settled. A GENUINELY settled entry (a
+  // present effect) passes the predicates and is not a candidate:
+  const settled = evaluateEntry(
+    entry({ effect: { effectPresent: true, isUnsettledCure: false, isCancelledCure: false, isEmptyEffectOp: false } }),
+    act({}),
+  );
+  assert.equal(settled.fails, false, "a present, settled effect passes: nothing owed");
+  assert.equal(isStallCandidate(settled), false);
+  // And the missing-view wiring bug is a NON-candidate too (route:
+  // wiring disposition, never transferable needs-owner work):
+  const wiringBug = evaluateEntry(entry({}), act({}));
+  assert.equal(wiringBug.fails, true, "but it is NOT settled — C3-F1 fail-closed polarity");
+  assert.equal(isStallCandidate(wiringBug), false);
+});
+
+/* ── drain: redelivery dedup + partial-drain replay ─────────────────── */
+
+test("drain skips an act whose queue-receipt id already appears as an owner-act (redelivery dedup), and partial drain replays idempotently", () => {
+  const e1 = entry({ seq: 1, queueReceiptId: "r1", drained: true });
+  const e2 = entry({ seq: 2, actId: "B", queueReceiptId: "r2" });
+  const res = drain({ entries: [e1, e2], acts: [act({}), act({ actId: "B", queueReceiptId: "r2" })] }, ["r1"]);
+  assert.deepEqual(res.skippedSeqs, [1]);
+  assert.deepEqual(res.drainedSeqs, [2]);
+});
+
+/* ── audit-cycle fixes: faulted-outstanding drain + missing-effect-view ── */
+
+test("audit F1 (+C4-F2): a faulted or duplicate-channel entry is OWNER-HELD — refused ≠ settled, but not class-B work", () => {
+  // v1 view skipped faulted/dup-channel entries entirely: a queue of
+  // ONLY faulted entries reported quiescent:true with empty
+  // outstanding — the boundary committed over an append-conflict.
+  // C4-F2: the FAULT itself is a CLASS-O owner-only hold (the schema
+  // permits an UNCLEAN needs-owner boundary over it), NOT
+  // drain-progressing work routed through the fault — it lives in
+  // `ownerHeld`. C5-F1 (§14.12.2, an O never waives a co-occurring
+  // B): the faulted entry's OWN predicates still run — a co-occurring
+  // class-B condition appears in BOTH views.
+  const drift1 = entry({ seq: 1, queueReceiptId: "r1" });
+  const drift2 = entry({ seq: 2, queueReceiptId: "r2" }); // same act, drifting receipt → scan fault
+  const res = drain({ entries: [drift1, drift2], acts: [act({})] }, []);
+  assert.equal(res.quiescent, false, "a standing fault is unresolved work, not quiescence");
+  assert.deepEqual(res.outstanding, [1, 2], "C5-F1: BOTH are class-B owed (no effect view) — the fault on seq 2 is an additional class-O hold (ownerHeld), it does not waive seq 2's co-occurring B condition (§14.12.2)");
+  assert.deepEqual(res.ownerHeld, [2], "the drifting entry is ALSO an owner-only fault hold, distinct from class-B drain work");
+  // Duplicate-channel refusals: owner-only holds that NEVER join
+  // drain-progressing `outstanding` (C4-F2's named defect: a dup
+  // entry would hold drain progress open forever).
+  const dup = entry({ seq: 3, queueReceiptId: "r3", channelOpenRecordId: "cor-dup" });
+  const res2 = drain(
+    { entries: [dup], acts: [], duplicateChannelOpenRecordIds: ["cor-dup"] },
+    [],
+  );
+  assert.equal(res2.quiescent, false, "the boundary may settle UNCLEAN+needs-owner over it, never CLEAN");
+  assert.deepEqual(res2.outstanding, [], "an owner-only hold is NOT class-B drain-progressing work");
+  assert.deepEqual(res2.ownerHeld, [3]);
+  // Voided stays excluded: a voided entry is consumed fact.
+  const res3 = drain({ entries: [entry({ seq: 4, queueReceiptId: "r4", voided: true })], acts: [] }, []);
+  assert.equal(res3.quiescent, true, "voided entries never hold quiescence open");
+  assert.deepEqual(res3.outstanding, []);
+  assert.deepEqual(res3.ownerHeld, []);
+});
+
+test("C5-F1: an owner hold NEVER waives a co-occurring class-B condition (§14.12.2)", () => {
+  // A receipt-divergence fault is class O, but the matched act's
+  // independently OWED effect is class B — the C4-F2 early
+  // `continue` classified the whole entry owner-only, dropping it
+  // from `outstanding` (a wait anchor built from `outstanding`
+  // could then append over a live B condition).
+  const faulty = entry({ seq: 1, queueReceiptId: "r1", drained: true, effect: { effectPresent: false, isUnsettledCure: false, isCancelledCure: false, isEmptyEffectOp: false } });
+  const driftedAct = act({ queueReceiptId: "r2" }); // same identity, drifting receipt → scan fault
+  const res = drain({ entries: [faulty], acts: [driftedAct] }, []);
+  assert.deepEqual(res.ownerHeld, [1], "the fault holds the boundary UNCLEAN (class O)");
+  assert.deepEqual(res.outstanding, [1], "AND the owed effect stays class-B visible — an O never waives a B");
+  assert.equal(res.quiescent, false);
+  // The missing-effect-view route through a faulted entry too:
+  const noView = entry({ seq: 2, queueReceiptId: "s1", drained: true });
+  const res2 = drain({ entries: [noView], acts: [act({ queueReceiptId: "s2" })] }, []);
+  assert.deepEqual(res2.missingEffectViewSeqs, [2], "the wiring-bug route survives the fault classification");
+  assert.deepEqual(res2.outstanding, [2], "the fail-closed hold keeps quiescence open via the B view");
+  // COUNTER-PIN (C4-F2 stays fixed): an UNMATCHED faulted/dup entry
+  // is dispositioned by its own fault — never stall-converted
+  // class-B work:
+  const dup = entry({ seq: 3, queueReceiptId: "t1", channelOpenRecordId: "cor-dup" });
+  const res3 = drain({ entries: [dup], acts: [], duplicateChannelOpenRecordIds: ["cor-dup"] }, []);
+  assert.deepEqual(res3.ownerHeld, [3]);
+  assert.deepEqual(res3.outstanding, [], "unmatched dup entry: owner-only, no B condition to co-exist");
+});
+
+test("audit F2 (+C3-F1 polarity): a matched entry with NO effect view is OWED — fail closed, and a stall candidate", () => {
+  const noView = entry({}); // effect deliberately absent
+  const r = p3EffectCompletion(noView, act({}));
+  assert.equal(r.matched, true, "P1 matched — the missing view is a caller wiring failure, not a match failure");
+  assert.equal(r.settled, false, "C3-F1: settled:true blessed the missing view — the only fail-closed reading is owed");
+  assert.equal(r.excluded, false);
+  assert.equal(r.why, "missing-effect-view", "reported separately, never as 'present'");
+  // The wiring bug holds quiescence open via `fails` (never a silent
+  // commit) but is NOT class-B stall work: it routes to wiring
+  // disposition through the `why`, never masquerades as transferable
+  // needs-owner work (C3-F1 replacement, second sentence).
+  const rep = evaluateEntry(noView, act({}));
+  assert.equal(rep.fails, true, "the boundary never commits over a missing effect view");
+  assert.equal(isStallCandidate(rep), false, "a wiring bug is not class-B owed work in needs-owner");
+  // C3-F1 explicit route: drain() surfaces the wiring-bug seq
+  // distinctly (recovery path = rebuild the effect view):
+  const dres = drain({ entries: [noView], acts: [act({})] }, []);
+  assert.deepEqual(dres.missingEffectViewSeqs, [1], "the explicit route, never folded into generic owed work");
+  assert.deepEqual(dres.outstanding, [1], "and it holds quiescence open via the predicate failure");
+  assert.equal(dres.quiescent, false);
+  // Unmatched entries keep the ordinary 'unmatched' route (the
+  // matched view is null — p1TransportMatch found no act):
+  const un = p3EffectCompletion(entry({}), null);
+  assert.equal(un.why, "unmatched");
+});
+
+test("C6-F1: a missing-effect-view entry NEVER stall-converts, even co-reporting a P2 fault", () => {
+  // The C5-F1 overlap routes a missing-view entry into `outstanding`
+  // AND `ownerHeld` AND `missingEffectViewSeqs` — but the C3-F1
+  // contract stands: a wiring bug is not transferable class-B work.
+  // The co-reporting P2 integrity fault (drift) must not flip
+  // isStallCandidate to true: converting the wiring bug would let
+  // the consumer append an UNCLEAN boundary while the owed-effect
+  // question is still unclassified.
+  const drift = entry({ seq: 1, queueReceiptId: "bad" });
+  const goodAct = act({ queueReceiptId: "good" }); // same identity, drifting receipt
+  const res = drain({ entries: [drift], acts: [goodAct] }, []);
+  assert.deepEqual(res.outstanding, [1], "co-reported class-B visibility (C5-F1)");
+  assert.deepEqual(res.ownerHeld, [1], "the O hold co-exists");
+  assert.deepEqual(res.missingEffectViewSeqs, [1], "the wiring route survives");
+  const report = evaluateEntry(drift, goodAct);
+  assert.equal(report.p3.why, "missing-effect-view");
+  assert.equal(report.p2, false, "the P2 fault co-occurs");
+  assert.equal(isStallCandidate(report), false, "C6-F1: the wiring clause OUTRANKS the p2 clause — never converts");
+});

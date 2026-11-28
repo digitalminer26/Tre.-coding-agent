@@ -16,7 +16,8 @@ cd "$(dirname "$0")/.."
 node_modules/.bin/tsc
 node --test dist/test/findings-records.test.js dist/test/findings-intake.test.js \
   dist/test/findings-intake-probes.test.js dist/test/findings-s5log.test.js \
-  dist/test/findings-mutate.test.js
+  dist/test/findings-mutate.test.js dist/test/findings-fold.test.js \
+  dist/test/findings-queue.test.js
 if [ "$1" != "--no-mutate" ]; then
   python3 scripts/findings-mutate.py
 fi

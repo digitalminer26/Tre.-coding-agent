@@ -851,10 +851,20 @@ _RESTORE_FAILED = False  # g1s7-C1-F2: atexit journal-clear guard
 # killed with a mutant applied under TMPDIR=/tmp/a, followed by a run
 # under TMPDIR=/tmp/b, finds NO journal AND takes a different lock,
 # reading the mutated source as pristine. The journal/lock location
-# must be ENVIRONMENT-INDEPENDENT: one fixed root per machine, so the
-# crash record is findable no matter what env the next invocation
-# carries. Tests may retarget the root by assigning _JOURNAL_ROOT.
-_JOURNAL_ROOT = "/tmp"
+# must be ENVIRONMENT-INDEPENDENT: one fixed root, so the crash record
+# is findable no matter what env the next invocation carries.
+# g1s7c2-F5 audit fix: the /tmp root + FINDINGS_MUTATE_JOURNAL_ROOT
+# env override are REMOVED — the env var was a per-invocation retarget
+# (exactly the environment-dependence F1 struck down), and sandboxes
+# that deny /tmp writes made the fail-closed sweep lock refuse EVERY
+# sweep. ONE fixed root per checkout, in the writable project tree
+# (gitignored, see .gitignore); tests retarget by assigning
+# _JOURNAL_ROOT in-process only.
+_JOURNAL_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".journal")
+try:
+    os.makedirs(_JOURNAL_ROOT, exist_ok=True)
+except OSError:
+    pass  # fail-CLOSED downstream: the sweep lock refuses without a writable root
 
 
 def _journal_path() -> str:
