@@ -816,6 +816,26 @@ test("terra T1-F1: a REFUSED group with receipts r1,r2,r2 faults the repeat BOTH
     "r2 rows drift against the reference — BOTH kinds are recorded, each with its own disposition");
 });
 
+// Audit follow-up (post-C3): the refused path's conflict rule —
+// §14.12.2 pins the duplicate-triple rule ONCE for EVERY same-triple
+// group (differing payloads -> append-conflict needs-owner, decided by
+// the entries alone); the drift algorithm is the byte-identical branch
+// only. Refusal is drain exclusion, not fault-kind relabeling.
+test("post-C3 follow-up: refused group with DIFFERING payloads faults append-conflict, never the drift pass", () => {
+  const e = {
+    seq: 1, channelOpenRecordId: "cor-dup", channelId: "C", actId: "A",
+    queueReceiptId: "r1", payload: "one", drained: false, voided: false,
+  };
+  const rows = [e, { ...e, seq: 2, queueReceiptId: "r2", payload: "two" }];
+  const scan = preDrainScan({ entries: rows, acts: [], duplicateChannelOpenRecordIds: ["cor-dup"] });
+  const kindsAt2 = scan.faults.filter((f) => f.seq === 2).map((f) => f.kind).sort();
+  assert.deepEqual(kindsAt2, ["append-conflict", "duplicate-channel-refusal"],
+    "differing payloads -> append-conflict (plus the per-entry channel refusal), NOT the drift pass");
+  assert.equal(scan.faults.some((f) => f.kind === "queue-receipt-divergence"), false,
+    "the drift pass must not run over a conflicted refused group");
+  assert.equal(scan.drainable, false, "append-conflict is pass-blocking");
+});
+
 test("terra T1-F2: scan/drain consistency over a refused group — drainable:false NEVER coexists with an append above the blocking fault", () => {
   // The refusal itself stays a per-entry non-blocker (C11-M7); but a
   // duplicate fault RECORDED AT a refused row's seq is a pass blocker

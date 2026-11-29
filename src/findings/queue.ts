@@ -518,6 +518,25 @@ export function preDrainScan(input: ScanInput): ScanResult {
   }
   for (const [, g] of refusedGroups) {
     duplicatePairCheck(g, faults);
+    // Audit follow-up (post-C3): §14.12.2 pins the duplicate-triple
+    // rule ONCE, for every same-triple group — "With payloads
+    // differing, it is an append-conflict needs-owner — decided by
+    // the two queue entries ALONE, no logged act consulted". The
+    // drift algorithm is the BYTE-IDENTICAL-payloads branch only.
+    // v1 of the refused path ran the drift pass UNCONDITIONALLY, so
+    // a refused group with differing payloads faulted
+    // queue-receipt-divergence (a class-(a) fault the retirement
+    // closes automatically) where the contract demands
+    // append-conflict — a class-(b) fault each retirement must find
+    // individually dispositioned BEFORE it may append. Refusal is
+    // drain exclusion, not fault-kind relabeling (C4-1).
+    const payloadSet = new Set(g.map((e) => e.payload));
+    if (payloadSet.size > 1) {
+      for (const e of g.slice(1)) {
+        faults.push({ kind: "append-conflict", seq: e.seq, identity: triple(e) });
+      }
+      continue; // no drift pass over a conflicted group (live-path rule)
+    }
     // Terra C1 cycle T1-F1 (HIGH): the v37 contract pins duplicate and
     // drift as INDEPENDENT relations — "an entry may fault BOTH kinds:
     // receipts R1, R2, R2 against reference R1 faults the third entry
