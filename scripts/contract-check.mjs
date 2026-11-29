@@ -1239,7 +1239,7 @@ check("C4 union non-empty", unionKinds.size >= 11, `kinds=${unionKinds.size}`);
 // (`kind` = (faultKind, ...)), and every tuple binding must name a union
 // member — set equality in both directions.
 const iK = s.indexOf("**Stable identity tuple");
-const tupleBlock = strip(s.slice(iK, iK + 6000));
+const tupleBlock = strip(s.slice(iK, iK + 12000));
 const tupleKinds = new Set(
   [...tupleBlock.matchAll(/`([a-z][a-z-]+)` = \(faultKind/g)].map((m) => m[1]),
 );

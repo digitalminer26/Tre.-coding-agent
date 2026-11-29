@@ -349,7 +349,7 @@ export type ScanFault =
    * needs-owner — decided by the two queue entries ALONE (v18
    * finding 3: before the first drain no owner-act exists to
    * consult). */
-  | { kind: "append-conflict"; seq: number; identity: ActIdentity }
+  | { kind: "append-conflict"; seq: number; identity: ActIdentity; conflictWithSeq: number }
   /** An entry citing a DUPLICATE channel-open: while a
    * `channel-id-collision` episode is open, entries whose
    * `channelOpenRecordId` equals the duplicate channel-open's record
@@ -405,6 +405,17 @@ export interface ScanInput {
    * carry an EMPTY void list (the collision has no undrained
    * entries). */
   readonly retireCollisionFaultOpen?: boolean;
+  /** Postqueue terra C1 T1-F2 (MAJOR): the DURABLE disposition view —
+   * the identity (`kind:affectedRecordId` = `kind:seq`) of every
+   * fault closed by a `history-integrity-disposition` on the replayed
+   * prefix (supplied by the fold, like the collision view). A
+   * DETECTED fault whose identity is dispositioned CLOSED is NOT
+   * re-emitted: §14.12.3 dedups faults by identity and a closed fault
+   * is never reopened by a re-detection — v1 of the scan re-raised
+   * every closed fault, so a disposition could never unblock an
+   * unchanged queue (the barrier stopped EVERY pass forever).
+   * Blocking is a property of OPEN faults only. */
+  readonly closedFaultIdentities?: Iterable<string>;
 }
 
 export interface ScanResult {
@@ -481,6 +492,10 @@ export function preDrainScan(input: ScanInput): ScanResult {
   // collision entries never pair-form: their identity is distinct by
   // construction — the TRIPLE keeps the streams apart).
   const faults: ScanFault[] = [];
+  // Postqueue C1 T1-F2: disposition view — a detected fault whose
+  // durable identity is CLOSED is never re-emitted (identity =
+  // `kind:seq`; a closed fault is never reopened by re-detection).
+  const closed = new Set(input.closedFaultIdentities ?? []);
   const live = input.entries.filter((e) => !e.voided); // v19: voided
   // entries are excluded from the scan's pair formation (v20 c13
   // finding 5 — v19 left this scan pairing them).
@@ -546,25 +561,36 @@ export function preDrainScan(input: ScanInput): ScanResult {
     // drain exclusion, not fault-kind relabeling (C4-1).
     const payloadSet = new Set(g.map((e) => e.payload));
     if (payloadSet.size > 1) {
+      // Postqueue C1 T1-F1: same anchor rule as the live path — a row
+      // faults append-conflict iff its payload differs from the
+      // anchor's (the first-appended row), naming the anchor pair.
+      const anchorR = g[0]!;
       for (const e of g.slice(1)) {
-        faults.push({ kind: "append-conflict", seq: e.seq, identity: triple(e) });
+        if (e.payload !== anchorR.payload) {
+          faults.push({ kind: "append-conflict", seq: e.seq, identity: triple(e), conflictWithSeq: anchorR.seq });
+        }
       }
-      // T1-F2 parity with the live path: the first (by seq) entry of
-      // a conflicted refused group must ALSO satisfy P2 vs a matched
-      // act — its receipt AND bytes are pre-drain conditions even
-      // though the refusal already holds the row.
+      // T1-F2 parity with the live path: P2 vs a matched act is
+      // evaluated for EVERY row of the conflicted refused group —
+      // receipt AND bytes are pre-drain conditions even though the
+      // refusal already holds the row (v38: no P2 check is
+      // refused-channel-exempt).
       const keptMatch = input.acts.find((a) => sameIdentity(g[0]!, a)) ?? null;
-      if (keptMatch !== null && g[0]!.queueReceiptId !== keptMatch.queueReceiptId) {
-        faults.push({
-          kind: "queue-receipt-divergence",
-          seq: g[0]!.seq,
-          identity: triple(g[0]!),
-          entryReceiptId: g[0]!.queueReceiptId,
-          referenceReceiptId: keptMatch.queueReceiptId,
-        });
-      }
-      if (keptMatch !== null && g[0]!.payload !== keptMatch.payload) {
-        faults.push({ kind: "queue-payload-divergence", seq: g[0]!.seq, identity: triple(g[0]!) });
+      if (keptMatch !== null) {
+        for (const e of g) {
+          if (e.queueReceiptId !== keptMatch.queueReceiptId) {
+            faults.push({
+              kind: "queue-receipt-divergence",
+              seq: e.seq,
+              identity: triple(e),
+              entryReceiptId: e.queueReceiptId,
+              referenceReceiptId: keptMatch.queueReceiptId,
+            });
+          }
+          if (e.payload !== keptMatch.payload) {
+            faults.push({ kind: "queue-payload-divergence", seq: e.seq, identity: triple(e) });
+          }
+        }
       }
       continue; // no drift pass over a conflicted group (live-path rule)
     }
@@ -649,31 +675,47 @@ export function preDrainScan(input: ScanInput): ScanResult {
     duplicatePairCheck(group, faults);
     const payloadSet = new Set(group.map((e) => e.payload));
     if (payloadSet.size > 1) {
-      // Differing payloads: append-conflict, decided by the entries
-      // alone. First (by seq) is kept for ordering; every later one
-      // reports the conflict.
+      // Postqueue C1 T1-F1 (MAJOR) — PAIR-SELECTION RULE for mixed
+      // groups, pinned in §14.12.3: entry k faults `append-conflict`
+      // iff its payload differs from the ANCHOR's (the first-appended
+      // row — the same reference the §14.12.3 drift algorithm uses),
+      // the fault naming the anchor pair as evidence
+      // (`conflictWithSeq`). Mirrors the drift rule: receipts
+      // R1,R2,R3 with payloads A,B,A give a payload conflict for seq
+      // 2 only — seq 3 byte-equals the anchor, its receipt drift is
+      // `queue-receipt-divergence`, never a relabeled conflict. v1
+      // faulted every row after a payload change (seq 3 "conflicted"
+      // with seq 2) AND skipped P2 for every row but the first.
+      const anchor = group[0]!;
       for (const e of group.slice(1)) {
-        faults.push({ kind: "append-conflict", seq: e.seq, identity: triple(e) });
+        if (e.payload !== anchor.payload) {
+          faults.push({ kind: "append-conflict", seq: e.seq, identity: triple(e), conflictWithSeq: anchor.seq });
+        }
       }
-      // F3: the kept first entry is drained — it must ALSO satisfy
-      // P2 vs the matched act (receipt AND bytes). Terra audit C1r2
-      // finding 1 (HIGH): v1 of this fix compared only the PAYLOAD,
-      // so a kept entry whose RECEIPT drifted from its matched act's
-      // was still APPENDED (fault@seq2-only, drainedSeqs:[1] over a
-      // P2 receipt violation). Same rule as the solo path: both P2
-      // conjuncts are pre-drain conditions.
+      // F3 + postqueue C1 T1-F1: P2 vs the matched act is evaluated
+      // for EVERY row of the conflicted group (receipt AND bytes) —
+      // v1 checked only the kept first row, so a later row's
+      // independently detectable receipt/payload divergence against
+      // the act went unrecorded, violating the v38 rule that P2
+      // coverage spans every durable entry. Reference for the receipt
+      // half is the matched act (the group has no single reference:
+      // payloads differ).
       const keptMatch = input.acts.find((a) => sameIdentity(group[0]!, a)) ?? null;
-      if (keptMatch !== null && group[0]!.queueReceiptId !== keptMatch.queueReceiptId) {
-        faults.push({
-          kind: "queue-receipt-divergence",
-          seq: group[0]!.seq,
-          identity: triple(group[0]!),
-          entryReceiptId: group[0]!.queueReceiptId,
-          referenceReceiptId: keptMatch.queueReceiptId,
-        });
-      }
-      if (keptMatch !== null && group[0]!.payload !== keptMatch.payload) {
-        faults.push({ kind: "queue-payload-divergence", seq: group[0]!.seq, identity: triple(group[0]!) });
+      if (keptMatch !== null) {
+        for (const e of group) {
+          if (e.queueReceiptId !== keptMatch.queueReceiptId) {
+            faults.push({
+              kind: "queue-receipt-divergence",
+              seq: e.seq,
+              identity: triple(e),
+              entryReceiptId: e.queueReceiptId,
+              referenceReceiptId: keptMatch.queueReceiptId,
+            });
+          }
+          if (e.payload !== keptMatch.payload) {
+            faults.push({ kind: "queue-payload-divergence", seq: e.seq, identity: triple(e) });
+          }
+        }
       }
       continue;
     }
@@ -703,7 +745,12 @@ export function preDrainScan(input: ScanInput): ScanResult {
   // F4: `drainable` reports PASS-BLOCKING faults only; a
   // duplicate-channel refusal is a per-entry refusal (the named
   // non-blocker, see isPassBlockingFault).
-  return { faults, drainable: !faults.some(isPassBlockingFault) };
+  // Postqueue C1 T1-F2: dispositions close faults DURABLY — drop
+  // re-detected faults whose identity a `history-integrity-disposition`
+  // has closed, BEFORE the blocking computation: an unchanged queue
+  // whose barrier fault is dispositioned resumes draining.
+  const openFaults = faults.filter((f) => !closed.has(`${f.kind}:${f.seq}`));
+  return { faults: openFaults, drainable: !openFaults.some(isPassBlockingFault) };
 }
 
 function triple(e: QueueEntry): ActIdentity {

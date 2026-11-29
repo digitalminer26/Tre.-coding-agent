@@ -1004,3 +1004,48 @@ test("postqueue terra C1 T1-F2: ambiguous log matches are detected on REFUSED-ch
   assert.equal(amb && amb.seq, 1);
   assert.equal(scan.drainable, false, "ambiguity blocks the pass even on a refused row");
 });
+
+test("v38 round2 C1 T1-F1: mixed group faults append-conflict ONLY against a differing earlier row; P2 runs on EVERY row", () => {
+  // (1,A,R1) (2,B,R2) (3,A,R3), matched act (A,R1): seq 3 byte-equals
+  // earlier seq 1 — NO append-conflict for seq 3 (its receipt drift is
+  // queue-receipt-divergence vs the act); seq 2 conflicts with seq 1.
+  const e = { channelOpenRecordId: "cor-1", channelId: "ch-1", actId: "A", drained: false, voided: false };
+  const rows = [
+    { ...e, seq: 1, payload: "A", queueReceiptId: "R1" },
+    { ...e, seq: 2, payload: "B", queueReceiptId: "R2" },
+    { ...e, seq: 3, payload: "A", queueReceiptId: "R3" },
+  ];
+  const acts = [{ channelOpenRecordId: "cor-1", channelId: "ch-1", actId: "A", queueReceiptId: "R1", payload: "A", effectSettled: true } as never];
+  const scan = preDrainScan({ entries: rows, acts, duplicateChannelOpenRecordIds: [] });
+  const conflicts = scan.faults.filter((f) => f.kind === "append-conflict");
+  assert.deepEqual(conflicts.map((f) => f.seq), [2], "seq 3 agrees byte-wise with earlier seq 1: no payload conflict");
+  assert.equal((conflicts[0] as { conflictWithSeq: number }).conflictWithSeq, 1, "the evidence pair is named");
+  const drift = scan.faults.filter((f) => f.kind === "queue-receipt-divergence").map((f) => f.seq).sort();
+  assert.deepEqual(drift, [2, 3], "every row's receipt drift vs the matched act is recorded, conflicted group included");
+  assert.equal(scan.faults.some((f) => f.kind === "queue-payload-divergence" && f.seq === 2), true,
+    "seq 2's payload differs from the matched act: P2 payload half fires per row");
+});
+
+test("v38 round2 C1 T1-F2: a dispositioned fault identity is never re-emitted — an unchanged queue resumes draining", () => {
+  const e = { channelOpenRecordId: "cor-1", channelId: "ch-1", actId: "A", payload: "{}", drained: false, voided: false };
+  const rows = [{ ...e, seq: 1, queueReceiptId: "r1" }, { ...e, seq: 2, queueReceiptId: "r1" }];
+  const pre = preDrainScan({ entries: rows, acts: [], duplicateChannelOpenRecordIds: [] });
+  assert.equal(pre.drainable, false, "the duplicate row blocks before disposition");
+  // The owner's history-integrity-disposition closes duplicate-identical-row:2 durably.
+  const post = preDrainScan({ entries: rows, acts: [], duplicateChannelOpenRecordIds: [], closedFaultIdentities: ["duplicate-identical-row:2"] });
+  assert.deepEqual(post.faults, [], "a closed fault is never reopened by re-detection");
+  assert.equal(post.drainable, true, "blocking is a property of OPEN faults only");
+  const res = drain({ entries: rows, acts: [{ channelOpenRecordId: "cor-1", channelId: "ch-1", actId: "A", queueReceiptId: "r1", payload: "{}", effectSettled: true } as never], duplicateChannelOpenRecordIds: [], closedFaultIdentities: ["duplicate-identical-row:2"] }, []);
+  assert.deepEqual(res.drainedSeqs, [1, 2], "the unchanged queue drains once the barrier fault is dispositioned");
+});
+
+test("v38 round2 C1 T1-F3: receipt AND payload halves are INDEPENDENT — co-occurring divergence emits BOTH durable faults", () => {
+  // P2 is a conjunction; each failing conjunct is its own fault
+  // (schema §14.12.3, v38 round2 pinning).
+  const e = { seq: 1, channelOpenRecordId: "cor-1", channelId: "ch-1", actId: "A", queueReceiptId: "R1", payload: "A", drained: false, voided: false };
+  const acts = [{ channelOpenRecordId: "cor-1", channelId: "ch-1", actId: "A", queueReceiptId: "R2", payload: "B", effectSettled: true } as never];
+  const scan = preDrainScan({ entries: [e], acts, duplicateChannelOpenRecordIds: [] });
+  const kinds = scan.faults.filter((f) => f.seq === 1).map((f) => f.kind).sort();
+  assert.deepEqual(kinds, ["queue-payload-divergence", "queue-receipt-divergence"],
+    "both halves diverge: both durable faults are required, neither substitutes for the other");
+});
