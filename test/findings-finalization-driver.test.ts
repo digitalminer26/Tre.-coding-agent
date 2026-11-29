@@ -689,3 +689,28 @@ test("v39-c3 terra-F3 adapter: durableJournalReplay re-OPENS (establishing fsync
   assert.deepEqual(order, ["open", "read"], "open establishes durability before the read is trusted");
   assert.equal(recs.length, 1);
 });
+
+test("v39-c4 terra-F1 adapter: a port rejecting with `null` is a FAILURE — never acknowledged as appended", async () => {
+  // The null-sentinel bug this pins: `firstFailure: unknown = null` with
+  // `catch (e) { firstFailure = e }` made reject-with-null read as
+  // "no failure", returning `appended` for a write that never landed.
+  let writes = 0;
+  await assert.rejects(
+    appendFinalizationPassIfAbsent(
+      { append: async () => { writes += 1; throw null; }, replay: async () => [] },
+      pass({}),
+    ),
+    () => true, // the ORIGINAL rejection (null) is surfaced, not swallowed
+    "reject-with-null must never take the success path",
+  );
+  assert.equal(writes, 1, "the append was attempted and failed");
+});
+
+test("v39-c4 terra-F1 adapter: reject-with-undefined over a CONCEALED durable write reconciles to already-present, never `appended`", async () => {
+  const durable = pass({});
+  const v = await appendFinalizationPassIfAbsent(
+    { append: async () => { throw undefined; }, replay: async () => [durable] },
+    durable,
+  );
+  assert.equal(v, "already-present");
+});

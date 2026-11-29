@@ -531,8 +531,13 @@ export interface SeqHighWaterRecord extends RecordEnvelope {
  *  (src/findings/finalization-driver.ts) AFTER the pass, exactly once
  *  per pass, sync-before-ack: it consumes nothing, schedules nothing,
  *  touches no ledger — a disclosure, never an `owner-act` — and replay
- *  reconstructs each channel's fault view + cumulative consumed seqs
- *  from these records ALONE. Produced only through the driver; the
+ *  reconstructs each channel's fault view + cumulative DISCLOSED
+ *  drained/proposed seqs from these records ALONE. Drained seqs are
+ *  the pass's disclosure of what it PROPOSED to consume, never proof
+ *  of consumption: consumption deduplication reads durable `owner-act`
+ *  records, not this field (a crash between disclosure and owner-act
+ *  must replay the seqs, never skip them — v39-c2 terra-F1 contract;
+ *  v39-r6 terra-F3 wording). Produced only through the driver; the
  *  shape is mirrored structurally there (pin: findings-finalization-driver
  *  test) so the findings island imports nothing from this module. */
 export interface FinalizationPassRecord extends RecordEnvelope {

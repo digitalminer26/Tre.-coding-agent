@@ -558,7 +558,17 @@ function validPassRecord(rec: unknown): rec is FinalizationPassJournalRecord {
 
 /** Reconstruct the durable finalization views from a journal's records
  * (in journal order). Other kinds are ignored; malformed disclosures
- * are counted and excluded (fail-closed). */
+ * are counted and excluded (fail-closed).
+ * v39-r6 terra-F2 CONTRACT: `closedFaultIdentities` is the disposition
+ * view of the SAME queue stream the disclosures came from — ONE
+ * episode journal, one queue file, whose `seq` is the durable queueId
+ * (dense from 1, exactly one entry per seq — §14.12.2 v37), so
+ * `kind:seq` identities are unique within the stream and a closed
+ * identity applies to exactly one channel's fault. Feeding records
+ * from MORE THAN ONE queue stream is out of contract: same-`seq`
+ * faults of different streams would then close jointly (the buckets
+ * stay separate, but the closure set would not). Reconstruct one
+ * stream at a time. */
 export function replayFinalizationPasses(
   records: readonly unknown[],
   closedFaultIdentities?: Iterable<string>,
@@ -693,13 +703,18 @@ export async function appendFinalizationPassIfAbsent(
   if (pre.length > 0) return verdictOf(pre);
   // (2) Append, propagating the underlying verdict.
   let verdict: PassAppendVerdict | void = undefined;
-  let firstFailure: unknown = null;
+  // v39-r6 terra-F1: a boolean flag, NOT a null sentinel — a port may
+  // reject with `null`/`undefined` themselves, which must never read as
+  // "no failure" (that path acknowledged a non-durable pass).
+  let appendFailed = false;
+  let firstFailure: unknown = undefined;
   try {
     verdict = await port.append(record);
   } catch (e) {
+    appendFailed = true;
     firstFailure = e;
   }
-  if (firstFailure === null) {
+  if (!appendFailed) {
     if (verdict === "already-present-diverged") return "already-present-diverged"; // F2
     if (verdict === "already-present") {
       // The port claims byte-identity; confirm it over the ESTABLISHED
