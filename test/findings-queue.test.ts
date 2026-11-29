@@ -882,6 +882,29 @@ test("terra T2-F1: two entries on one seq fail the scan closed too (the queueId 
   assert.throws(() => preDrainScan({ entries: [base, { ...base }], acts: [] }), /duplicate queueId/);
 });
 
+test("terra T3-F1: a ONE-SHOT generator for duplicateChannelOpenRecordIds drains identically to an array (no scan-stop bypass)", () => {
+  // Iterable inputs are exhausted by first consumption: v1 let the
+  // scan eat the generator, then built drain's OWN set from the same
+  // (now-empty) iterable — the refused group silently became
+  // first-channel rows and a later entry appended PAST a blocking
+  // duplicate-identical-row fault (probe: drainedSeqs [3] from a
+  // generator vs [] from the identical array). drain() now
+  // materializes the set ONCE and hands the same Set to both.
+  const rows = [
+    entry({ seq: 1, channelOpenRecordId: "cor-dup", queueReceiptId: "r", payload: "{}" }),
+    entry({ seq: 2, channelOpenRecordId: "cor-dup", queueReceiptId: "r", payload: "{}" }), // byte-identical repeat -> blocking fault at 2
+    entry({ seq: 3, channelOpenRecordId: "cor-first", queueReceiptId: "r3", payload: "{}", actId: "A3" }),
+  ];
+  const gen = function* (): Generator<string> { yield "cor-dup"; };
+  const arrayResult = drain({ entries: rows, acts: [], duplicateChannelOpenRecordIds: ["cor-dup"] }, new Set(["gone"]));
+  const genResult = drain({ entries: rows, acts: [], duplicateChannelOpenRecordIds: gen() }, new Set(["gone"]));
+  assert.deepEqual(genResult.drainedSeqs, arrayResult.drainedSeqs, "generator input must match array input");
+  assert.deepEqual(genResult.drainedSeqs, [], "blocking fault at seq 2 stops the pass — seq 3 never appends");
+  assert.deepEqual(arrayResult.drainedSeqs, []);
+  // The refused rows refuse identically under both input shapes.
+  assert.deepEqual(genResult.refused.map((r) => r.seq), arrayResult.refused.map((r) => r.seq));
+});
+
 test("audit C4-3: end-to-end class-(a) closure — detection barrier, retirement void, replay leaves no class-(a) fault", () => {
   // Models the §14.10.3 serialized sequence over the queue view:
   // (1) detection barrier: the prefix scan records the faults;

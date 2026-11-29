@@ -709,9 +709,16 @@ export interface DrainResult {
 }
 
 export function drain(input: ScanInput, alreadyLoggedReceiptIds: Iterable<QueueReceiptId>): DrainResult {
-  const scan = preDrainScan(input);
-  const logged = new Set(alreadyLoggedReceiptIds);
+  // Terra C3 cycle T3-F1 (MED): `duplicateChannelOpenRecordIds` is an
+  // Iterable — a ONE-SHOT generator is exhausted by the scan's own
+  // pass over it, so the second `new Set(...)` drain used to build
+  // came back EMPTY (probe: generator input → drainedSeqs [3] past a
+  // blocking duplicate-identical-row fault at seq 2, while the array
+  // input correctly drained nothing). Materialize ONCE, before the
+  // scan, and hand the SAME re-iterable Set to both consumers.
   const dupChannels = new Set(input.duplicateChannelOpenRecordIds ?? []);
+  const scan = preDrainScan({ ...input, duplicateChannelOpenRecordIds: dupChannels });
+  const logged = new Set(alreadyLoggedReceiptIds);
   const drainedSeqs: number[] = [];
   const skippedSeqs: number[] = [];
   const refused: DrainResult["refused"] = [];
