@@ -238,6 +238,62 @@ test("v39 audit F3/F5: append-if-absent — an `already-present` verdict confirm
   assert.equal(record.ts, 7);
 });
 
+test("v39-c1 audit F1: a throwing logger after an `already-present` confirmation neither strands the channel nor reports failure — the passSeq is allocated BEFORE logging", async () => {
+  // The defect: logging ran between the port's confirmation and the
+  // passSeq allocation; a logger that threw left the high-water
+  // un-advanced while the port had confirmed durability, so a retry
+  // re-issued the SAME id (and against a plain append port could
+  // double-write) and the confirmed pass reported failure.
+  let calls = 0;
+  const driver = createFinalizationDriver(
+    {
+      append: async () => { calls += 1; return calls === 1 ? "already-present" : "appended"; },
+      now: () => 5,
+      log: () => { throw new Error("logger exploded"); },
+    },
+    [],
+  );
+  const { record } = await driver.runPass({ episodeId: "ep-1", channelId: "c", queue: cleanQueue });
+  assert.equal(record.passSeq, 1, "the confirmed pass resolves normally — a throwing log line never fails the pass");
+  assert.equal(driver.passSeqOf("c"), 1, "the high-water advanced despite the throwing logger");
+  const second = await driver.runPass({ episodeId: "ep-1", channelId: "c", queue: cleanQueue });
+  assert.equal(second.record.passSeq, 2, "the next pass is a NEW seq — no re-issue of a spent id behind a plain port");
+});
+
+test("v39-c1 audit F2: `already-present-diverged` POISONS the channel and refuses acknowledgment — a divergent occupant under the id is never treated as this pass", async () => {
+  const driver = createFinalizationDriver(
+    { append: async () => "already-present-diverged", now: () => 9 },
+    [],
+  );
+  await assert.rejects(
+    () => driver.runPass({ episodeId: "ep-1", channelId: "c", queue: cleanQueue }),
+    (e: unknown) => e instanceof FinalizationDriverError && /DIVERGENT/.test(String((e as Error).message)),
+  );
+  assert.equal(driver.passSeqOf("c"), 0, "the pass is NOT acknowledged — the seq stays unspent");
+  await assert.rejects(
+    () => driver.runPass({ episodeId: "ep-1", channelId: "c", queue: cleanQueue }),
+    (e: unknown) => e instanceof FinalizationDriverError && /reopen/i.test(String((e as Error).message)),
+    "the channel is poisoned until a reopen-replay re-constructs the driver",
+  );
+});
+
+test("v39-c1 audit F3: replay validation matches the journal envelope — a negative `ts` or an empty refused-reason counts MALFORMED, never contributes views", () => {
+  const base: FinalizationPassJournalRecord = {
+    schema: "tre-supervisor/1", id: "fp-4-ep-1_1-c-1", ts: 100, episodeId: "ep-1",
+    kind: "finalization-pass", channelId: "c", passSeq: 1,
+    quiescent: true, drainable: true,
+    drainedSeqs: [1], skippedSeqs: [], refused: [],
+    outstandingSeqs: [], ownerHeldSeqs: [], missingEffectViewSeqs: [], blockingFaultIds: [],
+  };
+  const negTs = replayFinalizationPasses([{ ...base, ts: -1 }]);
+  assert.equal(negTs.malformed, 1, "journal `num` (>=0) alignment: ts:-1 is malformed");
+  assert.equal(negTs.channels.size, 0, "a malformed record contributes NO drained seqs / quiescence");
+  const emptyReason = replayFinalizationPasses([{ ...base, refused: [{ seq: 2, reason: "" }] }]);
+  assert.equal(emptyReason.malformed, 1, "journal `id` (non-empty) alignment: an empty refused-reason is malformed");
+  const nanTs = replayFinalizationPasses([{ ...base, ts: Number.NaN }]);
+  assert.equal(nanTs.malformed, 1, "a non-finite ts is malformed");
+});
+
 test("v39 audit F5: canonical bytes cover `ts` — a clock-drifted duplicate under one id is a REPORTED divergence, never a silent same", () => {
   const base: FinalizationPassJournalRecord = {
     schema: "tre-supervisor/1", id: "fp-4-ep-1_1-c-1", ts: 100, episodeId: "ep-1",

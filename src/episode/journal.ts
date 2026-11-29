@@ -539,7 +539,9 @@ export interface FinalizationPassRecord extends RecordEnvelope {
   kind: "finalization-pass";
   /** The channel this pass drained (one record per channel per pass). */
   channelId: string;
-  /** Strictly increasing per episode journal (the driver's pass counter). */
+  /** Strictly increasing PER CHANNEL within an episode journal (the
+   *  driver allocates per channel — two channels each open at 1; the
+   *  id carries the channel, so ids stay unique per episode). */
   passSeq: number;
   quiescent: boolean;
   drainable: boolean;

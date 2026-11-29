@@ -125,9 +125,18 @@ export interface FinalizationPassJournalRecord {
  * failure), it POISONS the channel (see module docs, v39 audit F3).
  * The port MAY resolve with `"already-present"` to prove the id was
  * already durable (append-if-absent, §14.13.4a): that verdict confirms
- * the pass WITHOUT a second write. `void`/`undefined` means "written
- * now". */
-export type PassAppendVerdict = "appended" | "already-present";
+ * the pass WITHOUT a second write. v39-c1 audit F2: the confirmation
+ * is of the BYTES, not of the bare id — a port returns
+ * `"already-present"` ONLY when the durable record under the id is
+ * byte-identical to the record passed in (`canonicalPassBytes` is
+ * exported for the comparison); a port that finds the id occupied by
+ * DIVERGENT bytes returns `"already-present-diverged"` and the driver
+ * fails closed: the channel is poisoned, the pass is NOT acknowledged,
+ * and the error propagates (a conflicting disclosure under one id is
+ * an integrity fault for the caller's needs-owner route — the same
+ * verdict `replayFinalizationPasses` reaches via `divergentIds`).
+ * `void`/`undefined` means "written now". */
+export type PassAppendVerdict = "appended" | "already-present" | "already-present-diverged";
 export type PassAppendPort = (record: FinalizationPassJournalRecord) => Promise<PassAppendVerdict | void>;
 
 export interface FinalizationDriverPorts {
@@ -311,10 +320,29 @@ export function createFinalizationDriver(
       poisonedChannels.add(channelId);
       throw err;
     }
-    if (verdict === "already-present") {
-      ports.log?.(`finalization pass ${id}: already durable — append-if-absent confirmed, no second write`);
+    // v39-c1 audit F2: `"already-present"` confirms BYTE-IDENTITY (the
+    // port contract above). A port reporting a divergent occupant
+    // fails closed: poison the channel and refuse to acknowledge the
+    // pass — the caller's replay surfaces the same conflict via
+    // `divergentIds`, and a blind retry under the pinned bytes could
+    // never overwrite the durable divergence.
+    if (verdict === "already-present-diverged") {
+      poisonedChannels.add(channelId);
+      throw new FinalizationDriverError(
+        `finalization pass ${id}: the port found a DIVERGENT durable record under this id (append-if-absent conflict) — channel poisoned, the pass is NOT acknowledged; treat the episode needs-owner (§14.13.4a) and reopen`,
+      );
     }
+    // v39-c1 audit F1: durability is settled at this point — allocate
+    // the passSeq BEFORE any non-essential observation, so a throwing
+    // logger can neither strand the channel (a later retry would
+    // re-issue the same id and — against a non-append-if-absent port
+    // — double-write) nor report failure after the port confirmed
+    // durability. Logging never throws outward.
     passHighWater.set(channelId, passSeq); // allocate ONLY after durability
+    if (verdict === "already-present") {
+      try { ports.log?.(`finalization pass ${id}: already durable — append-if-absent confirmed, no second write`); }
+      catch { /* observability only — durability stands */ }
+    }
     return { record, result };
   }
 
@@ -359,6 +387,11 @@ function validPassRecord(rec: unknown): rec is FinalizationPassJournalRecord {
   if (typeof r !== "object" || r === null) return false;
   if (r.schema !== "tre-supervisor/1" || r.kind !== "finalization-pass") return false;
   if (typeof r.id !== "string" || r.id.length === 0) return false;
+  // v39-c1 audit F3: envelope alignment with the journal schema —
+  // `ts` is required, numeric, finite, non-negative (the journal's
+  // `num` shape); a record the P4 validator would refuse must count
+  // MALFORMED here too, never contribute drained seqs or quiescence.
+  if (typeof r.ts !== "number" || !Number.isFinite(r.ts) || r.ts < 0) return false;
   if (typeof r.episodeId !== "string" || r.episodeId.length === 0) return false;
   if (r.taskId !== undefined && (typeof r.taskId !== "string" || r.taskId.length === 0)) return false;
   if (typeof r.channelId !== "string" || r.channelId.length === 0) return false;
@@ -373,7 +406,9 @@ function validPassRecord(rec: unknown): rec is FinalizationPassJournalRecord {
   for (const x of r.blockingFaultIds) if (typeof x !== "string" || x.length === 0) return false;
   if (!Array.isArray(r.refused)) return false;
   for (const x of r.refused) {
-    if (typeof x !== "object" || x === null || !Number.isInteger(x.seq) || x.seq < 0 || typeof x.reason !== "string") return false;
+    // v39-c1 audit F3: `reason` is the journal's non-empty `id` shape —
+    // an empty reason must count malformed, not valid.
+    if (typeof x !== "object" || x === null || !Number.isInteger(x.seq) || x.seq < 0 || typeof x.reason !== "string" || x.reason.length === 0) return false;
   }
   return true;
 }
@@ -427,8 +462,12 @@ export function replayFinalizationPasses(
 }
 
 /** Deterministic byte form for divergence detection (pinned key order;
- * arrays in record order — a disclosure's content is positional). */
-function canonicalPassBytes(r: FinalizationPassJournalRecord): string {
+ * arrays in record order — a disclosure's content is positional).
+ * EXPORTED: the append-if-absent port compares a pinned id's durable
+ * bytes against `canonicalPassBytes(record)` to choose between
+ * `"already-present"` and `"already-present-diverged"` (v39-c1 audit
+ * F2 — the verdict is of the BYTES, never the bare id). */
+export function canonicalPassBytes(r: FinalizationPassJournalRecord): string {
   return JSON.stringify([
     r.schema, r.id, r.ts, r.episodeId, r.taskId ?? null, r.channelId, r.passSeq,
     r.quiescent, r.drainable,
