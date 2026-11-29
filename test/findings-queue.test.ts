@@ -1329,3 +1329,34 @@ test("post-audit (2026-11-29): coverage gap CLOSED — MIXED-payload live groups
   assert.ok(k1.includes("append-conflict:2"), "the mixed branch really ran (seq 2 differs from the anchor payload)");
   assert.ok(k1.includes("ambiguous-log-match:1") && k1.includes("ambiguous-log-match:2"), "twins faulted on both entries in both orders");
 });
+
+test("confirm-audit T0-F1 (2026-11-29, BLOCKER): the residual-twins hold never waives a co-occurring class-B condition", () => {
+  // §14.12.2 C5-F1 governs the FAIL-CLOSED residual branch too: an
+  // O hold on the count co-exists with an independently OWED effect
+  // (`outstanding`) and with the missing-view wiring route
+  // (`missingEffectViewSeqs`). v1 of the residual branch `continue`d
+  // after ownerHeld.push, suppressing both — the P1-only present-
+  // effect test above could not see it. P3 stays twin-immune (act
+  // EXISTENCE + the entry's own view), so the marker is the first
+  // transport match; still no P1/P2 predicate over a twin.
+  const closed = ["ambiguous-log-match:1"];
+  const twinA = act({ queueReceiptId: "ra", payload: "{\"a\":1}" });
+  const twinB = act({ queueReceiptId: "rb", payload: "{\"b\":2}" });
+  const owedEffect = { effectPresent: false, isUnsettledCure: false, isCancelledCure: false, isEmptyEffectOp: false, exceptionClass: "other" } as const;
+  for (const acts of [[twinA, twinB], [twinB, twinA]]) {
+    const owed = drain({ entries: [entry({ effect: owedEffect })], acts, closedFaultIdentities: closed }, []);
+    assert.deepEqual(owed.ownerHeld, [1], "class-O hold on the residual count");
+    assert.deepEqual(owed.outstanding, [1], "the co-occurring owed effect SURVIVES the hold in both orders");
+    assert.deepEqual(owed.missingEffectViewSeqs, [], "an owed effect is not the wiring route");
+    assert.equal(owed.quiescent, false);
+    const noView = drain({ entries: [entry({ effect: undefined })], acts, closedFaultIdentities: closed }, []);
+    assert.deepEqual(noView.ownerHeld, [1], "hold stands with no effect view either");
+    assert.deepEqual(noView.missingEffectViewSeqs, [1], "the missing view routes to the caller in both orders");
+    assert.deepEqual(noView.outstanding, [1], "and remains class-B work");
+  }
+  // Counter-pin: a PRESENT effect under residual twins is B-satisfied —
+  // the hold stands alone and nothing joins the class-B views.
+  const present = drain({ entries: [entry({ effect: { effectPresent: true, isUnsettledCure: false, isCancelledCure: false, isEmptyEffectOp: false, exceptionClass: "other" } })], acts: [twinA, twinB], closedFaultIdentities: closed }, []);
+  assert.deepEqual(present.outstanding, [], "present effect: no co-occurring B condition");
+  assert.deepEqual(present.ownerHeld, [1], "the O hold stands on its own");
+});

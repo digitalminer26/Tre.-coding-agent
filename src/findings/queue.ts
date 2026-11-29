@@ -1153,6 +1153,20 @@ export function drain(input: ScanInput, alreadyLoggedReceiptIds: Iterable<QueueR
     // the count drops to 1 and the ordinary path decides.
     if (p1MatchCount(e, input.acts) > 1) {
       ownerHeld.push(e.seq);
+      // CONFIRM-AUDIT T0-F1 (2026-11-29, BLOCKER): the hold must NOT
+      // swallow a co-occurring class-B condition (§14.12.2 C5-F1 —
+      // an O never waives a B; the same rule the OPEN-ambiguity path
+      // applies above). P3 is twin-immune (reads only act EXISTENCE
+      // plus the entry's own effect view), so the first transport
+      // match serves purely as the non-null marker: an owed effect
+      // stays owed and a missing effect view stays the caller's
+      // wiring route under ANY twin — still no P1/P2 predicate and
+      // no evaluateEntry against an arbitrary twin.
+      const twinP3 = p3EffectCompletion(e, p1TransportMatch(e, input.acts));
+      if (twinP3.why === "owed" || twinP3.why === "missing-effect-view") {
+        outstanding.push(e.seq); // the B condition co-exists with the O hold
+        if (twinP3.why === "missing-effect-view") missingEffectViewSeqs.push(e.seq);
+      }
       continue;
     }
     const matched = p1TransportMatch(e, input.acts);
