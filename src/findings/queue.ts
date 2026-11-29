@@ -1,6 +1,6 @@
 /**
  * `queue.ts` — the owner-act finalization queue (§14.12.2 step 5
- * state machine (a)–(d), draft v37): the three pinned queue predicates
+ * state machine (a)–(d), draft v38): the three pinned queue predicates
  * (P1 transport match / P2 integrity / P3 effect completion), the
  * PRE-DRAIN FULL SCAN, the TRIPLE identity
  * `(channelOpenRecordId, channelId, actId)`, the drain with its NAMED
@@ -496,6 +496,20 @@ export function preDrainScan(input: ScanInput): ScanResult {
   for (const e of ordered) {
     if (dupChannels.has(e.channelOpenRecordId)) {
       faults.push({ kind: "duplicate-channel-refusal", seq: e.seq, channelOpenRecordId: e.channelOpenRecordId });
+      // Terra postqueue C1 T1-F2 (MAJOR): the ambiguity check is NOT
+      // refused-channel-exempt. §14.10.3's full scan visits EVERY
+      // durable entry; a TRIPLE carried by more than one log act is
+      // an append-protocol violation below the queue regardless of
+      // which channel cited it — the C10-F2 rationale ("a fault that
+      // does not block the drain directs the caller to append over an
+      // ambiguous match") holds here too: retirement's ALL-entries
+      // predicate must SEE the ambiguity before the collision
+      // episode could ever close. Refusal is drain exclusion, not
+      // fault suppression (C4-1).
+      const n = p1MatchCount(e, input.acts);
+      if (n > 1) {
+        faults.push({ kind: "ambiguous-log-match", seq: e.seq, identity: triple(e), matchCount: n });
+      }
       const k = JSON.stringify([e.channelOpenRecordId, e.channelId, e.actId]);
       const g = refusedGroups.get(k);
       if (g) g.push(e);
@@ -535,6 +549,23 @@ export function preDrainScan(input: ScanInput): ScanResult {
       for (const e of g.slice(1)) {
         faults.push({ kind: "append-conflict", seq: e.seq, identity: triple(e) });
       }
+      // T1-F2 parity with the live path: the first (by seq) entry of
+      // a conflicted refused group must ALSO satisfy P2 vs a matched
+      // act — its receipt AND bytes are pre-drain conditions even
+      // though the refusal already holds the row.
+      const keptMatch = input.acts.find((a) => sameIdentity(g[0]!, a)) ?? null;
+      if (keptMatch !== null && g[0]!.queueReceiptId !== keptMatch.queueReceiptId) {
+        faults.push({
+          kind: "queue-receipt-divergence",
+          seq: g[0]!.seq,
+          identity: triple(g[0]!),
+          entryReceiptId: g[0]!.queueReceiptId,
+          referenceReceiptId: keptMatch.queueReceiptId,
+        });
+      }
+      if (keptMatch !== null && g[0]!.payload !== keptMatch.payload) {
+        faults.push({ kind: "queue-payload-divergence", seq: g[0]!.seq, identity: triple(g[0]!) });
+      }
       continue; // no drift pass over a conflicted group (live-path rule)
     }
     // Terra C1 cycle T1-F1 (HIGH): the v37 contract pins duplicate and
@@ -558,6 +589,13 @@ export function preDrainScan(input: ScanInput): ScanResult {
           entryReceiptId: e.queueReceiptId,
           referenceReceiptId: reference,
         });
+      }
+      // T1-F2 parity with the live path (identical-payload branch):
+      // the group's payloads are byte-identical to EACH OTHER — a P2
+      // violation vs the matched act's payload faults EVERY entry of
+      // the group, refused rows included.
+      if (matched !== null && e.payload !== matched.payload) {
+        faults.push({ kind: "queue-payload-divergence", seq: e.seq, identity: triple(e) });
       }
     }
   }

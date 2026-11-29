@@ -1290,6 +1290,11 @@ check("C6 no 'not decided here' idiom in body", !body.includes("not decided here
 const declaredKinds = new Set([...s.matchAll(/"kind":"([a-z][a-z0-9-]+)"/g)].map((m) => m[1]));
 const decisionValues = new Set([...set1, ...set2]);
 const allow = new Set([
+  // v38 postqueue-C1 T1-F3: the DRAIN-category name of the per-entry
+  // refusal that `channel-id-collision` imposes (§14.12.2, declared in
+  // the v38 FIFO-precedence paragraph as the named non-blocker of the
+  // pass-stop rule; a drain outcome, not a record kind or faultKind):
+  "duplicate-channel-refusal",
   // faultKinds (also in the union; listed for when region parsing shifts):
   "channel-id-collision", "group-plan-mismatch", "policy-digest-mismatch",
   "queue-receipt-divergence", "fold-summary-unsupported-version",

@@ -961,3 +961,46 @@ test("audit C4-3: end-to-end class-(a) closure — detection barrier, retirement
   assert.ok(rescan.faults.some((f) => f.kind === "queue-receipt-divergence" && f.seq === 3),
     "a foreign-channel drift fault is never closed by this retirement (class (b) is individual)");
 });
+
+test("postqueue terra C1 T1-F2: a REFUSED singleton with payload divergence vs its matched act faults queue-payload-divergence", () => {
+  // §14.10.3's full scan visits EVERY durable entry: P2 integrity is
+  // not channel-refusal-exempt. v1 of the refused path checked only
+  // intra-group duplicate/drift and never compared the payload to a
+  // matched act, so the equivalent non-refused entry faulted while
+  // the refused one stayed silent — the retirement barrier could
+  // close a collision episode over an undetected byte divergence.
+  const e = {
+    seq: 1, channelOpenRecordId: "cor-dup", channelId: "C", actId: "A",
+    queueReceiptId: "r1", payload: "AAA", drained: false, voided: false,
+  };
+  const acts = [{ channelOpenRecordId: "cor-dup", channelId: "C", actId: "A", queueReceiptId: "r1", payload: "BBB", effectSettled: true } as never];
+  const scan = preDrainScan({ entries: [e], acts, duplicateChannelOpenRecordIds: ["cor-dup"] });
+  assert.equal(scan.faults.some((f) => f.seq === 1 && f.kind === "queue-payload-divergence"), true,
+    "refusal is drain exclusion, not fault suppression: the P2 payload half fires on refused rows too");
+  assert.equal(scan.drainable, false);
+  // Receipt drift on a refused singleton vs its matched act, likewise.
+  const drift = { ...e, queueReceiptId: "rX" };
+  const scan2 = preDrainScan({ entries: [drift], acts: [{ channelOpenRecordId: "cor-dup", channelId: "C", actId: "A", queueReceiptId: "r1", payload: "AAA", effectSettled: true } as never], duplicateChannelOpenRecordIds: ["cor-dup"] });
+  assert.equal(scan2.faults.some((f) => f.seq === 1 && f.kind === "queue-receipt-divergence"), true,
+    "the P2 receipt half on a refused singleton matches the live-path solo rule");
+});
+
+test("postqueue terra C1 T1-F2: ambiguous log matches are detected on REFUSED-channel entries too", () => {
+  // The ambiguity is a property of the LOG below the refusal (a
+  // TRIPLE carried by two owner-acts), not of the channel that cited
+  // it — retirement's ALL-entries predicate must see it before the
+  // collision episode closes.
+  const e = {
+    seq: 1, channelOpenRecordId: "cor-dup", channelId: "C", actId: "A",
+    queueReceiptId: "r1", payload: "{}", drained: false, voided: false,
+  };
+  const acts = [
+    { channelOpenRecordId: "cor-dup", channelId: "C", actId: "A", queueReceiptId: "r1", payload: "{}", effectSettled: true } as never,
+    { channelOpenRecordId: "cor-dup", channelId: "C", actId: "A", queueReceiptId: "r1", payload: "{}", effectSettled: true } as never,
+  ];
+  const scan = preDrainScan({ entries: [e], acts, duplicateChannelOpenRecordIds: ["cor-dup"] });
+  const amb = scan.faults.find((f) => f.kind === "ambiguous-log-match");
+  assert.ok(amb !== undefined, "a refused entry whose triple is carried by 2 acts faults ambiguous-log-match in the SCAN");
+  assert.equal(amb && amb.seq, 1);
+  assert.equal(scan.drainable, false, "ambiguity blocks the pass even on a refused row");
+});
