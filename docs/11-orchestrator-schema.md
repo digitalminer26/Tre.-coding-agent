@@ -243,6 +243,7 @@ mechanism).
 | 2026-11-18 | §14.12.3, §14.12.4b, tooling | **c27 consistency audit (v34, read-only, against commit `819dcd8`) and the mechanical gate (option D of the v33 assessment): 1 MAJOR finding — **C27-F1**: the v33 fold's span replacement swallowed the v32 sentence "A closed fault is never reopened by an unsupported read, and no later validation rewrites it." (present in `3a89fb9`, absent in `819dcd8` — a patch-induced deletion, the exact defect class the audit arc kept finding in prose). Restored verbatim from `3a89fb9`; the v33 D6 rule is unaffected by the restoration (D6 ADMITS closed boundaries at capable gates; it never reopened faults). Registered `scripts/contract-check.mjs` — a pure-stdlib-node consistency gate over this contract, wired into quality-check.sh as step 8: C1 status-line uniformity, C2 version propagation, C3 ledger mechanics (termination + newest-row DECISIONS-REQUIRED: 0), C4 faultKind↔identity-tuple closure, C5 decision-enum two-site agreement, C6 undecided-authority idiom ban, C7 kind-shaped-term ratchet, C8 pinned-clause registry (12 clauses from folds v29–v34 must survive every edit; C27-F1 is the first casualty-then-pinned). Each check proven to fire by fault injection against a copy of this file. No contract semantics changed beyond the restoration; no new record kind. DECISIONS-REQUIRED: 0** |
 | 2026-11-21 | §14.11.5, §14.12.1, §14.12.5, §14.13.1, §14.13.3, §14.13.7, §14.14.4, §14.14.6, §14.15 (status v34→v35) | **v35 OWNER RATIFICATION OF ALL SIXTEEN OPEN O-* DECISIONS (owner message 2026-11-21; review sheet `docs/audits/o-decisions-review-v34.md`).** O-G2-1…7, O-G3-1, O-G3-2, O-G4-1, O-G4-2, O-G4-4, O-G5-1, O-G5-2 and O-G5-3 are ratified as drafted (per-decision outcomes in the §14.11.5 / §14.12.5 / §14.13.7 / §14.14.6 decision notes — O-G3-2 ratified TIERED, the §14.12.1 policy field carries both tiers; O-G5-3's optional same-norm re-verify condition DECLINED, §14.14.4 unchanged on that point). **O-G4-3 DECIDED AGAINST the drafted default** — the sole against-default decision of the batch; the O-G4-3 decision note and the §14.13.3 amendment own the scope rule. No open O-* decision remains; the next ratification is per-section formality (the shared-interface dependency-impact rule still governs shared-interface edits). DECISIONS-REQUIRED: 0 | Owner ratification — full O-* batch (v35) |
 | 2026-11-21 | §14.12.1, §14.12.3, §14.12.4 record 1, §14.13.3, §14.13.4a, §14.13.4a intent-phase | (v36) **v36 — terra audit fold of the v35 follow-up (F1–F4, CHANGES REQUESTED on the uncommitted v35 text).** F1: tier is per-kind (`sufK0` over the current round's kind only, requiredStreak(null)=2, requiredStreak(prose)=3); the cross-kind condition is removed and its worked examples corrected. F2: `roundKind` is derived at manifest open from `targetPath` ∈ `policy.convergence.contractTextPaths`; ambiguous targets REFUSE the open (no unkinded contract round). F3: `recoveryClass` is fixed at `call-started` mint from the durable prefix; no lineage-flip reclassification; `spend-class-relayer` fires only on a prefix-unsupported stored value. F4: a reconciled dispatch-level amount is `initial` unless the owner act carries an explicit `{initialUsd, recoveryUsd}` split. Owner-ratified decisions (O-G3-2 tiering, O-G4-3 ring-fence) unchanged. DECISIONS-REQUIRED: 0 | v36 terra fold of v35 F1–F4 |
+| 2026-11-24 | §14.12.3, §14.12.2 | (v37) **v37 — Terra follow-up to the queue audit (faultKind closure for identical duplicate queue rows):** `duplicate-identical-row` added to the closed faultKind union and bound to an identity tuple (c4 closure); the fault is raised by the pre-drain scan for a queue row byte-identical (triple, payload, receipt) to an earlier same-triple row, which the drift algorithm cannot see; retirement closes it under the ALL-entries predicate. Retirement now names entries by queue `seq` (receipt ids are not unique when duplicate rows exist). Status v36→v37 on all five G2–G5 sections. DECISIONS-REQUIRED: 0 | owner option A (queue audit follow-up) |
 | 2026-11-21 | §14.12.1 tier predicate, §14.12.4 record 1 (`roundKind`) + faultKind enum (`spend-class-relayer`), §14.13 verdict table + stable identity tuples, §14.13.3 (F3 ring-fence classification), §14.13.4a intent-phase record (`recoveryClass`) [v36 c10 m1 correction: the field list this row extended is §14.13.4a; the original cell misread it as §14.14.1, the G5 scopeRefs amendment — corrected, history otherwise verbatim] | **v35 AUDIT FOLLOW-UP FOLD (audit findings F1–F4 from the post-ratification read-only review of the v35 text, owner session 2026-11-21): all four findings closed in the contract; this row is the fold summary, the current-version marker stays on the owner-ratification row above.** F1/F2: the required-streak tier is pinned to a durable `roundKind` field on `auditor-manifest` (closed enum `{null | "prose-contract"}`, malformed round fails closed unkinded) with a per-kind suffix-streak predicate in §14.12.1 — round of kind T0 converges iff the current round is clean AND `sufT0 ≥ T0` AND for every lower tier T < T0: `sufT < T` OR `sufT0 ≥ cleanRoundsRequiredProseContract` (no skipping-laundering hole: worked examples bound both directions — clean code ×2 then prose ×1 is NOT converged; clean prose ×3 then code ×1 IS converged) — wired into the §14.13 converged row. **[SUPERSEDED by the v36 fold below (F1): the cross-kind lower-tier condition is REMOVED — the tier is the per-kind suffix streak `sufK0` over the current round's kind only; this sentence is history of the v35 text, not current behavior.]** F3: recovery-class classification is now a COMPUTED DURABLE field `recoveryClass` on every `intent-phase` record (§14.13.3 rule: attempt ≥ 2 ⇒ recovery; torn-tail/crash-retry under attempt 1 ⇒ initial once the `retryOfCallId` lineage root settles `proven-not-issued`; mixed dispatches split per-call; append-validated; pre-v35 logs derive from the prefix; §14.14.1 field list extended) — the ring-fence projection reads the field, reconciliation keeps `spentUsd` at full observed spend. F4: new closed-enum faultKind `spend-class-relayer` (anti-relabel detection: stored `recoveryClass` vs ledger-derived class, detected by the projection replay pass; OPEN fault suspends the ring-fence exemption — fail closed on a disputed signal; disposition releases, deliberate relabel refused; identity tuple (faultKind, affectedRecordId), never `disproven-authority`) — closes the §14.13.3 mandated-a-fault-the-enum-could-not-represent gap (cycle-10-finding-9 pattern). Contract-check extended to the descriptors; 40 checks pass on v35, full unit suite green. DECISIONS-REQUIRED: 0 | v35 audit follow-up F1–F4 fold |
 | 2026-11-18 | §14.12.3, §14.12.4b | **OWNER DECISION D6 recorded (option A, version-capable consumer):** shared admission/retirement of a closed `fold-summary-unsupported-version` boundary requires the deciding shared gate to replay with a reader at a version ≥ the boundary's `foldSummaryVersion` — the gate's own replay verification IS the authoritative validation (no new record kind; recomputation is the sole authority); a gate below the version fails closed and never admits on the explanation alone; §14.12.4b registration clause: a future foldSummary version bump must restate D6 sufficiency or register a durable validation-record kind in the same revision, else out of contract. Closes the C25-B1 DECISIONS-REQUIRED item. DECISIONS-REQUIRED: 0 | Owner decision D6 — shared admission (v33) |
 | 2026-11-18 | §14.12.3, §14.12.4b | **v31 audit (read-only, commit `36885ac`): CHANGES REQUESTED — 1 BLOCKER + 5 MAJOR (v32 consistency fixes, C25-B1..B5, plus the terminator). Fixes: C25-B1 unsupported-version closure narrowed to rules the schema can express (no new record kind; shared admission for closed unsupported-version boundaries is an owner decision, fail closed meanwhile); C25-B2 intake dedup of closed faults; C25-B3 restored blob inert until the disposition (crash-safe); C25-B4 boundary set bounded to its own prefix; C25-B5 digest-null wording vs canonical boundaryId; dangling F5 cross-reference corrected.** DECISIONS-REQUIRED: 1 (shared admission of closed unsupported-version boundaries, C25-B1) | TERRA v31 audit consistency pass |
@@ -6252,7 +6253,7 @@ Verbatim owner replies on the eight review points; folded as this v2:
 
 ### 14.11 Spec norm state (G2 — ratification as parseable state)
 
-**Status: DRAFT v36 (2026-11-21; v36 = terra fold of v35 F1–F4), batched draft of G2–G5 (§14.11–§14.14).
+**Status: DRAFT v37 (2026-11-21; v36 = terra fold of v35 F1–F4), batched draft of G2–G5 (§14.11–§14.14).
 v35 folds the owner ratification of ALL sixteen O-* open decisions (O-G2-1…7, O-G3-1…2, O-G4-1…4, O-G5-1…3 — owner message 2026-11-21; O-G4-3 decided AGAINST the drafted default: recovery spend is ring-fenced under §14.7, see the O-G4-3 decision note and the v35 Change Ledger row; the remaining folds are ratifications of drafted defaults — this section's seven O-G2-* decisions are ratified as drafted);
 v34 folds the c27 consistency audit (C27-F1 restoration + mechanical gate; see the c27 Change Ledger row); v33 records owner decision D6 (shared admission of closed unsupported-version boundaries; see the v33 Change Ledger row); v32 folds the v31 audit consistency fixes (C25-B1..B5; see the c25 Change Ledger row); v31 folds the v30 internal review (C24-F1..F6; see the c24 Change Ledger row); v30 folds terra cycle-23 findings 1–7 (1 BLOCKER + 5 MAJOR + 1 MINOR; see the c23 Change Ledger row); v29 folds terra cycle-22 findings 1–5 (1 BLOCKER + 4 MAJOR; see the
 c22 Change Ledger row); v28 folds terra cycle-21 findings 1–4 (1 BLOCKER + 3 MAJOR; see the
@@ -6300,7 +6301,7 @@ successor impersonation); pin invalidation across task rewrites;
 refusal→filing crash-atomic protocol; typed P13 payloads. Separable per
 section EXCEPT shared-interface edits (`scopeRefs`, norm identity,
 verdict table) reopen consumers for dependency-impact review. NOT
-IMPLEMENTED; post-P0 additive per §14.9. No module is touched.**
+IMPLEMENTED; post-P0 additive per §14.9. No module is touched.** v37: status bump only — duplicate-identical-row faultKind closure (queue audit follow-up); no other §14 semantics changed.
 
 **Purpose.** §14.10's `affectedNorm` POINTS at normative text; nothing
 yet says whether that text is settled. Today "PENDING owner ratification"
@@ -6790,7 +6791,7 @@ ratified in another.
 
 ### 14.12 Convergence stop rule as data (G3 — the verdict, not "auditor says clean")
 
-**Status: DRAFT v36 (2026-11-21; v36 = terra fold of v35 F1–F4), batched with §14.11/§14.13/§14.14
+**Status: DRAFT v37 (2026-11-21; v36 = terra fold of v35 F1–F4), batched with §14.11/§14.13/§14.14
 (v35: owner ratification of the G3 decisions folded — O-G3-1 `owner-only` and O-G3-2 `cleanRoundsRequired` = 2 floor with the prose-contract tier at 3, see the O-G3-* decision notes and the v35 Change Ledger row); v34: c27 consistency audit folded (C27-F1 restoration, see the c27 Change Ledger row); (v33: owner decision D6 folded (shared admission, see the v33 Change Ledger row); v32: v31 audit consistency fixes C25-B1..B5, see the c25 Change Ledger row; v31: v30 internal review C24-F1..F6 folded, see the c24 Change Ledger row; v30: terra cycle-23 findings 1–7 folded, see the c23 Change Ledger row; v29: terra cycle-22 findings 1–5 folded, see the c22 Change Ledger row; v28: terra cycle-21 findings 1–4 folded, see the c21 Change Ledger row; v27: terra cycle-20 findings 1–4 folded, see the c20 Change Ledger row; v26: terra cycle-19 findings 1–5 folded, see the c19 Change Ledger row; v25: terra cycle-18 findings 1–6 folded, see the c18 Change Ledger row; v24: terra cycle-17 findings 1–6 folded, see the c17 Change Ledger row; v17: terra cycle-11 findings 1–8 folded, see the c11 Change Ledger
 row; v16: terra cycle-10 findings folded, see the c10 Change Ledger row;
 v13: self-audit findings 1–7 folded, see the v13 Change Ledger row;
@@ -6827,7 +6828,7 @@ refusal carries full payload; counters = replay recurrence. v3
 (terra c1): append-only manifest/completion/retry event kinds; GLOBAL
 open-blocker check; cycle-boundary cutoff as the authoritative freeze;
 persisted streakAfter/confirmingUsed; owner finding-hold record;
-opinion-finding closing channels restricted.**
+opinion-finding closing channels restricted.** v37: status bump only — duplicate-identical-row faultKind closure (queue audit follow-up); no other §14 semantics changed.
 
 **Purpose.** HANDOFF G3: "auditor says clean" is disproven as a stop
 condition by this repo's own history (P6 cycle-4 ACCEPT overturned by an
@@ -8001,7 +8002,7 @@ ONE definition; 14.12.2 and 14.14.4 reference THIS paragraph):**
   exceeds the reader) routed to
   `fold-summary-unsupported-version`. The fault record: `{ envelope,
   faultKind: "counter-divergence" | "fenceless-boundary" |
-  "disproven-authority" | "duplicate-fence" | "policy-digest-mismatch"
+  "disproven-authority" | "duplicate-fence" | "duplicate-identical-row" (v37, Terra follow-up) | "policy-digest-mismatch"
   (v9) | "group-plan-mismatch" (v13, audit finding 2) | "clock-domain" (v11, c9-M14, units + direction pinned v12
   per D4-a — a finalization-stall elapsed value that is NEGATIVE,
   or a `quiesce-stall` whose claimed `waitedMs` disagrees with its
@@ -8077,6 +8078,7 @@ ONE definition; 14.12.2 and 14.14.4 reference THIS paragraph):**
   unbound defect again as in c9-B4); `channel-id-collision` =
   (faultKind, affectedRecordId = the SECOND channel-open recordId),
   boundaryId null (v15, cycle-10 audit finding 9); `unreleased-headroom` = (faultKind, boundaryId, affectedRecordId = the unit's residual disposition record), digests null (v19); `spend-class-relayer` = (faultKind, affectedRecordId = the disagreeing `call-started` recordId), boundaryId null, digests null (v35, audit follow-up F4 — one fault per record; evidenceRefs name the attempt-ledger span, evidence is never an identity member);
+  `duplicate-identical-row` = (faultKind, affectedRecordId = the REPEAT queue entry; firstSeq is evidence, not identity), boundaryId null (v37: a queue row whose triple, payload AND receipt are byte-identical to an earlier same-triple row; no drift exists, so it is not a `queue-receipt-divergence`; required fields: affectedRecordId + evidenceRefs naming the first-appended entry; digests null; detection at the pre-drain scan; UNCLEAN needs-owner until a `history-integrity-disposition` closes it; closed by `retire-duplicate-channel` under the same ALL-entries predicate as queue-receipt-divergence)
   `queue-receipt-divergence` = (faultKind, affectedRecordId = the drifting queue entry (v20, cycle-13 finding 6)), boundaryId null (v19 finding 4) (v15, cycle-10
   audit finding 6 — detection is per act identity, so one tuple per
   drifted act; a second queue entry drifting for the same act is
@@ -8856,7 +8858,7 @@ selection. It consumes `producer.model` (§14.10 v5 rename of
 
 ### 14.13 Design-cycle budget (G4 — the rounds/time/spend cap)
 
-**Status: DRAFT v36 (2026-11-21; v36 = terra fold of v35 F1–F4), batched with §14.11/§14.12/§14.14
+**Status: DRAFT v37 (2026-11-21; v36 = terra fold of v35 F1–F4), batched with §14.11/§14.12/§14.14
 (v35: owner ratification of the G4 decisions folded — O-G4-1/2/4 ratified as drafted, **O-G4-3 decided AGAINST the drafted default: recovery spend of cycle-dispatched tasks is RING-FENCED under §14.7 and excluded from the cycle projection**, see the O-G4-3 decision note, the §14.13.3 amendment, and the v35 Change Ledger row); v34: c27 consistency audit folded (C27-F1 restoration, see the c27 Change Ledger row); (v33: owner decision D6 folded (shared admission, see the v33 Change Ledger row); v32: v31 audit consistency fixes C25-B1..B5, see the c25 Change Ledger row; v31: v30 internal review C24-F1..F6 folded, see the c24 Change Ledger row; v30: terra cycle-23 findings 1–7 folded, see the c23 Change Ledger row; v29: terra cycle-22 findings 1–5 folded, see the c22 Change Ledger row; v28: terra cycle-21 findings 1–4 folded, see the c21 Change Ledger row; v27: terra cycle-20 findings 1–4 folded, see the c20 Change Ledger row; v26: terra cycle-19 findings 1–5 folded, see the c19 Change Ledger row; v25: terra cycle-18 findings 1–6 folded, see the c18 Change Ledger row; v24: terra cycle-17 findings 1–6 folded, see the c17 Change Ledger row; v17: terra cycle-11 findings 1–8 folded, see the c11 Change Ledger
 row; v16: terra cycle-10 findings folded, see the c10 Change Ledger row;
 v13: self-audit findings 1–7 folded, see the v13 Change Ledger row;
@@ -8890,7 +8892,7 @@ extensible; converged needs no next-cycle admission. v3
 (terra c1): intervals close only when ALL dispatches are terminal;
 elapsed-time unknowns fail closed; distinct spend-reconciliation record
 from budget-extension; one admit per cycle number, retries attributed
-inside the admitted cycle.**
+inside the admitted cycle.** v37: status bump only — duplicate-identical-row faultKind closure (queue audit follow-up); no other §14 semantics changed.
 
 **Purpose.** §14.7 budgets are per-*recovery* (per task, per attempt).
 The audit-fix loop needs a separate budget per *design cycle* (one
@@ -10516,7 +10518,7 @@ work; G4 only gates whether a cycle may start).
 
 ### 14.14 Finding partitioning (G5 — which findings may run in parallel)
 
-**Status: DRAFT v36 (2026-11-21; v36 = terra fold of v35 F1–F4), batched with §14.11–§14.13 (v35: owner ratification of the G5 decisions folded — O-G5-1/2 ratified as drafted; O-G5-3 ratified as drafted (**NO wave-void** — refusals are per-candidate, the cycle goes unclean) and the owner DECLINED the optional same-norm re-verify condition, so §14.14.4 stands unchanged on that point, see the O-G5-3 decision note and the v35 Change Ledger row); v34: c27 consistency audit folded (C27-F1 restoration, see the c27 Change Ledger row); (v33: owner decision D6 folded (shared admission, see the v33 Change Ledger row); v32: v31 audit consistency fixes C25-B1..B5, see the c25 Change Ledger row; v31: v30 internal review C24-F1..F6 folded, see the c24 Change Ledger row; v30: terra cycle-23 findings 1–7 folded, see the c23 Change Ledger row; v29: terra cycle-22 findings 1–5 folded, see the c22 Change Ledger row; v28: terra cycle-21 findings 1–4 folded, see the c21 Change Ledger row; v27: terra cycle-20 findings 1–4 folded, see the c20 Change Ledger row; v26: terra cycle-19 findings 1–5 folded, see the c19 Change Ledger row; v25: terra cycle-18 findings 1–6 folded, see the c18 Change Ledger row; v24: terra cycle-17 findings 1–6 folded, see the c17 Change Ledger row; v17:
+**Status: DRAFT v37 (2026-11-21; v36 = terra fold of v35 F1–F4), batched with §14.11–§14.13 (v35: owner ratification of the G5 decisions folded — O-G5-1/2 ratified as drafted; O-G5-3 ratified as drafted (**NO wave-void** — refusals are per-candidate, the cycle goes unclean) and the owner DECLINED the optional same-norm re-verify condition, so §14.14.4 stands unchanged on that point, see the O-G5-3 decision note and the v35 Change Ledger row); v34: c27 consistency audit folded (C27-F1 restoration, see the c27 Change Ledger row); (v33: owner decision D6 folded (shared admission, see the v33 Change Ledger row); v32: v31 audit consistency fixes C25-B1..B5, see the c25 Change Ledger row; v31: v30 internal review C24-F1..F6 folded, see the c24 Change Ledger row; v30: terra cycle-23 findings 1–7 folded, see the c23 Change Ledger row; v29: terra cycle-22 findings 1–5 folded, see the c22 Change Ledger row; v28: terra cycle-21 findings 1–4 folded, see the c21 Change Ledger row; v27: terra cycle-20 findings 1–4 folded, see the c20 Change Ledger row; v26: terra cycle-19 findings 1–5 folded, see the c19 Change Ledger row; v25: terra cycle-18 findings 1–6 folded, see the c18 Change Ledger row; v24: terra cycle-17 findings 1–6 folded, see the c17 Change Ledger row; v17:
 terra cycle-11 findings 1–8 folded, see the c11 Change Ledger row; v16:
 terra cycle-10 findings folded, see the c10 Change Ledger row; the v13
 gitlink fold (D3-a amendment) lives in THIS section though its header
@@ -10547,7 +10549,7 @@ authority. v3 (terra
 c1): git-conflict overclaim withdrawn (non-overlapping same-file edits
 merge CLEANLY) — mandatory rename-aware scope-escape gate at P12;
 canonical anchor-stripped scope unions; dispatch-time partition SNAPSHOT
-record with cutoff; unscoped group = explicit whole-repo authorization.**
+record with cutoff; unscoped group = explicit whole-repo authorization.** v37: status bump only — duplicate-identical-row faultKind closure (queue audit follow-up); no other §14 semantics changed.
 
 **Purpose.** HANDOFF G5: findings that touch the same file or section must
 serialize; independent findings may run in parallel across workers
@@ -11275,7 +11277,7 @@ groups may run at once).
 
 ### 14.15 Batch draft: adversarial-audit scope and ratification order
 
-**Status: DRAFT v36 (2026-11-21; v36 = terra fold of v35 F1–F4; owner decisions D0–D4 + D5-a + D6 (v33, shared admission) + the full O-* ratification of 2026-11-21 (v35 — all sixteen O-G2/G3/G4/G5 decisions, O-G4-3 against the drafted default; see the v35 Change Ledger row), the
+**Status: DRAFT v37 (2026-11-21; v36 = terra fold of v35 F1–F4; owner decisions D0–D4 + D5-a + D6 (v33, shared admission) + the full O-* ratification of 2026-11-21 (v35 — all sixteen O-G2/G3/G4/G5 decisions, O-G4-3 against the drafted default; see the v35 Change Ledger row), the
 v13/v14 self-audit folds, the v14 same-session review fold (findings
 1–5), the terra cycle-10 fold, the terra cycle-11 fold, the terra cycle-17
 fold, the terra cycle-19 fold, the terra cycle-20 fold and the terra
@@ -11284,7 +11286,7 @@ cycle-22 fold and the terra cycle-23 fold, see the
 v13/v14/v15/v16/v17/v24/v26/v27/v28/v29/v30/v31/v32/v33/v34 Change Ledger rows).** The
 four sections above are one
 contract drafted in one pass and attacked as one contract, with
-per-section disposition:
+per-section disposition: v37: status bump only — duplicate-identical-row faultKind closure (queue audit follow-up); no other §14 semantics changed.
 
 - **Audit order (suggested):** G1 amendment (§14.10.1 `scopeRefs`) →
   G2 (§14.11, supplies the digest ruling G1 deferred) → G3 (§14.12, consumes

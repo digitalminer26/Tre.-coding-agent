@@ -380,7 +380,10 @@ export type ScanFault =
    * and on replay both rows were indistinguishable and skipped
    * "already logged" — the duplicate vanished into clean
    * quiescence instead of being reported. A durable duplicate is
-   * an exactly-once violation: fault it, hold it for the owner. */
+   * an exactly-once violation: fault it, hold it for the owner.
+   * Contract: docs/11-orchestrator-schema.md v37 — `duplicate-identical-row`
+   * in the closed faultKind union, identity (faultKind, affectedRecordId =
+   * the repeat's seq). */
   | { kind: "duplicate-identical-row"; seq: number; identity: ActIdentity; firstSeq: number };
 
 export interface ScanInput {
