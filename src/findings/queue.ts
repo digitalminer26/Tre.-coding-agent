@@ -487,7 +487,32 @@ export function preDrainScan(input: ScanInput): ScanResult {
       faults.push({ kind: "ambiguous-log-match", seq: e.seq, identity: triple(e), matchCount: n });
     }
   }
-  for (const [, g] of refusedGroups) duplicatePairCheck(g, faults);
+  for (const [, g] of refusedGroups) {
+    duplicatePairCheck(g, faults);
+    // Terra C1 cycle T1-F1 (HIGH): the v37 contract pins duplicate and
+    // drift as INDEPENDENT relations — "an entry may fault BOTH kinds:
+    // receipts R1, R2, R2 against reference R1 faults the third entry
+    // as duplicate (of the second) AND drifting (vs R1)". v1 of the
+    // refused-channel path ran ONLY the duplicate pass, so a refused
+    // group with drifting receipts recorded no
+    // queue-receipt-divergence for the barrier — class (a) closure
+    // could never see the drift side of the same rows. Same reference
+    // rule as the live path: the matched owner-act's receipt when the
+    // act exists, else the first-appended entry's own receipt.
+    const matched = input.acts.find((a) => sameIdentity(g[0]!, a)) ?? null;
+    const reference = matched !== null ? matched.queueReceiptId : g[0]!.queueReceiptId;
+    for (const e of g) {
+      if (e.queueReceiptId !== reference) {
+        faults.push({
+          kind: "queue-receipt-divergence",
+          seq: e.seq,
+          identity: triple(e),
+          entryReceiptId: e.queueReceiptId,
+          referenceReceiptId: reference,
+        });
+      }
+    }
+  }
   // Group live, non-collision entries by TRIPLE.
   const byIdentity = new Map<string, QueueEntry[]>();
   const keyOf = (e: QueueEntry): string =>
@@ -670,6 +695,19 @@ export function drain(input: ScanInput, alreadyLoggedReceiptIds: Iterable<QueueR
     }
     if (dupChannels.has(e.channelOpenRecordId)) {
       refused.push({ seq: e.seq, reason: "duplicate-channel-refusal" });
+      // Terra C1 cycle T1-F2 (MED): scan/drain consistency. A
+      // pass-blocking fault recorded AT a refused row's seq (a
+      // duplicate or drift inside the refused group) must stop the
+      // pass exactly as a live-row fault does — v1 refused the rows
+      // and kept walking, so the scan reported `drainable: false`
+      // while a LATER first-channel entry appended (the probe:
+      // drainedSeqs [4] against drainable false). "FIRST FAILURE
+      // WINS" is position-based, not stream-based: the §14.10.3
+      // detection barrier requires the fault to be dispositioned
+      // before anything above it appends. First-channel progress
+      // resumes on the next pass, once the barrier fault is closed.
+      const blocking = scan.faults.find((x) => x.seq === e.seq && isPassBlockingFault(x));
+      if (blocking !== undefined) break;
       continue;
     }
     if (faultedSeqs.has(e.seq)) {

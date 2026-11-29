@@ -797,6 +797,57 @@ test("audit C4-1: identical rows on a REFUSED (duplicate) channel still fault du
   assert.deepEqual(dups.map((f) => [f.seq, f.firstSeq]), [[2, 1]], "the repeat is still detected on the refused channel");
 });
 
+test("terra T1-F1: a REFUSED group with receipts r1,r2,r2 faults the repeat BOTH ways — duplicate AND drift (v37 independence)", () => {
+  // The v37 text pins the two relations as independent: "receipts R1,
+  // R2, R2 against reference R1 faults the third entry as duplicate
+  // (of the second) AND drifting (vs R1)". v1 of the refused-channel
+  // path ran only the duplicate pass, so the barrier never recorded
+  // the drift side and class-(a) closure was incomplete.
+  const e = {
+    seq: 1, channelOpenRecordId: "cor-dup", channelId: "C", actId: "A",
+    queueReceiptId: "r1", payload: "{}", drained: false, voided: false,
+  };
+  const rows = [e, { ...e, seq: 2, queueReceiptId: "r2" }, { ...e, seq: 3, queueReceiptId: "r2" }];
+  const scan = preDrainScan({ entries: rows, acts: [], duplicateChannelOpenRecordIds: ["cor-dup"] });
+  const dups = scan.faults.filter((f) => f.kind === "duplicate-identical-row");
+  assert.deepEqual(dups.map((f) => [f.seq, f.firstSeq]), [[3, 2]], "the repeat is a duplicate of the second row");
+  const drifts = scan.faults.filter((f) => f.kind === "queue-receipt-divergence");
+  assert.deepEqual(drifts.map((f) => [f.seq, f.referenceReceiptId]), [[2, "r1"], [3, "r1"]],
+    "r2 rows drift against the reference — BOTH kinds are recorded, each with its own disposition");
+});
+
+test("terra T1-F2: scan/drain consistency over a refused group — drainable:false NEVER coexists with an append above the blocking fault", () => {
+  // The refusal itself stays a per-entry non-blocker (C11-M7); but a
+  // duplicate fault RECORDED AT a refused row's seq is a pass blocker
+  // at that position. v1 kept walking past the refused rows and
+  // appended the later first-channel entry — drainedSeqs [4] against
+  // drainable:false. First-channel progress resumes once the barrier
+  // fault is dispositioned (modeled here by voiding the repeat, which
+  // the retirement's class-(a) closure does).
+  const e = {
+    seq: 1, channelOpenRecordId: "cor-dup", channelId: "C", actId: "A",
+    queueReceiptId: "r1", payload: "{}", drained: false, voided: false,
+  };
+  const rows = [e, { ...e, seq: 2, queueReceiptId: "r2" }, { ...e, seq: 3, queueReceiptId: "r2" },
+    { ...e, seq: 4, channelOpenRecordId: "cor-first", actId: "B", queueReceiptId: "rb" }];
+  const scan = preDrainScan({ entries: rows, acts: [], duplicateChannelOpenRecordIds: ["cor-dup"] });
+  assert.equal(scan.drainable, false);
+  const res = drain({ entries: rows, acts: [], duplicateChannelOpenRecordIds: ["cor-dup"] }, []);
+  assert.deepEqual(res.drainedSeqs, [], "no append over the unresolved duplicate fault, first channel included");
+  assert.equal(res.refused.some((x) => x.seq === 2 && x.reason === "duplicate-channel-refusal"), true,
+    "the pass stops AT the first refused row carrying a blocking fault (first failure wins); seq 3+ wait unreached");
+  assert.equal(res.refused.some((x) => x.seq === 3), false, "unreached entries are never refused — they await disposition");
+  // Post-disposition: the retirement voids EVERY undrained entry of
+  // the retired channel (class-(a) closure — seq 2 and 3 both), so no
+  // drift/duplicate stands in the group any more.
+  const post = rows.map((x) => (x.channelOpenRecordId === "cor-dup" ? { ...x, voided: true } : x));
+  const scan2 = preDrainScan({ entries: post, acts: [], duplicateChannelOpenRecordIds: ["cor-dup"] });
+  const blockers = scan2.faults.filter((f) => f.kind !== "duplicate-channel-refusal" && f.kind !== "queue-receipt-divergence");
+  assert.equal(blockers.length, 0, "no non-class-(a) blocker survives the void");
+  const res2 = drain({ entries: post, acts: [{ channelId: "C", actId: "B", queueReceiptId: "rb", payload: "{}", effectSettled: true } as never, { channelId: "C", actId: "A", queueReceiptId: "r1", payload: "{}", effectSettled: true } as never] }, []);
+  assert.equal(res2.drainedSeqs.includes(4), true, "first-channel entry drains once the barrier fault is closed");
+});
+
 test("audit C4-3: end-to-end class-(a) closure — detection barrier, retirement void, replay leaves no class-(a) fault", () => {
   // Models the §14.10.3 serialized sequence over the queue view:
   // (1) detection barrier: the prefix scan records the faults;
