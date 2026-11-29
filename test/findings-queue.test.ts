@@ -1168,3 +1168,31 @@ test("v38 round2 C3 T3-F3: a durable OPEN fault keeps blocking after its detecti
   assert.deepEqual(cleared.drainedSeqs, [3], "after disposition the pass proceeds past seq 2: the distinct row drains");
   assert.deepEqual(cleared.skippedSeqs, [1, 2], "the duplicate rows skip: their triple was consumed by the act");
 });
+
+test("v38 round2 C4 T4-F1: pass-level dedup key is INJECTIVE — NUL-bearing ids never collide across distinct triples", () => {
+  // ("a\0b","c","d") vs ("a","b\0c","d"): a raw \0 join makes these
+  // two DISTINCT triples produce the same key, so seq 2 was skipped
+  // as "already consumed" (probe: drainedSeqs [1], skippedSeqs [2]).
+  const a = { seq: 1, channelOpenRecordId: "a\u0000b", channelId: "c", actId: "d", queueReceiptId: "r1", payload: "P", drained: false, voided: false };
+  const b = { seq: 2, channelOpenRecordId: "a", channelId: "b\u0000c", actId: "d", queueReceiptId: "r2", payload: "P", drained: false, voided: false };
+  const res = drain({ entries: [a, b], acts: [] }, []);
+  assert.deepEqual(res.drainedSeqs, [1, 2], "distinct triples BOTH schedule — a delimiter-bearing id may not merge them");
+  assert.deepEqual(res.skippedSeqs, []);
+});
+
+test("v38 round2 C4 T4-F2 pin: (A,B,A)/(R1,R2,R3) with no act — every drift the anchor sees is faulted", () => {
+  // Stronger receipts than the T3-F1 example (every row drifts):
+  // seq 2 append-conflict + queue-receipt-divergence; seq 3
+  // queue-receipt-divergence only (byte-equal to the anchor).
+  const base = { channelOpenRecordId: "cor-1", channelId: "ch-1", actId: "A", drained: false, voided: false };
+  const rows = [
+    { ...base, seq: 1, queueReceiptId: "R1", payload: "A" },
+    { ...base, seq: 2, queueReceiptId: "R2", payload: "B" },
+    { ...base, seq: 3, queueReceiptId: "R3", payload: "A" },
+  ];
+  const scan = preDrainScan({ entries: rows, acts: [] });
+  assert.deepEqual(scan.faults.filter((f) => f.seq === 2).map((f) => f.kind).sort(),
+    ["append-conflict", "queue-receipt-divergence"], "payload AND receipt both differ from the anchor: both independent faults");
+  assert.deepEqual(scan.faults.filter((f) => f.seq === 3).map((f) => f.kind),
+    ["queue-receipt-divergence"], "byte-equal to the anchor: drift only, never a relabeled conflict");
+});

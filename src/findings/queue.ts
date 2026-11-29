@@ -990,7 +990,15 @@ export function drain(input: ScanInput, alreadyLoggedReceiptIds: Iterable<QueueR
     // even without a triple match (a stale act view must never turn
     // into a double append), but its absence can no longer enable an
     // append the triple view already forbids.
-    const tkey = `${e.channelOpenRecordId}\u0000${e.channelId}\u0000${e.actId}`;
+    // Terra v38 round-2 C4 T4-F1 (BLOCKER): the key must be an
+    // INJECTIVE encoding of the triple. v1 joined the raw components
+    // with \0 — IDs are unrestricted strings, so ("a\0b","c","d")
+    // and ("a","b\0c","d") collided: a distinct second triple was
+    // wrongly treated as already consumed (probe: drainedSeqs [1],
+    // skippedSeqs [2] for two DISTINCT triples). JSON.stringify of
+    // the tuple is injective — the same encoding the scan's group
+    // keys use.
+    const tkey = JSON.stringify([e.channelOpenRecordId, e.channelId, e.actId]);
     if (e.drained || matched !== null || logged.has(e.queueReceiptId) || scheduledTriples.has(tkey)) {
       skippedSeqs.push(e.seq); // triple already consumed (act / pass / claim)
       continue;
