@@ -1250,3 +1250,30 @@ test("v38 round2 C5 T5-F3: generator and array views are EQUIVALENT (one-shot it
   assert.deepEqual(gen.drainedSeqs, arr.drainedSeqs, "a one-shot iterable may not resurrect a dispositioned fault");
   assert.deepEqual(gen.skippedSeqs, arr.skippedSeqs);
 });
+
+test("v38 round2 C6 T6-F1: one-shot OPEN-fault view may not be consumed twice — array vs generator EQUIVALENT (open, not closed)", () => {
+  // Durable-only still-OPEN fault (no closed view supplied): seq 1's
+  // receipt drift was recorded earlier; the current act now MATCHES
+  // seq 1, so nothing is re-detected — only the durable open view
+  // keeps blocking. v1: the scan's new Set() exhausted the generator
+  // and the drain's merge saw nothing -> seq 2 appended past the
+  // undispositioned fault (probe: drainedSeqs [2], ownerHeld []).
+  const effect = { effectSettled: true } as never;
+  const mk = (seq: number, cor: string, qr: string, payload: string) =>
+    ({ channelOpenRecordId: cor, channelId: "ch-1", actId: "A", drained: false, voided: false, seq, queueReceiptId: qr, payload });
+  const rows = [mk(1, "cor-1", "R1", "P"), mk(2, "cor-2", "R2", "P")];
+  const acts = [{ channelOpenRecordId: "cor-1", channelId: "ch-1", actId: "A", queueReceiptId: "R1", payload: "P", effectSettled: true } as never];
+  const openArr = ["queue-receipt-divergence:1"];
+  const arr = drain({ entries: rows, acts, openFaultIdentities: openArr }, []);
+  const gen = drain({ entries: rows, acts, openFaultIdentities: openArr[Symbol.iterator]() }, []);
+  assert.deepEqual(gen.drainedSeqs, arr.drainedSeqs, "generator open view must behave like the array view");
+  assert.deepEqual(gen.ownerHeld, arr.ownerHeld);
+  assert.deepEqual(arr.drainedSeqs, [], "and BOTH stop at the durable open fault (no append past it)");
+
+  // Same trap at a duplicate-channel REFUSED row (T5-F2 shape).
+  const dupRows = [mk(1, "cor-dup", "R2", "P"), mk(2, "cor-1", "R1", "P")];
+  const dArr = drain({ entries: dupRows, acts: [], duplicateChannelOpenRecordIds: ["cor-dup"], openFaultIdentities: ["queue-receipt-divergence:1"] }, []);
+  const dGen = drain({ entries: dupRows, acts: [], duplicateChannelOpenRecordIds: ["cor-dup"], openFaultIdentities: ["queue-receipt-divergence:1"][Symbol.iterator]() }, []);
+  assert.deepEqual(dGen.drainedSeqs, dArr.drainedSeqs, "refused-row durable blocking: generator == array");
+  assert.deepEqual(dArr.drainedSeqs, []);
+});

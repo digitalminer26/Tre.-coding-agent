@@ -915,6 +915,16 @@ export function drain(input: ScanInput, alreadyLoggedReceiptIds: Iterable<QueueR
   // same id in openFaultIdentities → the drain treated the disposed
   // fault as blocking forever). Materialize ONCE; the scan gets the
   // same re-iterable Set.
+  // Terra v38 round-2 C6 T6-F1 (BLOCKER): the T5-F3 fix materialized
+  // `closedFaultIdentities` but left `openFaultIdentities` raw — the
+  // scan's `new Set(...)` consumed the generator and the durable
+  // merge below iterated the EXHAUSTED iterable (probe: generator
+  // open view `['queue-receipt-divergence:1']` + a now-matching act
+  // at seq 1 → the fault vanished from the merge and seq 2 appended
+  // past an undispositioned blocking fault, while the array input
+  // correctly drained []). EVERY Iterable view is now materialized
+  // ONCE at drain entry and the same Set handed to each consumer.
+  const openIds = new Set(input.openFaultIdentities ?? []);
   const closedIds = new Set(input.closedFaultIdentities ?? []);
   const scan = preDrainScan({
     ...input,
@@ -924,7 +934,7 @@ export function drain(input: ScanInput, alreadyLoggedReceiptIds: Iterable<QueueR
     // `drainable` must reflect the durable OPEN view too — a fault
     // recorded on an earlier pass (no longer re-detected) keeps the
     // queue non-drainable until dispositioned.
-    openFaultIdentities: new Set(input.openFaultIdentities ?? []),
+    openFaultIdentities: openIds,
   });
   const logged = new Set(alreadyLoggedReceiptIds);
   const drainedSeqs: number[] = [];
@@ -944,9 +954,11 @@ export function drain(input: ScanInput, alreadyLoggedReceiptIds: Iterable<QueueR
   // entry itself agree) the durable fault MUST keep blocking its
   // entry until dispositioned. A durable identity present in the
   // closed view is dispositioned — no longer blocking. (`closedIds`
-  // materialized above — T5-F3 — shared with the scan.)
+  // materialized above — T5-F3 — shared with the scan; `openIds`
+  // likewise — T6-F1, the merge iterates the SAME materialized set
+  // the scan got, never the raw iterable a second time.)
   const durableBlocking = new Map<number, ScanFault["kind"]>();
-  for (const id of input.openFaultIdentities ?? []) {
+  for (const id of openIds) {
     if (closedIds.has(id)) continue; // dispositioned since the fault was recorded
     const ix = id.indexOf(":");
     if (ix <= 0) continue;
