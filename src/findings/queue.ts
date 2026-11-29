@@ -825,6 +825,10 @@ export function drain(input: ScanInput, alreadyLoggedReceiptIds: Iterable<QueueR
   const logged = new Set(alreadyLoggedReceiptIds);
   const drainedSeqs: number[] = [];
   const skippedSeqs: number[] = [];
+  // T2-F1 (v38 round 2): triples consumed EARLIER IN THIS PASS — the
+  // exactly-once guard inside a single drain (the log view cannot see
+  // appends this pass has not made yet).
+  const scheduledTriples = new Set<string>();
   const refused: DrainResult["refused"] = [];
   const faultedSeqs = new Set(scan.faults.map((f) => f.seq));
   const ordered = [...input.entries].sort((a, b) => a.seq - b.seq);
@@ -871,10 +875,32 @@ export function drain(input: ScanInput, alreadyLoggedReceiptIds: Iterable<QueueR
       continue;
     }
     const matched = p1TransportMatch(e, input.acts);
-    if (e.drained || (matched !== null && logged.has(e.queueReceiptId))) {
-      skippedSeqs.push(e.seq); // redelivery dedup
+    // Terra C2 (v38 round 2) T2-F2 + T2-F1 (BLOCKERs): the skip
+    // predicate is the TRIPLE. §14.12.2 (v10 c8-M7 re-pin): the dedup
+    // key is the stable composite `(channelOpenRecordId, channelId,
+    // actId)` — the drain skips a queue entry whose FULL TRIPLE
+    // already appears in a log `owner-act`. v1 additionally required
+    // `logged.has(e.queueReceiptId)`, so a caller supplying an empty
+    // receipt view scheduled an ALREADY-CONSUMED act for a second
+    // append (probe: one live entry + one matching act + empty
+    // iterable → drainedSeqs [1]). Receipt equality is a P2 INTEGRITY
+    // check (the scan's job), never an additional matching condition
+    // here. T2-F1: dedup also covers the PASS ITSELF — a repeat row
+    // whose `duplicate-identical-row` fault was dispositioned closed
+    // shares its triple with the first row, and closing the FAULT
+    // never authorizes consuming the repeat: the first row in seq
+    // order consumes the triple, every later same-triple row is
+    // skipped. `alreadyLoggedReceiptIds` remains as a FAIL-CLOSED
+    // cross-check: a receipt the caller claims as logged is skipped
+    // even without a triple match (a stale act view must never turn
+    // into a double append), but its absence can no longer enable an
+    // append the triple view already forbids.
+    const tkey = `${e.channelOpenRecordId}\u0000${e.channelId}\u0000${e.actId}`;
+    if (e.drained || matched !== null || logged.has(e.queueReceiptId) || scheduledTriples.has(tkey)) {
+      skippedSeqs.push(e.seq); // triple already consumed (act / pass / claim)
       continue;
     }
+    scheduledTriples.add(tkey);
     drainedSeqs.push(e.seq);
   }
   // Quiescence is the predicate view over the POST-drain state: an

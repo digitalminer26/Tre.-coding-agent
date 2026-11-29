@@ -125,10 +125,19 @@ test("ndr-v-one-prefix-one-class: P3, the drain excuse and the stall site re-der
     effectException({ effectKind: "residual-cure", class: "derived-settlement", effectDigest: "x", expectedEffectDigest: "y" }),
     false,
   );
-  // A drain over this prefix neither owes nor stalls:
-  const res = drain({ entries: [cure], acts: [matched] }, []);
-  assert.deepEqual(res.outstanding, [], "the emptiness test passes with the exclusion");
-  assert.deepEqual(res.drainedSeqs, [1]);
+  // Terra C2 (v38 round 2, T2-F2): UNMATCHED the act itself is owed
+  // (P1 fails) — the drain schedules it and the exclusion keeps it
+  // OUT of `outstanding`-as-B-work only in the matched view below.
+  const res = drain({ entries: [cure], acts: [] }, []);
+  assert.deepEqual(res.drainedSeqs, [1], "unmatched cure drains");
+  assert.deepEqual(res.outstanding, [1], "unmatched: the act is owed (P1), the NDR-v exclusion never claims otherwise");
+  // Matched variant: the act already consumed the triple — the drain
+  // skips (v38 round 2, T2-F2: matched ⇒ skip, receipt view cannot
+  // override) and the NDR-v exclusion means the entry owes nothing:
+  // the emptiness test passes with the exclusion.
+  const resM = drain({ entries: [cure], acts: [matched] }, []);
+  assert.deepEqual(resM.outstanding, [], "matched + excluded: the emptiness test passes with the exclusion");
+  assert.deepEqual(resM.skippedSeqs, [1], "the consumed triple is never re-appended");
 });
 
 test("R5-C20P-3: a cure exited by residual-cure-cancel passes P1–P3 with the cancellation as clearing evidence", () => {
@@ -202,7 +211,10 @@ test("channel-id collision: duplicate channel's entries are refused per entry an
   const c2 = entry({ seq: 2, channelOpenRecordId: "cor-dup", channelId: "ch-1", actId: "A" });
   const input: ScanInput = {
     entries: [c1, c2],
-    acts: [act({ channelOpenRecordId: "cor-first", actId: "A" })],
+    // Terra C2 (v38 round 2, T2-F2): NO act for c1's triple — an act
+    // carrying it would mean the act is ALREADY consumed (the drain
+    // would skip c1, not drain it).
+    acts: [],
     duplicateChannelOpenRecordIds: ["cor-dup"],
   };
   const scan = preDrainScan(input);
@@ -224,7 +236,10 @@ test("voided entries are excluded from P1–P3, from the scan's pair formation, 
   const scan = preDrainScan({ entries: [dead1, dead2], acts: [] });
   assert.equal(scan.drainable, true, "voided entries form no duplicate pair");
   const live = entry({ seq: 3 });
-  const res = drain({ entries: [dead1, live], acts: [act({})] }, []);
+  // v38 round 2 (T2-F2): no act view — an act carrying `live`'s
+  // triple would consume it (skip), and this test pins the voided
+  // exclusion, not the dedup.
+  const res = drain({ entries: [dead1, live], acts: [] }, []);
   assert.deepEqual(res.refused, [{ seq: 1, reason: "voided" }]);
   assert.deepEqual(res.drainedSeqs, [3]);
 });
@@ -336,9 +351,18 @@ test("owed class-B work IS a stall candidate; exclusions and passes are not", ()
 test("drain skips an act whose queue-receipt id already appears as an owner-act (redelivery dedup), and partial drain replays idempotently", () => {
   const e1 = entry({ seq: 1, queueReceiptId: "r1", drained: true });
   const e2 = entry({ seq: 2, actId: "B", queueReceiptId: "r2" });
-  const res = drain({ entries: [e1, e2], acts: [act({}), act({ actId: "B", queueReceiptId: "r2" })] }, ["r1"]);
-  assert.deepEqual(res.skippedSeqs, [1]);
-  assert.deepEqual(res.drainedSeqs, [2]);
+  // Terra C2 (v38 round 2, T2-F2): e2's triple appears as an
+  // owner-act — the SKIP rides the triple (and the matching receipt
+  // id in the claim list, agreeing); v1 required BOTH a match and a
+  // claim-list hit and appended the consumed act (the title of this
+  // test pinned the behavior the code did NOT have).
+  const res = drain({ entries: [e1, e2], acts: [act({}), act({ actId: "B", queueReceiptId: "r2" })] }, ["r1", "r2"]);
+  assert.deepEqual(res.skippedSeqs, [1, 2], "drained flag and triple-match both skip");
+  assert.deepEqual(res.drainedSeqs, [], "no consumed act is ever appended twice");
+  // Unmatched entries with a claimed receipt skip too (fail-closed
+  // cross-check: a stale act view must not enable a double append).
+  const res2 = drain({ entries: [e2], acts: [] }, ["r2"]);
+  assert.deepEqual(res2.skippedSeqs, [2], "the claim list alone skips");
 });
 
 /* ── audit-cycle fixes: faulted-outstanding drain + missing-effect-view ── */
@@ -566,9 +590,12 @@ test("Flash c1 MEDIUM: a twin-carrying act log faults in the SCAN and blocks the
   assert.deepEqual(d2.refused.map((r) => r.reason), ["ambiguous-log-match"], "still refused");
   assert.deepEqual(d2.outstanding, [9], "C5-F1: the co-reported B condition survives in outstanding");
   assert.deepEqual(d2.ownerHeld, [9], "and the O hold co-exists");
-  // Control: ONE act, no fault, drains normally.
-  const d3 = drain({ entries: [entry({ seq: 9 })], acts: [act({})] }, []);
-  assert.deepEqual(d3.drainedSeqs, [9], "single-act control drains");
+  // Control: ONE act, no fault. v38 round 2 (T2-F2): the control is
+  // UNMATCHED — an act carrying the entry's triple consumes it (the
+  // drain skips, never re-appends); the fault-free drain path needs
+  // an unconsumed triple.
+  const d3 = drain({ entries: [entry({ seq: 9 })], acts: [] }, []);
+  assert.deepEqual(d3.drainedSeqs, [9], "unmatched control drains");
 });
 
 /* ── Terra audit cycle (F3 / F4) ────────────────────────────────────── */
@@ -628,16 +655,19 @@ test("Terra-F4: duplicate-channel-refusal is the NAMED non-blocker — later fir
   // freeze the pass — unlike every P2/append-protocol fault.
   const dup = entry({ seq: 1, channelOpenRecordId: "cor-dup", queueReceiptId: "rd" });
   const clean = entry({ seq: 2, channelOpenRecordId: "cor-1", queueReceiptId: "r2", actId: "B" });
+  // v38 round 2 (T2-F2): empty act view — the clean entry's triple
+  // must be UNCONSUMED for it to drain; the refusal-vs-block
+  // behavior this test pins is independent of the act view.
   const scan = preDrainScan({
     entries: [dup, clean],
-    acts: [act({ channelOpenRecordId: "cor-1", queueReceiptId: "r2", actId: "B" })],
+    acts: [],
     duplicateChannelOpenRecordIds: ["cor-dup"],
   });
   assert.equal(scan.drainable, true, "the named non-blocker never clears drainable");
   const res = drain(
     {
       entries: [dup, clean],
-      acts: [act({ channelOpenRecordId: "cor-1", queueReceiptId: "r2", actId: "B" })],
+      acts: [],
       duplicateChannelOpenRecordIds: ["cor-dup"],
     },
     [],
@@ -665,10 +695,14 @@ test("Terra audit C1r2-F1: the append-conflict path's KEPT-FIRST entry is P2-che
   assert.deepEqual(res.drainedSeqs, [], "seq 1 is NEVER appended over a drifted receipt");
   assert.equal(res.refused[0]?.seq, 1, "the pass stops at the kept entry's drift");
   // Control: kept entry agreeing on receipt AND payload with the act
-  // (only the later twin conflicts) — unchanged behavior: seq 1 drains.
-  const okScan = preDrainScan({ entries: [e1, e2], acts: [act({ queueReceiptId: "bad", payload: "X" })] });
+  // (only the later twin conflicts). v38 round 2 (T2-F2): the control
+  // drops the act view entirely — an act carrying the kept entry's
+  // triple means the act is already consumed (matched ⇒ skipped);
+  // the pinned point is that only the later row conflicts and the
+  // kept head still drains.
+  const okScan = preDrainScan({ entries: [e1, e2], acts: [] });
   assert.equal(okScan.faults.some((f) => f.seq === 1), false, "agreeing kept entry stays unfaulted");
-  const okRes = drain({ entries: [e1, e2], acts: [act({ queueReceiptId: "bad", payload: "X" })] }, []);
+  const okRes = drain({ entries: [e1, e2], acts: [] }, []);
   assert.deepEqual(okRes.drainedSeqs, [1], "control unchanged");
 });
 
@@ -1035,8 +1069,17 @@ test("v38 round2 C1 T1-F2: a dispositioned fault identity is never re-emitted �
   const post = preDrainScan({ entries: rows, acts: [], duplicateChannelOpenRecordIds: [], closedFaultIdentities: ["duplicate-identical-row:2"] });
   assert.deepEqual(post.faults, [], "a closed fault is never reopened by re-detection");
   assert.equal(post.drainable, true, "blocking is a property of OPEN faults only");
-  const res = drain({ entries: rows, acts: [{ channelOpenRecordId: "cor-1", channelId: "ch-1", actId: "A", queueReceiptId: "r1", payload: "{}", effectSettled: true } as never], duplicateChannelOpenRecordIds: [], closedFaultIdentities: ["duplicate-identical-row:2"] }, []);
-  assert.deepEqual(res.drainedSeqs, [1, 2], "the unchanged queue drains once the barrier fault is dispositioned");
+  // v38 round 2 (T2-F2 pin): NO act view — an act carrying the
+  // rows' triple would mean it is already consumed (both rows skip;
+  // post-disposition progress is scheduling the head row for an
+  // unconsumed triple).
+  const res = drain({ entries: rows, acts: [], duplicateChannelOpenRecordIds: [], closedFaultIdentities: ["duplicate-identical-row:2"] }, []);
+  // Terra C2 (v38 round 2, T2-F1): the barrier lift lets the PASS
+  // proceed, but closing the FAULT never authorizes consuming the
+  // repeat — seq 2 shares seq 1's triple, so the pass-level dedup
+  // skips it. Exactly-once per triple survives disposition.
+  assert.deepEqual(res.drainedSeqs, [1], "the first row drains once the barrier fault is dispositioned");
+  assert.deepEqual(res.skippedSeqs, [2], "the repeat row is skipped: its triple was consumed earlier in the pass");
 });
 
 test("v38 round2 C1 T1-F3: receipt AND payload halves are INDEPENDENT — co-occurring divergence emits BOTH durable faults", () => {
