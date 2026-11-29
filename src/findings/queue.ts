@@ -429,6 +429,23 @@ export function isPassBlockingFault(f: ScanFault): boolean {
   return f.kind !== "duplicate-channel-refusal";
 }
 
+/** A row is a DUPLICATE when its (payload, receipt) pair is byte-identical
+ * to an EARLIER same-triple row (§14.12.3, v37). Linear pass over the
+ * group in seq order; repeats of the same pair each fault against the
+ * FIRST occurrence (Map, not find — C4-5: no quadratic scan). */
+function duplicatePairCheck(group: readonly QueueEntry[], faults: ScanFault[]): void {
+  const firstSeqByPair = new Map<string, number>();
+  for (const e of group) {
+    const pairKey = JSON.stringify([e.payload, e.queueReceiptId]);
+    const firstSeq = firstSeqByPair.get(pairKey);
+    if (firstSeq !== undefined) {
+      faults.push({ kind: "duplicate-identical-row", seq: e.seq, identity: triple(e), firstSeq });
+    } else {
+      firstSeqByPair.set(pairKey, e.seq);
+    }
+  }
+}
+
 export function preDrainScan(input: ScanInput): ScanResult {
   const dupChannels = new Set(input.duplicateChannelOpenRecordIds ?? []);
   // Duplicate-channel detection first (the refusal is per entry, and
@@ -439,9 +456,21 @@ export function preDrainScan(input: ScanInput): ScanResult {
   // entries are excluded from the scan's pair formation (v20 c13
   // finding 5 — v19 left this scan pairing them).
   const ordered = [...live].sort((a, b) => a.seq - b.seq);
+  // C4-1: REFUSED (duplicate) channels are excluded from pair formation
+  // for conflict/drift (their refusal is the per-entry disposition), but
+  // the DUPLICATE check still runs over their rows — §14.10.3's detection
+  // barrier requires every duplicate scan over the pinned prefix before a
+  // retirement may append, and class (a) closure needs the fault to exist
+  // so retirement can close it. A refusal is drain exclusion, NOT fault
+  // suppression.
+  const refusedGroups = new Map<string, QueueEntry[]>();
   for (const e of ordered) {
     if (dupChannels.has(e.channelOpenRecordId)) {
       faults.push({ kind: "duplicate-channel-refusal", seq: e.seq, channelOpenRecordId: e.channelOpenRecordId });
+      const k = JSON.stringify([e.channelOpenRecordId, e.channelId, e.actId]);
+      const g = refusedGroups.get(k);
+      if (g) g.push(e);
+      else refusedGroups.set(k, [e]);
       continue;
     }
     // C10-F2 (flash audit #1): a TRIPLE carried by MORE THAN ONE log
@@ -458,6 +487,7 @@ export function preDrainScan(input: ScanInput): ScanResult {
       faults.push({ kind: "ambiguous-log-match", seq: e.seq, identity: triple(e), matchCount: n });
     }
   }
+  for (const [, g] of refusedGroups) duplicatePairCheck(g, faults);
   // Group live, non-collision entries by TRIPLE.
   const byIdentity = new Map<string, QueueEntry[]>();
   const keyOf = (e: QueueEntry): string =>
@@ -502,28 +532,10 @@ export function preDrainScan(input: ScanInput): ScanResult {
       }
       continue;
     }
-    // Terra audit C3T-1 / follow-up (C3-mixed): a row is a DUPLICATE
-    // when its (payload, receipt) pair is byte-identical to an EARLIER
-    // same-triple row, regardless of what the other rows in the group
-    // look like. Checked over the WHOLE group, before the payload-conflict
-    // and drift branches, so mixed groups (payload conflicts, receipt
-    // drift) still surface every repeat. The first occurrence of each
-    // pair is never a duplicate.
-    const seenPair = new Set<string>();
-    for (const e of group) {
-      const pairKey = JSON.stringify([e.payload, e.queueReceiptId]);
-      if (seenPair.has(pairKey)) {
-        const first = group.find((x) => x.payload === e.payload && x.queueReceiptId === e.queueReceiptId)!;
-        faults.push({
-          kind: "duplicate-identical-row",
-          seq: e.seq,
-          identity: triple(e),
-          firstSeq: first.seq,
-        });
-      } else {
-        seenPair.add(pairKey);
-      }
-    }
+    // Terra audit C3T-1 / follow-up (C3-mixed + C4-1): every repeat of
+    // an earlier same-(payload, receipt) row of the triple faults —
+    // linear pass, first occurrence of each pair is the anchor.
+    duplicatePairCheck(group, faults);
     const payloadSet = new Set(group.map((e) => e.payload));
     if (payloadSet.size > 1) {
       // Differing payloads: append-conflict, decided by the entries
@@ -882,6 +894,7 @@ export interface RetireValidation {
     | "voids-foreign-entry" // listed entry is not of the retired channel
     | "unknown-retire-id" // listed id resolves to NO queue entry at all
     | "unsorted-or-duplicate-list" // wire list not strictly ascending
+    | "duplicate-entry-seq" // C4-2: two entries share a queueId — the ID names one entry
     | "not-a-collision-decision"; // retire only valid on channel-id-collision
 }
 
@@ -911,7 +924,18 @@ export function validateRetire(voidedSeqs: readonly number[], input: ScanInput):
   if (input.retireChannelOpenRecordId === undefined || input.retireChannelOpenRecordId === "") {
     return { ok: false, reason: "not-a-collision-decision" };
   }
-  // Strictly-ascending check FIRST: the wire list must be the sorted
+  // C4-2 (fail closed at the boundary): the queue-entry identity rule of
+  // §14.12.2 says a queueId names EXACTLY ONE entry — a writer bug (or a
+  // hand-built view) with two entries on one seq would make a single
+  // listed id void both. Checked before anything about the wire list.
+  {
+    const seqSeen = new Set<number>();
+    for (const e of input.entries) {
+      if (seqSeen.has(e.seq)) return { ok: false, reason: "duplicate-entry-seq" };
+      seqSeen.add(e.seq);
+    }
+  }
+  // Strictly-ascending check: the wire list must be the sorted
   // list of exactly the affected ids; duplicates are refused here,
   // not silently folded by a Set.
   for (let i = 1; i < voidedSeqs.length; i++) {

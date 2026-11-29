@@ -753,9 +753,11 @@ test("queue audit follow-up (finding 3): a repeat of an EARLIER (payload, receip
   assert.equal(clean.faults.filter((f) => f.kind === "duplicate-identical-row").length, 0);
 });
 
-test("queue audit follow-up (finding 1): a duplicate-identical-row fault is closed by retirement as class (a)", () => {
-  // The retirement names the undrained repeat by queueId (= seq). Both
-  // duplicate-triple kinds share the same ALL-entries closure predicate.
+test("queue audit follow-up (finding 1): retirement validation accepts a repeat voided by queueId (= seq)", () => {
+  // validateRetire's side of class (a): the retirement names the
+  // undrained repeat by queueId. Fault CLOSURE itself is applied by
+  // the §14.10.3 procedure (tested end-to-end in the replay test
+  // below), not by validateRetire.
   const first = entry({ seq: 1, queueReceiptId: "r", channelOpenRecordId: "cor-dup", drained: true });
   const repeat = entry({ seq: 2, queueReceiptId: "r", channelOpenRecordId: "cor-dup" });
   const input: ScanInput = {
@@ -767,4 +769,67 @@ test("queue audit follow-up (finding 1): a duplicate-identical-row fault is clos
   assert.equal(validateRetire([2], input).ok, true, "the undrained repeat is voided by queueId");
   const scan = preDrainScan({ entries: [first, repeat], acts: [] });
   assert.equal(scan.faults.filter((f) => f.kind === "duplicate-identical-row").length, 1);
+});
+
+test("audit C4-2: a queueId naming TWO entries is refused fail-closed (one ID, one entry)", () => {
+  const base = entry({ seq: 1, queueReceiptId: "r", channelOpenRecordId: "cor-dup" });
+  const v = validateRetire([1], {
+    entries: [base, { ...base }], // a writer bug: two entries, one seq
+    acts: [],
+    retireChannelOpenRecordId: "cor-dup",
+    retireCollisionFaultOpen: true,
+  });
+  assert.equal(v.reason, "duplicate-entry-seq", "one listed id could void BOTH entries — malformed input, refused");
+});
+
+test("audit C4-1: identical rows on a REFUSED (duplicate) channel still fault duplicate-identical-row", () => {
+  // The refusal excludes the rows from draining; it does NOT suppress
+  // the duplicate fault the §14.10.3 detection barrier requires.
+  const dup = entry({ seq: 1, channelOpenRecordId: "cor-dup", queueReceiptId: "r" });
+  const repeat = entry({ seq: 2, channelOpenRecordId: "cor-dup", queueReceiptId: "r" });
+  const scan = preDrainScan({
+    entries: [dup, repeat],
+    acts: [],
+    duplicateChannelOpenRecordIds: ["cor-dup"],
+  });
+  assert.equal(scan.faults.filter((f) => f.kind === "duplicate-channel-refusal").length, 2, "both rows refused");
+  const dups = scan.faults.filter((f) => f.kind === "duplicate-identical-row");
+  assert.deepEqual(dups.map((f) => [f.seq, f.firstSeq]), [[2, 1]], "the repeat is still detected on the refused channel");
+});
+
+test("audit C4-3: end-to-end class-(a) closure — detection barrier, retirement void, replay leaves no class-(a) fault", () => {
+  // Models the §14.10.3 serialized sequence over the queue view:
+  // (1) detection barrier: the prefix scan records the faults;
+  // (2) validate + apply the retirement (void exactly the undrained
+  // collision entries); (3) replay the scan post-void. Class-(a)
+  // duplicate/divergence faults of the retired channel produce NO
+  // re-detection (voided entries are consumed fact); a foreign-
+  // channel drift fault (class (b)) STAYS OUTSTANDING.
+  const first = entry({ seq: 1, channelOpenRecordId: "cor-dup", queueReceiptId: "r", drained: true });
+  const repeat = entry({ seq: 2, channelOpenRecordId: "cor-dup", queueReceiptId: "r" });
+  const foreign = entry({ seq: 3, channelOpenRecordId: "cor-other", channelId: "ch-x", queueReceiptId: "x2" });
+  const foreignAct = act({ channelOpenRecordId: "cor-other", channelId: "ch-x", queueReceiptId: "x1" });
+  const input: ScanInput = {
+    entries: [first, repeat, foreign],
+    acts: [foreignAct],
+    retireChannelOpenRecordId: "cor-dup",
+    retireCollisionFaultOpen: true,
+  };
+  // (1) detection barrier: the duplicate of the retired channel is recorded.
+  const pre = preDrainScan({ entries: [first, repeat, foreign], acts: [foreignAct] });
+  assert.ok(pre.faults.some((f) => f.kind === "duplicate-identical-row" && f.seq === 2), "barrier records the duplicate");
+  // (2) the retirement validates and voids exactly seq 2.
+  assert.equal(validateRetire([2], input).ok, true);
+  const post = input.entries.map((e) => (e.seq === 2 ? { ...e, voided: true } : e));
+  // (3) replay: no fault re-detects over the retired triple...
+  const rescan = preDrainScan({ entries: post, acts: [foreignAct] });
+  const ofDupChannel = (f: (typeof rescan.faults)[number]): boolean => {
+    if ("identity" in f) return f.identity.channelOpenRecordId === "cor-dup";
+    if (f.kind === "duplicate-channel-refusal") return f.channelOpenRecordId === "cor-dup";
+    return false;
+  };
+  assert.equal(rescan.faults.filter(ofDupChannel).length, 0, "no class-(a) fault survives the retirement replay");
+  // ...while the class-(b) foreign drift fault stays outstanding.
+  assert.ok(rescan.faults.some((f) => f.kind === "queue-receipt-divergence" && f.seq === 3),
+    "a foreign-channel drift fault is never closed by this retirement (class (b) is individual)");
 });
