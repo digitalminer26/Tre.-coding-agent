@@ -1106,3 +1106,42 @@ test("Terra audit C3F2-1: edge-dedup key is injective — ids containing U+0000 
   const aToBC = fold.edges.filter((e) => e.from === "A" && e.to === "B\u0000C");
   assert.equal(aToBC.length, 1, "the first edge survives too");
 });
+
+test("Terra audit C3T-3: canonicalJson refuses sparse arrays — a hole never digests as the empty array", () => {
+  // `map` skips holes: Array(1) used to serialize as `[]`, so
+  // digestOf(Array(1)) === digestOf([]) and intakeLedgerFoldIntact
+  // accepted a fold with a MISSING node slot as identical to an
+  // empty fold — an integrity-check false negative.
+  assert.throws(() => canonicalJson(Array(1)), TypeError, "a sparse array is corruption, not input");
+  assert.throws(() => digestOf(Array(2)), TypeError);
+  assert.equal(canonicalJson([]), "[]", "the genuinely empty array still serializes");
+  const empty = foldLineage([]);
+  assert.throws(
+    () => intakeLedgerFoldIntact([], { ...empty, nodes: Array(1) } as never),
+    TypeError,
+    "a fold object with a hole in nodes can never pass as empty",
+  );
+});
+
+test("Terra audit C3T-2: a supersedes edge pointing FORWARD in the log throws — order is by position in the log", () => {
+  // [{older supersedes 'later'}, {later}] used to fold cleanly with
+  // 'older' as the chain HEAD "newest", terminalizing a record
+  // appended after it. Contract (fold.ts header): "Supersedes ORDER
+  // is by POSITION IN THE LOG".
+  assert.throws(
+    () =>
+      foldLineage([
+        { id: "older", closure: "open", correctionOf: [], supersedes: "later" },
+        { id: "later", closure: "open", correctionOf: [], supersedes: null },
+      ] as never),
+    LineageInputError,
+    "a forward supersedes edge is a producer bug — throw",
+  );
+  // Control: the time-correct direction folds.
+  const ok = foldLineage([
+    { id: "older", closure: "open", correctionOf: [], supersedes: null },
+    { id: "later", closure: "open", correctionOf: [], supersedes: "older" },
+  ] as never);
+  assert.equal(ok.heads.length, 1);
+  assert.equal(ok.heads[0], "later");
+});

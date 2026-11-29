@@ -671,3 +671,27 @@ test("Terra audit C1r2-F1: the append-conflict path's KEPT-FIRST entry is P2-che
   const okRes = drain({ entries: [e1, e2], acts: [act({ queueReceiptId: "bad", payload: "X" })] }, []);
   assert.deepEqual(okRes.drainedSeqs, [1], "control unchanged");
 });
+
+test("Terra audit C3T-1: an identical duplicate row (same triple, payload AND receipt) faults the scan — never drained twice, never invisible on replay", () => {
+  const e = {
+    seq: 1, channelOpenRecordId: "O", channelId: "C", actId: "A",
+    queueReceiptId: "r", payload: "{}", drained: false, voided: false,
+  };
+  const scan = preDrainScan({ entries: [e, { ...e, seq: 2 }], acts: [] });
+  const dup = scan.faults.filter((f) => f.kind === "duplicate-identical-row");
+  assert.equal(dup.length, 1, "the exact repeat faults in the scan");
+  assert.equal(dup[0]!.seq, 2, "the REPEAT is named, the first row stays drainable");
+  assert.equal(scan.drainable, false, "a pass-blocking fault stands");
+  const d = drain({ entries: [e, { ...e, seq: 2 }], acts: [] }, []);
+  assert.deepEqual(d.drainedSeqs, [1], "exactly once: only the first row drains");
+  assert.equal(d.refused.some((x) => x.seq === 2 && x.reason === "duplicate-identical-row"), true);
+  // Replay: first row already drained, the act logged with receipt r.
+  const act = { channelId: "C", actId: "A", queueReceiptId: "r", payload: "{}", effectSettled: true } as never;
+  const replay = drain({ entries: [{ ...e, drained: true }, { ...e, seq: 2 }], acts: [act] }, ["r"]);
+  assert.equal(replay.quiescent, false, "the duplicate never disappears into clean quiescence");
+  assert.equal(replay.ownerHeld.includes(2), true, "the duplicate row is an owner hold");
+  // Control: two entries same triple, DIFFERENT receipts — the
+  // drift algorithm handles them (no duplicate-identical-row fault).
+  const scan2 = preDrainScan({ entries: [e, { ...e, seq: 2, queueReceiptId: "r2" }], acts: [] });
+  assert.equal(scan2.faults.filter((f) => f.kind === "duplicate-identical-row").length, 0);
+});

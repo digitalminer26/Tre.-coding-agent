@@ -95,6 +95,17 @@ export function canonicalJson(value: unknown): string {
   }
   if (typeof value === "string") return JSON.stringify(value);
   if (Array.isArray(value)) {
+    // Terra audit C3T-3 (MEDIUM): `map` SKIPS HOLES — a sparse
+    // array serialized as `[]`, colliding with the empty array in
+    // the digest (intakeLedgerFoldIntact then accepts a fold whose
+    // node is MISSING as identical to a genuinely empty fold). The
+    // canonicalizer's domain is this module's pure structures, so a
+    // hole is corruption, never input: fail CLOSED.
+    for (let i = 0; i < value.length; i++) {
+      if (!Object.hasOwn(value, i)) {
+        throw new TypeError(`canonicalJson: sparse array (missing index ${i})`);
+      }
+    }
     return `[${value.map((el) => canonicalJson(el)).join(",")}]`;
   }
   if (typeof value === "object") {
@@ -258,16 +269,39 @@ export function foldLineage(entries: readonly LineageEntry[], opts: FoldOptions 
    * never a torn read of one. */
   const snapshot: { id: string; correctionOf: string[]; supersedes: string | null }[] = [];
   const ids = new Set<string>();
-  for (const e of entries) {
-    if (typeof e.id !== "string" || e.id.length === 0) {
-      throw new LineageInputError(`fold: entry id must be a non-empty string`);
+  // Terra audit C3T-2 (MEDIUM): the contract states "Supersedes
+  // ORDER is by POSITION IN THE LOG" — the replacing record must be
+  // appended AFTER the record it replaces. v1 validated existence
+  // and self-reference only, so `[{older supersedes later}, {later}]`
+  // folded cleanly with 'older' as the head "newest" of the chain:
+  // a first-appended record terminalized a record appended after
+  // it. Position is exactly the array order (the log), so the edge
+  // is checked against it.
+  const logPos = new Map<string, number>();
+  {
+    let pos = 0;
+    for (const e of entries) {
+      if (typeof e.id !== "string" || e.id.length === 0) {
+        throw new LineageInputError(`fold: entry id must be a non-empty string`);
+      }
+      if (ids.has(e.id)) {
+        throw new LineageInputError(`fold: duplicate record id '${e.id}'`);
+      }
+      ids.add(e.id);
+      logPos.set(e.id, pos);
+      pos++;
     }
-    if (ids.has(e.id)) {
-      throw new LineageInputError(`fold: duplicate record id '${e.id}'`);
-    }
-    ids.add(e.id);
   }
   for (const e of entries) {
+    if (e.supersedes !== undefined && e.supersedes !== null) {
+      const tPos = logPos.get(e.supersedes);
+      const sPos = logPos.get(e.id);
+      if (tPos !== undefined && sPos !== undefined && tPos > sPos) {
+        throw new LineageInputError(
+          `fold: '${e.id}' supersedes '${e.supersedes}' which is appended AFTER it (log positions ${sPos} → ${tPos}) — supersedes order is by position in the log`,
+        );
+      }
+    }
     validateEntry(e, ids);
     snapshot.push({
       id: e.id,

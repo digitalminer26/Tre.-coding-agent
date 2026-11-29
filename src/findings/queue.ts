@@ -371,7 +371,17 @@ export type ScanFault =
    * divergence passed the scan (`drainable: true`), the entry got
    * APPENDED, and P2 failed only later at evaluation — too late to
    * block the append. Byte integrity is a pre-drain condition. */
-  | { kind: "queue-payload-divergence"; seq: number; identity: ActIdentity };
+  | { kind: "queue-payload-divergence"; seq: number; identity: ActIdentity }
+  /** Terra audit C3T-1 (HIGH): the SAME row (triple, payload AND
+   * receipt byte-identical to the first-appended entry of its
+   * group) appears MORE THAN ONCE in the durable queue. The drift
+   * algorithm cannot see it (nothing drifts from an identical
+   * reference), so v1 SCHEDULED BOTH for append in the first pass,
+   * and on replay both rows were indistinguishable and skipped
+   * "already logged" — the duplicate vanished into clean
+   * quiescence instead of being reported. A durable duplicate is
+   * an exactly-once violation: fault it, hold it for the owner. */
+  | { kind: "duplicate-identical-row"; seq: number; identity: ActIdentity; firstSeq: number };
 
 export interface ScanInput {
   readonly entries: readonly QueueEntry[];
@@ -522,6 +532,21 @@ export function preDrainScan(input: ScanInput): ScanResult {
     // Byte-identical payloads: the §14.12.3 drift algorithm.
     const matched = input.acts.find((a) => sameIdentity(group[0]!, a)) ?? null;
     const reference = matched !== null ? matched.queueReceiptId : group[0]!.queueReceiptId;
+    // Terra audit C3T-1 (HIGH): identical ROWS (same receipt AND
+    // payload) are invisible to drift — nothing differs from the
+    // reference. Fault every exact repeat of the first-appended
+    // row; the first row itself stays drainable (or drift-faulted
+    // against the matched act below, as before).
+    for (const e of group.slice(1)) {
+      if (e.queueReceiptId === group[0]!.queueReceiptId) {
+        faults.push({
+          kind: "duplicate-identical-row",
+          seq: e.seq,
+          identity: triple(e),
+          firstSeq: group[0]!.seq,
+        });
+      }
+    }
     for (const e of group) {
       if (e.queueReceiptId !== reference) {
         faults.push({
