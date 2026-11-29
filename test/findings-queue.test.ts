@@ -1360,3 +1360,104 @@ test("confirm-audit T0-F1 (2026-11-29, BLOCKER): the residual-twins hold never w
   assert.deepEqual(present.outstanding, [], "present effect: no co-occurring B condition");
   assert.deepEqual(present.ownerHeld, [1], "the O hold stands on its own");
 });
+
+/* ─── v39 owner ruling: canonical-twin adjudication (§14.12.2) ─────────── */
+
+test("v39 ruling: closed ambiguity + canonical ruling releases the entry in BOTH twin orders", () => {
+  // The documented in-band repair: closure carried a canonical-identity
+  // adjudication naming twin A (receipt "ra", the one matching the
+  // entry). The predicates evaluate against the RULED act alone, so
+  // the release is deterministic — the residual hold's whole point.
+  const closed = ["ambiguous-log-match:1"];
+  const twinA = act({ queueReceiptId: "ra", payload: "{}" }); // matches entry
+  const twinB = act({ queueReceiptId: "rb", payload: "{\"b\":2}" });
+  const withEffect = entry({ queueReceiptId: "ra", payload: "{}", effect: { effectPresent: true, isUnsettledCure: false, isCancelledCure: false, isEmptyEffectOp: false, exceptionClass: "other" } });
+  const ruling = { faultIdentity: "ambiguous-log-match:1", canonicalQueueReceiptId: "ra" };
+  for (const acts of [[twinA, twinB], [twinB, twinA]]) {
+    const held = drain({ entries: [withEffect], acts, closedFaultIdentities: closed }, []);
+    assert.deepEqual(held.ownerHeld, [1], "status quo: closed without ruling keeps the residual hold");
+    const released = drain({ entries: [withEffect], acts, closedFaultIdentities: closed, canonicalTwinRulings: [ruling] }, []);
+    assert.equal(released.quiescent, true, "adjudicated closure repairs the ambiguity in both orders");
+    assert.deepEqual(released.ownerHeld, [], "the hold is genuinely lifted");
+    assert.deepEqual(released.outstanding, [], "and the ruled act settles clean");
+  }
+});
+
+test("v39 ruling: a ruling naming the DIVERGENT twin releases into honest class-B failure (never a blessed pass)", () => {
+  // The ruling selects the predicate TARGET, not the outcome: naming
+  // the non-matching twin makes evaluateEntry see the drift — class B
+  // (`outstanding`), NOT the class-O hold and NOT quiescent.
+  const closed = ["ambiguous-log-match:1"];
+  const twinA = act({ queueReceiptId: "ra", payload: "{}" });
+  const twinB = act({ queueReceiptId: "rb", payload: "{\"b\":2}" });
+  const withEffect = entry({ queueReceiptId: "ra", payload: "{}", effect: { effectPresent: true, isUnsettledCure: false, isCancelledCure: false, isEmptyEffectOp: false, exceptionClass: "other" } });
+  const ruling = { faultIdentity: "ambiguous-log-match:1", canonicalQueueReceiptId: "rb" };
+  for (const acts of [[twinA, twinB], [twinB, twinA]]) {
+    const res = drain({ entries: [withEffect], acts, closedFaultIdentities: closed, canonicalTwinRulings: [ruling] }, []);
+    assert.equal(res.quiescent, false, "the divergent ruled act fails P2 in both orders");
+    assert.deepEqual(res.outstanding, [1], "honest class-B failure under the ruled act");
+    assert.deepEqual(res.ownerHeld, [], "no residual hold — the ambiguity WAS adjudicated");
+  }
+});
+
+test("v39 ruling: fail-closed resolutions — dangling, poisoned, byte-identical twins, missing effect view", () => {
+  const closed = ["ambiguous-log-match:1"];
+  const twinA = act({ queueReceiptId: "ra", payload: "{}" });
+  const twinB = act({ queueReceiptId: "rb", payload: "{\"b\":2}" });
+  const withEffect = entry({ queueReceiptId: "ra", payload: "{}", effect: { effectPresent: true, isUnsettledCure: false, isCancelledCure: false, isEmptyEffectOp: false, exceptionClass: "other" } });
+  // (a) dangling: names a receipt no act of the triple carries.
+  const dangling = drain({ entries: [withEffect], acts: [twinA, twinB], closedFaultIdentities: closed, canonicalTwinRulings: [{ faultIdentity: "ambiguous-log-match:1", canonicalQueueReceiptId: "rGONE" }] }, []);
+  assert.deepEqual(dangling.ownerHeld, [1], "a dangling ruling repairs nothing — hold stands");
+  assert.equal(dangling.quiescent, false);
+  // (b) poisoned: two rulings for ONE fault identity naming different
+  // receipts contradict — the id adjudicates nothing.
+  const poisoned = drain({ entries: [withEffect], acts: [twinA, twinB], closedFaultIdentities: closed, canonicalTwinRulings: [
+    { faultIdentity: "ambiguous-log-match:1", canonicalQueueReceiptId: "ra" },
+    { faultIdentity: "ambiguous-log-match:1", canonicalQueueReceiptId: "rb" },
+  ] }, []);
+  assert.deepEqual(poisoned.ownerHeld, [1], "conflicting rulings poison the id — hold stands");
+  // identical duplicate rulings (same receipt twice) are NOT a conflict.
+  const dupRuling = { faultIdentity: "ambiguous-log-match:1", canonicalQueueReceiptId: "ra" };
+  const dupOk = drain({ entries: [withEffect], acts: [twinA, twinB], closedFaultIdentities: closed, canonicalTwinRulings: [dupRuling, dupRuling] }, []);
+  assert.equal(dupOk.quiescent, true, "duplicate identical rulings agree — release stands");
+  // (c) byte-identical twin ACTS (same triple AND receipt twice): the
+  // receipt discriminates nothing; >1 act on the canonical receipt is
+  // the degenerate case and fails closed.
+  const byteTwins = [act({ queueReceiptId: "ra", payload: "{}" }), act({ queueReceiptId: "ra", payload: "{}" })];
+  const byteHeld = drain({ entries: [withEffect], acts: byteTwins, closedFaultIdentities: closed, canonicalTwinRulings: [{ faultIdentity: "ambiguous-log-match:1", canonicalQueueReceiptId: "ra" }] }, []);
+  assert.deepEqual(byteHeld.ownerHeld, [1], "receipt cannot discriminate byte-identical acts — hold stands");
+  // (d) the missing-effect-view wiring route survives the release.
+  const noView = drain({ entries: [entry({ queueReceiptId: "ra", payload: "{}", effect: undefined })], acts: [twinA, twinB], closedFaultIdentities: closed, canonicalTwinRulings: [{ faultIdentity: "ambiguous-log-match:1", canonicalQueueReceiptId: "ra" }] }, []);
+  assert.deepEqual(noView.missingEffectViewSeqs, [1], "released entry keeps the wiring route");
+  assert.deepEqual(noView.outstanding, [1], "and stays class-B work (fail closed)");
+});
+
+test("v39 ruling: an OPEN ambiguity fault blocks regardless of any ruling (adjudication is not closure)", () => {
+  const twinA = act({ queueReceiptId: "ra", payload: "{}" });
+  const twinB = act({ queueReceiptId: "rb", payload: "{\"b\":2}" });
+  const withEffect = entry({ queueReceiptId: "ra", payload: "{}", effect: { effectPresent: true, isUnsettledCure: false, isCancelledCure: false, isEmptyEffectOp: false, exceptionClass: "other" } });
+  const res = drain({ entries: [withEffect], acts: [twinA, twinB], canonicalTwinRulings: [{ faultIdentity: "ambiguous-log-match:1", canonicalQueueReceiptId: "ra" }] }, []);
+  assert.deepEqual(res.refused.map((r) => `${r.seq}:${r.reason}`), ["1:ambiguous-log-match"], "the open fault refuses through the normal path");
+  assert.equal(res.quiescent, false, "a ruling without disposition never unblocks");
+});
+
+test("v39 ruling: one-shot Iterable view is materialized once (T6-F1 trap pin)", () => {
+  const closed = ["ambiguous-log-match:1"];
+  const twinA = act({ queueReceiptId: "ra", payload: "{}" });
+  const twinB = act({ queueReceiptId: "rb", payload: "{\"b\":2}" });
+  const withEffect = entry({ queueReceiptId: "ra", payload: "{}", effect: { effectPresent: true, isUnsettledCure: false, isCancelledCure: false, isEmptyEffectOp: false, exceptionClass: "other" } });
+  function* rulingsGen(): Generator<{ faultIdentity: string; canonicalQueueReceiptId: string }> {
+    yield { faultIdentity: "ambiguous-log-match:1", canonicalQueueReceiptId: "ra" };
+  }
+  const gen = drain({ entries: [withEffect], acts: [twinA, twinB], closedFaultIdentities: closed, canonicalTwinRulings: rulingsGen() }, []);
+  const arr = drain({ entries: [withEffect], acts: [twinA, twinB], closedFaultIdentities: closed, canonicalTwinRulings: [{ faultIdentity: "ambiguous-log-match:1", canonicalQueueReceiptId: "ra" }] }, []);
+  assert.deepEqual({ q: gen.quiescent, o: gen.outstanding, h: gen.ownerHeld }, { q: arr.quiescent, o: arr.outstanding, h: arr.ownerHeld }, "generator view behaves exactly like the array view");
+});
+
+test("v39 ruling: a ruling on a UNIQUE-match entry is a no-op (the ordinary path is untouched)", () => {
+  const single = act({ queueReceiptId: "ra", payload: "{}" });
+  const withEffect = entry({ queueReceiptId: "ra", payload: "{}", effect: { effectPresent: true, isUnsettledCure: false, isCancelledCure: false, isEmptyEffectOp: false, exceptionClass: "other" } });
+  const res = drain({ entries: [withEffect], acts: [single], canonicalTwinRulings: [{ faultIdentity: "ambiguous-log-match:1", canonicalQueueReceiptId: "ra" }] }, []);
+  assert.equal(res.quiescent, true, "count-1 triple never enters the residual branch");
+  assert.deepEqual(res.ownerHeld, []);
+});

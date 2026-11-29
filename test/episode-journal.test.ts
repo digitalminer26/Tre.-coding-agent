@@ -42,6 +42,7 @@ import {
   type DecisionOutcomeRecord,
   type EpisodeGraph,
   type EpisodeState,
+  type FinalizationPassRecord,
   type SupervisorRecord,
 } from "../src/episode/journal.js";
 
@@ -169,6 +170,30 @@ function outcome(over: Partial<DecisionOutcomeRecord> = {}): DecisionOutcomeReco
     actionId: "a-0042-nudge-1",
     acked: true,
     progress: "uptake",
+    ...over,
+  };
+}
+// v39 (docs/11 §14.12.2): the finalization-pass disclosure record —
+// the shape the finalization driver mirrors structurally.
+function finalizationPass(over: Partial<FinalizationPassRecord> = {}): FinalizationPassRecord {
+  return {
+    schema: "tre-supervisor/1",
+    id: "fp-ep-test-chan-1",
+    ts: 1730231300000,
+    episodeId: "ep-test",
+    taskId: "t1",
+    kind: "finalization-pass",
+    channelId: "chan",
+    passSeq: 1,
+    quiescent: true,
+    drainable: true,
+    drainedSeqs: [1, 2],
+    skippedSeqs: [],
+    refused: [],
+    outstandingSeqs: [],
+    ownerHeldSeqs: [],
+    missingEffectViewSeqs: [],
+    blockingFaultIds: [],
     ...over,
   };
 }
@@ -386,6 +411,14 @@ test("all record kinds enforce fields, closed enums, and own kind lookup", async
     { ...intent(), kind: "acceptance", verdict: "complete", criteria: [{ id: 1, pass: true }] },
     { ...intent(), kind: "diagnosis", causeClass: "unknown", proposedActions: [{ rung: 2, action: "invalid-action" }] },
     { ...intent(), kind: "attempt", attemptId: 12, sessionPath: "x" },
+    // v39 (docs/11 §14.12.2): invalid finalization-pass disclosures.
+    { ...finalizationPass(), channelId: "" },
+    { ...finalizationPass(), passSeq: 0 },
+    { ...finalizationPass(), quiescent: "yes" },
+    { ...finalizationPass(), drainedSeqs: [-1] },
+    { ...finalizationPass(), refused: [{ seq: 1, reason: 7 }] },
+    { ...finalizationPass(), blockingFaultIds: [3] },
+    { ...finalizationPass(), kind: "finalization-pass " },
   ];
   for (const bad of invalid) {
     assert.throws(() => validateSupervisorRecord(bad as never), EpisodeSchemaError);
@@ -393,6 +426,26 @@ test("all record kinds enforce fields, closed enums, and own kind lookup", async
     await writeFile(journal.path, JSON.stringify(bad) + "\n");
     await assert.rejects(DecisionJournal.open(journal.path), EpisodeSchemaError);
   }
+});
+
+test("v39 §14.12.2: a valid finalization-pass disclosure round-trips through the journal", async (t) => {
+  const { root, dir } = await tmpEpisode();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const journal = await DecisionJournal.forEpisode(dir);
+  const rec = finalizationPass({
+    blockingFaultIds: ["queue-receipt-divergence:3"],
+    quiescent: false, drainable: false,
+    refused: [{ seq: 4, reason: "duplicate-channel-refusal" }],
+    ownerHeldSeqs: [4], outstandingSeqs: [2],
+  });
+  await journal.append(rec);
+  const noTask: FinalizationPassRecord = { ...finalizationPass(), id: "fp-ep-test-chan-2", passSeq: 2 };
+  delete (noTask as Partial<FinalizationPassRecord>).taskId;
+  await journal.append(noTask);
+  const records = (await journal.read()).records;
+  assert.equal(records.length, 2);
+  assert.deepEqual(records[0], rec);
+  assert.equal(Object.prototype.hasOwnProperty.call(records[1], "taskId"), false);
 });
 
 test("nullable attempts and acceptance fields round-trip; resolved spawn intent clears", async (t) => {

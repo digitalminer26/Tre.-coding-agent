@@ -1,0 +1,480 @@
+/**
+ * `finalization-driver.ts` — the supervisor-seam driver for the §14.12.2
+ * step-5 finalization queue (docs/11; module + test line of the v39
+ * Change Ledger row, 2026-11-30).
+ *
+ * `queue.ts` is pure (scan → drain → verdicts, no I/O). This module is
+ * the ONE seam where a finalization pass becomes a durable episode
+ * fact: per pass it materializes the views, runs the scan + drain ONCE
+ * over the materialized input (the T5-F3/T6-F1 one-shot-Iterable norm:
+ * every Iterable view is materialized ONCE and the same re-iterable
+ * set handed to each consumer — HERE the consumers are the disclosure
+ * scan and the drain), and journals exactly ONE `finalization-pass`
+ * record per pass through an append port that is structurally the
+ * supervisor's `JournalPort` (src/supervisor/compose.ts) / P4
+ * `DecisionJournal.append` (the P4 episode-layer journal) — the SAME
+ * decision log the recovery loop writes. The record kind is
+ * `FinalizationPassRecord` in the P4 episode-layer journal (Change Ledger
+ * 2026-11-30); the shape is MIRRORED here structurally — the findings
+ * island imports NOTHING from the episode layer and
+ * test/findings-finalization-driver.ts pins both shapes field-for-field.
+ *
+ * Contract:
+ *  - A pass is single-owner (S5 flock discipline, §14.12.2 C7-B3): the
+ *    HOST serializes passes; this driver never parallelizes.
+ *  - Exactly ONE record per pass, appended AFTER the drain (a
+ *    DISCLOSURE — consumes nothing, schedules nothing, touches no
+ *    ledger; never an `owner-act`, the closed owner-act enum is
+ *    untouched). sync-before-ack: a resolved append IS a durable pass;
+ *    an append rejection means the pass must be treated as NOT taken.
+ *  - Deterministic INJECTIVE record id `fp-<len(episodeId)>-<episodeId>`
+ *    `_<len(channelId)>-<channelId>-<passSeq>` (v39 audit F4: the bare
+ *    `fp-<ep>-<chan>-<seq>` join was NOT injective over unrestricted
+ *    ids — `("a-b","c")` and `("a","b-c")` collided; the length
+ *    prefixes make the tuple decoding unique). A crash between drain
+ *    and append replays the SAME passSeq over the unchanged prefix.
+ *    The id is an IDEMPOTENCY KEY, not a uniqueness constraint: the
+ *    driver's `knownPassIds` view (fed by the durable journal) makes
+ *    the append APPEND-IF-ABSENT — an `already-present` verdict from
+ *    the port (or a local hit) confirms the pass WITHOUT a second
+ *    write, so an ambiguous-failure retry never double-writes (v39
+ *    audit F3). A duplicate id with DIVERGENT BYTES remains an
+ *    integrity fault reported by `replayFinalizationPasses` (the
+ *    §14.13.4a append-if-absent discipline, same as
+ *    `residual-unit-release`).
+ *  - Determinism of the disclosure BYTES: `ts` comes from the port
+ *    clock, so a naive retry would re-stamp it and diverge (v39 audit
+ *    F5 — and `canonicalPassBytes` covers every payload field
+ *    INCLUDING `ts`, so any drift is a reported divergence, never a
+ *    silent "same"). The driver therefore pins the pass bytes on
+ *    FIRST attempt and re-issues the IDENTICAL record on every retry;
+ *    `ts` stays advisory (ordering is journal position).
+ *  - AMBIGUOUS APPEND FAILURE (v39 audit F3, pinning the module's
+ *    own "not taken" wording): an append rejection may conceal a
+ *    COMPLETE durable write (P4 `DecisionJournal.append` documents
+ *    exactly this — a failure after the write, before fsync — and
+ *    requires REOPEN + REPLAY before any retry). The driver can
+ *    resolve "definitely absent" only when the PORT proves it (the
+ *    `already-present` signal — a throwing journal read cannot prove
+ *    absence). Absent that proof the channel is POISONED: every
+ *    further `runPass` on it throws until the caller re-constructs
+ *    the driver over the journal's CURRENT records (the reopen
+ *    route). Fail-closed — a blind retry could emit a second,
+ *    byte-divergent disclosure under one id.
+ *  - `passSeq` is per-channel and REPLAY-DERIVED: construction takes
+ *    the journal's current records and starts each channel at
+ *    1 + max(passSeq); a restart never re-issues a spent passSeq, and
+ *    allocation advances ONLY after the append resolves.
+ *  - Replay reconstructs the durable per-channel views: the union of
+ *    `blockingFaultIds` minus the caller's closed view (the OPEN view
+ *    `drain()` takes as `openFaultIdentities` — §14.12.2 "a fault
+ *    stands until dispositioned"; dispositions come from the fold,
+ *    never from this module), the cumulative drained seqs, and the
+ *    latest disclosed quiescence. Quiescence NEVER reconstructs true
+ *    over an undispositioned blocking fault.
+ *  - Fail-closed: a malformed pass input throws BEFORE the drain or
+ *    any append; malformed disclosures are counted and excluded at
+ *    replay (the caller treats `divergentIds.length + malformed > 0`
+ *    as needs-owner, never as clean state).
+ */
+
+import {
+  preDrainScan,
+  drain,
+  isPassBlockingFault,
+  type DrainResult,
+  type QueueReceiptId,
+  type ScanInput,
+} from "./queue.js";
+
+/* ───────────────────────── journal record (mirrored shape) ────────────── */
+
+/** Mirror of `FinalizationPassRecord` in the P4 episode-layer journal (kind
+ * list change: Change Ledger 2026-11-30). Structural, NOT imported —
+ * the island boundary; test/findings-finalization-driver.ts pins every
+ * field against the P4 module. */
+export interface FinalizationPassJournalRecord {
+  readonly schema: "tre-supervisor/1";
+  /** Deterministic INJECTIVE: `fp-<len(episodeId)>-<episodeId>_<len(channelId)>-<channelId>-<passSeq>`. */
+  readonly id: string;
+  readonly ts: number;
+  readonly episodeId: string;
+  readonly taskId?: string;
+  readonly kind: "finalization-pass";
+  readonly channelId: string;
+  readonly passSeq: number;
+  readonly quiescent: boolean;
+  readonly drainable: boolean;
+  readonly drainedSeqs: readonly number[];
+  readonly skippedSeqs: readonly number[];
+  readonly refused: readonly { seq: number; reason: string }[];
+  readonly outstandingSeqs: readonly number[];
+  readonly ownerHeldSeqs: readonly number[];
+  readonly missingEffectViewSeqs: readonly number[];
+  /** `kind:seq` identities of THIS pass's pass-blocking faults (this
+   * scan's emission only, `isPassBlockingFault` — durable-open
+   * carry-over is the replay union's job;
+   * `duplicate-channel-refusal` excluded per the closed rule). */
+  readonly blockingFaultIds: readonly string[];
+}
+
+/** The append door: structurally compose.ts `JournalPort.append` and
+ * P4 `DecisionJournal.append` (sync-before-ack). A rejection means the
+ * pass is NOT durable and the caller must not treat it as taken — and
+ * because the rejection may conceal a COMPLETE write (ambiguous
+ * failure), it POISONS the channel (see module docs, v39 audit F3).
+ * The port MAY resolve with `"already-present"` to prove the id was
+ * already durable (append-if-absent, §14.13.4a): that verdict confirms
+ * the pass WITHOUT a second write. `void`/`undefined` means "written
+ * now". */
+export type PassAppendVerdict = "appended" | "already-present";
+export type PassAppendPort = (record: FinalizationPassJournalRecord) => Promise<PassAppendVerdict | void>;
+
+export interface FinalizationDriverPorts {
+  append: PassAppendPort;
+  /** Wall clock for the record's advisory ts ONLY (never authority —
+   * ordering is journal position). A throwing clock clamps to 0. */
+  now: () => number;
+  log?: (line: string) => void;
+}
+
+export interface FinalizationPassInput {
+  readonly episodeId: string;
+  readonly taskId?: string;
+  readonly channelId: string;
+  /** The channel's queue + views for THIS pass (entries, acts, the
+   * merged open/closed fault views, collision view, canonical-twin
+   * rulings — everything `drain()` takes). */
+  readonly queue: ScanInput;
+  /** Receipts already carried by a durable owner-act (§14.12.2 dedup
+   * key: the stable triple; the caller supplies the receipt view). */
+  readonly alreadyLoggedReceiptIds?: Iterable<QueueReceiptId>;
+}
+
+export interface FinalizationPassOutcome {
+  /** The durable disclosure record (also the input to replay). */
+  readonly record: FinalizationPassJournalRecord;
+  /** The drain verdict this record discloses. */
+  readonly result: DrainResult;
+}
+
+export class FinalizationDriverError extends Error {
+  override readonly name = "FinalizationDriverError";
+}
+
+function reqNonEmpty(v: unknown, what: string): string {
+  if (typeof v !== "string" || v.length === 0) {
+    throw new FinalizationDriverError(`finalization pass: ${what} must be a non-empty string`);
+  }
+  return v;
+}
+
+/** Materialize EVERY Iterable view of a ScanInput once (the closed
+ * list of Iterable-typed fields) so the scan and the drain consume the
+ * SAME re-iterable sets — the T5-F3/T6-F1 trap generalized to the
+ * seam: two consumers, one materialization. `entries`/`acts` are
+ * pinned readonly arrays by the ScanInput type; the fault/ruling/collision
+ * views are Iterables and are copied here. */function materializeQueue(q: ScanInput): ScanInput {
+  return {
+    ...q,
+    duplicateChannelOpenRecordIds: q.duplicateChannelOpenRecordIds !== undefined ? [...q.duplicateChannelOpenRecordIds] : undefined,
+    closedFaultIdentities: q.closedFaultIdentities !== undefined ? [...q.closedFaultIdentities] : undefined,
+    openFaultIdentities: q.openFaultIdentities !== undefined ? [...q.openFaultIdentities] : undefined,
+    canonicalTwinRulings: q.canonicalTwinRulings !== undefined ? [...q.canonicalTwinRulings] : undefined,
+  };
+}
+
+/* ─────────────────────────── the driver ───────────────────────────────── */
+
+export interface FinalizationDriver {
+  /** Run ONE drain pass for ONE channel and journal its disclosure.
+   * Awaited single-pass — the host owns pass serialization. Throws
+   * (fail-closed, before any append) on malformed input; an append
+   * rejection propagates and does NOT advance the channel passSeq. */
+  runPass(input: FinalizationPassInput): Promise<FinalizationPassOutcome>;
+  /** Current allocated passSeq for a channel (0 = none taken). */
+  passSeqOf(channelId: string): number;
+}
+
+/**
+ * One driver instance per (episode, host activation). Construct with
+ * the journal's CURRENT records (the replay prefix) so per-channel
+ * `passSeq` allocation is replay-derived — a restart continues each
+ * channel's sequence and never re-issues a spent passSeq. Non-
+ * `finalization-pass` records and malformed disclosures are ignored
+ * for allocation (a malformed record ALSO makes the caller treat the
+ * episode needs-owner via replayFinalizationPasses — the high-water
+ * of a channel with a malformed latest record may under-count; that
+ * is the fail-closed direction: the duplicate-id check catches any
+ * actual collision at the next disclosure).
+ */
+export function createFinalizationDriver(
+  ports: FinalizationDriverPorts,
+  replayRecords: readonly { readonly kind: string }[],
+): FinalizationDriver {
+  const passHighWater = new Map<string, number>();
+  /** id → the record FIRST built for it (v39 audit F5: the disclosure
+   * BYTES are pinned on first attempt — every re-issue under the same
+   * id is the identical object, so a port-clock between attempts can
+   * never produce byte drift under one id). */
+  const pinnedRecords = new Map<string, FinalizationPassJournalRecord>();
+  /** Channels with an UNRESOLVED ambiguous append failure (v39 audit
+   * F3): the rejection may conceal a complete durable write and the
+   * driver cannot prove absence, so further passes on the channel
+   * throw until the caller re-constructs over the journal's CURRENT
+   * records (the reopen route). */
+  const poisonedChannels = new Set<string>();
+  for (const rec of replayRecords) {
+    if ((rec as { kind?: string }).kind !== "finalization-pass") continue;
+    const r = rec as unknown as Partial<FinalizationPassJournalRecord>;
+    if (typeof r.channelId !== "string" || r.channelId.length === 0) continue;
+    if (typeof r.passSeq !== "number" || !Number.isInteger(r.passSeq) || r.passSeq < 1) continue;
+    const prev = passHighWater.get(r.channelId) ?? 0;
+    if (r.passSeq > prev) passHighWater.set(r.channelId, r.passSeq);
+  }
+
+  async function runPass(input: FinalizationPassInput): Promise<FinalizationPassOutcome> {
+    const episodeId = reqNonEmpty(input.episodeId, "episodeId");
+    const channelId = reqNonEmpty(input.channelId, "channelId");
+    // v39 audit F3: an unresolved ambiguous append failure means the
+    // channel's durable state is UNKNOWN (the rejection may conceal a
+    // complete write). A blind pass could emit a second, byte-divergent
+    // disclosure under the replay-derived id — fail closed until the
+    // caller re-constructs over the journal's CURRENT records.
+    if (poisonedChannels.has(channelId)) {
+      throw new FinalizationDriverError(
+        `finalization pass: channel "${channelId}" has an unresolved ambiguous append failure — reopen (re-construct the driver over the journal's current records) before any further pass on it`,
+      );
+    }
+    if (input.queue === null || typeof input.queue !== "object") {
+      throw new FinalizationDriverError("finalization pass: queue is required");
+    }
+    if (!Array.isArray(input.queue.entries)) {
+      throw new FinalizationDriverError("finalization pass: queue.entries must be an array");
+    }
+    if (!Array.isArray(input.queue.acts)) {
+      throw new FinalizationDriverError("finalization pass: queue.acts must be an array");
+    }
+    if (input.taskId !== undefined) reqNonEmpty(input.taskId, "taskId");
+    // ONE materialization, TWO consumers (scan + drain) — the scan
+    // result feeds the disclosure's blockingFaultIds; the drain re-
+    // runs its internal scan over the SAME materialized arrays
+    // (deterministic — no third consumption of any source Iterable).
+    const queue = materializeQueue(input.queue);
+    const scan = preDrainScan(queue);
+    const result = drain(queue, input.alreadyLoggedReceiptIds !== undefined ? [...input.alreadyLoggedReceiptIds] : []);
+    const passSeq = (passHighWater.get(channelId) ?? 0) + 1;
+    // v39 audit F4: LENGTH-PREFIXED ids — the bare `fp-<ep>-<chan>-<seq>`
+    // join collided for ("a-b","c") vs ("a","b-c"); with `len-` markers
+    // the (episodeId, channelId, passSeq) tuple decodes uniquely.
+    const id = `fp-${episodeId.length}-${episodeId}_${channelId.length}-${channelId}-${passSeq}`;
+    // v39 audit F5: pin the disclosure BYTES on FIRST attempt — every
+    // re-issue under this id (an append-if-absent retry) sends the
+    // identical record, so the port clock can never stamp drift under
+    // one id (`canonicalPassBytes` covers `ts` and would report it).
+    let record = pinnedRecords.get(id);
+    if (record === undefined) {
+      const ts = (() => {
+        try { const t = ports.now(); return typeof t === "number" && Number.isFinite(t) && t >= 0 ? t : 0; }
+        catch { return 0; }
+      })();
+      record = {
+        schema: "tre-supervisor/1",
+        id,
+        ts,
+        episodeId,
+        ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+        kind: "finalization-pass",
+        channelId,
+        passSeq,
+        quiescent: result.quiescent,
+        drainable: scan.drainable,
+        drainedSeqs: [...result.drainedSeqs],
+        skippedSeqs: [...result.skippedSeqs],
+        refused: result.refused.map((r) => ({ seq: r.seq, reason: String(r.reason) })),
+        outstandingSeqs: [...result.outstanding],
+        ownerHeldSeqs: [...result.ownerHeld],
+        missingEffectViewSeqs: [...result.missingEffectViewSeqs],
+        blockingFaultIds: [...new Set(scan.faults.filter(isPassBlockingFault).map((f) => `${f.kind}:${f.seq}`))].sort(),
+      };
+      pinnedRecords.set(id, record);
+    }
+    // sync-before-ack: disclosed, or the pass did not happen — and an
+    // ambiguous rejection POISONS the channel rather than licensing a
+    // blind retry (v39 audit F3). An `already-present` verdict from the
+    // port is append-if-absent CONFIRMATION: the pass is durable and
+    // NO second write happened.
+    let verdict: PassAppendVerdict | void;
+    try {
+      verdict = await ports.append(record);
+    } catch (err) {
+      poisonedChannels.add(channelId);
+      throw err;
+    }
+    if (verdict === "already-present") {
+      ports.log?.(`finalization pass ${id}: already durable — append-if-absent confirmed, no second write`);
+    }
+    passHighWater.set(channelId, passSeq); // allocate ONLY after durability
+    return { record, result };
+  }
+
+  return { runPass, passSeqOf: (channelId: string) => passHighWater.get(channelId) ?? 0 };
+}
+
+/* ───────────────────────────── replay ─────────────────────────────────── */
+
+export interface ReconstructedChannel {
+  readonly channelId: string;
+  /** Union of every pass's `blockingFaultIds` minus the caller's
+   * closed view — the durable OPEN view `drain()` takes as
+   * `openFaultIdentities` (§14.12.2: a fault stands until
+   * dispositioned; dispositions are supplied by the fold). */
+  readonly openFaultIds: string[];
+  /** Cumulative seqs disclosed as drained (the caller maps seq →
+   * receipt through the durable queue file for the already-logged
+   * dedup view). */
+  readonly drainedSeqs: number[];
+  readonly lastPassSeq: number;
+  /** Latest disclosed quiescence (highest passSeq; a malformed copy
+   * never rewrites a verdict), ANDed with "no open fault stands". */
+  readonly quiescent: boolean;
+}
+
+export interface ReplayFinalizationResult {
+  readonly channels: ReadonlyMap<string, ReconstructedChannel>;
+  /** Record ids appended more than once (same id, any bytes). */
+  readonly duplicateIds: string[];
+  /** Ids whose COPIES DIVERGE (byte-differing disclosures under one
+   * id — an integrity fault per the §14.13.4a append-if-absent
+   * discipline: the episode fails closed to needs-owner). */
+  readonly divergentIds: string[];
+  /** Disclosures that failed structural validation — counted, never
+   * reconstructed from (fail-closed: caller treats >0 as
+   * needs-owner). */
+  readonly malformed: number;
+}
+
+function validPassRecord(rec: unknown): rec is FinalizationPassJournalRecord {
+  const r = rec as FinalizationPassJournalRecord;
+  if (typeof r !== "object" || r === null) return false;
+  if (r.schema !== "tre-supervisor/1" || r.kind !== "finalization-pass") return false;
+  if (typeof r.id !== "string" || r.id.length === 0) return false;
+  if (typeof r.episodeId !== "string" || r.episodeId.length === 0) return false;
+  if (r.taskId !== undefined && (typeof r.taskId !== "string" || r.taskId.length === 0)) return false;
+  if (typeof r.channelId !== "string" || r.channelId.length === 0) return false;
+  if (!Number.isInteger(r.passSeq) || r.passSeq < 1) return false;
+  if (typeof r.quiescent !== "boolean" || typeof r.drainable !== "boolean") return false;
+  const seqArrays: readonly (readonly number[])[] = [r.drainedSeqs, r.skippedSeqs, r.outstandingSeqs, r.ownerHeldSeqs, r.missingEffectViewSeqs];
+  for (const a of seqArrays) {
+    if (!Array.isArray(a)) return false;
+    for (const x of a) if (!Number.isInteger(x) || x < 0) return false;
+  }
+  if (!Array.isArray(r.blockingFaultIds)) return false;
+  for (const x of r.blockingFaultIds) if (typeof x !== "string" || x.length === 0) return false;
+  if (!Array.isArray(r.refused)) return false;
+  for (const x of r.refused) {
+    if (typeof x !== "object" || x === null || !Number.isInteger(x.seq) || x.seq < 0 || typeof x.reason !== "string") return false;
+  }
+  return true;
+}
+
+/** Reconstruct the durable finalization views from a journal's records
+ * (in journal order). Other kinds are ignored; malformed disclosures
+ * are counted and excluded (fail-closed). */
+export function replayFinalizationPasses(
+  records: readonly unknown[],
+  closedFaultIdentities?: Iterable<string>,
+): ReplayFinalizationResult {
+  const closed = new Set(closedFaultIdentities ?? []);
+  interface ChState { open: Set<string>; drained: Set<number>; lastSeq: number; latestQuiescent: boolean }
+  const channels = new Map<string, ChState>();
+  const byId = new Map<string, string>();
+  const duplicateIds: string[] = [];
+  const divergentIds: string[] = [];
+  let malformed = 0;
+  for (const rec of records) {
+    if ((rec as { kind?: string })?.kind !== "finalization-pass") continue;
+    if (!validPassRecord(rec)) { malformed += 1; continue; }
+    const r = rec;
+    const bytes = canonicalPassBytes(r);
+    const prev = byId.get(r.id);
+    if (prev !== undefined) {
+      if (!duplicateIds.includes(r.id)) duplicateIds.push(r.id);
+      if (prev !== bytes && !divergentIds.includes(r.id)) divergentIds.push(r.id);
+      continue; // first copy governs; divergent duplicates are REPORTED, never merged
+    }
+    byId.set(r.id, bytes);
+    let ch = channels.get(r.channelId);
+    if (!ch) { ch = { open: new Set(), drained: new Set(), lastSeq: 0, latestQuiescent: true }; channels.set(r.channelId, ch); }
+    for (const f of r.blockingFaultIds) ch.open.add(f);
+    for (const s of r.drainedSeqs) ch.drained.add(s);
+    if (r.passSeq > ch.lastSeq) { ch.lastSeq = r.passSeq; ch.latestQuiescent = r.quiescent; }
+  }
+  const out = new Map<string, ReconstructedChannel>();
+  for (const [channelId, ch] of channels) {
+    const openIds = [...ch.open].filter((f) => !closed.has(f)).sort();
+    out.set(channelId, {
+      channelId,
+      openFaultIds: openIds,
+      drainedSeqs: [...ch.drained].sort((a, b) => a - b),
+      lastPassSeq: ch.lastSeq,
+      // Quiescence NEVER reconstructs true over an undispositioned
+      // blocking fault — the durable fault view governs.
+      quiescent: ch.latestQuiescent && openIds.length === 0,
+    });
+  }
+  return { channels: out, duplicateIds, divergentIds, malformed };
+}
+
+/** Deterministic byte form for divergence detection (pinned key order;
+ * arrays in record order — a disclosure's content is positional). */
+function canonicalPassBytes(r: FinalizationPassJournalRecord): string {
+  return JSON.stringify([
+    r.schema, r.id, r.ts, r.episodeId, r.taskId ?? null, r.channelId, r.passSeq,
+    r.quiescent, r.drainable,
+    r.drainedSeqs, r.skippedSeqs, r.refused.map((x) => [x.seq, x.reason]),
+    r.outstandingSeqs, r.ownerHeldSeqs, r.missingEffectViewSeqs, r.blockingFaultIds,
+  ]);
+}
+
+/** CI self-check (pure, no I/O): replay-derivation of passSeq
+ * high-water, union/open-view reconstruction with a closed-fault
+ * filter, quiescence-and-open-fault, duplicate + divergence
+ * detection. True iff every pin holds. */
+export function __selfCheckFinalizationDriver(): boolean {
+  try {
+    const mk = (over: Partial<FinalizationPassJournalRecord>): FinalizationPassJournalRecord => ({
+      schema: "tre-supervisor/1", id: "fp-ep-c1-1", ts: 0, episodeId: "ep",
+      kind: "finalization-pass", channelId: "c1", passSeq: 1,
+      quiescent: true, drainable: true,
+      drainedSeqs: [], skippedSeqs: [], refused: [],
+      outstandingSeqs: [], ownerHeldSeqs: [], missingEffectViewSeqs: [],
+      blockingFaultIds: [], ...over,
+    });
+    const p1 = mk({ quiescent: false, blockingFaultIds: ["queue-receipt-divergence:1"], drainedSeqs: [] });
+    const p2 = mk({ id: "fp-ep-c1-2", passSeq: 2, quiescent: true, drainedSeqs: [1] });
+    const replay = replayFinalizationPasses([p1, p2]);
+    const c = replay.channels.get("c1");
+    if (!c) return false;
+    if (c.lastPassSeq !== 2 || !c.drainedSeqs.includes(1)) return false;
+    if (c.openFaultIds.length !== 1 || c.openFaultIds[0] !== "queue-receipt-divergence:1") return false;
+    if (c.quiescent) return false; // open fault governs over the later quiescent verdict
+    const closedReplay = replayFinalizationPasses([p1, p2], ["queue-receipt-divergence:1"]);
+    if (!closedReplay.channels.get("c1")!.quiescent) return false;
+    // Duplicate + divergence:
+    const dupSame = replayFinalizationPasses([p1, p1]);
+    if (dupSame.duplicateIds.length !== 1 || dupSame.divergentIds.length !== 0) return false;
+    const dupDiff = replayFinalizationPasses([p1, mk({ quiescent: true })]);
+    if (dupDiff.duplicateIds.length !== 1 || dupDiff.divergentIds.length !== 1) return false;
+    // Malformed excluded, counted:
+    const bad = replayFinalizationPasses([mk({ passSeq: 0 }), mk({ blockingFaultIds: [""] }) as unknown]);
+    if (bad.malformed !== 2 || bad.channels.size !== 0) return false;
+    // passSeq high-water:
+    const driver = createFinalizationDriver({ append: async () => {}, now: () => 0 }, [p1, p2]);
+    if (driver.passSeqOf("c1") !== 2) return false;
+    if (driver.passSeqOf("cX") !== 0) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}

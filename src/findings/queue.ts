@@ -216,6 +216,73 @@ export function uniqueMatch(entry: QueueEntry, acts: readonly LogActView[]): Log
   return found;
 }
 
+/* ─── v39 owner ruling: canonical-twin adjudication ───────────────────────
+ * The documented IN-BAND REPAIR for `ambiguous-log-match` (§14.12.2, v39):
+ * closing the fault via `history-integrity-disposition` carries a
+ * canonical-identity adjudication — the owner names WHICH twin act is
+ * canonical. The log is append-only: the byte count NEVER drops; the
+ * ambiguity is resolved at the AUTHORITY level, not the byte level. The
+ * queue consumes the ruling as a view and evaluates the faulted entry's
+ * predicates against the adjudicated act ALONE — deterministic and
+ * twin-order-independent (the residual-twins hold's whole point).
+ *
+ * Discriminator: the canonical act's `queueReceiptId` — the receipt is
+ * the unique durable identifier an act carries (a conforming channel
+ * never assigns one receipt twice within an episode). The TRIPLE cannot
+ * discriminate twins BY DEFINITION (twins share the triple — that IS the
+ * ambiguity), so a ruling naming only the triple would resolve to every
+ * twin and is useless here.
+ *
+ * Fail-closed resolution (the ruling may ONLY narrow, never invent):
+ *  - no ruling for the fault identity → unresolved (hold stands);
+ *  - the ruling names a receipt carried by ZERO acts of the entry's
+ *    triple → unresolved (a dangling ruling references nothing —
+ *    wiring bug or unrepaired log; the hold stands);
+ *  - the ruling names a receipt carried by MORE THAN ONE act of the
+ *    triple (byte-identical duplicate acts — the receipt is not a
+ *    discriminator in that degenerate case) → unresolved (hold stands);
+ *  - exactly ONE act matches triple + receipt → THAT act is the
+ *    predicate target; the ordinary evaluateEntry path decides, and
+ *    the residual-twins hold is genuinely lifted (closed = repaired).
+ * A ruling NEVER bypasses the predicates and NEVER selects by array
+ * position. */
+
+/** The owner's canonical-identity adjudication of one `ambiguous-log-match`
+ * fault: faultIdentity is `kind:affectedRecordId` = `ambiguous-log-match:${entrySeq}`
+ * (the same identity string the fault views use); canonicalQueueReceiptId
+ * is the receipt of the act adjudicated canonical among the twins. */
+export interface CanonicalTwinRuling {
+  readonly faultIdentity: string;
+  readonly canonicalQueueReceiptId: QueueReceiptId;
+}
+
+/** Fault identity of the `ambiguous-log-match` a ruling adjudicates. */
+export function ambiguousFaultIdentity(entrySeq: number): string {
+  return `ambiguous-log-match:${entrySeq}`;
+}
+
+/** Resolve the canonical act for an entry under the materialized ruling
+ * map. Returns null when NO ruling applies or the ruling fails closed
+ * (zero or >1 triple-matching acts carry the named receipt) — callers
+ * MUST treat null as "the residual-twins hold stands". */
+export function resolveCanonicalTwinAct(
+  entry: QueueEntry,
+  acts: readonly LogActView[],
+  rulings: ReadonlyMap<string, QueueReceiptId>,
+): LogActView | null {
+  if (entry.voided) return null;
+  const receipt = rulings.get(ambiguousFaultIdentity(entry.seq));
+  if (receipt === undefined) return null;
+  let found: LogActView | null = null;
+  for (const act of acts) {
+    if (sameIdentity(entry, act) && act.queueReceiptId === receipt) {
+      if (found !== null) return null; // >1 act on the canonical receipt: fail closed
+      found = act;
+    }
+  }
+  return found; // null ⇒ dangling ruling: fail closed
+}
+
 /** P2 integrity: the entry's `queueReceiptId` equals the receipt
  * cited by the P1-matched log act AND its canonical payload is
  * byte-identical to that act's. Drift detected at the PRE-DRAIN SCAN
@@ -451,6 +518,22 @@ export interface ScanInput {
    * fold, like the closed view). Without it an open fault silently
    * disappeared from the blocking computation. */
   readonly openFaultIdentities?: Iterable<string>;
+  /** v39 owner ruling (§14.12.2 canonical-twin adjudication): the
+   * DURABLE adjudication view — every closed `ambiguous-log-match`
+   * fault whose `history-integrity-disposition` named the CANONICAL
+   * twin act (faultIdentity → canonical receipt, see
+   * `CanonicalTwinRuling`). Consumed by the DRAIN's residual-twins
+   * branch ONLY (see `p1MatchCount` hold site): a fault dispositioned
+   * closed WITH a ruling releases its entry — predicates evaluate
+   * against the adjudicated act alone; the same fault closed WITHOUT
+   * a ruling keeps the residual-twins hold (closing a record never
+   * repaired the log — status quo). The scan is ruling-blind BY
+   * DESIGN: an OPEN ambiguity fault blocks through the fault views
+   * regardless of any ruling (an adjudication without disposition is
+   * not a closure), and a CLOSED fault is never re-emitted (T1-F2),
+   * so emission suppression would change nothing. Materialized ONCE
+   * at drain entry (the one-shot-Iterable trap — T5-F3/T6-F1). */
+  readonly canonicalTwinRulings?: Iterable<CanonicalTwinRuling>;
 }
 
 export interface ScanResult {
@@ -926,6 +1009,25 @@ export function drain(input: ScanInput, alreadyLoggedReceiptIds: Iterable<QueueR
   // ONCE at drain entry and the same Set handed to each consumer.
   const openIds = new Set(input.openFaultIdentities ?? []);
   const closedIds = new Set(input.closedFaultIdentities ?? []);
+  // v39 owner ruling: materialize the canonical-twin adjudication view
+  // ONCE (the same one-shot-Iterable trap as T5-F3/T6-F1). Entry
+  // validation is FAIL-CLOSED-by-omission: a malformed ruling is
+  // DROPPED (the entry keeps its residual hold rather than trusting
+  // garbage). CONFLICTING rulings for one fault identity (the same id
+  // naming two different receipts) POISON the id: the entry's hold
+  // stands — an owner record set that contradicts itself adjudicates
+  // nothing.
+  const twinRulings = new Map<string, QueueReceiptId>();
+  {
+    const poisoned = new Set<string>();
+    for (const r of input.canonicalTwinRulings ?? []) {
+      if (!r || typeof r.faultIdentity !== "string" || r.faultIdentity.length === 0 || typeof r.canonicalQueueReceiptId !== "string" || r.canonicalQueueReceiptId.length === 0) continue;
+      const prev = twinRulings.get(r.faultIdentity);
+      if (prev === undefined) twinRulings.set(r.faultIdentity, r.canonicalQueueReceiptId);
+      else if (prev !== r.canonicalQueueReceiptId) poisoned.add(r.faultIdentity);
+    }
+    for (const id of poisoned) twinRulings.delete(id);
+  }
   const scan = preDrainScan({
     ...input,
     duplicateChannelOpenRecordIds: dupChannels,
@@ -1151,7 +1253,27 @@ export function drain(input: ScanInput, alreadyLoggedReceiptIds: Iterable<QueueR
     // twin, and the queue is non-quiescent until the log is actually
     // repaired (the disposition's documented route) — at which point
     // the count drops to 1 and the ordinary path decides.
+    // v39 OWNER RULING (§14.12.2 canonical-twin adjudication): the
+    // documented repair IS the adjudication — a closure whose
+    // disposition named the canonical twin act (`canonicalTwinRulings`
+    // view) releases this entry: predicates evaluate against the
+    // ADJUDICATED act alone (`resolveCanonicalTwinAct` — triple +
+    // canonical receipt, exactly one match or fail-closed), so no
+    // predicate ever sees an arbitrary twin and the release is
+    // twin-order-independent. Without a resolving ruling the hold
+    // below stands unchanged — closing a record without adjudicating
+    // never repaired the ambiguity.
     if (p1MatchCount(e, input.acts) > 1) {
+      const canonical = resolveCanonicalTwinAct(e, input.acts, twinRulings);
+      if (canonical !== null) {
+        // Adjudicated: the ordinary predicate path, against the RULED
+        // act only. An unresolved/voided ruling falls through to the
+        // hold (fail-closed), exactly like the pre-v39 behavior.
+        const cReport = evaluateEntry(e, canonical);
+        if (cReport.fails) outstanding.push(e.seq);
+        if (cReport.p3.why === "missing-effect-view") missingEffectViewSeqs.push(e.seq);
+        continue;
+      }
       ownerHeld.push(e.seq);
       // CONFIRM-AUDIT T0-F1 (2026-11-29, BLOCKER): the hold must NOT
       // swallow a co-occurring class-B condition (§14.12.2 C5-F1 —
@@ -1421,5 +1543,21 @@ export const __selfCheckQueue = (): boolean => {
     scan.faults[0]!.seq === 2;
   const stall = stallVerdict({ id: "w1", anchorTs: 0, conditionKey: "k", cleared: false }, 10, 100);
   const stallOk = stall.state === "waiting" && stall.waitedMs === 10;
+  // v39 owner ruling pins: twins + NO ruling → residual hold; twins +
+  // ruling to the entry-matching twin → released clean (evaluateEntry
+  // against the RULED act); ruling naming an absent receipt → hold
+  // (dangling ruling fails closed). All in BOTH twin orders.
+  const twinA: LogActView = { channelOpenRecordId: "cor-1", channelId: "ch-1", actId: "A", queueReceiptId: "r1", payload: "{}" };
+  const twinB: LogActView = { channelOpenRecordId: "cor-1", channelId: "ch-1", actId: "A", queueReceiptId: "rX", payload: "{\"z\":1}" };
+  const eEff = { ...e1, effect: { effectPresent: true, isUnsettledCure: false, isCancelledCure: false, isEmptyEffectOp: false } };
+  for (const twins of [[twinA, twinB], [twinB, twinA]] as const) {
+    const base = { entries: [eEff], acts: twins, closedFaultIdentities: ["ambiguous-log-match:1"] };
+    const held = drain({ ...base }, []);
+    const released = drain({ ...base, canonicalTwinRulings: [{ faultIdentity: "ambiguous-log-match:1", canonicalQueueReceiptId: "r1" }] }, []);
+    const dangling = drain({ ...base, canonicalTwinRulings: [{ faultIdentity: "ambiguous-log-match:1", canonicalQueueReceiptId: "rGONE" }] }, []);
+    if (!(!held.quiescent && held.ownerHeld.includes(1) && !held.outstanding.includes(1))) return false;
+    if (!(released.quiescent && released.ownerHeld.length === 0 && released.outstanding.length === 0)) return false;
+    if (!(!dangling.quiescent && dangling.ownerHeld.includes(1))) return false;
+  }
   return p1ok && p2ok && p3ok && p3MissingOwed && bypassClosed && stallOk;
 };

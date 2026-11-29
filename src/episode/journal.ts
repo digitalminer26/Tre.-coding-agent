@@ -525,13 +525,43 @@ export interface SeqHighWaterRecord extends RecordEnvelope {
   seq: number;
 }
 
+/** v39 (docs/11 §14.12.2 finalization-pass disclosure, Change Ledger
+ *  2026-11-30) — the durable DISCLOSURE of one owner-act finalization
+ *  drain pass (§14.12.2 step 5). Appended by the finalization driver
+ *  (src/findings/finalization-driver.ts) AFTER the pass, exactly once
+ *  per pass, sync-before-ack: it consumes nothing, schedules nothing,
+ *  touches no ledger — a disclosure, never an `owner-act` — and replay
+ *  reconstructs each channel's fault view + cumulative consumed seqs
+ *  from these records ALONE. Produced only through the driver; the
+ *  shape is mirrored structurally there (pin: findings-finalization-driver
+ *  test) so the findings island imports nothing from this module. */
+export interface FinalizationPassRecord extends RecordEnvelope {
+  kind: "finalization-pass";
+  /** The channel this pass drained (one record per channel per pass). */
+  channelId: string;
+  /** Strictly increasing per episode journal (the driver's pass counter). */
+  passSeq: number;
+  quiescent: boolean;
+  drainable: boolean;
+  drainedSeqs: number[];
+  skippedSeqs: number[];
+  refused: { seq: number; reason: string }[];
+  outstandingSeqs: number[];
+  ownerHeldSeqs: number[];
+  missingEffectViewSeqs: number[];
+  /** Fault identities (`kind:seq`) blocking this pass (pass-blocking
+   *  only — `duplicate-channel-refusal` excluded per isPassBlockingFault). */
+  blockingFaultIds: string[];
+}
+
 export type SupervisorRecord =
   | DecisionIntentRecord
   | DecisionOutcomeRecord
   | AcceptanceRecord
   | DiagnosisRecord
   | AttemptRecord
-  | SeqHighWaterRecord;
+  | SeqHighWaterRecord
+  | FinalizationPassRecord;
 
 export type SupervisorRecordKind = SupervisorRecord["kind"];
 
@@ -576,6 +606,15 @@ const RECORD_SCHEMAS: Record<SupervisorRecordKind, Shape> = {
   }, ["attemptId", "sessionPath"]),
   "seq-high-water": recordShape({ kind: choice("seq-high-water"), seq: count, // ≥0: seq 0 is a real allocation
   }, ["seq"]),
+  "finalization-pass": recordShape({ kind: choice("finalization-pass"),
+    channelId: id,
+    passSeq: revision, quiescent: bool, drainable: bool,
+    drainedSeqs: { type: "array", items: count }, skippedSeqs: { type: "array", items: count },
+    refused: { type: "array", items: obj({ seq: count, reason: id }, ["seq", "reason"]) },
+    outstandingSeqs: { type: "array", items: count }, ownerHeldSeqs: { type: "array", items: count },
+    missingEffectViewSeqs: { type: "array", items: count },
+    blockingFaultIds: { type: "array", items: id },
+  }, ["channelId", "passSeq", "quiescent", "drainable", "drainedSeqs", "skippedSeqs", "refused", "outstandingSeqs", "ownerHeldSeqs", "missingEffectViewSeqs", "blockingFaultIds"]),
 };
 
 /** Validate one record against its kind schema. Throws on violation. */
