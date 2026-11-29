@@ -1,6 +1,6 @@
 /**
  * `queue.ts` — the owner-act finalization queue (§14.12.2 step 5
- * state machine (a)–(d), draft v35): the three pinned queue predicates
+ * state machine (a)–(d), draft v37): the three pinned queue predicates
  * (P1 transport match / P2 integrity / P3 effect completion), the
  * PRE-DRAIN FULL SCAN, the TRIPLE identity
  * `(channelOpenRecordId, channelId, actId)`, the drain with its NAMED
