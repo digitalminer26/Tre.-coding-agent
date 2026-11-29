@@ -108,7 +108,7 @@ test("shape pin: a driver disclosure passes the P4 journal validator; a journal 
   // it through the P4 TS type so a FIELD RENAME on either side breaks
   // compilation here, then replay must accept it).
   const journalShape: FinalizationPassRecord = {
-    schema: "tre-supervisor/1", id: "fp-ep-1-chan-a-1", ts: 1, episodeId: "ep-1", taskId: "t1",
+    schema: "tre-supervisor/1", id: "fp-4-ep-1_6-chan-a-1", ts: 1, episodeId: "ep-1", taskId: "t1",
     kind: "finalization-pass", channelId: "chan-a", passSeq: 1,
     quiescent: true, drainable: true,
     drainedSeqs: [], skippedSeqs: [1], refused: [],
@@ -117,7 +117,7 @@ test("shape pin: a driver disclosure passes the P4 journal validator; a journal 
   };
   const replay = replayFinalizationPasses([journalShape]);
   assert.equal(replay.malformed, 0, "the P4-typed record is structurally valid to the driver");
-  assert.equal(replay.channels.get("chan-a")?.lastPassSeq, 1);
+  assert.equal(replay.channels.get(JSON.stringify(["ep-1","chan-a"]))?.lastPassSeq, 1);
   // Key-set equality, pinned at runtime too (validation is permissive
   // on EXTRA fields; the mirror must carry NO extras and MISS none):
   const journalKeys = Object.keys(journalShape).sort();
@@ -146,7 +146,7 @@ test("one pass = exactly one record, appended after the drain, with the determin
   // A DIFFERENT channel starts its own sequence at 1.
   const other = await driver.runPass({ episodeId: "ep-1", channelId: "chan-b", queue: cleanQueue });
   assert.equal(other.record.passSeq, 1);
-  assert.equal(driver.passSeqOf("chan-b"), 1);
+  assert.equal(driver.passSeqOf("ep-1","chan-b"), 1);
 });
 
 test("v39 audit F4: the length-prefixed id is INJECTIVE over the (episodeId, channelId) tuple", async () => {
@@ -179,7 +179,7 @@ test("v39 audit F3: an append rejection propagates, POISONS the channel, and lic
     [],
   );
   await assert.rejects(driver.runPass({ episodeId: "ep-1", channelId: "c", queue: cleanQueue }), /disk full/);
-  assert.equal(driver.passSeqOf("c"), 0, "a pass whose append failed is NOT a durable pass");
+  assert.equal(driver.passSeqOf("ep-1","c"), 0, "a pass whose append failed is NOT a durable pass");
   fail = false;
   await assert.rejects(
     driver.runPass({ episodeId: "ep-1", channelId: "c", queue: cleanQueue }),
@@ -213,7 +213,7 @@ test("v39 audit F3: a LANDING ambiguous write is covered by replay — the reope
     { append: async (r) => { attempts.push(r); }, now: () => 6 },
     [landed],
   );
-  assert.equal(reopened.passSeqOf("c"), 1, "the landed write counts toward the high-water");
+  assert.equal(reopened.passSeqOf("ep-1","c"), 1, "the landed write counts toward the high-water");
   const next = await reopened.runPass({ episodeId: "ep-1", channelId: "c", queue: cleanQueue });
   assert.equal(next.record.passSeq, 2, "no re-issue of a spent id");
   assert.equal(next.record.id, "fp-4-ep-1_1-c-2");
@@ -234,7 +234,7 @@ test("v39 audit F3/F5: append-if-absent — an `already-present` verdict confirm
   );
   const { record } = await driver.runPass({ episodeId: "ep-1", channelId: "c", queue: cleanQueue });
   assert.equal(writes, 0, "the port itself performed no second write");
-  assert.equal(driver.passSeqOf("c"), 1, "`already-present` IS durability — the sequence advances");
+  assert.equal(driver.passSeqOf("ep-1","c"), 1, "`already-present` IS durability — the sequence advances");
   assert.equal(record.ts, 7);
 });
 
@@ -255,7 +255,7 @@ test("v39-c1 audit F1: a throwing logger after an `already-present` confirmation
   );
   const { record } = await driver.runPass({ episodeId: "ep-1", channelId: "c", queue: cleanQueue });
   assert.equal(record.passSeq, 1, "the confirmed pass resolves normally — a throwing log line never fails the pass");
-  assert.equal(driver.passSeqOf("c"), 1, "the high-water advanced despite the throwing logger");
+  assert.equal(driver.passSeqOf("ep-1","c"), 1, "the high-water advanced despite the throwing logger");
   const second = await driver.runPass({ episodeId: "ep-1", channelId: "c", queue: cleanQueue });
   assert.equal(second.record.passSeq, 2, "the next pass is a NEW seq — no re-issue of a spent id behind a plain port");
 });
@@ -269,7 +269,7 @@ test("v39-c1 audit F2: `already-present-diverged` POISONS the channel and refuse
     () => driver.runPass({ episodeId: "ep-1", channelId: "c", queue: cleanQueue }),
     (e: unknown) => e instanceof FinalizationDriverError && /DIVERGENT/.test(String((e as Error).message)),
   );
-  assert.equal(driver.passSeqOf("c"), 0, "the pass is NOT acknowledged — the seq stays unspent");
+  assert.equal(driver.passSeqOf("ep-1","c"), 0, "the pass is NOT acknowledged — the seq stays unspent");
   await assert.rejects(
     () => driver.runPass({ episodeId: "ep-1", channelId: "c", queue: cleanQueue }),
     (e: unknown) => e instanceof FinalizationDriverError && /reopen/i.test(String((e as Error).message)),
@@ -379,7 +379,7 @@ test("a restart derives passSeq from the journal: spent sequences are never re-i
   const p1 = await driver.runPass({ episodeId: "ep-1", channelId: "c", queue: cleanQueue });
   const p2 = await driver.runPass({ episodeId: "ep-1", channelId: "c", queue: cleanQueue });
   const restarted = createFinalizationDriver({ append: async () => {}, now: () => 0 }, [p1.record, p2.record]);
-  assert.equal(restarted.passSeqOf("c"), 2);
+  assert.equal(restarted.passSeqOf("ep-1","c"), 2);
   const p3 = await restarted.runPass({ episodeId: "ep-1", channelId: "c", queue: cleanQueue });
   assert.equal(p3.record.passSeq, 3);
 });
@@ -387,7 +387,7 @@ test("a restart derives passSeq from the journal: spent sequences are never re-i
 /* ── replay reconstruction ─────────────────────────────────────────── */
 
 const pass = (over: Partial<FinalizationPassJournalRecord>): FinalizationPassJournalRecord => ({
-  schema: "tre-supervisor/1", id: "fp-ep-c1-1", ts: 0, episodeId: "ep",
+  schema: "tre-supervisor/1", id: "fp-2-ep_2-c1-1", ts: 0, episodeId: "ep",
   kind: "finalization-pass", channelId: "c1", passSeq: 1,
   quiescent: true, drainable: true,
   drainedSeqs: [], skippedSeqs: [], refused: [],
@@ -398,47 +398,48 @@ const pass = (over: Partial<FinalizationPassJournalRecord>): FinalizationPassJou
 test("replay: fault union across passes, closed-view filter, cumulative drained seqs", () => {
   const replay = replayFinalizationPasses([
     pass({ blockingFaultIds: ["queue-receipt-divergence:2"] }),
-    pass({ id: "fp-ep-c1-2", passSeq: 2, blockingFaultIds: ["append-conflict:5"], drainedSeqs: [1] }),
-    pass({ id: "fp-ep-c1-3", passSeq: 3, drainedSeqs: [4] }),
+    pass({ id: "fp-2-ep_2-c1-2", passSeq: 2, blockingFaultIds: ["append-conflict:5"], drainedSeqs: [1] }),
+    pass({ id: "fp-2-ep_2-c1-3", passSeq: 3, drainedSeqs: [4] }),
   ]);
-  const c = replay.channels.get("c1");
+  const c = replay.channels.get(JSON.stringify(["ep","c1"]));
   assert.ok(c);
   assert.deepEqual(c.openFaultIds, ["append-conflict:5", "queue-receipt-divergence:2"]);
   assert.deepEqual(c.drainedSeqs, [1, 4]);
   assert.equal(c.lastPassSeq, 3);
   assert.equal(c.quiescent, false, "quiescence never reconstructs true over an undispositioned fault");
   const withClosed = replayFinalizationPasses(
-    [pass({ blockingFaultIds: ["queue-receipt-divergence:2"] }), pass({ id: "fp-ep-c1-2", passSeq: 2 })],
+    [pass({ blockingFaultIds: ["queue-receipt-divergence:2"] }), pass({ id: "fp-2-ep_2-c1-2", passSeq: 2 })],
     ["queue-receipt-divergence:2"],
   );
-  assert.deepEqual(withClosed.channels.get("c1")!.openFaultIds, []);
-  assert.equal(withClosed.channels.get("c1")!.quiescent, true, "dispositioned fault + latest pass quiescent");
+  assert.deepEqual(withClosed.channels.get(JSON.stringify(["ep","c1"]))!.openFaultIds, []);
+  assert.equal(withClosed.channels.get(JSON.stringify(["ep","c1"]))!.quiescent, true, "dispositioned fault + latest pass quiescent");
 });
 
 test("replay: latest-pass quiescence governs; duplicates are reported; DIVERGENT duplicates are an integrity fault; malformed are counted and excluded", () => {
   const p1 = pass({ quiescent: false, blockingFaultIds: [] });
   const dupSame = replayFinalizationPasses([p1, p1]);
-  assert.deepEqual(dupSame.duplicateIds, ["fp-ep-c1-1"]);
+  assert.deepEqual(dupSame.duplicateIds, ["fp-2-ep_2-c1-1"]);
   assert.deepEqual(dupSame.divergentIds, [], "byte-identical replay copies are expected, not faults");
   const dupDivergent = replayFinalizationPasses([p1, pass({ quiescent: true })]);
-  assert.deepEqual(dupDivergent.divergentIds, ["fp-ep-c1-1"], "same id, different bytes — fails closed to needs-owner");
+  assert.deepEqual(dupDivergent.divergentIds, ["fp-2-ep_2-c1-1"], "same id, different bytes — fails closed to needs-owner");
   // Latest (highest passSeq) verdict governs, not last-in-array:
   const order = replayFinalizationPasses([
-    pass({ id: "fp-ep-c1-2", passSeq: 2, quiescent: true }),
-    pass({ id: "fp-ep-c1-3", passSeq: 3, quiescent: false }),
+    pass({ id: "fp-2-ep_2-c1-2", passSeq: 2, quiescent: true }),
+    pass({ id: "fp-2-ep_2-c1-3", passSeq: 3, quiescent: false }),
   ]);
-  assert.equal(order.channels.get("c1")!.quiescent, false);
+  assert.equal(order.channels.get(JSON.stringify(["ep","c1"]))!.quiescent, false);
   const bad = replayFinalizationPasses([
     pass({ passSeq: 0 }),
-    pass({ id: "x", channelId: "" }),
-    pass({ id: "y", drainedSeqs: [1.5] }),
-    pass({ id: "z", refused: [{ seq: -1, reason: "r" }] }),
-    pass({ id: "w", blockingFaultIds: [""] }),
+    pass({ id: "x", channelId: "" }), // id undecodable
+    pass({ id: "fp-2-ep_2-c1-2", passSeq: 1, drainedSeqs: [1.5] }), // seq field bad
+    pass({ id: "fp-2-ep_2-c1-3", passSeq: 3, refused: [{ seq: -1, reason: "r" }] }),
+    pass({ id: "fp-2-ep_2-c1-4", passSeq: 4, blockingFaultIds: [""] }),
     { kind: "finalization-pass" }, // wholly foreign object
-    pass({ id: "ok", passSeq: 1 }),
+    pass({ id: "fp-3-epx_2-c1-5", episodeId: "ep", passSeq: 5 }), // LIE: id names episode "epx"
+    pass({ id: "fp-2-ep_3-xc1-6", episodeId: "ep", channelId: "c1", passSeq: 6 }), // LIE: length marker
   ]);
-  assert.equal(bad.malformed, 6);
-  assert.deepEqual([...bad.channels.keys()], ["c1"], "only the valid disclosure reconstructed");
+  assert.equal(bad.malformed, 8, "v39-c1 qwen-F2: an id that does not decode to the record's own fields is malformed");
+  assert.equal(bad.channels.size, 0, "a lying id contributes NO views");
 });
 
 test("the module's own self-check passes", () => {

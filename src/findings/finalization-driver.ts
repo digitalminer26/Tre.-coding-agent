@@ -33,12 +33,19 @@
  *    ids — `("a-b","c")` and `("a","b-c")` collided; the length
  *    prefixes make the tuple decoding unique). A crash between drain
  *    and append replays the SAME passSeq over the unchanged prefix.
- *    The id is an IDEMPOTENCY KEY, not a uniqueness constraint: the
- *    driver's `knownPassIds` view (fed by the durable journal) makes
- *    the append APPEND-IF-ABSENT — an `already-present` verdict from
- *    the port (or a local hit) confirms the pass WITHOUT a second
- *    write, so an ambiguous-failure retry never double-writes (v39
- *    audit F3). A duplicate id with DIVERGENT BYTES remains an
+ *    The id is an IDEMPOTENCY KEY, not a uniqueness constraint:
+ *    APPEND-IF-ABSENT is the PORT contract (v39-c1 qwen-F3 — there is
+ *    no driver-side known-id suppression): the port compares the
+ *    record's `canonicalPassBytes` against any durable occupant and
+ *    answers `"already-present"` (byte-identical — confirms the pass
+ *    with NO second write) or `"already-present-diverged"` (v39-c1
+ *    terra-F2 — fail closed, poison), so an ambiguous-failure retry
+ *    never double-writes (v39 audit F3). The id's DECODEABILITY is
+ *    enforced: `validPassRecord` re-derives the (episodeId, channelId,
+ *    passSeq) triple from the id's length markers and refuses any
+ *    record whose id points at OTHER fields (v39-c1 qwen-F2 — the
+ *    idempotency slot of a genuine pass must never be occupiable by a
+ *    corrupt record naming different fields). A duplicate id with DIVERGENT BYTES remains an
  *    integrity fault reported by `replayFinalizationPasses` (the
  *    §14.13.4a append-if-absent discipline, same as
  *    `residual-unit-release`).
@@ -178,12 +185,71 @@ function reqNonEmpty(v: unknown, what: string): string {
   return v;
 }
 
+/** Decode the deterministic id `fp-<len(ep)>-<ep>_<len(ch)>-<ch>-<seq>`
+ * back into its (episodeId, channelId, passSeq) triple, or null when
+ * the string is not of the form (bad markers, lying lengths, a
+ * non-integer seq, trailing junk). v39-c1 qwen-F2: the id is the
+ * idempotency key AND by construction decodable — so a validator can
+ * and MUST check the binding: a record whose envelope is individually
+ * valid but whose id names different fields must never occupy the
+ * genuine pass's idempotency slot. */
+export function decodePassId(
+  id: string,
+): { episodeId: string; channelId: string; passSeq: number } | null {
+  if (!id.startsWith("fp-")) return null;
+  let p = 3;
+  // `terminal` digits (the seq) may run to the end of the string;
+  // marker digits (the lengths) must be followed by "-".
+  const digitsAt = (from: number, terminal = false): { value: number; end: number } | null => {
+    let q = from;
+    while (q < id.length && id.charAt(q) >= "0" && id.charAt(q) <= "9") q += 1;
+    if (q === from) return null; // no digits at all
+    if (!terminal && q >= id.length) return null; // length marker must be followed by "-"
+    if (!terminal && id[q] !== "-") return null; // markers are exact
+    const s = id.slice(from, q);
+    if (s.length > 1 && s[0] === "0") return null; // canonical: no leading zeros
+    const v = Number(s);
+    return Number.isSafeInteger(v) ? { value: v, end: q + 1 } : null;
+  };
+  const epLen = digitsAt(p);
+  if (epLen === null) return null;
+  p = epLen.end;
+  const ep = id.slice(p, p + epLen.value);
+  if (ep.length !== epLen.value) return null;
+  p += epLen.value;
+  if (id[p] !== "_") return null;
+  p += 1;
+  const chLen = digitsAt(p);
+  if (chLen === null) return null;
+  p = chLen.end;
+  const ch = id.slice(p, p + chLen.value);
+  if (ch.length !== chLen.value) return null;
+  p += chLen.value;
+  if (id[p] !== "-") return null;
+  p += 1;
+  const rest = id.slice(p);
+  if (rest.length === 0 || rest.length > 1 && rest[0] === "0") return null;
+  for (const c of rest) if (c < "0" || c > "9") return null;
+  const seq = Number(rest);
+  if (!Number.isSafeInteger(seq) || seq < 1) return null;
+  return { episodeId: ep, channelId: ch, passSeq: seq };
+}
+
+/** The injective bucket key for a channel within an episode
+ * (v39-c1 qwen-F1: bucketing by channelId ALONE let a record stream
+ * covering two episodes hand episode A's high-water to episode B's
+ * same-named channel). */
+function epChanKey(episodeId: string, channelId: string): string {
+  return JSON.stringify([episodeId, channelId]);
+}
+
 /** Materialize EVERY Iterable view of a ScanInput once (the closed
  * list of Iterable-typed fields) so the scan and the drain consume the
  * SAME re-iterable sets — the T5-F3/T6-F1 trap generalized to the
  * seam: two consumers, one materialization. `entries`/`acts` are
  * pinned readonly arrays by the ScanInput type; the fault/ruling/collision
- * views are Iterables and are copied here. */function materializeQueue(q: ScanInput): ScanInput {
+ * views are Iterables and are copied here. */
+function materializeQueue(q: ScanInput): ScanInput {
   return {
     ...q,
     duplicateChannelOpenRecordIds: q.duplicateChannelOpenRecordIds !== undefined ? [...q.duplicateChannelOpenRecordIds] : undefined,
@@ -201,8 +267,17 @@ export interface FinalizationDriver {
    * (fail-closed, before any append) on malformed input; an append
    * rejection propagates and does NOT advance the channel passSeq. */
   runPass(input: FinalizationPassInput): Promise<FinalizationPassOutcome>;
-  /** Current allocated passSeq for a channel (0 = none taken). */
-  passSeqOf(channelId: string): number;
+  /** Current allocated passSeq for an (episodeId, channelId) stream
+   * (0 = none taken). v39-c1 qwen-F1: the pair, never the bare
+   * channelId — a driver handed a multi-episode replay prefix keeps
+   * each episode's counters separate. */
+  passSeqOf(episodeId: string, channelId: string): number;
+  /** v39-c1 qwen-F4: poison status as data, not error-message text —
+   * true iff the stream has an unresolved ambiguous/divergent append
+   * failure and requires a reopen-replay re-construction. The driver
+   * is per-episode activation, so the channelId alone identifies the
+   * poisoned stream (the poison set is in-memory, never replayed). */
+  isPoisoned(channelId: string): boolean;
 }
 
 /**
@@ -216,6 +291,14 @@ export interface FinalizationDriver {
  * of a channel with a malformed latest record may under-count; that
  * is the fail-closed direction: the duplicate-id check catches any
  * actual collision at the next disclosure).
+ * v39-c1 qwen-F1: the high-water buckets by the (episodeId,
+ * channelId) PAIR — a record stream that (mis)covers more than one
+ * episode can never hand one episode's high-water to a same-named
+ * channel of another. Records failing the id↔field binding
+ * (`decodePassId`) or carrying an empty episodeId are ignored for
+ * allocation (fail-closed: an under-count is caught by the
+ * duplicate-id check; an over-ride of another episode's counter is
+ * not).
  */
 export function createFinalizationDriver(
   ports: FinalizationDriverPorts,
@@ -238,8 +321,19 @@ export function createFinalizationDriver(
     const r = rec as unknown as Partial<FinalizationPassJournalRecord>;
     if (typeof r.channelId !== "string" || r.channelId.length === 0) continue;
     if (typeof r.passSeq !== "number" || !Number.isInteger(r.passSeq) || r.passSeq < 1) continue;
-    const prev = passHighWater.get(r.channelId) ?? 0;
-    if (r.passSeq > prev) passHighWater.set(r.channelId, r.passSeq);
+    if (typeof r.episodeId !== "string" || r.episodeId.length === 0) continue;
+    // v39-c1 qwen-F1/F2: bucket by the (episodeId, channelId) PAIR and
+    // require the record's id to DECODE to its own fields — a record
+    // whose id names a different (episode, channel, seq) is ignored
+    // for allocation (it can neither spend another stream's counter
+    // nor be trusted for this one's high-water).
+    if (typeof r.id !== "string") continue;
+    const bound = decodePassId(r.id);
+    if (bound === null) continue;
+    if (bound.episodeId !== r.episodeId || bound.channelId !== r.channelId || bound.passSeq !== r.passSeq) continue;
+    const key = epChanKey(r.episodeId, r.channelId);
+    const prev = passHighWater.get(key) ?? 0;
+    if (r.passSeq > prev) passHighWater.set(key, r.passSeq);
   }
 
   async function runPass(input: FinalizationPassInput): Promise<FinalizationPassOutcome> {
@@ -272,7 +366,8 @@ export function createFinalizationDriver(
     const queue = materializeQueue(input.queue);
     const scan = preDrainScan(queue);
     const result = drain(queue, input.alreadyLoggedReceiptIds !== undefined ? [...input.alreadyLoggedReceiptIds] : []);
-    const passSeq = (passHighWater.get(channelId) ?? 0) + 1;
+    const passSeqKey = epChanKey(episodeId, channelId);
+    const passSeq = (passHighWater.get(passSeqKey) ?? 0) + 1;
     // v39 audit F4: LENGTH-PREFIXED ids — the bare `fp-<ep>-<chan>-<seq>`
     // join collided for ("a-b","c") vs ("a","b-c"); with `len-` markers
     // the (episodeId, channelId, passSeq) tuple decodes uniquely.
@@ -338,7 +433,7 @@ export function createFinalizationDriver(
     // re-issue the same id and — against a non-append-if-absent port
     // — double-write) nor report failure after the port confirmed
     // durability. Logging never throws outward.
-    passHighWater.set(channelId, passSeq); // allocate ONLY after durability
+    passHighWater.set(passSeqKey, passSeq); // allocate ONLY after durability
     if (verdict === "already-present") {
       try { ports.log?.(`finalization pass ${id}: already durable — append-if-absent confirmed, no second write`); }
       catch { /* observability only — durability stands */ }
@@ -346,12 +441,17 @@ export function createFinalizationDriver(
     return { record, result };
   }
 
-  return { runPass, passSeqOf: (channelId: string) => passHighWater.get(channelId) ?? 0 };
+  return {
+    runPass,
+    passSeqOf: (episodeId: string, channelId: string) => passHighWater.get(epChanKey(episodeId, channelId)) ?? 0,
+    isPoisoned: (channelId: string) => poisonedChannels.has(channelId),
+  };
 }
 
 /* ───────────────────────────── replay ─────────────────────────────────── */
 
 export interface ReconstructedChannel {
+  readonly episodeId: string; // v39-c1 qwen-F1: views are per (episode, channel)
   readonly channelId: string;
   /** Union of every pass's `blockingFaultIds` minus the caller's
    * closed view — the durable OPEN view `drain()` takes as
@@ -369,6 +469,10 @@ export interface ReconstructedChannel {
 }
 
 export interface ReplayFinalizationResult {
+  /** Bucketed by the (episodeId, channelId) PAIR (v39-c1 qwen-F1:
+   * channelId alone merged two episodes' views and let one episode's
+   * high-water leak into a same-named channel of another). Key =
+   * `JSON.stringify([episodeId, channelId])`. */
   readonly channels: ReadonlyMap<string, ReconstructedChannel>;
   /** Record ids appended more than once (same id, any bytes). */
   readonly duplicateIds: string[];
@@ -387,6 +491,14 @@ function validPassRecord(rec: unknown): rec is FinalizationPassJournalRecord {
   if (typeof r !== "object" || r === null) return false;
   if (r.schema !== "tre-supervisor/1" || r.kind !== "finalization-pass") return false;
   if (typeof r.id !== "string" || r.id.length === 0) return false;
+  // v39-c1 qwen-F2: the id is the idempotency key AND decodable by
+  // construction — re-derive the triple from the length markers and
+  // require it to agree with the record's own fields. A corrupt
+  // record must never occupy the genuine pass's idempotency slot (or
+  // contribute another channel's views).
+  const bound = decodePassId(r.id);
+  if (bound === null) return false;
+  if (bound.episodeId !== r.episodeId || bound.channelId !== r.channelId || bound.passSeq !== r.passSeq) return false;
   // v39-c1 audit F3: envelope alignment with the journal schema —
   // `ts` is required, numeric, finite, non-negative (the journal's
   // `num` shape); a record the P4 validator would refuse must count
@@ -421,7 +533,7 @@ export function replayFinalizationPasses(
   closedFaultIdentities?: Iterable<string>,
 ): ReplayFinalizationResult {
   const closed = new Set(closedFaultIdentities ?? []);
-  interface ChState { open: Set<string>; drained: Set<number>; lastSeq: number; latestQuiescent: boolean }
+  interface ChState { episodeId: string; open: Set<string>; drained: Set<number>; lastSeq: number; latestQuiescent: boolean }
   const channels = new Map<string, ChState>();
   const byId = new Map<string, string>();
   const duplicateIds: string[] = [];
@@ -439,17 +551,19 @@ export function replayFinalizationPasses(
       continue; // first copy governs; divergent duplicates are REPORTED, never merged
     }
     byId.set(r.id, bytes);
-    let ch = channels.get(r.channelId);
-    if (!ch) { ch = { open: new Set(), drained: new Set(), lastSeq: 0, latestQuiescent: true }; channels.set(r.channelId, ch); }
+    const key = epChanKey(r.episodeId, r.channelId);
+    let ch = channels.get(key);
+    if (!ch) { ch = { episodeId: r.episodeId, open: new Set(), drained: new Set(), lastSeq: 0, latestQuiescent: true }; channels.set(key, ch); }
     for (const f of r.blockingFaultIds) ch.open.add(f);
     for (const s of r.drainedSeqs) ch.drained.add(s);
     if (r.passSeq > ch.lastSeq) { ch.lastSeq = r.passSeq; ch.latestQuiescent = r.quiescent; }
   }
   const out = new Map<string, ReconstructedChannel>();
-  for (const [channelId, ch] of channels) {
+  for (const [key, ch] of channels) {
     const openIds = [...ch.open].filter((f) => !closed.has(f)).sort();
-    out.set(channelId, {
-      channelId,
+    out.set(key, {
+      episodeId: ch.episodeId,
+      channelId: (JSON.parse(key) as [string, string])[1],
       openFaultIds: openIds,
       drainedSeqs: [...ch.drained].sort((a, b) => a - b),
       lastPassSeq: ch.lastSeq,
@@ -483,7 +597,7 @@ export function canonicalPassBytes(r: FinalizationPassJournalRecord): string {
 export function __selfCheckFinalizationDriver(): boolean {
   try {
     const mk = (over: Partial<FinalizationPassJournalRecord>): FinalizationPassJournalRecord => ({
-      schema: "tre-supervisor/1", id: "fp-ep-c1-1", ts: 0, episodeId: "ep",
+      schema: "tre-supervisor/1", id: "fp-2-ep_2-c1-1", ts: 0, episodeId: "ep",
       kind: "finalization-pass", channelId: "c1", passSeq: 1,
       quiescent: true, drainable: true,
       drainedSeqs: [], skippedSeqs: [], refused: [],
@@ -491,15 +605,15 @@ export function __selfCheckFinalizationDriver(): boolean {
       blockingFaultIds: [], ...over,
     });
     const p1 = mk({ quiescent: false, blockingFaultIds: ["queue-receipt-divergence:1"], drainedSeqs: [] });
-    const p2 = mk({ id: "fp-ep-c1-2", passSeq: 2, quiescent: true, drainedSeqs: [1] });
+    const p2 = mk({ id: "fp-2-ep_2-c1-2", passSeq: 2, quiescent: true, drainedSeqs: [1] });
     const replay = replayFinalizationPasses([p1, p2]);
-    const c = replay.channels.get("c1");
+    const c = replay.channels.get(JSON.stringify(["ep", "c1"]));
     if (!c) return false;
     if (c.lastPassSeq !== 2 || !c.drainedSeqs.includes(1)) return false;
     if (c.openFaultIds.length !== 1 || c.openFaultIds[0] !== "queue-receipt-divergence:1") return false;
     if (c.quiescent) return false; // open fault governs over the later quiescent verdict
     const closedReplay = replayFinalizationPasses([p1, p2], ["queue-receipt-divergence:1"]);
-    if (!closedReplay.channels.get("c1")!.quiescent) return false;
+    if (!closedReplay.channels.get(JSON.stringify(["ep", "c1"]))!.quiescent) return false;
     // Duplicate + divergence:
     const dupSame = replayFinalizationPasses([p1, p1]);
     if (dupSame.duplicateIds.length !== 1 || dupSame.divergentIds.length !== 0) return false;
@@ -510,8 +624,10 @@ export function __selfCheckFinalizationDriver(): boolean {
     if (bad.malformed !== 2 || bad.channels.size !== 0) return false;
     // passSeq high-water:
     const driver = createFinalizationDriver({ append: async () => {}, now: () => 0 }, [p1, p2]);
-    if (driver.passSeqOf("c1") !== 2) return false;
-    if (driver.passSeqOf("cX") !== 0) return false;
+    if (driver.passSeqOf("ep", "c1") !== 2) return false;
+    if (driver.passSeqOf("ep", "cX") !== 0) return false;
+    if (driver.passSeqOf("OTHER-EP", "c1") !== 0) return false; // v39-c1 qwen-F1: per (episode, channel)
+    if (driver.isPoisoned("c1")) return false;
     return true;
   } catch {
     return false;
