@@ -37,6 +37,7 @@ import {
   createFinalizationDriver,
   replayFinalizationPasses,
   appendFinalizationPassIfAbsent,
+  durableJournalReplay,
   __selfCheckFinalizationDriver,
   FinalizationDriverError,
   type FinalizationPassJournalRecord,
@@ -476,23 +477,94 @@ test("v39-c2 terra-F1: a disclosed drained seq is NEVER consumption — the same
 
 /* ── v39-c2 terra-F3: the append-if-absent ADAPTER ──────────────────── */
 
-test("v39-c2 terra-F3 adapter: clean append returns `appended` with no reconciliation read", async () => {
+test("v39-c2 terra-F3 adapter: clean append returns `appended` after the preflight proves absence", async () => {
   let replays = 0;
+  let writes = 0;
   const verdict = await appendFinalizationPassIfAbsent(
-    { append: async () => {}, replay: async () => { replays += 1; return []; } },
+    { append: async () => { writes += 1; }, replay: async () => { replays += 1; return []; } },
     pass({}),
   );
   assert.equal(verdict, "appended");
-  assert.equal(replays, 0, "a clean write never reads back");
+  assert.equal(replays, 1, "exactly the preflight read — no blind write");
+  assert.equal(writes, 1);
+});
+
+test("v39-c3 terra-F1 adapter: an existing occupant under the id NEVER reaches the write — preflight confirms, no second record", async () => {
+  const durable = pass({});
+  let writes = 0;
+  const verdict = await appendFinalizationPassIfAbsent(
+    {
+      // An underlying port that PERMITS duplicate ids (like
+      // DecisionJournal.append): the adapter must never rely on it.
+      append: async () => { writes += 1; },
+      replay: async () => [durable],
+    },
+    durable,
+  );
+  assert.equal(verdict, "already-present");
+  assert.equal(writes, 0, "preflight proved occupancy — no append is attempted");
+});
+
+test("v39-c3 terra-F2 adapter: the underlying port's `already-present-diverged` verdict is propagated, never reported as `appended`", async () => {
+  const verdict = await appendFinalizationPassIfAbsent(
+    {
+      append: async () => "already-present-diverged" as const, // resolves, does NOT throw
+      replay: async () => [],
+    },
+    pass({}),
+  );
+  assert.equal(verdict, "already-present-diverged", "the port's own verdict survives the adapter");
+});
+
+test("v39-c3 terra-F2 adapter: a port-reported `already-present` is CONFIRMED over the durable read; a phantom report refuses to acknowledge", async () => {
+  const durable = pass({});
+  const confirmed = await appendFinalizationPassIfAbsent(
+    { append: async () => "already-present" as const, replay: async () => [durable] },
+    durable,
+  );
+  assert.equal(confirmed, "already-present", "a byte-identical confirmation passes through");
+  await assert.rejects(
+    appendFinalizationPassIfAbsent(
+      { append: async () => "already-present" as const, replay: async () => [] }, // phantom
+      pass({}),
+    ),
+    (e) => e instanceof FinalizationDriverError,
+    "already-present without an established occupant is ambiguous — refuse",
+  );
+});
+
+test("v39-c3 terra-F4 adapter: an identical occupant NEXT TO a divergent one is an integrity conflict, not a confirmation", async () => {
+  const record = pass({});
+  const mixed = [record, { ...record, quiescent: !record.quiescent }]; // same id, one twin differs
+  const verdict = await appendFinalizationPassIfAbsent(
+    { append: async () => { throw new Error("never reached"); }, replay: async () => mixed },
+    record,
+  );
+  assert.equal(verdict, "already-present-diverged", "every occupant must match — `some` is not enough");
+});
+
+test("v39-c3 terra-F1 adapter: a FAILING preflight read refuses to write blind (absence unproven)", async () => {
+  let writes = 0;
+  await assert.rejects(
+    appendFinalizationPassIfAbsent(
+      { append: async () => { writes += 1; }, replay: async () => { throw new Error("journal unreadable"); } },
+      pass({}),
+    ),
+    (e) => e instanceof FinalizationDriverError,
+  );
+  assert.equal(writes, 0, "unproven absence never writes");
 });
 
 test("v39-c2 terra-F3 adapter: a rejected append concealing a byte-identical durable write resolves `already-present`", async () => {
   const durable = pass({});
   let writes = 0;
+  let reads = 0;
   const verdict = await appendFinalizationPassIfAbsent(
     {
       append: async () => { writes += 1; throw new Error("EIO after write"); },
-      replay: async () => [durable],
+      // Preflight: absent. Reconciliation after the rejected append:
+      // the rejection concealed a complete write of THESE bytes.
+      replay: async () => { reads += 1; return reads === 1 ? [] : [durable]; },
     },
     durable,
   );
@@ -524,13 +596,18 @@ test("v39-c2 terra-F3 adapter: a rejected append with NO durable occupant rethro
 
 test("v39-c2 terra-F3 adapter: a FAILING reconciliation read surfaces the original append failure, never a swallow", async () => {
   const original = new Error("EIO on append");
+  let reads = 0;
   await assert.rejects(
     appendFinalizationPassIfAbsent(
-      { append: async () => { throw original; }, replay: async () => { throw new Error("journal unreadable"); } },
+      {
+        append: async () => { throw original; },
+        replay: async () => { reads += 1; if (reads === 1) return []; throw new Error("journal unreadable"); },
+      },
       pass({}),
     ),
     (e) => e === original,
   );
+  assert.equal(reads, 2, "preflight proved absence; the reconciliation read failed");
 });
 
 test("v39-c2 terra-F3 adapter: the verdict drives the driver end-to-end — a diverged occupant poisons via the driver's own verdict path", async () => {
@@ -601,4 +678,14 @@ test("v39-c2 qwen-F1: poison is keyed by the (episode, channel) pair — a poiso
   // ...while epB/c1 passes independently on the same driver instance.
   const ok = await failing.runPass({ episodeId: "epB", channelId: "c1", queue: cleanQueue });
   assert.equal(ok.record.passSeq, 1, "the healthy episode's stream is unaffected");
+});
+
+test("v39-c3 terra-F3 adapter: durableJournalReplay re-OPENS (establishing fsync inside) BEFORE reading — a live handle never answers", async () => {
+  const order: string[] = [];
+  const recs = await durableJournalReplay(async () => {
+    order.push("open");
+    return { read: async () => { order.push("read"); return { records: [{ kind: "finalization-pass" }] }; } };
+  }, "whatever/path");
+  assert.deepEqual(order, ["open", "read"], "open establishes durability before the read is trusted");
+  assert.equal(recs.length, 1);
 });

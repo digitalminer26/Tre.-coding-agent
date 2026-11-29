@@ -627,31 +627,105 @@ export function canonicalPassBytes(r: FinalizationPassJournalRecord): string {
  * the driver NEVER claims to enforce the contract AT the port; an
  * append-rejecting port must ADAPT to it — this is the adapter).
  *
+ * v39-c3 terra-F1..F4 redesign — three ordering rules:
+ *  1. PREFLIGHT (F1): occupants are read BEFORE any write. An ordinary
+ *     append accepts duplicate ids (DecisionJournal has no absence
+ *     check), so a check-after-write adapter would write a second
+ *     record under a taken id. Under the caller's exclusive-writer
+ *     fence, preflight + write is the absence discipline.
+ *  2. VERDICT PROPAGATION (F2): the underlying port's own verdict is
+ *     never discarded — `"already-present-diverged"` from the port IS
+ *     the result (poison path), `"already-present"` from the port is
+ *     CONFIRMED by a post-hoc all-occupant byte comparison before it
+ *     is returned.
+ *  3. DURABLE RECONCILIATION (F3): `replay` MUST return records read
+ *     through a durability-establishing reopen (see
+ *     `durableJournalReplay` — DecisionJournal.open fsyncs before
+ *     returning, §13.1 per-file establishment). A raw read of a
+ *     possibly-unsynced line may NOT be treated as proof of an
+ *     occupant; ports that cannot establish durability must not be
+ *     wired here.
+ *
  * Semantics:
- *  - Clean append → `"appended"`.
- *  - A REJECTED append is reconciled by reading the journal: an
- *    occupant with BYTE-IDENTICAL canonical bytes means the rejection
- *    concealed a complete durable write (or a raced twin confirmed) →
- *    `"already-present"` with NO second write.
- *  - An occupant with DIVERGENT bytes → `"already-present-diverged"`
- *    (fail closed; the CALLER poisons — same verdict the driver
- *    applies to its own retries).
- *  - A rejected append with NO durable occupant rethrows the original
- *    failure — absence is proven but the write genuinely failed;
- *    callers treat it exactly like the driver treats an
+ *  - Preflight occupant, BYTE-IDENTICAL → `"already-present"`, no write.
+ *  - Preflight occupant with DIVERGENT bytes → `"already-present-diverged"`.
+ *  - Absent at preflight → append; the underlying verdict is then
+ *    propagated as above (a port reporting its OWN divergent occupant
+ *    wins over a clean-looking resolve).
+ *  - A rejected append with NO established occupant rethrows the
+ *    original failure — absence is proven but the write genuinely
+ *    failed; callers treat it exactly like the driver treats an
  *    unresolvable ambiguous failure (poison/stop).
+ *  - Divergence check is OVER ALL OCCUPANTS (F4): any occupant under
+ *    the id that differs byte-wise yields `"already-present-diverged"`
+ *    — an identical occupant next to a divergent one is an integrity
+ *    conflict (replayFinalizationPasses would report divergentIds),
+ *    never a confirmation.
  */
 export async function appendFinalizationPassIfAbsent(
   port: { append: PassAppendPort; replay: () => Promise<readonly unknown[]> },
   record: FinalizationPassJournalRecord,
 ): Promise<"appended" | "already-present" | "already-present-diverged"> {
+  const verdictOf = (occupants: readonly FinalizationPassJournalRecord[]): "already-present" | "already-present-diverged" =>
+    // F4: EVERY occupant must be byte-identical — one divergent twin
+    // anywhere under this id poisons, even alongside an identical one.
+    occupants.every((o) => canonicalPassBytes(o) === canonicalPassBytes(record))
+      ? "already-present"
+      : "already-present-diverged";
+  const occupantsOf = (records: Iterable<unknown>): FinalizationPassJournalRecord[] =>
+    Array.from(records).filter(
+      (r): r is FinalizationPassJournalRecord =>
+        (r as FinalizationPassJournalRecord | null)?.kind === "finalization-pass" &&
+        (r as FinalizationPassJournalRecord).id === record.id,
+    );
+  // (1) Preflight: the id must be PROVEN absent before any write.
+  let preflight: unknown[];
+  try {
+    preflight = Array.from(await port.replay());
+  } catch {
+    // Cannot prove absence: never write blind — surface the failure
+    // so the caller treats the stream exactly like an ambiguous one.
+    throw new FinalizationDriverError(
+      "appendFinalizationPassIfAbsent: preflight reconciliation read failed — absence is unproven, the pass is NOT acknowledged",
+    );
+  }
+  const pre = occupantsOf(preflight);
+  if (pre.length > 0) return verdictOf(pre);
+  // (2) Append, propagating the underlying verdict.
+  let verdict: PassAppendVerdict | void = undefined;
   let firstFailure: unknown = null;
   try {
-    await port.append(record);
-    return "appended";
+    verdict = await port.append(record);
   } catch (e) {
     firstFailure = e;
   }
+  if (firstFailure === null) {
+    if (verdict === "already-present-diverged") return "already-present-diverged"; // F2
+    if (verdict === "already-present") {
+      // The port claims byte-identity; confirm it over the ESTABLISHED
+      // durable prefix (a port's word is not authority — F2/F4).
+      let confirm: unknown[];
+      try {
+        confirm = Array.from(await port.replay());
+      } catch {
+        throw new FinalizationDriverError(
+          "appendFinalizationPassIfAbsent: confirmation read failed after a port-reported already-present — the pass is NOT acknowledged",
+        );
+      }
+      const occ = occupantsOf(confirm);
+      if (occ.length === 0) {
+        // The port reported an occupant that the durable read cannot
+        // find: ambiguous — refuse to acknowledge.
+        throw new FinalizationDriverError(
+          "appendFinalizationPassIfAbsent: port reported already-present but no established occupant exists — the pass is NOT acknowledged",
+        );
+      }
+      return verdictOf(occ);
+    }
+    return "appended"; // clean write (void/undefined or explicit "appended")
+  }
+  // (3) Rejected append: reconcile over the established prefix — the
+  // rejection may conceal a complete write.
   let existing: unknown[];
   try {
     existing = Array.from(await port.replay());
@@ -660,15 +734,25 @@ export async function appendFinalizationPassIfAbsent(
     // surface the ORIGINAL append failure, never a swallow.
     throw firstFailure;
   }
-  const occupants = existing.filter(
-    (r): r is FinalizationPassJournalRecord =>
-      (r as FinalizationPassJournalRecord | null)?.kind === "finalization-pass" &&
-      (r as FinalizationPassJournalRecord).id === record.id,
-  );
-  if (occupants.length === 0) throw firstFailure; // append genuinely failed; absence proven
-  return occupants.some((o) => canonicalPassBytes(o) === canonicalPassBytes(record))
-    ? "already-present"
-    : "already-present-diverged";
+  const occ = occupantsOf(existing);
+  if (occ.length === 0) throw firstFailure; // append genuinely failed; absence proven
+  return verdictOf(occ);
+}
+
+/** Durability-establishing replay for `appendFinalizationPassIfAbsent`
+ * (v39-c3 terra-F3): re-OPENS the decisions journal (DecisionJournal.open
+ * performs one establishing fsync before returning, §13.1), then reads
+ * its records — so a complete-but-unsynced line can never be reported
+ * as an established occupant. Wire THIS (or an equivalent reopen-based
+ * reader) as the adapter's `replay`; a raw in-place read of an open
+ * handle does NOT qualify. */
+export async function durableJournalReplay(
+  open: (path: string) => Promise<{ read: () => Promise<{ records: readonly unknown[] }> }>,
+  path: string,
+): Promise<readonly unknown[]> {
+  const journal = await open(path); // establishing fsync inside open()
+  const { records } = await journal.read();
+  return records;
 }
 
 /** CI self-check (pure, no I/O): replay-derivation of passSeq
