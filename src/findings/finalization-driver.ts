@@ -154,6 +154,12 @@ export interface FinalizationPassJournalRecord {
  * verdict `replayFinalizationPasses` reaches via `divergentIds`).
  * `void`/`undefined` means "written now". */
 export type PassAppendVerdict = "appended" | "already-present" | "already-present-diverged";
+/** Append port for the driver. v39-c2 qwen-F2: a conforming port MUST
+ * PROPAGATE rejections (and may return a verdict) — sync-before-ack
+ * and the poison path depend on it. compose.ts's best-effort
+ * `journalAppend` wrapper (swallows append failures, logs only) is
+ * NOT a conforming port for this driver: wiring it would silently
+ * acknowledge passes whose disclosure was lost and never poison. */
 export type PassAppendPort = (record: FinalizationPassJournalRecord) => Promise<PassAppendVerdict | void>;
 
 export interface FinalizationDriverPorts {
@@ -284,10 +290,12 @@ export interface FinalizationDriver {
   passSeqOf(episodeId: string, channelId: string): number;
   /** v39-c1 qwen-F4: poison status as data, not error-message text —
    * true iff the stream has an unresolved ambiguous/divergent append
-   * failure and requires a reopen-replay re-construction. The driver
-   * is per-episode activation, so the channelId alone identifies the
-   * poisoned stream (the poison set is in-memory, never replayed). */
-  isPoisoned(channelId: string): boolean;
+   * failure and requires a reopen-replay re-construction. v39-c2
+   * qwen-F1: keyed by the (episodeId, channelId) PAIR like passSeq —
+   * a driver holding a multi-episode replay prefix must not let a
+   * poisoned stream in one episode over-block the same channelId in
+   * another. The poison set is in-memory, never replayed. */
+  isPoisoned(episodeId: string, channelId: string): boolean;
 }
 
 /**
@@ -325,7 +333,10 @@ export function createFinalizationDriver(
    * driver cannot prove absence, so further passes on the channel
    * throw until the caller re-constructs over the journal's CURRENT
    * records (the reopen route). */
-  const poisonedChannels = new Set<string>();
+  // v39-c2 qwen-F1: keyed by epChanKey (the SAME pair identity as the
+  // passSeq high-water), so cross-episode drivers cannot over-block a
+  // healthy episode's channel with another episode's poison.
+  const poisonedStreams = new Set<string>();
   for (const rec of replayRecords) {
     if ((rec as { kind?: string }).kind !== "finalization-pass") continue;
     const r = rec as unknown as Partial<FinalizationPassJournalRecord>;
@@ -354,7 +365,7 @@ export function createFinalizationDriver(
     // complete write). A blind pass could emit a second, byte-divergent
     // disclosure under the replay-derived id — fail closed until the
     // caller re-constructs over the journal's CURRENT records.
-    if (poisonedChannels.has(channelId)) {
+    if (poisonedStreams.has(epChanKey(episodeId, channelId))) {
       throw new FinalizationDriverError(
         `finalization pass: channel "${channelId}" has an unresolved ambiguous append failure — reopen (re-construct the driver over the journal's current records) before any further pass on it`,
       );
@@ -422,7 +433,7 @@ export function createFinalizationDriver(
     try {
       verdict = await ports.append(record);
     } catch (err) {
-      poisonedChannels.add(channelId);
+      poisonedStreams.add(passSeqKey);
       throw err;
     }
     // v39-c1 audit F2: `"already-present"` confirms BYTE-IDENTITY (the
@@ -432,7 +443,7 @@ export function createFinalizationDriver(
     // `divergentIds`, and a blind retry under the pinned bytes could
     // never overwrite the durable divergence.
     if (verdict === "already-present-diverged") {
-      poisonedChannels.add(channelId);
+      poisonedStreams.add(passSeqKey);
       throw new FinalizationDriverError(
         `finalization pass ${id}: the port found a DIVERGENT durable record under this id (append-if-absent conflict) — channel poisoned, the pass is NOT acknowledged; treat the episode needs-owner (§14.13.4a) and reopen`,
       );
@@ -444,6 +455,13 @@ export function createFinalizationDriver(
     // — double-write) nor report failure after the port confirmed
     // durability. Logging never throws outward.
     passHighWater.set(passSeqKey, passSeq); // allocate ONLY after durability
+    // v39-c2 qwen-F3: the id is CONSUMED now (high-water advanced — no
+    // future pass allocates it), so the pinned disclosure bytes can
+    // never be re-read; drop them so the map holds only at most one
+    // pinned id per stream with an unsettled attempt (a failed attempt
+    // poisons the stream, whose resolution drops the driver's whole
+    // in-memory state on reopen).
+    pinnedRecords.delete(id);
     if (verdict === "already-present") {
       try { ports.log?.(`finalization pass ${id}: already durable — append-if-absent confirmed, no second write`); }
       catch { /* observability only — durability stands */ }
@@ -454,7 +472,7 @@ export function createFinalizationDriver(
   return {
     runPass,
     passSeqOf: (episodeId: string, channelId: string) => passHighWater.get(epChanKey(episodeId, channelId)) ?? 0,
-    isPoisoned: (channelId: string) => poisonedChannels.has(channelId),
+    isPoisoned: (episodeId: string, channelId: string) => poisonedStreams.has(epChanKey(episodeId, channelId)),
   };
 }
 
@@ -690,7 +708,7 @@ export function __selfCheckFinalizationDriver(): boolean {
     if (driver.passSeqOf("ep", "c1") !== 2) return false;
     if (driver.passSeqOf("ep", "cX") !== 0) return false;
     if (driver.passSeqOf("OTHER-EP", "c1") !== 0) return false; // v39-c1 qwen-F1: per (episode, channel)
-    if (driver.isPoisoned("c1")) return false;
+    if (driver.isPoisoned("ep", "c1")) return false;
     return true;
   } catch {
     return false;

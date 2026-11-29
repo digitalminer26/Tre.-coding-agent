@@ -552,7 +552,7 @@ test("v39-c2 terra-F3 adapter: the verdict drives the driver end-to-end — a di
     (e) => e instanceof FinalizationDriverError,
     "the diverged verdict must reach the driver's poison path",
   );
-  assert.equal(divergedDriver.isPoisoned("c1"), true);
+  assert.equal(divergedDriver.isPoisoned("ep", "c1"), true);
 
   // Byte-identical occupant: the adapter confirms, the pass succeeds,
   // nothing poisoned. The occupant IS the record the driver attempted
@@ -573,5 +573,32 @@ test("v39-c2 terra-F3 adapter: the verdict drives the driver end-to-end — a di
   );
   const out = await okDriver.runPass({ episodeId: "ep", channelId: "c1", queue: cleanQueue });
   assert.equal(out.record.passSeq, 1, "`already-present` confirms the pass");
-  assert.equal(okDriver.isPoisoned("c1"), false);
+  assert.equal(okDriver.isPoisoned("ep", "c1"), false);
+});
+
+test("v39-c2 qwen-F1: poison is keyed by the (episode, channel) pair — a poisoned stream never over-blocks another episode's same channelId", async () => {
+  const failing = createFinalizationDriver(
+    {
+      append: async (r) => {
+        if (r.episodeId === "epA") throw new Error("EIO");
+      },
+      now: () => 1,
+    },
+    [],
+  );
+  await assert.rejects(
+    failing.runPass({ episodeId: "epA", channelId: "c1", queue: cleanQueue }),
+    "the append failure surfaces",
+  );
+  assert.equal(failing.isPoisoned("epA", "c1"), true, "the failed stream is poisoned");
+  assert.equal(failing.isPoisoned("epB", "c1"), false, "another episode's same channelId is NOT poisoned");
+  // epA/c1 stays blocked...
+  await assert.rejects(
+    failing.runPass({ episodeId: "epA", channelId: "c1", queue: cleanQueue }),
+    (e) => e instanceof FinalizationDriverError,
+    "a poisoned stream refuses blind retries",
+  );
+  // ...while epB/c1 passes independently on the same driver instance.
+  const ok = await failing.runPass({ episodeId: "epB", channelId: "c1", queue: cleanQueue });
+  assert.equal(ok.record.passSeq, 1, "the healthy episode's stream is unaffected");
 });
