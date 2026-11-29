@@ -27,6 +27,17 @@ const SCRIPT = path.join(repoRoot, "scripts", "contract-check.mjs");
 const DOC = path.join(repoRoot, "docs", "11-orchestrator-schema.md");
 const base = fs.readFileSync(DOC, "utf8");
 
+// Cycle finding (flash C1): hard-coded CURRENT-version literals (was v36)
+// silently laundered five probes when the doc bumped to the next version —
+// replace(from, to) became a no-op and probes that expect exit 1 got 0.
+// The current version is DERIVED from the doc (same rule as the gate's
+// C1: the max over the G-section status lines), never a literal.
+const CUR = Math.max(
+  ...[...base.matchAll(/\*\*Status: DRAFT v(\d+) \(/g)].map((m) => Number(m[1])),
+);
+const PREV = CUR - 1;
+assert.ok(CUR >= 30, `derived contract version ${CUR} implausible`);
+
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cc-probe-"));
 test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
@@ -72,14 +83,14 @@ function staleSection(doc: string, sec: string, from: string, to: string): strin
 
 // A1: a fully stale section must fail PER-SECTION (C2) and overall (C1).
 test("A1 one stale section fails that section citation", () => {
-  const mutated = staleSection(base, "14.12", "v36", "v35");
-  runProbe("a1-stale-subnote", mutated, ["C2 \u00a714.12 status cites v36", "C1 status uniform"]);
+  const mutated = staleSection(base, "14.12", `v${CUR}`, `v${PREV}`);
+  runProbe("a1-stale-subnote", mutated, [`C2 \u00a714.12 status cites v${CUR}`, "C1 status uniform"]);
 });
 
 // A1: a second section (14.14) left fully stale fails too.
 test("A1 one stale section status line fails uniformly", () => {
-  const target = staleSection(base, "14.14", "v36", "v35");
-  runProbe("a1-stale-status", target, ["C1 status uniform", "C2 \u00a714.14 status cites v36"]);
+  const target = staleSection(base, "14.14", `v${CUR}`, `v${PREV}`);
+  runProbe("a1-stale-status", target, ["C1 status uniform", `C2 \u00a714.14 status cites v${CUR}`]);
 });
 
 // A1 decoy: a fake status string OUTSIDE any G-section must not launder a
@@ -89,11 +100,14 @@ test("A1 one stale section status line fails uniformly", () => {
 // its v34 fold citation so C2 passes there BY DESIGN (C1 owns uniformity;
 // C2 owns citation presence).
 test("A1 decoy status outside sections launders nothing", () => {
-  const stale = staleSection(base, "14.11", "v36", "v35");
+  const stale = staleSection(base, "14.11", `v${CUR}`, `v${PREV}`);
   const decoyAnchor = "### 14.1 Identity";
   const i = stale.indexOf(decoyAnchor);
   assert.ok(i > 0);
-  const mutated = stale.slice(0, i) + "**Status: DRAFT v36 (2099-01-01)**\n\n" + stale.slice(i);
+  // The decoy carries the CURRENT version (the laundering attempt the
+  // probe was written for) — derived, so a version bump cannot turn
+  // this into a decoy of an obsolete version that launders nothing.
+  const mutated = stale.slice(0, i) + `**Status: DRAFT v${CUR} (2099-01-01)**\n\n` + stale.slice(i);
   runProbe("a1-decoy", mutated, ["C1 status uniform"]);
 });
 
@@ -101,8 +115,8 @@ test("A1 decoy status outside sections launders nothing", () => {
 test("A4 decoy marker in an older row fails uniqueness", () => {
   const olderRow = "| 2026-10-30 | \u00a712 | added build-vs-buy prior-art appendix (herdr evaluation) | internet research |";
   assert.ok(base.includes(olderRow));
-  const decoy = olderRow.replace("(herdr evaluation)", "(v36 decoy) (herdr evaluation)");
-  runProbe("a4-decoy-marker", base.replace(olderRow, decoy), ["C3 exactly one row carries the current-version marker (v36)"]);
+  const decoy = olderRow.replace("(herdr evaluation)", `(v${CUR} decoy) (herdr evaluation)`);
+  runProbe("a4-decoy-marker", base.replace(olderRow, decoy), [`C3 exactly one row carries the current-version marker (v${CUR})`]);
 });
 
 // A4: unescaped-terminator detection — convert the c27 row's final | to \|
@@ -116,10 +130,15 @@ test("A4 escaped terminator fails termination", () => {
 
 // A4: the marked row with an open decision fails.
 test("A4 current row with DECISIONS-REQUIRED: 1 fails", () => {
-  const mutated = base.replace(
-    "DECISIONS-REQUIRED: 0 | v36 terra fold",
-    "DECISIONS-REQUIRED: 1 | v36 terra fold",
-  );
+  // Identify the current-marked ledger row structurally (the row
+  // carrying the `(vCUR` marker), so the probe survives every future
+  // fold that rewrites the row's prose.
+  const marked = base
+    .split("\n")
+    .find((l) => /^\| \d{4}-\d{2}-\d{2} \|/.test(l) && l.includes(`(v${CUR})`));
+  assert.ok(marked, `no ledger row carries the (v${CUR}) marker`);
+  assert.ok(marked.includes("DECISIONS-REQUIRED: 0"), `marked row shape changed: ${marked.slice(0, 120)}`);
+  const mutated = base.replace(marked, marked.replace("DECISIONS-REQUIRED: 0", "DECISIONS-REQUIRED: 1"));
   assert.notEqual(mutated, base);
   runProbe("a4-open-decision", mutated, ["C3 current-marked row DECISIONS-REQUIRED"]);
 });
@@ -185,7 +204,13 @@ test("C7 unregistered kind-shaped term fires", () => {
 
 // A1/date-independence: bumping every status DATE (not version) passes.
 test("date-only change passes (no hard-coded date)", () => {
-  const mutated = base.replaceAll("**Status: DRAFT v35 (2026-11-21", "**Status: DRAFT v35 (2026-12-31");
+  const dateM = base.match(new RegExp(`\\*\\*Status: DRAFT v${CUR} \\((\\d{4}-\\d{2}-\\d{2})[^0-9]`));
+  assert.ok(dateM, `no status header with a date found for v${CUR}`);
+  const mutated = base.replaceAll(
+    `**Status: DRAFT v${CUR} (${dateM[1]}`,
+    `**Status: DRAFT v${CUR} (2099-01-01`,
+  );
+  assert.notEqual(mutated, base, "date-bump mutated nothing (header shape changed — probe laundered)");
   runProbe("a1-date-bump", mutated, false);
 });
 
