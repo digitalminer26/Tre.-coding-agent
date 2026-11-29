@@ -193,6 +193,29 @@ export function p1MatchCount(entry: QueueEntry, acts: readonly LogActView[]): nu
   return n;
 }
 
+/** Terra v38 round-2 C3 T3-F2 (MAJOR): the UNIQUE triple match — the
+ * act carrying the entry's triple, or null when ZERO OR MORE THAN ONE
+ * match. `p1TransportMatch`'s first-match selection over twins made
+ * P2 order-dependent (the same ambiguous act set emitted different
+ * receipt/payload divergence faults depending on the act-array
+ * order — see `p1MatchCount`'s docstring: "predicate evaluation must
+ * not run against an arbitrary twin"). THE SCAN's reference selection
+ * uses this: an ambiguous set contributes ONLY the
+ * `ambiguous-log-match` fault; P2 comparisons run against a unique
+ * act or the group-internal anchor, never against an arbitrary twin,
+ * so the emitted fault SET is permutation-invariant. */
+export function uniqueMatch(entry: QueueEntry, acts: readonly LogActView[]): LogActView | null {
+  if (entry.voided) return null;
+  let found: LogActView | null = null;
+  for (const act of acts) {
+    if (sameIdentity(entry, act)) {
+      if (found !== null) return null; // ambiguous: never pick one
+      found = act;
+    }
+  }
+  return found;
+}
+
 /** P2 integrity: the entry's `queueReceiptId` equals the receipt
  * cited by the P1-matched log act AND its canonical payload is
  * byte-identical to that act's. Drift detected at the PRE-DRAIN SCAN
@@ -416,6 +439,18 @@ export interface ScanInput {
    * unchanged queue (the barrier stopped EVERY pass forever).
    * Blocking is a property of OPEN faults only. */
   readonly closedFaultIdentities?: Iterable<string>;
+  /** Terra v38 round-2 C3 T3-F3 (MAJOR): the DURABLE OPEN-fault view —
+   * the identity (`kind:seq`, same string as `closedFaultIdentities`)
+   * of every fault recorded on an EARLIER pass whose disposition is
+   * still pending. §14.12.2: a fault stands until dispositioned —
+   * the scan only re-emits what the CURRENT inputs still detect, so
+   * when a drift reference shifts (a matching act arrives with a
+   * different receipt and the entry no longer drifts against it),
+   * the durable fault MUST keep blocking its entry: drain merges this
+   * view with the re-detected faults by identity (supplied by the
+   * fold, like the closed view). Without it an open fault silently
+   * disappeared from the blocking computation. */
+  readonly openFaultIdentities?: Iterable<string>;
 }
 
 export interface ScanResult {
@@ -575,7 +610,7 @@ export function preDrainScan(input: ScanInput): ScanResult {
       // receipt AND bytes are pre-drain conditions even though the
       // refusal already holds the row (v38: no P2 check is
       // refused-channel-exempt).
-      const keptMatch = input.acts.find((a) => sameIdentity(g[0]!, a)) ?? null;
+      const keptMatch = uniqueMatch(g[0]!, input.acts) // T3-F2: ambiguous set -> null, never an arbitrary twin;
       if (keptMatch !== null) {
         for (const e of g) {
           if (e.queueReceiptId !== keptMatch.queueReceiptId) {
@@ -591,8 +626,29 @@ export function preDrainScan(input: ScanInput): ScanResult {
             faults.push({ kind: "queue-payload-divergence", seq: e.seq, identity: triple(e) });
           }
         }
+      } else {
+        // Terra v38 round-2 C3 T3-F1 (MAJOR): with NO unique matched
+        // act the mixed group still runs the drift pass ANCHOR-
+        // RELATIVE (reference = the first-appended row's receipt) —
+        // §14.12.3: a row byte-equal to the anchor has no payload
+        // conflict and its receipt drift IS `queue-receipt-divergence`
+        // (the three-row example (A,R1)(B,R1)(A,R2): seq 2 append-
+        // conflict, seq 3 receipt drift). v1 skipped the drift pass
+        // entirely on mixed groups, so with no act the drift side of
+        // the conflict never reached the retirement barrier.
+        for (const e of g) {
+          if (e.queueReceiptId !== g[0]!.queueReceiptId) {
+            faults.push({
+              kind: "queue-receipt-divergence",
+              seq: e.seq,
+              identity: triple(e),
+              entryReceiptId: e.queueReceiptId,
+              referenceReceiptId: g[0]!.queueReceiptId,
+            });
+          }
+        }
       }
-      continue; // no drift pass over a conflicted group (live-path rule)
+      continue; // conflicted group: anchor-P2/anchor-drift above, not the identical-payload pass
     }
     // Terra C1 cycle T1-F1 (HIGH): the v37 contract pins duplicate and
     // drift as INDEPENDENT relations — "an entry may fault BOTH kinds:
@@ -604,7 +660,7 @@ export function preDrainScan(input: ScanInput): ScanResult {
     // could never see the drift side of the same rows. Same reference
     // rule as the live path: the matched owner-act's receipt when the
     // act exists, else the first-appended entry's own receipt.
-    const matched = input.acts.find((a) => sameIdentity(g[0]!, a)) ?? null;
+    const matched = uniqueMatch(g[0]!, input.acts) // T3-F2: ambiguous set -> null, never an arbitrary twin;
     const reference = matched !== null ? matched.queueReceiptId : g[0]!.queueReceiptId;
     for (const e of g) {
       if (e.queueReceiptId !== reference) {
@@ -648,7 +704,7 @@ export function preDrainScan(input: ScanInput): ScanResult {
     // first-appended entry's own receipt (no fault possible).
     if (group.length < 2) {
       const solo = group[0]!;
-      const soloMatch = input.acts.find((a) => sameIdentity(solo, a)) ?? null;
+      const soloMatch = uniqueMatch(solo, input.acts);
       if (soloMatch !== null && solo.queueReceiptId !== soloMatch.queueReceiptId) {
         faults.push({
           kind: "queue-receipt-divergence",
@@ -714,6 +770,22 @@ export function preDrainScan(input: ScanInput): ScanResult {
           }
           if (e.payload !== keptMatch.payload) {
             faults.push({ kind: "queue-payload-divergence", seq: e.seq, identity: triple(e) });
+          }
+        }
+      } else {
+        // Terra v38 round-2 C3 T3-F1 (MAJOR): live-path twin of the
+        // refused fix — no unique act, reference = the anchor row's
+        // receipt (§14.12.3 three-row example: seq 2 append-conflict,
+        // seq 3 queue-receipt-divergence, no matched act).
+        for (const e of group) {
+          if (e.queueReceiptId !== group[0]!.queueReceiptId) {
+            faults.push({
+              kind: "queue-receipt-divergence",
+              seq: e.seq,
+              identity: triple(e),
+              entryReceiptId: e.queueReceiptId,
+              referenceReceiptId: group[0]!.queueReceiptId,
+            });
           }
         }
       }
@@ -830,7 +902,29 @@ export function drain(input: ScanInput, alreadyLoggedReceiptIds: Iterable<QueueR
   // appends this pass has not made yet).
   const scheduledTriples = new Set<string>();
   const refused: DrainResult["refused"] = [];
+  // Terra v38 round-2 C3 T3-F3 (MAJOR): blocking is a property of
+  // OPEN faults — the durable open-fault view (recorded on an
+  // earlier pass, disposition still pending) merges with this pass's
+  // re-detected faults BY IDENTITY (`kind:seq`). §14.12.2: a fault
+  // stands until dispositioned; the scan only re-emits what the
+  // CURRENT inputs detect, so when the drift reference shifts (a
+  // matching act arrives carrying a receipt that makes the faulted
+  // entry itself agree) the durable fault MUST keep blocking its
+  // entry until dispositioned. A durable identity present in the
+  // closed view is dispositioned — no longer blocking.
+  const closedIds = new Set(input.closedFaultIdentities ?? []);
+  const durableBlocking = new Map<number, ScanFault["kind"]>();
+  for (const id of input.openFaultIdentities ?? []) {
+    if (closedIds.has(id)) continue; // dispositioned since the fault was recorded
+    const ix = id.indexOf(":");
+    if (ix <= 0) continue;
+    const kind = id.slice(0, ix) as ScanFault["kind"];
+    const seq = Number(id.slice(ix + 1));
+    if (!Number.isInteger(seq)) continue;
+    if (kind !== "duplicate-channel-refusal") durableBlocking.set(seq, kind);
+  }
   const faultedSeqs = new Set(scan.faults.map((f) => f.seq));
+  for (const seq of durableBlocking.keys()) faultedSeqs.add(seq);
   const ordered = [...input.entries].sort((a, b) => a.seq - b.seq);
   for (const e of ordered) {
     if (e.voided) {
@@ -869,7 +963,8 @@ export function drain(input: ScanInput, alreadyLoggedReceiptIds: Iterable<QueueR
       // reaches them). `duplicate-channel-refusal` is the named
       // non-blocker (C11-M7: a per-entry refusal — first-channel
       // entries drain untouched regardless of position).
-      const f = scan.faults.find((x) => x.seq === e.seq)!;
+      const f = scan.faults.find((x) => x.seq === e.seq) ?? (durableBlocking.has(e.seq) ? { kind: durableBlocking.get(e.seq)!, seq: e.seq } as ScanFault : undefined);
+      if (f === undefined) break; // durable-only fault on this row: blocks (isPassBlockingFault of its stored kind)
       refused.push({ seq: e.seq, reason: f.kind });
       if (isPassBlockingFault(f)) break;
       continue;

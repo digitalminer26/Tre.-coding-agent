@@ -202,8 +202,16 @@ test("differing payloads under one act identity: append-conflict decided by the 
   const e1 = entry({ seq: 1, queueReceiptId: "r1", payload: '{"a":1}' });
   const e2 = entry({ seq: 2, queueReceiptId: "r2", payload: '{"a":2}' });
   const scan = preDrainScan({ entries: [e1, e2], acts: [] }); // no act exists to consult
-  assert.equal(scan.faults.length, 1);
-  assert.equal(scan.faults[0]!.kind, "append-conflict");
+  // v38 round 2 (T3-F1): the fault kinds are INDEPENDENT. e2 differs
+  // from the anchor in the PAYLOAD (append-conflict) AND in the
+  // RECEIPT (queue-receipt-divergence, reference = anchor r1) — both
+  // stand. The §14.12.3 three-row example separates them only where
+  // one dimension matches the anchor.
+  assert.equal(scan.faults.length, 2);
+  assert.deepEqual(
+    scan.faults.map((f) => f.kind).sort(),
+    ["append-conflict", "queue-receipt-divergence"],
+  );
 });
 
 test("channel-id collision: duplicate channel's entries are refused per entry and CITED; first channel drains untouched (C11-M7)", () => {
@@ -863,10 +871,12 @@ test("post-C3 follow-up: refused group with DIFFERING payloads faults append-con
   const rows = [e, { ...e, seq: 2, queueReceiptId: "r2", payload: "two" }];
   const scan = preDrainScan({ entries: rows, acts: [], duplicateChannelOpenRecordIds: ["cor-dup"] });
   const kindsAt2 = scan.faults.filter((f) => f.seq === 2).map((f) => f.kind).sort();
-  assert.deepEqual(kindsAt2, ["append-conflict", "duplicate-channel-refusal"],
-    "differing payloads -> append-conflict (plus the per-entry channel refusal), NOT the drift pass");
-  assert.equal(scan.faults.some((f) => f.kind === "queue-receipt-divergence"), false,
-    "the drift pass must not run over a conflicted refused group");
+  assert.deepEqual(kindsAt2, ["append-conflict", "duplicate-channel-refusal", "queue-receipt-divergence"],
+    "differing payloads -> append-conflict + anchor-relative receipt drift (r2 != anchor r1, v38 T3-F1) + the per-entry channel refusal");
+  // v38 round 2 (T3-F1): the drift pass runs ANCHOR-RELATIVE over a
+  // conflicted refused group too (no act -> reference = the anchor
+  // row's receipt). v1's "never the drift pass" meant the drift side
+  // of a conflict never reached the retirement barrier.
   assert.equal(scan.drainable, false, "append-conflict is pass-blocking");
 });
 
@@ -1091,4 +1101,70 @@ test("v38 round2 C1 T1-F3: receipt AND payload halves are INDEPENDENT — co-occ
   const kinds = scan.faults.filter((f) => f.seq === 1).map((f) => f.kind).sort();
   assert.deepEqual(kinds, ["queue-payload-divergence", "queue-receipt-divergence"],
     "both halves diverge: both durable faults are required, neither substitutes for the other");
+});
+
+test("v38 round2 C3 T3-F1: mixed group without an act — anchor-relative drift survives the conflict branch (three-row example)", () => {
+  // §14.12.3 (A,R1)(B,R1)(A,R2), no matched act: seq 2 append-conflict
+  // (payload != anchor), seq 3 queue-receipt-divergence (byte-equal
+  // to the anchor, receipt R2 != reference R1). v1 of the mixed
+  // branch skipped the drift pass entirely, so the retirement
+  // barrier never saw the drift side of the conflict.
+  const base = { channelOpenRecordId: "cor-1", channelId: "ch-1", actId: "A", drained: false, voided: false };
+  const rows = [
+    { ...base, seq: 1, queueReceiptId: "R1", payload: "A" },
+    { ...base, seq: 2, queueReceiptId: "R1", payload: "B" },
+    { ...base, seq: 3, queueReceiptId: "R2", payload: "A" },
+  ];
+  const scan = preDrainScan({ entries: rows, acts: [] });
+  const at2 = scan.faults.filter((f) => f.seq === 2).map((f) => f.kind);
+  const at3 = scan.faults.filter((f) => f.seq === 3).map((f) => f.kind);
+  assert.deepEqual(at2, ["append-conflict"], "payload differs from the anchor -> conflict, receipt agrees -> no drift");
+  assert.deepEqual(at3, ["queue-receipt-divergence"], "byte-equal to the anchor -> never a relabeled conflict; its drift is the receipt fault");
+});
+
+test("v38 round2 C3 T3-F2: ambiguous act sets emit a permutation-INVARIANT fault set (no arbitrary twin for P2)", () => {
+  // One entry, receipt R1/payload A; TWO matching acts (R1,A) and
+  // (R2,B). Either order: only `ambiguous-log-match` — P2 never runs
+  // against an arbitrary twin, so no order-dependent receipt/payload
+  // divergence rides along (v1's .find() picked the first act).
+  const e = { seq: 1, channelOpenRecordId: "cor-1", channelId: "ch-1", actId: "A", queueReceiptId: "R1", payload: "A", drained: false, voided: false };
+  const a1 = { channelOpenRecordId: "cor-1", channelId: "ch-1", actId: "A", queueReceiptId: "R1", payload: "A", effectSettled: true } as never;
+  const a2 = { channelOpenRecordId: "cor-1", channelId: "ch-1", actId: "A", queueReceiptId: "R2", payload: "B", effectSettled: true } as never;
+  const s1 = preDrainScan({ entries: [e], acts: [a1, a2] });
+  const s2 = preDrainScan({ entries: [e], acts: [a2, a1] });
+  const k1 = s1.faults.map((f) => f.kind).sort();
+  const k2 = s2.faults.map((f) => f.kind).sort();
+  assert.deepEqual(k1, ["ambiguous-log-match"], "the ambiguity alone is the fault; P2 stays unrun against twins");
+  assert.deepEqual(k2, k1, "fault identities are permutation-invariant — same dispositions required in any act order");
+});
+
+test("v38 round2 C3 T3-F3: a durable OPEN fault keeps blocking after its detection input disappears; disposition lifts it", () => {
+  // Pass 1: entry seq 2 drifts (reference = seq 1's receipt R1).
+  const base = { channelOpenRecordId: "cor-1", channelId: "ch-1", actId: "A", drained: false, voided: false };
+  const rows = [
+    { ...base, seq: 1, queueReceiptId: "R1", payload: "P" },
+    { ...base, seq: 2, queueReceiptId: "R2", payload: "P" },
+  ];
+  const first = drain({ entries: rows, acts: [] }, []);
+  assert.ok(first.refused.some((r) => r.seq === 2), "pass 1: seq 2 faults queue-receipt-divergence");
+  // Reference shift: a unique matching act carries receipt R2, so the
+  // CURRENT inputs no longer detect the drift for seq 2 (and seq 1
+  // now drifts instead — a NEW fault identity). The durable open
+  // fault (queue-receipt-divergence:2) MUST keep blocking.
+  const actR2 = { channelOpenRecordId: "cor-1", channelId: "ch-1", actId: "A", queueReceiptId: "R2", payload: "P", effectSettled: true } as never;
+  const after = drain({ entries: rows, acts: [actR2], openFaultIdentities: ["queue-receipt-divergence:2"] }, []);
+  assert.ok(!after.drainedSeqs.includes(1), "the durable open fault at seq 2 stops the pass before seq 1 appends");
+  assert.deepEqual(after.drainedSeqs, [], "nothing overtakes the still-open fault (F4 first-failure-wins)");
+  // Disposition closes it: with the closed view supplied, the durable
+  // identity stops blocking. The two duplicate rows are skipped (the
+  // act consumed their triple), but the PASS now reaches PAST seq 2:
+  // a distinct-triple row seq 3 drains — v1 (no open view) would
+  // still stop at seq 2 and leave seq 3 unreached.
+  const rows3 = [...rows, { ...base, seq: 3, actId: "B", queueReceiptId: "R1", payload: "P2" }];
+  const cleared = drain(
+    { entries: rows3, acts: [actR2], openFaultIdentities: ["queue-receipt-divergence:2"], closedFaultIdentities: ["queue-receipt-divergence:2", "queue-receipt-divergence:1"] },
+    [],
+  );
+  assert.deepEqual(cleared.drainedSeqs, [3], "after disposition the pass proceeds past seq 2: the distinct row drains");
+  assert.deepEqual(cleared.skippedSeqs, [1, 2], "the duplicate rows skip: their triple was consumed by the act");
 });
