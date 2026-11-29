@@ -446,7 +446,36 @@ function duplicatePairCheck(group: readonly QueueEntry[], faults: ScanFault[]): 
   }
 }
 
+/** Terra C2 cycle T2-F1 (MED): the queue-entry identity rule of
+ * §14.12.2 (v37) — the numeric `seq` IS the durable queueId: file
+ * order, dense from 1, unique within the queue file. A view carrying
+ * a seq outside that domain (negative, fractional, NaN/Infinity) or
+ * two entries on one seq is a writer/caller bug, and v1 SCHEDULED
+ * such rows for append and retirement anyway (probe:
+ * `drainedSeqs: [-1]`, `validateRetire([NaN]) -> ok:true`). The scan
+ * is the single entry point of BOTH drain paths, so it fails closed
+ * on a malformed view: a malformed view is a wiring bug (same class
+ * as `missing-effect-view`), not queue state to disposition — an
+ * exception is the honest signal. `validateRetire` is a pure
+ * validator and answers with its own named reasons instead.
+ * The dense-from-1 invariant itself belongs to the authoritative
+ * queue reader/writer (a filtered tail view is a legitimate input
+ * to the scan); the boundary checks the DOMAIN and UNIQUENESS. */
+function assertQueueIdDomain(entries: readonly QueueEntry[]): void {
+  const seen = new Set<number>();
+  for (const e of entries) {
+    if (!Number.isSafeInteger(e.seq) || e.seq < 1) {
+      throw new Error(`malformed queueId seq=${e.seq} (§14.12.2 v37: durable queueId, positive integer dense from 1)`);
+    }
+    if (seen.has(e.seq)) {
+      throw new Error(`duplicate queueId seq=${e.seq} (§14.12.2 v37: the queueId names EXACTLY ONE entry)`);
+    }
+    seen.add(e.seq);
+  }
+}
+
 export function preDrainScan(input: ScanInput): ScanResult {
+  assertQueueIdDomain(input.entries);
   const dupChannels = new Set(input.duplicateChannelOpenRecordIds ?? []);
   // Duplicate-channel detection first (the refusal is per entry, and
   // collision entries never pair-form: their identity is distinct by
@@ -933,6 +962,7 @@ export interface RetireValidation {
     | "unknown-retire-id" // listed id resolves to NO queue entry at all
     | "unsorted-or-duplicate-list" // wire list not strictly ascending
     | "duplicate-entry-seq" // C4-2: two entries share a queueId — the ID names one entry
+    | "malformed-queue-id" // T2-F1: a seq outside the domain (safe integer, >= 1) — writer/caller bug
     | "not-a-collision-decision"; // retire only valid on channel-id-collision
 }
 
@@ -966,11 +996,19 @@ export function validateRetire(voidedSeqs: readonly number[], input: ScanInput):
   // §14.12.2 says a queueId names EXACTLY ONE entry — a writer bug (or a
   // hand-built view) with two entries on one seq would make a single
   // listed id void both. Checked before anything about the wire list.
+  // T2-F1: the same boundary enforces the queueId DOMAIN (terra C2
+  // probe: validateRetire([NaN]) answered ok:true — NaN never matches
+  // an entry so the retire vacuously passed; and a malformed VIEW
+  // sailed through). Fail closed with named reasons.
   {
     const seqSeen = new Set<number>();
     for (const e of input.entries) {
+      if (!Number.isSafeInteger(e.seq) || e.seq < 1) return { ok: false, reason: "malformed-queue-id" };
       if (seqSeen.has(e.seq)) return { ok: false, reason: "duplicate-entry-seq" };
       seqSeen.add(e.seq);
+    }
+    for (const id of voidedSeqs) {
+      if (!Number.isSafeInteger(id) || id < 1) return { ok: false, reason: "malformed-queue-id" };
     }
   }
   // Strictly-ascending check: the wire list must be the sorted

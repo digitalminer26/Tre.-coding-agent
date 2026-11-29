@@ -848,6 +848,40 @@ test("terra T1-F2: scan/drain consistency over a refused group — drainable:fal
   assert.equal(res2.drainedSeqs.includes(4), true, "first-channel entry drains once the barrier fault is closed");
 });
 
+test("terra T2-F1: a malformed queueId (negative / fractional / NaN) fails closed — never drained, never retired", () => {
+  // §14.12.2 v37: the numeric seq IS the durable queueId — positive
+  // integer, dense from 1, unique. v1 scheduled malformed rows for
+  // append and validated vacuous retires (probe: drainedSeqs [-1],
+  // validateRetire([NaN]) ok:true). A malformed view is a wiring bug:
+  // the scan THROWS (fail closed, like missing-effect-view), and the
+  // pure retire validator answers named refusals.
+  for (const bad of [-1, 0, 1.5, NaN, Infinity]) {
+    const row = {
+      seq: bad, channelOpenRecordId: "cor-dup", channelId: "C", actId: "A",
+      queueReceiptId: "r", payload: "{}", drained: false, voided: false,
+    };
+    const input: ScanInput = {
+      entries: [row], acts: [],
+      retireChannelOpenRecordId: "cor-dup", retireCollisionFaultOpen: true,
+    };
+    assert.throws(() => preDrainScan(input), /malformed queueId/, `scan must reject seq=${bad}`);
+    assert.throws(() => drain(input, []), /malformed queueId/, `drain must reject seq=${bad}`);
+    const v = validateRetire([bad], input);
+    assert.equal(v.ok, false, `retire must refuse malformed id ${bad}`);
+    assert.equal(v.reason, "malformed-queue-id");
+  }
+  // Control: the healthy domain is untouched (dense from 1).
+  const ok = entry({ seq: 1 });
+  assert.doesNotThrow(() => preDrainScan({ entries: [ok], acts: [] }));
+  // A scan-replayed TAIL view (dense-but-shifted) stays legal.
+  assert.doesNotThrow(() => preDrainScan({ entries: [entry({ seq: 8 }), entry({ seq: 9, actId: "B" })], acts: [] }));
+});
+
+test("terra T2-F1: two entries on one seq fail the scan closed too (the queueId names EXACTLY ONE entry)", () => {
+  const base = entry({ seq: 3, queueReceiptId: "r", channelOpenRecordId: "cor-dup" });
+  assert.throws(() => preDrainScan({ entries: [base, { ...base }], acts: [] }), /duplicate queueId/);
+});
+
 test("audit C4-3: end-to-end class-(a) closure — detection barrier, retirement void, replay leaves no class-(a) fault", () => {
   // Models the §14.10.3 serialized sequence over the queue view:
   // (1) detection barrier: the prefix scan records the faults;
