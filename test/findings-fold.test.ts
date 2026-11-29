@@ -1089,3 +1089,20 @@ test("Terra audit C2T-2: fold edge canonicalization deduplicates by VALUE — a 
   const edges = dup.edges.filter((e) => e.from === "B" && e.to === "A");
   assert.equal(edges.length, 1, "the edge appears exactly once");
 });
+
+test("Terra audit C3F2-1: edge-dedup key is injective — ids containing U+0000 can never collide and silently drop an edge", () => {
+  // The value-dedup key was `from \0 to \0 kind`: ("A","B\0C") and
+  // ("A\0B","C") encode to the SAME string, so one edge dropped
+  // while correctedBy still classified C as corrected — a
+  // self-contradictory fold. JSON-tuple keys are injective.
+  const fold = foldLineage([
+    { id: "A", closure: "open", correctionOf: ["B\u0000C"], supersedes: null },
+    { id: "B\u0000C", closure: "open", correctionOf: [], supersedes: null },
+    { id: "A\u0000B", closure: "open", correctionOf: ["C"], supersedes: null },
+    { id: "C", closure: "open", correctionOf: [], supersedes: null },
+  ] as never);
+  const abToC = fold.edges.filter((e) => e.from === "A\u0000B" && e.to === "C");
+  assert.equal(abToC.length, 1, "the second edge survives despite the adversarial NUL ids");
+  const aToBC = fold.edges.filter((e) => e.from === "A" && e.to === "B\u0000C");
+  assert.equal(aToBC.length, 1, "the first edge survives too");
+});

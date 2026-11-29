@@ -341,7 +341,14 @@ export function foldLineage(entries: readonly LineageEntry[], opts: FoldOptions 
     ...rec.correctionOf.map((t): LineageEdge => ({ from: rec.id, to: t, kind: "correctionOf" })),
     ...(rec.supersedes !== null ? [{ from: rec.id, to: rec.supersedes, kind: "supersedes" as const }] : []),
   ])) {
-    const key = `${e.from}\u0000${e.to}\u0000${e.kind}`;
+    // Terra-audit C3F2-1 (MEDIUM): the "\0"-separated key COLLIDES
+    // for ids that themselves contain U+0000 (legal in JSON
+    // strings): ("A","B\0C") and ("A\0B","C") encode identically
+    // and one edge silently drops while correctedBy still lists
+    // it — a self-contradictory fold. A JSON tuple is injective on
+    // the (from,to,kind) triple: no separator is unescaped, so no
+    // id content can forge another record's key.
+    const key = JSON.stringify([e.from, e.to, e.kind]);
     if (edgeSeen.has(key)) continue;
     edgeSeen.add(key);
     edgeList.push(e);
