@@ -1106,11 +1106,23 @@ export function drain(input: ScanInput, alreadyLoggedReceiptIds: Iterable<QueueR
       // routes join the class-B view (an UNMATCHED faulted entry is
       // dispositioned by its own fault, never stall-converted —
       // that was C4-F2's named defect and stays fixed).
-      const c5Matched = p1TransportMatch(e, input.acts);
-      const c5Report = evaluateEntry(e, c5Matched);
-      if (c5Report.p3.why === "owed" || c5Report.p3.why === "missing-effect-view") {
+      // Post-audit fix (2026-11-29): P3 depends ONLY on the
+      // EXISTENCE of a matched act plus the entry's OWN effect view
+      // — p3EffectCompletion reads no field of the act beyond
+      // nullness — so twins cannot skew it: pass the first
+      // transport match purely as the non-null marker when the
+      // uniqueMatch is ambiguous (an owed effect stays owed under
+      // ANY twin; the missing-view wiring route stands), while NO
+      // P1/P2 predicate is computed against an arbitrary twin (no
+      // evaluateEntry here at all — the C5-F1/C10-F1 twin pins
+      // stand unchanged).
+      const c5P3 = p3EffectCompletion(
+        e,
+        uniqueMatch(e, input.acts) ?? p1TransportMatch(e, input.acts),
+      );
+      if (c5P3.why === "owed" || c5P3.why === "missing-effect-view") {
         outstanding.push(e.seq); // the B condition co-exists with the O hold
-        if (c5Report.p3.why === "missing-effect-view") missingEffectViewSeqs.push(e.seq);
+        if (c5P3.why === "missing-effect-view") missingEffectViewSeqs.push(e.seq);
       }
       continue;
     }
@@ -1122,6 +1134,27 @@ export function drain(input: ScanInput, alreadyLoggedReceiptIds: Iterable<QueueR
     // (a local copy would be the second-implementation defect the
     // audits sweep). No separate branch: the scan owns the
     // disposition, this loop owns the views.
+    // Post-audit fix (2026-11-29, fail-closed-on-residual-twins):
+    // the ONE path this comment describes is only reached while the
+    // ambiguity fault is OPEN — a disposition-CLOSED ambiguity is
+    // filtered out of the scan's emission (T1-F2) and would arrive
+    // HERE, where `p1TransportMatch` picked the FIRST act and
+    // evaluateEntry saw an arbitrary twin (reproduced: one entry,
+    // twin acts [match, diverge]; order [match, diverge] reported
+    // `quiescent: true`, order [diverge, match] reported FALSE —
+    // quiescence driven by act-array order alone, one ordering
+    // blessing a clean close over an unresolved ambiguity). AMBIGUITY
+    // REMAINS as a property of the ACT SET — count > 1 — regardless
+    // of the fault record's disposition; closing a fault never
+    // repairs the log. Fail closed: the entry is a class-O hold on
+    // the count, NO predicate is evaluated against an arbitrary
+    // twin, and the queue is non-quiescent until the log is actually
+    // repaired (the disposition's documented route) — at which point
+    // the count drops to 1 and the ordinary path decides.
+    if (p1MatchCount(e, input.acts) > 1) {
+      ownerHeld.push(e.seq);
+      continue;
+    }
     const matched = p1TransportMatch(e, input.acts);
     const report = evaluateEntry(e, matched);
     if (report.fails) outstanding.push(e.seq);

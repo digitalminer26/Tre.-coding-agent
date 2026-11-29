@@ -1277,3 +1277,55 @@ test("v38 round2 C6 T6-F1: one-shot OPEN-fault view may not be consumed twice �
   assert.deepEqual(dGen.drainedSeqs, dArr.drainedSeqs, "refused-row durable blocking: generator == array");
   assert.deepEqual(dArr.drainedSeqs, []);
 });
+
+test("post-audit (2026-11-29): a disposition-CLOSED ambiguity with residual twins FAILS CLOSED — quiescence may not depend on act order", () => {
+  // Reproduction of the audited defect: one entry, the triple
+  // carried by TWO acts (one agreeing, one diverging), and the
+  // `ambiguous-log-match:1` identity dispositioned CLOSED (so the
+  // scan filters it and the entry leaves the faulted path). v1's
+  // view loop called p1TransportMatch -> FIRST act -> evaluateEntry
+  // saw an arbitrary twin: order [match, diverge] reported
+  // quiescent:true, order [diverge, match] reported false. Now:
+  // count>1 = ambiguity REMAINS regardless of disposition -> class-O
+  // hold in both orders, never quiescent, no predicate over a twin.
+  const e = entry({ effect: { effectPresent: true, isUnsettledCure: false, isCancelledCure: false, isEmptyEffectOp: false, exceptionClass: "other" } });
+  const agree = act({});
+  const diverge = act({ queueReceiptId: "r-x", payload: '{"z":1}' });
+  const twinClosed = ["ambiguous-log-match:1"];
+  for (const acts of [[agree, diverge], [diverge, agree]]) {
+    const res = drain({ entries: [e], acts, closedFaultIdentities: twinClosed }, []);
+    assert.deepEqual(res.drainedSeqs, [], "no append while twins remain");
+    assert.deepEqual(res.ownerHeld, [1], "class-O hold on the residual ambiguity in BOTH act orders");
+    assert.equal(res.quiescent, false, "the audited order-dependence is gone: never quiescent over an unresolved ambiguity");
+  }
+  // Log REPAIRED (the disposition's documented route): count is 1,
+  // the ordinary path decides — the closed fault stays closed and
+  // the entry settles clean.
+  const repaired = drain({ entries: [e], acts: [agree], closedFaultIdentities: twinClosed }, []);
+  assert.deepEqual(repaired.ownerHeld, [], "a repaired log (unique act) settles with the fault disposed");
+  assert.equal(repaired.quiescent, true);
+});
+
+test("post-audit (2026-11-29): coverage gap CLOSED — MIXED-payload live groups are permutation-invariant too (the T5-F1 branch its name claimed)", () => {
+  // Two same-triple entries with DIFFERING payloads (mixed branch:
+  // append-conflict + anchor-relative P2, not the identical-payload
+  // drift pass) and two matching acts (R1,A),(R2,B). v1's mixed
+  // branch used acts.find(): order [a1,a2] emitted the act-P2 row
+  // set against a1 (receipt+payload divergence on seq 2), order
+  // [a2,a1] against a2 (the mirror on seq 1) — different fault
+  // identities, different retirement dispositions. Now:
+  // uniqueMatch -> null on twins, anchor-relative fallback —
+  // identical fault sets in both orders.
+  const base = { channelOpenRecordId: "x", channelId: "c", actId: "a", drained: false, voided: false };
+  const rows = [
+    { ...base, seq: 1, queueReceiptId: "R1", payload: "A" },
+    { ...base, seq: 2, queueReceiptId: "R1", payload: "B" },
+  ];
+  const a1 = { channelOpenRecordId: "x", channelId: "c", actId: "a", queueReceiptId: "R1", payload: "A", effectSettled: true } as never;
+  const a2 = { channelOpenRecordId: "x", channelId: "c", actId: "a", queueReceiptId: "R2", payload: "B", effectSettled: true } as never;
+  const k1 = preDrainScan({ entries: rows, acts: [a1, a2] }).faults.map((f) => `${f.kind}:${f.seq}`).sort();
+  const k2 = preDrainScan({ entries: rows, acts: [a2, a1] }).faults.map((f) => `${f.kind}:${f.seq}`).sort();
+  assert.deepEqual(k2, k1, "mixed group: act permutation cannot add or remove fault identities");
+  assert.ok(k1.includes("append-conflict:2"), "the mixed branch really ran (seq 2 differs from the anchor payload)");
+  assert.ok(k1.includes("ambiguous-log-match:1") && k1.includes("ambiguous-log-match:2"), "twins faulted on both entries in both orders");
+});
