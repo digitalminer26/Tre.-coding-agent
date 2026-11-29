@@ -331,13 +331,22 @@ export function foldLineage(entries: readonly LineageEntry[], opts: FoldOptions 
    * edges are the chain successors. Edges are canonicalized
    * (deduplicated, lexicographic) so fold equality never depends on
    * input duplicate noise. */
-  const edgeSet = new Set<LineageEdge>(
-    snapshot.flatMap((e) => [
-      ...e.correctionOf.map((t): LineageEdge => ({ from: e.id, to: t, kind: "correctionOf" })),
-      ...(e.supersedes !== null ? [{ from: e.id, to: e.supersedes, kind: "supersedes" as const }] : []),
-    ]),
-  );
-  const edges: LineageEdge[] = [...edgeSet].sort((a, b) => {
+  // Terra audit C2T-2 (MEDIUM): the contract promises dedup, but a
+  // Set of OBJECTS keys by IDENTITY — a record declaring the same
+  // correction target twice emitted the edge twice, changing both
+  // the edge list and the fold digest. Dedup by VALUE.
+  const edgeSeen = new Set<string>();
+  const edgeList: LineageEdge[] = [];
+  for (const e of snapshot.flatMap((rec) => [
+    ...rec.correctionOf.map((t): LineageEdge => ({ from: rec.id, to: t, kind: "correctionOf" })),
+    ...(rec.supersedes !== null ? [{ from: rec.id, to: rec.supersedes, kind: "supersedes" as const }] : []),
+  ])) {
+    const key = `${e.from}\u0000${e.to}\u0000${e.kind}`;
+    if (edgeSeen.has(key)) continue;
+    edgeSeen.add(key);
+    edgeList.push(e);
+  }
+  const edges: LineageEdge[] = edgeList.sort((a, b) => {
     // C9-F3: the contract says LEXICOGRAPHIC — `localeCompare` is ICU
     // collation, not code-point order. Two defects: (1) default-
     // ignorable characters (U+00AD soft hyphen, U+2060 word joiner)
@@ -703,6 +712,17 @@ export function effectiveLiveTip(
     (row.id === tip.id &&
       row.closure === tip.closure &&
       (row.survivor ?? null) === (tip.survivor ?? null) &&
+      // Terra audit C2T-1 (HIGH): the discharge consumes the
+      // refutation EVIDENCE (resolveNoLiveTip reads refutationValid
+      // + reproDigest of the row its caller hands it, and
+      // refutedSurvivorId resolves through the in-set map). Two
+      // same-id rows disagreeing on that evidence must never be
+      // treated as one — the alias guard would bless
+      // `{refutationValid:false}` wearing a `refutationValid:true`
+      // member's id and the caller would discharge off the
+      // IN-SET row's stronger facts.
+      (row.refutationValid ?? null) === (tip.refutationValid ?? null) &&
+      (row.reproDigest ?? null) === (tip.reproDigest ?? null) &&
       (tip.corrects === undefined
         ? arrivedViaCorrectorDoor || row.corrects === undefined
         : row.corrects === tip.corrects));

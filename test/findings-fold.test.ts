@@ -1020,7 +1020,7 @@ test("Terra audit C2F1-1: a corrector-door resolver row WEARING an in-set member
   // while W's fate was never established.
   const A: TipMember = { id: "A", closure: "rejected-duplicate", survivor: "C" };
   const B: TipMember = { id: "B", closure: "superseded", survivor: "W" };
-  const ext = (sid: string) => (sid === "C" ? { id: "C", closure: "rejected-refuted", refutationValid: true } : null);
+  const ext = (sid: string): TipMember | null => (sid === "C" ? { id: "C", closure: "rejected-refuted", refutationValid: true } : null);
   const r = effectiveLiveTip(
     [A, B],
     ext,
@@ -1038,4 +1038,54 @@ test("Terra audit C2F1-1: a corrector-door resolver row WEARING an in-set member
   );
   assert.equal(ok.effectiveTip, "B", "a fact-agreeing corrector row stands");
   assert.equal(ok.bypassedMember, false);
+});
+
+test("Terra audit C2T-1: a corrector alias contradicting the in-set row's REFUTATION EVIDENCE fails closed (factAgrees compares refutationValid + reproDigest)", () => {
+  // [A dup→C, B refuted(valid, digest "good")]; C externally refuted;
+  // the corrector resolver answers alias {id:"B", refuted,
+  // corrects:"C", refutationValid:false, reproDigest:"bad"}.
+  // factAgrees compared id/closure/survivor/corrects only — the
+  // alias passed, B was marked visited, and the gate admitted the
+  // discharge while resolveNoLiveTip([alias]) REFUSED the very row
+  // the walk walked (byNamedMember discharged off B's stronger
+  // facts).
+  const A: TipMember = { id: "A", closure: "rejected-duplicate", survivor: "C" };
+  const B: TipMember = { id: "B", closure: "rejected-refuted", refutationValid: true, reproDigest: "good" };
+  const alias: TipMember = { id: "B", closure: "rejected-refuted", corrects: "C", refutationValid: false, reproDigest: "bad" };
+  const r = effectiveLiveTip(
+    [A, B],
+    (sid) => (sid === "C" ? ({ id: "C", closure: "rejected-refuted" } as TipMember) : null),
+    (tid) => (tid === "C" ? alias : null),
+  );
+  const gate = r.refutedSurvivor && !r.correctionViewMissing && !r.ambiguousCorrector && !r.bypassedMember;
+  assert.equal(gate, false, "evidence-contradicting alias never yields a discharge-admissible gate");
+  assert.equal(r.correctionViewMissing, true, "contract violation flags the correction view UNPROVEN");
+  // Control: alias agreeing on every fact INCLUDING evidence passes
+  // the guard (the walk terminates consistently at B).
+  const ok: TipMember = { id: "B", closure: "rejected-refuted", corrects: "C", refutationValid: true, reproDigest: "good" };
+  const r2 = effectiveLiveTip(
+    [A, B],
+    (sid) => (sid === "C" ? { id: "C", closure: "rejected-refuted" } : null),
+    (tid) => (tid === "C" ? ok : null),
+  );
+  assert.equal(r2.correctionViewMissing, false, "fully-agreeing alias stands");
+});
+
+test("Terra audit C2T-2: fold edge canonicalization deduplicates by VALUE — a repeated correction target is input noise, not a second edge", () => {
+  // Contract: "Edges are canonicalized (deduplicated, lexicographic)
+  // so fold equality never depends on input duplicate noise." A
+  // Set<LineageEdge> keyed by object IDENTITY — recording B→A twice
+  // in one correctionOf array emitted the edge twice and shifted
+  // the digest.
+  const base = foldLineage([
+    { id: "A", closure: "open", correctionOf: [], supersedes: null },
+    { id: "B", closure: "open", correctionOf: ["A"], supersedes: null },
+  ] as never);
+  const dup = foldLineage([
+    { id: "A", closure: "open", correctionOf: [], supersedes: null },
+    { id: "B", closure: "open", correctionOf: ["A", "A"], supersedes: null },
+  ] as never);
+  assert.equal(foldDigest(dup), foldDigest(base), "duplicate target never changes the fold digest");
+  const edges = dup.edges.filter((e) => e.from === "B" && e.to === "A");
+  assert.equal(edges.length, 1, "the edge appears exactly once");
 });
