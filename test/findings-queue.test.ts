@@ -713,3 +713,58 @@ test("Terra follow-up: retirement identifies entries by seq, so a duplicate-rece
   assert.equal(validateRetire([1, 2], input).reason, "voids-drained-entry", "the drained original is never voided");
   assert.equal(validateRetire([], input).reason, "missing-undrained-entry");
 });
+
+test("queue audit follow-up (finding 3): a repeat of an EARLIER (payload, receipt) is a duplicate even in a mixed group", () => {
+  // seq1 (a,r), seq2 (b,r), seq3 (a,r): seq3 repeats seq1's pair; the
+  // payload conflict must NOT hide it.
+  const base = { channelOpenRecordId: "O", channelId: "C", actId: "A", drained: false, voided: false };
+  const mixed = preDrainScan({
+    entries: [
+      { ...base, seq: 1, queueReceiptId: "r", payload: "a" },
+      { ...base, seq: 2, queueReceiptId: "r", payload: "b" },
+      { ...base, seq: 3, queueReceiptId: "r", payload: "a" },
+    ],
+    acts: [],
+  });
+  const dups = mixed.faults.filter((f) => f.kind === "duplicate-identical-row");
+  assert.deepEqual(dups.map((f) => [f.seq, f.firstSeq]), [[3, 1]], "seq3 is the repeat of seq1");
+  // Receipt drift mixed with a repeat: r, r2, r2 — seq3 repeats seq2's pair.
+  const drift = preDrainScan({
+    entries: [
+      { ...base, seq: 1, queueReceiptId: "r", payload: "a" },
+      { ...base, seq: 2, queueReceiptId: "r2", payload: "a" },
+      { ...base, seq: 3, queueReceiptId: "r2", payload: "a" },
+    ],
+    acts: [],
+  });
+  assert.deepEqual(
+    drift.faults.filter((f) => f.kind === "duplicate-identical-row").map((f) => [f.seq, f.firstSeq]),
+    [[3, 2]],
+    "seq3 is the repeat of seq2 even though receipt drift also faults",
+  );
+  // Control: all-distinct pairs produce no duplicate fault.
+  const clean = preDrainScan({
+    entries: [
+      { ...base, seq: 1, queueReceiptId: "r", payload: "a" },
+      { ...base, seq: 2, queueReceiptId: "r2", payload: "b" },
+    ],
+    acts: [],
+  });
+  assert.equal(clean.faults.filter((f) => f.kind === "duplicate-identical-row").length, 0);
+});
+
+test("queue audit follow-up (finding 1): a duplicate-identical-row fault is closed by retirement as class (a)", () => {
+  // The retirement names the undrained repeat by queueId (= seq). Both
+  // duplicate-triple kinds share the same ALL-entries closure predicate.
+  const first = entry({ seq: 1, queueReceiptId: "r", channelOpenRecordId: "cor-dup", drained: true });
+  const repeat = entry({ seq: 2, queueReceiptId: "r", channelOpenRecordId: "cor-dup" });
+  const input: ScanInput = {
+    entries: [first, repeat],
+    acts: [],
+    retireChannelOpenRecordId: "cor-dup",
+    retireCollisionFaultOpen: true,
+  };
+  assert.equal(validateRetire([2], input).ok, true, "the undrained repeat is voided by queueId");
+  const scan = preDrainScan({ entries: [first, repeat], acts: [] });
+  assert.equal(scan.faults.filter((f) => f.kind === "duplicate-identical-row").length, 1);
+});

@@ -502,6 +502,28 @@ export function preDrainScan(input: ScanInput): ScanResult {
       }
       continue;
     }
+    // Terra audit C3T-1 / follow-up (C3-mixed): a row is a DUPLICATE
+    // when its (payload, receipt) pair is byte-identical to an EARLIER
+    // same-triple row, regardless of what the other rows in the group
+    // look like. Checked over the WHOLE group, before the payload-conflict
+    // and drift branches, so mixed groups (payload conflicts, receipt
+    // drift) still surface every repeat. The first occurrence of each
+    // pair is never a duplicate.
+    const seenPair = new Set<string>();
+    for (const e of group) {
+      const pairKey = JSON.stringify([e.payload, e.queueReceiptId]);
+      if (seenPair.has(pairKey)) {
+        const first = group.find((x) => x.payload === e.payload && x.queueReceiptId === e.queueReceiptId)!;
+        faults.push({
+          kind: "duplicate-identical-row",
+          seq: e.seq,
+          identity: triple(e),
+          firstSeq: first.seq,
+        });
+      } else {
+        seenPair.add(pairKey);
+      }
+    }
     const payloadSet = new Set(group.map((e) => e.payload));
     if (payloadSet.size > 1) {
       // Differing payloads: append-conflict, decided by the entries
@@ -535,21 +557,6 @@ export function preDrainScan(input: ScanInput): ScanResult {
     // Byte-identical payloads: the §14.12.3 drift algorithm.
     const matched = input.acts.find((a) => sameIdentity(group[0]!, a)) ?? null;
     const reference = matched !== null ? matched.queueReceiptId : group[0]!.queueReceiptId;
-    // Terra audit C3T-1 (HIGH): identical ROWS (same receipt AND
-    // payload) are invisible to drift — nothing differs from the
-    // reference. Fault every exact repeat of the first-appended
-    // row; the first row itself stays drainable (or drift-faulted
-    // against the matched act below, as before).
-    for (const e of group.slice(1)) {
-      if (e.queueReceiptId === group[0]!.queueReceiptId) {
-        faults.push({
-          kind: "duplicate-identical-row",
-          seq: e.seq,
-          identity: triple(e),
-          firstSeq: group[0]!.seq,
-        });
-      }
-    }
     for (const e of group) {
       if (e.queueReceiptId !== reference) {
         faults.push({
