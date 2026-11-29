@@ -756,7 +756,7 @@ export function preDrainScan(input: ScanInput): ScanResult {
       // coverage spans every durable entry. Reference for the receipt
       // half is the matched act (the group has no single reference:
       // payloads differ).
-      const keptMatch = input.acts.find((a) => sameIdentity(group[0]!, a)) ?? null;
+      const keptMatch = uniqueMatch(group[0]!, input.acts) // T5-F1 (v38 round-2 C5): live branches too — ambiguous set -> null, anchor fallback below;
       if (keptMatch !== null) {
         for (const e of group) {
           if (e.queueReceiptId !== keptMatch.queueReceiptId) {
@@ -792,7 +792,7 @@ export function preDrainScan(input: ScanInput): ScanResult {
       continue;
     }
     // Byte-identical payloads: the §14.12.3 drift algorithm.
-    const matched = input.acts.find((a) => sameIdentity(group[0]!, a)) ?? null;
+    const matched = uniqueMatch(group[0]!, input.acts) // T5-F1 (v38 round-2 C5): live branches too — ambiguous set -> null, anchor fallback below;
     const reference = matched !== null ? matched.queueReceiptId : group[0]!.queueReceiptId;
     for (const e of group) {
       if (e.queueReceiptId !== reference) {
@@ -822,7 +822,21 @@ export function preDrainScan(input: ScanInput): ScanResult {
   // has closed, BEFORE the blocking computation: an unchanged queue
   // whose barrier fault is dispositioned resumes draining.
   const openFaults = faults.filter((f) => !closed.has(`${f.kind}:${f.seq}`));
-  return { faults: openFaults, drainable: !openFaults.some(isPassBlockingFault) };
+  // Terra v38 round-2 C5 T5-F2 (MAJOR half): `drainable` is a
+  // property of the OPEN fault set — that includes durable faults
+  // recorded on an EARLIER pass (the `openFaultIdentities` view)
+  // which the current inputs no longer re-detect. v1 ignored the
+  // view it was given and could report `drainable: true` while such
+  // a fault stood. An identity in BOTH views is dispositioned:
+  // skipped (same precedence as drain's merge).
+  const durableOpenBlocking = [...(input.openFaultIdentities ?? [])].some((id) => {
+    if (closed.has(id)) return false;
+    const ix = id.indexOf(":");
+    if (ix <= 0) return false;
+    const kind = id.slice(0, ix) as ScanFault["kind"];
+    return Number.isInteger(Number(id.slice(ix + 1))) && kind !== "duplicate-channel-refusal";
+  });
+  return { faults: openFaults, drainable: !openFaults.some(isPassBlockingFault) && !durableOpenBlocking };
 }
 
 function triple(e: QueueEntry): ActIdentity {
@@ -893,7 +907,25 @@ export function drain(input: ScanInput, alreadyLoggedReceiptIds: Iterable<QueueR
   // input correctly drained nothing). Materialize ONCE, before the
   // scan, and hand the SAME re-iterable Set to both consumers.
   const dupChannels = new Set(input.duplicateChannelOpenRecordIds ?? []);
-  const scan = preDrainScan({ ...input, duplicateChannelOpenRecordIds: dupChannels });
+  // Terra v38 round-2 C5 T5-F3 (MAJOR): SAME one-shot-Iterable trap
+  // as dupChannels (T3-F1 C3) — `closedFaultIdentities` is consumed
+  // by the scan AND by the durable merge below. v1 built two sets
+  // from the raw iterable, so a generator input resurrected every
+  // dispositioned fault in the drain (probe: closed generator + the
+  // same id in openFaultIdentities → the drain treated the disposed
+  // fault as blocking forever). Materialize ONCE; the scan gets the
+  // same re-iterable Set.
+  const closedIds = new Set(input.closedFaultIdentities ?? []);
+  const scan = preDrainScan({
+    ...input,
+    duplicateChannelOpenRecordIds: dupChannels,
+    closedFaultIdentities: closedIds,
+    // Terra v38 round-2 C5 T5-F2 (MAJOR half): the scan's own
+    // `drainable` must reflect the durable OPEN view too — a fault
+    // recorded on an earlier pass (no longer re-detected) keeps the
+    // queue non-drainable until dispositioned.
+    openFaultIdentities: new Set(input.openFaultIdentities ?? []),
+  });
   const logged = new Set(alreadyLoggedReceiptIds);
   const drainedSeqs: number[] = [];
   const skippedSeqs: number[] = [];
@@ -911,8 +943,8 @@ export function drain(input: ScanInput, alreadyLoggedReceiptIds: Iterable<QueueR
   // matching act arrives carrying a receipt that makes the faulted
   // entry itself agree) the durable fault MUST keep blocking its
   // entry until dispositioned. A durable identity present in the
-  // closed view is dispositioned — no longer blocking.
-  const closedIds = new Set(input.closedFaultIdentities ?? []);
+  // closed view is dispositioned — no longer blocking. (`closedIds`
+  // materialized above — T5-F3 — shared with the scan.)
   const durableBlocking = new Map<number, ScanFault["kind"]>();
   for (const id of input.openFaultIdentities ?? []) {
     if (closedIds.has(id)) continue; // dispositioned since the fault was recorded
@@ -945,7 +977,16 @@ export function drain(input: ScanInput, alreadyLoggedReceiptIds: Iterable<QueueR
       // before anything above it appends. First-channel progress
       // resumes on the next pass, once the barrier fault is closed.
       const blocking = scan.faults.find((x) => x.seq === e.seq && isPassBlockingFault(x));
-      if (blocking !== undefined) break;
+      // Terra v38 round-2 C5 T5-F2 (BLOCKER): a DURABLE open fault
+      // at this refused row (recorded earlier, no longer re-detected
+      // — a reference change is the documented way) blocks exactly
+      // like a re-detected one: the "FIRST FAILURE WINS" rule is
+      // about the OPEN fault set, not the currently-re-detected
+      // subset. v1 checked only scan.faults here and kept walking,
+      // so a durable fault at a refused seq 1 let seq 2 append
+      // (probe: drainedSeqs [2] with openFaultIdentities
+      // ['queue-receipt-divergence:1']).
+      if (blocking !== undefined || durableBlocking.has(e.seq)) break;
       continue;
     }
     if (faultedSeqs.has(e.seq)) {

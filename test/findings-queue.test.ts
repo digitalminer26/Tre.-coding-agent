@@ -1196,3 +1196,57 @@ test("v38 round2 C4 T4-F2 pin: (A,B,A)/(R1,R2,R3) with no act — every drift th
   assert.deepEqual(scan.faults.filter((f) => f.seq === 3).map((f) => f.kind),
     ["queue-receipt-divergence"], "byte-equal to the anchor: drift only, never a relabeled conflict");
 });
+
+test("v38 round2 C5 T5-F1: LIVE mixed/identical groups never use an arbitrary twin — permutation-invariant like refused groups", () => {
+  // Two same-triple entries (A,R1),(A,R2); two matching acts (A,R1),
+  // (B,R2). v1's live branches used acts.find(): swapping the act
+  // order changed which receipt/payload divergence faults rode along
+  // (probe from the auditor). Now: uniqueMatch -> null on ambiguity,
+  // anchor reference — identical fault set in BOTH orders.
+  const base = { channelOpenRecordId: "x", channelId: "c", actId: "a", drained: false, voided: false };
+  const rows = [
+    { ...base, seq: 1, queueReceiptId: "R1", payload: "A" },
+    { ...base, seq: 2, queueReceiptId: "R2", payload: "A" },
+  ];
+  const actA1 = { channelOpenRecordId: "x", channelId: "c", actId: "a", queueReceiptId: "R1", payload: "A", effectSettled: true } as never;
+  const actB2 = { channelOpenRecordId: "x", channelId: "c", actId: "a", queueReceiptId: "R2", payload: "B", effectSettled: true } as never;
+  const k1 = preDrainScan({ entries: rows, acts: [actA1, actB2] }).faults.map((f) => `${f.kind}:${f.seq}`).sort();
+  const k2 = preDrainScan({ entries: rows, acts: [actB2, actA1] }).faults.map((f) => `${f.kind}:${f.seq}`).sort();
+  assert.deepEqual(k2, k1, "act permutation cannot add or remove fault identities in a LIVE group");
+  assert.ok(k1.includes("ambiguous-log-match:1") && k1.includes("ambiguous-log-match:2"), "the ambiguity itself is faulted on both entries");
+});
+
+test("v38 round2 C5 T5-F2: a durable-only open fault at a REFUSED row stops the pass; the scan's drainable reflects the open view", () => {
+  const base = { channelId: "ch-1", actId: "A", drained: false, voided: false, payload: "P" };
+  const rows = [
+    { ...base, seq: 1, channelOpenRecordId: "cor-dup", queueReceiptId: "R2" },
+    { ...base, seq: 2, channelOpenRecordId: "cor-1", queueReceiptId: "R1" },
+  ];
+  const inp = { entries: rows, acts: [], duplicateChannelOpenRecordIds: ["cor-dup"], openFaultIdentities: ["queue-receipt-divergence:1"] };
+  const res = drain(inp, []);
+  assert.deepEqual(res.drainedSeqs, [], "the durable fault at refused seq 1 stops the pass before seq 2 (probe: v1 drained [2])");
+  const scan = preDrainScan(inp);
+  assert.equal(scan.drainable, false, "drainable is a property of the OPEN fault set — the durable view included (T5-F2 half)");
+  // With the fault dispositioned closed, the pass proceeds again.
+  const cleared = drain({ ...inp, closedFaultIdentities: ["queue-receipt-divergence:1"] }, []);
+  assert.deepEqual(cleared.drainedSeqs, [2], "closed in both views: seq 2 drains (seq 1 stays refused per entry)");
+});
+
+test("v38 round2 C5 T5-F3: generator and array views are EQUIVALENT (one-shot iterables materialized once)", () => {
+  const base = { channelOpenRecordId: "cor-1", channelId: "ch-1", actId: "A", drained: false, voided: false, payload: "P" };
+  const rows = [
+    { ...base, seq: 1, queueReceiptId: "R1" },
+    { ...base, seq: 2, queueReceiptId: "R2" },
+  ];
+  // seq 2 drifts vs anchor R1; the SAME identity is then supplied
+  // closed (disposed) and open (stale record). Array input: closed
+  // wins, queue drains seq 1. v1 with a GENERATOR: the scan consumed
+  // the closed set, the drain's second new Set() came back EMPTY,
+  // the disposed fault resurrected, and the queue blocked forever.
+  const genClosed = () => ["queue-receipt-divergence:2"][Symbol.iterator]();
+  const genOpen = () => ["queue-receipt-divergence:2"][Symbol.iterator]();
+  const arr = drain({ entries: rows, acts: [], closedFaultIdentities: ["queue-receipt-divergence:2"], openFaultIdentities: ["queue-receipt-divergence:2"] }, []);
+  const gen = drain({ entries: rows, acts: [], closedFaultIdentities: genClosed(), openFaultIdentities: genOpen() }, []);
+  assert.deepEqual(gen.drainedSeqs, arr.drainedSeqs, "a one-shot iterable may not resurrect a dispositioned fault");
+  assert.deepEqual(gen.skippedSeqs, arr.skippedSeqs);
+});
