@@ -854,7 +854,9 @@ export function isStallCandidate(report: EntryPredicateReport): boolean {
 /* ────────────────────────────────────────────────────────────────────────
  * Void-on-retire (v18 c11 finding 5 / v19 c12 finding 5):
  * `retire-duplicate-channel` requires `voidedQueueIds` = the sorted
- * queueIds of EXACTLY the undrained entries whose
+ * queue-entry `seq`s (the unique per-entry key; receipt ids are NOT
+ * unique — duplicate rows may share one, Terra C3T-1 follow-up) of
+ * EXACTLY the undrained entries whose
  * `channelOpenRecordId` equals the fault's affectedRecordId — any
  * other set refused. A drained entry is consumed fact and is NEVER
  * voided. The list is complete because no later append for the
@@ -889,7 +891,7 @@ export interface RetireValidation {
  *    unsorted order passed. The list arrives as an array; it must be
  *    strictly ascending (no duplicates) or the retire is malformed.
  */
-export function validateRetire(voidedQueueIds: readonly string[], input: ScanInput): RetireValidation {
+export function validateRetire(voidedSeqs: readonly number[], input: ScanInput): RetireValidation {
   // Terra C6-F3: the retire MUST name its target. With
   // `retireChannelOpenRecordId` undefined the expected-filter below
   // coerces `?? ""`, NOTHING matches, and an empty void list under a
@@ -902,19 +904,19 @@ export function validateRetire(voidedQueueIds: readonly string[], input: ScanInp
   // Strictly-ascending check FIRST: the wire list must be the sorted
   // list of exactly the affected ids; duplicates are refused here,
   // not silently folded by a Set.
-  for (let i = 1; i < voidedQueueIds.length; i++) {
-    if (voidedQueueIds[i]! <= voidedQueueIds[i - 1]!) {
+  for (let i = 1; i < voidedSeqs.length; i++) {
+    if (voidedSeqs[i]! <= voidedSeqs[i - 1]!) {
       return { ok: false, reason: "unsorted-or-duplicate-list" };
     }
   }
-  const listed = new Set(voidedQueueIds);
+  const listed = new Set(voidedSeqs);
   const expected = input.entries
     .filter((e) => !e.voided && !e.drained && e.channelOpenRecordId === (input.retireChannelOpenRecordId ?? ""))
-    .map((e) => e.queueReceiptId);
+    .map((e) => e.seq);
   // Audit fix F4 (prior cycle): a LISTED id that resolves to NO
   // entry in the queue at all is a malformed retire — checked before
   // anything else about the list holds.
-  const known = new Set(input.entries.map((e) => e.queueReceiptId));
+  const known = new Set(input.entries.map((e) => e.seq));
   for (const id of listed) {
     if (!known.has(id)) return { ok: false, reason: "unknown-retire-id" };
   }
@@ -923,7 +925,7 @@ export function validateRetire(voidedQueueIds: readonly string[], input: ScanInp
   // OPEN collision is the legal empty void list.
   if (input.retireCollisionFaultOpen !== true) return { ok: false, reason: "not-a-collision-decision" };
   for (const e of input.entries) {
-    if (listed.has(e.queueReceiptId)) {
+    if (listed.has(e.seq)) {
       if (e.channelOpenRecordId !== input.retireChannelOpenRecordId) {
         return { ok: false, reason: "voids-foreign-entry" };
       }

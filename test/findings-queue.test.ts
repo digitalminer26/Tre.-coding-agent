@@ -239,20 +239,20 @@ test("validateRetire: EXACTLY the undrained collision entries; drained entries a
     retireChannelOpenRecordId: "cor-dup",
     retireCollisionFaultOpen: true, // C3-F4: collision validity is an INPUT
   };
-  assert.equal(validateRetire(["r1"], input).ok, true, "the exact undrained set");
-  assert.equal(validateRetire(["r1", "r2"], input).reason, "voids-drained-entry");
+  assert.equal(validateRetire([1], input).ok, true, "the exact undrained set");
+  assert.equal(validateRetire([1, 2], input).reason, "voids-drained-entry");
   assert.equal(validateRetire([], input).reason, "missing-undrained-entry");
-  assert.equal(validateRetire(["r1", "r3"], input).reason, "voids-foreign-entry");
+  assert.equal(validateRetire([1, 3], input).reason, "voids-foreign-entry");
   assert.equal(
-    validateRetire(["r3"], { ...input, entries: [foreign], retireChannelOpenRecordId: "cor-none", retireCollisionFaultOpen: false }).reason,
+    validateRetire([3], { ...input, entries: [foreign], retireChannelOpenRecordId: "cor-none", retireCollisionFaultOpen: false }).reason,
     "not-a-collision-decision",
     "no open collision fault over the named channel-open",
   );
   // Audit fix F4 (prior cycle): a LISTED id resolving to NO entry at
   // all is a malformed retire — never silently ignored, checked FIRST:
-  assert.equal(validateRetire(["r1", "r9"], input).reason, "unknown-retire-id");
+  assert.equal(validateRetire([1, 9], input).reason, "unknown-retire-id");
   assert.equal(
-    validateRetire(["r9"], { ...input, entries: [foreign], retireChannelOpenRecordId: "cor-none" }).reason,
+    validateRetire([9], { ...input, entries: [foreign], retireChannelOpenRecordId: "cor-none" }).reason,
     "unknown-retire-id",
     "unknown id outranks the collision-decision check",
   );
@@ -268,8 +268,8 @@ test("validateRetire: EXACTLY the undrained collision entries; drained entries a
   assert.equal(validateRetire([], allDrained).ok, true, "empty void list, collision open, nothing undrained");
   // The wire value is the SORTED list: duplicates / unsorted refused,
   // never silently folded by a Set:
-  assert.equal(validateRetire(["r1", "r1"], input).reason, "unsorted-or-duplicate-list");
-  assert.equal(validateRetire(["r1", "r3"].slice().sort((a, b) => (a < b ? 1 : -1)), input).reason, "unsorted-or-duplicate-list");
+  assert.equal(validateRetire([1, 1], input).reason, "unsorted-or-duplicate-list");
+  assert.equal(validateRetire([1, 3].slice().sort((a, b) => (a < b ? 1 : -1)), input).reason, "unsorted-or-duplicate-list");
 });
 
 test("C4-F3: a listed entry ALREADY voided is a malformed retire — never a silent extra id", () => {
@@ -284,11 +284,11 @@ test("C4-F3: a listed entry ALREADY voided is a malformed retire — never a sil
     retireCollisionFaultOpen: true,
   };
   assert.equal(validateRetire([], input).ok, true, "collision with nothing undrained: the empty list is the legal retire");
-  assert.equal(validateRetire(["r1"], input).reason, "voids-voided-entry", "listing an already-voided id is refused, not silently ignored");
+  assert.equal(validateRetire([1], input).reason, "voids-voided-entry", "listing an already-voided id is refused, not silently ignored");
   // Mixed: a legal undrained id PLUS an already-voided one is refused too.
   const undrained = entry({ seq: 2, queueReceiptId: "r0", channelOpenRecordId: "cor-dup" });
   assert.equal(
-    validateRetire(["r0", "r1"], { ...input, entries: [alreadyVoided, undrained] }).reason,
+    validateRetire([1, 2], { ...input, entries: [alreadyVoided, undrained] }).reason,
     "voids-voided-entry",
   );
 });
@@ -694,4 +694,22 @@ test("Terra audit C3T-1: an identical duplicate row (same triple, payload AND re
   // drift algorithm handles them (no duplicate-identical-row fault).
   const scan2 = preDrainScan({ entries: [e, { ...e, seq: 2, queueReceiptId: "r2" }], acts: [] });
   assert.equal(scan2.faults.filter((f) => f.kind === "duplicate-identical-row").length, 0);
+});
+
+test("Terra follow-up: retirement identifies entries by seq, so a duplicate-receipt pair can void its undrained copy", () => {
+  // Two rows share receipt "r"; the first is drained, the second is
+  // the undrained duplicate. Receipt-keyed retirement could not name
+  // the undrained row (the drained twin shares its id). By seq it is
+  // exact and the drained row is never voided.
+  const drainedOriginal = entry({ seq: 1, queueReceiptId: "r", channelOpenRecordId: "cor-dup", drained: true });
+  const undrainedDup = entry({ seq: 2, queueReceiptId: "r", channelOpenRecordId: "cor-dup" });
+  const input: ScanInput = {
+    entries: [drainedOriginal, undrainedDup],
+    acts: [],
+    retireChannelOpenRecordId: "cor-dup",
+    retireCollisionFaultOpen: true,
+  };
+  assert.equal(validateRetire([2], input).ok, true, "void exactly the undrained duplicate");
+  assert.equal(validateRetire([1, 2], input).reason, "voids-drained-entry", "the drained original is never voided");
+  assert.equal(validateRetire([], input).reason, "missing-undrained-entry");
 });
