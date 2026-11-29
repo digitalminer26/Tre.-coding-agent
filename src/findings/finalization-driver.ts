@@ -79,6 +79,16 @@
  *    never from this module), the cumulative drained seqs, and the
  *    latest disclosed quiescence. Quiescence NEVER reconstructs true
  *    over an undispositioned blocking fault.
+ *  - `drainedSeqs` is a DISCLOSURE of what the pass PROPOSED to
+ *    schedule, NEVER proof of consumption (v39-c2 terra-F1, BLOCKER):
+ *    a crash between the disclosure append and the host's `owner-act`
+ *    append leaves the triple UNCONSUMED, and a host that fed the
+ *    replayed drained seqs into `alreadyLoggedReceiptIds` would skip
+ *    work no act ever took. The already-logged dedup view is derived
+ *    SOLELY from durable `owner-act` records (§14.12.2: the owner-act
+ *    log is the consumption authority — never the queue, never a
+ *    disclosure). Consumers may use drained seqs for observability
+ *    and for the fault/quiescence views ONLY.
  *  - Fail-closed: a malformed pass input throws BEFORE the drain or
  *    any append; malformed disclosures are counted and excluded at
  *    replay (the caller treats `divergentIds.length + malformed > 0`
@@ -458,9 +468,12 @@ export interface ReconstructedChannel {
    * `openFaultIdentities` (§14.12.2: a fault stands until
    * dispositioned; dispositions are supplied by the fold). */
   readonly openFaultIds: string[];
-  /** Cumulative seqs disclosed as drained (the caller maps seq →
-   * receipt through the durable queue file for the already-logged
-   * dedup view). */
+  /** Cumulative seqs disclosed as drained — a DISCLOSURE of what the
+   * passes proposed to schedule, NOT proof of consumption (v39-c2
+   * terra-F1: a disclosure fsynced before the host's `owner-act`
+   * append leaves the triple UNCONSUMED; the already-logged dedup
+   * view derives SOLELY from durable owner-act records — never from
+   * these seqs). Safe uses: observability, fault/quiescence views. */
   readonly drainedSeqs: number[];
   readonly lastPassSeq: number;
   /** Latest disclosed quiescence (highest passSeq; a malformed copy
@@ -588,6 +601,56 @@ export function canonicalPassBytes(r: FinalizationPassJournalRecord): string {
     r.drainedSeqs, r.skippedSeqs, r.refused.map((x) => [x.seq, x.reason]),
     r.outstandingSeqs, r.ownerHeldSeqs, r.missingEffectViewSeqs, r.blockingFaultIds,
   ]);
+}
+
+/**
+ * Append-if-absent adapter — the §14.13.4a discipline (`residual-unit-release`)
+ * lifted from the driver into a reusable port helper (v39-c2 terra-F3:
+ * the driver NEVER claims to enforce the contract AT the port; an
+ * append-rejecting port must ADAPT to it — this is the adapter).
+ *
+ * Semantics:
+ *  - Clean append → `"appended"`.
+ *  - A REJECTED append is reconciled by reading the journal: an
+ *    occupant with BYTE-IDENTICAL canonical bytes means the rejection
+ *    concealed a complete durable write (or a raced twin confirmed) →
+ *    `"already-present"` with NO second write.
+ *  - An occupant with DIVERGENT bytes → `"already-present-diverged"`
+ *    (fail closed; the CALLER poisons — same verdict the driver
+ *    applies to its own retries).
+ *  - A rejected append with NO durable occupant rethrows the original
+ *    failure — absence is proven but the write genuinely failed;
+ *    callers treat it exactly like the driver treats an
+ *    unresolvable ambiguous failure (poison/stop).
+ */
+export async function appendFinalizationPassIfAbsent(
+  port: { append: PassAppendPort; replay: () => Promise<readonly unknown[]> },
+  record: FinalizationPassJournalRecord,
+): Promise<"appended" | "already-present" | "already-present-diverged"> {
+  let firstFailure: unknown = null;
+  try {
+    await port.append(record);
+    return "appended";
+  } catch (e) {
+    firstFailure = e;
+  }
+  let existing: unknown[];
+  try {
+    existing = Array.from(await port.replay());
+  } catch {
+    // The reconciliation read itself failed: nothing is proven —
+    // surface the ORIGINAL append failure, never a swallow.
+    throw firstFailure;
+  }
+  const occupants = existing.filter(
+    (r): r is FinalizationPassJournalRecord =>
+      (r as FinalizationPassJournalRecord | null)?.kind === "finalization-pass" &&
+      (r as FinalizationPassJournalRecord).id === record.id,
+  );
+  if (occupants.length === 0) throw firstFailure; // append genuinely failed; absence proven
+  return occupants.some((o) => canonicalPassBytes(o) === canonicalPassBytes(record))
+    ? "already-present"
+    : "already-present-diverged";
 }
 
 /** CI self-check (pure, no I/O): replay-derivation of passSeq

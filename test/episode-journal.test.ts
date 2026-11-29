@@ -709,6 +709,27 @@ test("tmp sweep ignores names outside our exact writer pattern (spark-3 F3)", as
 
 // ── Post-commit audit (7a52bb7) regressions ────────────────────────────────
 
+test("v39-c2 terra-F2: open() establishes durability of readable records and NEVER creates an absent journal", async (t) => {
+  const { root, dir } = await tmpEpisode();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const journalPath = join(dir, "events", "decisions.jsonl");
+  await mkdir(join(dir, "events"), { recursive: true });
+
+  // An absent journal is opened EMPTY and stays absent — the v33
+  // establishing sync (G1 doctrine: every readable record is durable
+  // before any caller treats replay state as authority or appends a
+  // new one) must never fabricate the file as a side effect.
+  const opened = await DecisionJournal.open(journalPath);
+  assert.deepEqual((await opened.read()).records, []);
+  assert.equal(existsSync(journalPath), false, "open() of an absent journal creates nothing");
+
+  // An existing journal opens and establishes without mutating content.
+  await writeFile(journalPath, JSON.stringify(intent()) + "\n");
+  const before = await readFile(journalPath);
+  await DecisionJournal.open(journalPath);
+  assert.deepEqual(await readFile(journalPath), before, "the establishing sync is content-preserving");
+});
+
 test("open() reports whether it repaired a torn tail (post-commit F2)", async (t) => {
   const { root, dir } = await tmpEpisode();
   t.after(() => rm(root, { recursive: true, force: true }));

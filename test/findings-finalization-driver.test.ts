@@ -36,6 +36,7 @@ import assert from "node:assert/strict";
 import {
   createFinalizationDriver,
   replayFinalizationPasses,
+  appendFinalizationPassIfAbsent,
   __selfCheckFinalizationDriver,
   FinalizationDriverError,
   type FinalizationPassJournalRecord,
@@ -444,4 +445,133 @@ test("replay: latest-pass quiescence governs; duplicates are reported; DIVERGENT
 
 test("the module's own self-check passes", () => {
   assert.equal(__selfCheckFinalizationDriver(), true);
+});
+
+test("v39-c2 terra-F1: a disclosed drained seq is NEVER consumption — the same unconsumed entry drains again after the disclosure, live and replayed", async () => {
+  // The crash window: pass 1 discloses `drainedSeqs: [1]` (the pass
+  // PROPOSED to schedule entry 1) and fsyncs; the host crashes before
+  // its `owner-act` append. The disclosure is not consumption — a
+  // second pass over the same durable queue must schedule entry 1
+  // AGAIN (the already-logged dedup view derives solely from durable
+  // owner-act records the CALLER supplies, never from these seqs).
+  const unmatchedQueue: ScanInput = {
+    entries: [entry({ seq: 1, queueReceiptId: "r1" })],
+    acts: [],
+  };
+  const { driver, appended } = harness();
+  const first = await driver.runPass({ episodeId: "ep-1", channelId: "c", queue: unmatchedQueue });
+  assert.deepEqual(first.record.drainedSeqs, [1], "an unmatched entry is disclosed as drained");
+  // Live driver, no owner-act exists: the entry drains again.
+  const second = await driver.runPass({ episodeId: "ep-1", channelId: "c", queue: unmatchedQueue });
+  assert.deepEqual(second.record.drainedSeqs, [1], "a prior disclosure never skips work no act took");
+  assert.equal(second.record.passSeq, 2);
+  // Reopened driver over the disclosed records: same answer.
+  const reopened = createFinalizationDriver(
+    { append: async () => {}, now: () => 1 },
+    [...appended],
+  );
+  const third = await reopened.runPass({ episodeId: "ep-1", channelId: "c", queue: unmatchedQueue });
+  assert.deepEqual(third.record.drainedSeqs, [1], "replay reconstructs views, never a consumption set");
+});
+
+/* ── v39-c2 terra-F3: the append-if-absent ADAPTER ──────────────────── */
+
+test("v39-c2 terra-F3 adapter: clean append returns `appended` with no reconciliation read", async () => {
+  let replays = 0;
+  const verdict = await appendFinalizationPassIfAbsent(
+    { append: async () => {}, replay: async () => { replays += 1; return []; } },
+    pass({}),
+  );
+  assert.equal(verdict, "appended");
+  assert.equal(replays, 0, "a clean write never reads back");
+});
+
+test("v39-c2 terra-F3 adapter: a rejected append concealing a byte-identical durable write resolves `already-present`", async () => {
+  const durable = pass({});
+  let writes = 0;
+  const verdict = await appendFinalizationPassIfAbsent(
+    {
+      append: async () => { writes += 1; throw new Error("EIO after write"); },
+      replay: async () => [durable],
+    },
+    durable,
+  );
+  assert.equal(verdict, "already-present");
+  assert.equal(writes, 1, "exactly one append attempt — the reconciliation NEVER re-writes");
+});
+
+test("v39-c2 terra-F3 adapter: a divergent occupant under the id resolves `already-present-diverged` (fail closed — the driver poisons on this verdict)", async () => {
+  const verdict = await appendFinalizationPassIfAbsent(
+    {
+      append: async () => { throw new Error("duplicate id rejected"); },
+      replay: async () => [pass({ quiescent: false })], // same id, different bytes
+    },
+    pass({}),
+  );
+  assert.equal(verdict, "already-present-diverged");
+});
+
+test("v39-c2 terra-F3 adapter: a rejected append with NO durable occupant rethrows the ORIGINAL failure (absence proven, write failed)", async () => {
+  const original = new Error("ENOSPC");
+  await assert.rejects(
+    appendFinalizationPassIfAbsent(
+      { append: async () => { throw original; }, replay: async () => [] },
+      pass({}),
+    ),
+    (e) => e === original,
+  );
+});
+
+test("v39-c2 terra-F3 adapter: a FAILING reconciliation read surfaces the original append failure, never a swallow", async () => {
+  const original = new Error("EIO on append");
+  await assert.rejects(
+    appendFinalizationPassIfAbsent(
+      { append: async () => { throw original; }, replay: async () => { throw new Error("journal unreadable"); } },
+      pass({}),
+    ),
+    (e) => e === original,
+  );
+});
+
+test("v39-c2 terra-F3 adapter: the verdict drives the driver end-to-end — a diverged occupant poisons via the driver's own verdict path", async () => {
+  const durable = pass({ id: "fp-2-ep_2-c1-1" });
+  const divergedDriver = createFinalizationDriver(
+    {
+      // A REJECTING append port adapted to the §14.13.4a contract:
+      append: async (r) =>
+        appendFinalizationPassIfAbsent(
+          { append: async () => { throw new Error("rejected"); }, replay: async () => [pass({ quiescent: false })] },
+          r,
+        ),
+      now: () => 1,
+    },
+    [],
+  );
+  await assert.rejects(
+    divergedDriver.runPass({ episodeId: "ep", channelId: "c1", queue: cleanQueue }),
+    (e) => e instanceof FinalizationDriverError,
+    "the diverged verdict must reach the driver's poison path",
+  );
+  assert.equal(divergedDriver.isPoisoned("c1"), true);
+
+  // Byte-identical occupant: the adapter confirms, the pass succeeds,
+  // nothing poisoned. The occupant IS the record the driver attempted
+  // (a concealed complete write of the driver's own bytes).
+  let landedRecord: FinalizationPassJournalRecord | null = null;
+  const okDriver = createFinalizationDriver(
+    {
+      append: async (r) => {
+        landedRecord = r; // the write landed despite the failure
+        return appendFinalizationPassIfAbsent(
+          { append: async () => { throw new Error("EIO after complete write"); }, replay: async () => [landedRecord!] },
+          r,
+        );
+      },
+      now: () => 2,
+    },
+    [],
+  );
+  const out = await okDriver.runPass({ episodeId: "ep", channelId: "c1", queue: cleanQueue });
+  assert.equal(out.record.passSeq, 1, "`already-present` confirms the pass");
+  assert.equal(okDriver.isPoisoned("c1"), false);
 });

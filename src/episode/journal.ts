@@ -655,12 +655,45 @@ export class DecisionJournal {
   }
 
   /** Open the journal, repairing the tail (§13.1) when it exists.
-   *  Mid-file corruption throws — repair only ever touches the tail. */
+   *  Mid-file corruption throws — repair only ever touches the tail.
+   *  ESTABLISHING SYNC (v39-c2 terra-F2, BLOCKER): after a failed
+   *  append a REOPEN-replay route treats readable lines as durable —
+   *  but a complete line can sit in the page cache (write landed,
+   *  fsync did not). Before `open` returns, the journal is opened for
+   *  writing and fsynced ONCE, so every readable record is
+   *  established durable before any caller treats a replayed pass as
+   *  durable or appends a new one. An empty/absent journal syncs
+   *  nothing; a FAILING establishing sync THROWS (fail-stop — the
+   *  caller must not proceed on unestablished state). */
   static async open(path: string): Promise<DecisionJournal> {
     const journal = new DecisionJournal(path);
     await journal.read(); // fail closed on any corruption except an unterminated JSON tail
     journal.repaired = await journal.#repairTail();
+    await journal.#establishDurability();
     return journal;
+  }
+
+  /** One fsync establishes every readable record of the file (§13.1
+   * per-file establishment, G1 v33 cycle-6 doctrine). Never creates a
+   * journal that does not exist — an absent file has nothing to
+   * establish. */
+  async #establishDurability(): Promise<void> {
+    try {
+      await stat(this.path); // absent → nothing established, nothing owed
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return;
+      throw e; // fail-stop: an unreadable file may not be assumed safe
+    }
+    let handle: Awaited<ReturnType<typeof fsOpen>> | null = null;
+    try {
+      handle = await fsOpen(this.path, "r+"); // "r+": NEVER creates, syncs in place
+      await handle.sync();
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return; // raced delete: nothing owed
+      throw e; // fail-stop: unestablished records may not be treated durable
+    } finally {
+      await handle?.close().catch(() => {});
+    }
   }
 
   /** Create (or open) the journal inside an episode's events/ dir. */
