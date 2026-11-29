@@ -1010,3 +1010,32 @@ test("Terra C1T-2: arrival must match a tip-declared corrects edge — the addit
   assert.equal(ok.bypassedMember, false, "additive corrects onto an edge-less tip still resolves");
   assert.equal(ok.effectiveTip, "A");
 });
+
+test("Terra audit C2F1-1: a corrector-door resolver row WEARING an in-set member's id with contradictory facts fails closed (no alias absorption)", () => {
+  // [A dup→C, B superseded→W]; C externally refuted (valid); the
+  // corrector resolver answers {id:"B", closure:"open"} for C — no
+  // `corrects` edge, so the edge gate passes vacuously. v1 walked
+  // the ALIAS as the cursor, `visited.add("B")` marked the real B
+  // proven, the sweep skipped it, and "B" became the effective tip
+  // while W's fate was never established.
+  const A: TipMember = { id: "A", closure: "rejected-duplicate", survivor: "C" };
+  const B: TipMember = { id: "B", closure: "superseded", survivor: "W" };
+  const ext = (sid: string) => (sid === "C" ? { id: "C", closure: "rejected-refuted", refutationValid: true } : null);
+  const r = effectiveLiveTip(
+    [A, B],
+    ext,
+    (tid) => (tid === "C" ? { id: "B", closure: "open" } : null),
+  );
+  assert.equal(r.effectiveTip, null, "alias with contradictory in-set facts never becomes the tip");
+  assert.equal(r.correctionViewMissing, true, "contract violation flags the correction view UNPROVEN");
+  // Control: alias AGREES with the in-set facts (additive edge) —
+  // walking it is consistent, so the walk proceeds to that tip.
+  const B2: TipMember = { id: "B", closure: "open" };
+  const ok = effectiveLiveTip(
+    [A, B2],
+    ext,
+    (tid) => (tid === "C" ? { id: "B", closure: "open", corrects: "C" } : null),
+  );
+  assert.equal(ok.effectiveTip, "B", "a fact-agreeing corrector row stands");
+  assert.equal(ok.bypassedMember, false);
+});

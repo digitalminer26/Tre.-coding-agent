@@ -756,6 +756,14 @@ export function effectiveLiveTip(
           // resolver-sourced rows it guards. `corr.length === 0`
           // is the actual provenance test.
           if (corr.length === 0 && nx.corrects !== undefined && nx.corrects !== cur.id) { chainUnresolved = true; break; }
+          // Terra C2 audit finding 1 (HIGH), mirrored in the sweep: a
+          // resolver-sourced corrector wearing an in-set member's id
+          // with contradictory facts is a contract violation — the
+          // chain's fate is unknown, never let the alias stand.
+          if (corr.length === 0) {
+            const clashS: TipMember | undefined = byId.get(nx.id);
+            if (clashS !== undefined && !factAgrees(nx, clashS, true)) { chainUnresolved = true; break; }
+          }
           d = nx;
           continue;
         }
@@ -874,6 +882,23 @@ export function effectiveLiveTip(
       // unprobed call, so it gets the STRICTER flagging.
       if (next.corrects !== undefined && next.corrects !== cursor.id) {
         return noTip(false, false, true, cursor.id, true);
+      }
+      // Terra C2 audit finding 1 (HIGH): the survivor door refuses a
+      // resolver row whose id ≠ the requested survivor; the corrector
+      // door legitimately accepts a different id — but when the row
+      // WEARS the id of an in-set member it must agree with that
+      // member's facts. An aliasing resolver row `{id:"B", open}` for
+      // an in-set `{id:"B", superseded→W}` was walked AS the cursor,
+      // `visited.add` marked B proven, and the sweep skipped it — the
+      // alias itself became effectiveTip "B" while W's fate was never
+      // established (refutedSurvivor/flags stayed clean). Identity
+      // clash with contradictory in-set facts is a contract
+      // violation: fail CLOSED as correction-view-missing.
+      if (inLin === null) {
+        const clash: TipMember | undefined = byId.get(next.id);
+        if (clash !== undefined && !factAgrees(next, clash, true)) {
+          return noTip(false, false, true, cursor.id, true);
+        }
       }
     } else {
       // open / accepted-fix / closed-residual: the effective tip.
