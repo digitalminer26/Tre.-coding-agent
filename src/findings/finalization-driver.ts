@@ -678,9 +678,13 @@ export async function appendFinalizationPassIfAbsent(
 ): Promise<"appended" | "already-present" | "already-present-diverged"> {
   const verdictOf = (occupants: readonly unknown[]): "already-present" | "already-present-diverged" => {
     // v39-r7 terra-F2: EVERY durable record under the id is an
-    // occupant — journals key ids across kinds. A foreign kind (or a
-    // record failing the pass shape) under this id is a divergent
-    // conflict, never absence; byte-comparing it could also throw.
+    // occupant — journals key ids across kinds. A FOREIGN kind under
+    // this id is a divergent conflict, never absence. A same-kind but
+    // shape-invalid record is NOT shape-checked here (r8 cycles 2-3
+    // adjudicated: unreachable via documented ports — replay runs over
+    // DecisionJournal, whose validators THROW on such a record before
+    // any write, the correct fail-closed posture pinned by
+    // "malformed FINALIZATION-PASS same-kind record THROWS").
     if (occupants.some((o) => (o as FinalizationPassJournalRecord)?.kind !== "finalization-pass")) {
       return "already-present-diverged";
     }
