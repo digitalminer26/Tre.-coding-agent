@@ -543,6 +543,50 @@ test("v39-c3 terra-F4 adapter: an identical occupant NEXT TO a divergent one is 
   assert.equal(verdict, "already-present-diverged", "every occupant must match — `some` is not enough");
 });
 
+test("v39-r7 terra-F2 adapter: a FOREIGN-KIND occupant under the pass id is a divergent conflict, never absence or a byte-compare", async () => {
+  // Journals key ids ACROSS kinds — an `owner-act`/`decision`/garbage
+  // record under this pass id is an occupant. v1 filtered
+  // `kind === "finalization-pass"` before comparing, so a foreign-kind
+  // occupant read as ABSENT (blind write under a live id) and a
+  // record failing the pass shape could throw inside
+  // `canonicalPassBytes`. Fail closed: any foreign occupant is
+  // `"already-present-diverged"`, and the write is never attempted.
+  const record = pass({});
+  const foreign = [
+    { id: record.id, kind: "owner-act" },               // real journal kind
+    { id: record.id, kind: 41 },                        // wrong type
+    { id: record.id },                                  // shapeless
+    { id: null, kind: "owner-act" },                    // no id: occupies nothing (see below)
+  ];
+  for (const occupant of foreign) {
+    let writes = 0;
+    const verdict = await appendFinalizationPassIfAbsent(
+      {
+        append: async () => { writes += 1; },
+        replay: async () => [occupant],
+      },
+      record,
+    );
+    if (occupant.id === null) {
+      // A record with no id occupies NOTHING (the id-match filter is
+      // the occupancy test) — the write proceeds normally.
+      assert.equal(verdict, "appended", "an id-less record cannot occupy the pass id");
+      assert.equal(writes, 1);
+      continue;
+    }
+    assert.equal(verdict, "already-present-diverged", `foreign occupant ${JSON.stringify(occupant)} is a conflict`);
+    assert.equal(writes, 0, "a foreign occupant proves occupancy — no append under a live id");
+  }
+  // Foreign kind NEXT TO the byte-identical pass record (id collision
+  // across kinds) is still a conflict — the F4 rule extends to kinds.
+  const mixedKind = [record, { id: record.id, kind: "decision" }];
+  const v2 = await appendFinalizationPassIfAbsent(
+    { append: async () => { throw new Error("never reached"); }, replay: async () => mixedKind },
+    record,
+  );
+  assert.equal(v2, "already-present-diverged", "an identical pass record beside a foreign kind is an integrity conflict");
+});
+
 test("v39-c3 terra-F1 adapter: a FAILING preflight read refuses to write blind (absence unproven)", async () => {
   let writes = 0;
   await assert.rejects(

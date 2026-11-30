@@ -676,17 +676,23 @@ export async function appendFinalizationPassIfAbsent(
   port: { append: PassAppendPort; replay: () => Promise<readonly unknown[]> },
   record: FinalizationPassJournalRecord,
 ): Promise<"appended" | "already-present" | "already-present-diverged"> {
-  const verdictOf = (occupants: readonly FinalizationPassJournalRecord[]): "already-present" | "already-present-diverged" =>
+  const verdictOf = (occupants: readonly unknown[]): "already-present" | "already-present-diverged" => {
+    // v39-r7 terra-F2: EVERY durable record under the id is an
+    // occupant — journals key ids across kinds. A foreign kind (or a
+    // record failing the pass shape) under this id is a divergent
+    // conflict, never absence; byte-comparing it could also throw.
+    if (occupants.some((o) => (o as FinalizationPassJournalRecord)?.kind !== "finalization-pass")) {
+      return "already-present-diverged";
+    }
     // F4: EVERY occupant must be byte-identical — one divergent twin
     // anywhere under this id poisons, even alongside an identical one.
-    occupants.every((o) => canonicalPassBytes(o) === canonicalPassBytes(record))
+    return occupants.every((o) => canonicalPassBytes(o as FinalizationPassJournalRecord) === canonicalPassBytes(record))
       ? "already-present"
       : "already-present-diverged";
-  const occupantsOf = (records: Iterable<unknown>): FinalizationPassJournalRecord[] =>
+  };
+  const occupantsOf = (records: Iterable<unknown>): unknown[] =>
     Array.from(records).filter(
-      (r): r is FinalizationPassJournalRecord =>
-        (r as FinalizationPassJournalRecord | null)?.kind === "finalization-pass" &&
-        (r as FinalizationPassJournalRecord).id === record.id,
+      (r) => (r as { id?: string } | null)?.id === record.id,
     );
   // (1) Preflight: the id must be PROVEN absent before any write.
   let preflight: unknown[];

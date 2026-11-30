@@ -1383,10 +1383,17 @@ test("v39 ruling: closed ambiguity + canonical ruling releases the entry in BOTH
   }
 });
 
-test("v39 ruling: a ruling naming the DIVERGENT twin releases into honest class-B failure (never a blessed pass)", () => {
-  // The ruling selects the predicate TARGET, not the outcome: naming
-  // the non-matching twin makes evaluateEntry see the drift — class B
-  // (`outstanding`), NOT the class-O hold and NOT quiescent.
+test("v39 ruling: a ruling naming the DIVERGENT twin yields honest drift, never a blessed pass (r7-F1: as a durable fault)", () => {
+  // The ruling selects the DRIFT REFERENCE and predicate TARGET, not
+  // the outcome: naming the non-matching twin makes the entry drift
+  // against the ruled act. Round-7 terra-F1: that drift is now a
+  // DURABLE scan fault (`queue-receipt-divergence` vs the ruled act)
+  // — the entry is refused into the class-O disposition view rather
+  // than released into an evaluation-time class-B surprise with no
+  // fault record (v38 rule: P2 coverage spans EVERY durable entry
+  // and the reference is the matched owner-act). Never the class-O
+  // RESIDUAL hold, never quiescent, twin-order-independent — and the
+  // same drift is visible to the scan AND the drain alike.
   const closed = ["ambiguous-log-match:1"];
   const twinA = act({ queueReceiptId: "ra", payload: "{}" });
   const twinB = act({ queueReceiptId: "rb", payload: "{\"b\":2}" });
@@ -1395,8 +1402,11 @@ test("v39 ruling: a ruling naming the DIVERGENT twin releases into honest class-
   for (const acts of [[twinA, twinB], [twinB, twinA]]) {
     const res = drain({ entries: [withEffect], acts, closedFaultIdentities: closed, canonicalTwinRulings: [ruling] }, []);
     assert.equal(res.quiescent, false, "the divergent ruled act fails P2 in both orders");
-    assert.deepEqual(res.outstanding, [1], "honest class-B failure under the ruled act");
-    assert.deepEqual(res.ownerHeld, [], "no residual hold — the ambiguity WAS adjudicated");
+    assert.deepEqual(res.outstanding, [], "drift is a durable fault, not class-B drain work (r7-F1)");
+    assert.deepEqual(res.refused, [{ seq: 1, reason: "queue-receipt-divergence" }], "the ruled act's receipt is the reference (r7-F1)");
+    assert.deepEqual(res.ownerHeld, [1], "the drift fault disposition stands in its place (r7-F1)");
+    const scan = preDrainScan({ entries: [withEffect], acts, closedFaultIdentities: closed, canonicalTwinRulings: [ruling] });
+    assert.ok(scan.faults.some((f) => f.kind === "queue-receipt-divergence" && f.seq === 1 && f.referenceReceiptId === "rb"), "the scan records entry-vs-CANONICAL drift durably (r7-F1)");
   }
 });
 

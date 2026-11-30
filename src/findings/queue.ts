@@ -283,6 +283,58 @@ export function resolveCanonicalTwinAct(
   return found; // null ⇒ dangling ruling: fail closed
 }
 
+/** Terra v39 round-7 F1 (MAJOR): the SHARED rulings materializer —
+ * the view is a one-shot `Iterable` (the T5-F3/T6-F1 trap) and BOTH
+ * consumers (the DRAIN's residual-twins release and, since this fix,
+ * the SCAN's rule-aware drift reference) need it, so the poison/drop
+ * validation exists exactly ONCE. Entry validation is
+ * FAIL-CLOSED-by-omission: a malformed ruling is DROPPED (the entry
+ * keeps its residual hold rather than trusting garbage).
+ * CONFLICTING rulings for one fault identity (the same id naming two
+ * different receipts) POISON the id: the entry's hold stands — an
+ * owner record set that contradicts itself adjudicates nothing.
+ * Idempotent over its own output (callers that must consume the view
+ * twice materialize once and re-materialize from the Map). */
+export function materializeCanonicalTwinRulings(
+  source: Iterable<CanonicalTwinRuling> | undefined,
+): Map<string, QueueReceiptId> {
+  const rulings = new Map<string, QueueReceiptId>();
+  const poisoned = new Set<string>();
+  for (const r of source ?? []) {
+    if (!r || typeof r.faultIdentity !== "string" || r.faultIdentity.length === 0 || typeof r.canonicalQueueReceiptId !== "string" || r.canonicalQueueReceiptId.length === 0) continue;
+    const prev = rulings.get(r.faultIdentity);
+    if (prev === undefined) rulings.set(r.faultIdentity, r.canonicalQueueReceiptId);
+    else if (prev !== r.canonicalQueueReceiptId) poisoned.add(r.faultIdentity);
+  }
+  for (const id of poisoned) rulings.delete(id);
+  return rulings;
+}
+
+/** Terra v39 round-7 F1 (MAJOR): the rule-aware drift/P2 reference.
+ * The plain `uniqueMatch` answers null on a twin set, and the scan
+ * fell back to the group-internal anchor — even when the owner had
+ * ALREADY adjudicated a canonical twin (`canonicalTwinRulings`): the
+ * drain releases such an entry (predicates against the ruled act,
+ * `resolveCanonicalTwinAct`), yet the scan's P2 coverage never
+ * compared the entry against that ruled act, so entry-vs-canonical
+ * drift produced NO `queue-receipt-divergence` / `queue-payload-
+ * divergence` fault for disposition — a P2 surprise at evaluation
+ * with no durable fault record (the v38 rule: P2 coverage spans
+ * EVERY durable entry, and the reference is the MATCHED owner-act).
+ * Resolution: the unique act when one exists (a ruling is a NO-OP on
+ * a unique match — pinned), else the RULING-RESOLVED canonical act
+ * (fail-closed: dangling/conflicting/degenerate rulings resolve to
+ * null exactly like the drain's release path), else null — the
+ * caller's anchor fallback. Deterministic and twin-order-independent:
+ * `resolveCanonicalTwinAct` never selects by position. */
+function rulingAwareMatch(
+  entry: QueueEntry,
+  acts: readonly LogActView[],
+  rulings: ReadonlyMap<string, QueueReceiptId>,
+): LogActView | null {
+  return uniqueMatch(entry, acts) ?? resolveCanonicalTwinAct(entry, acts, rulings);
+}
+
 /** P2 integrity: the entry's `queueReceiptId` equals the receipt
  * cited by the P1-matched log act AND its canonical payload is
  * byte-identical to that act's. Drift detected at the PRE-DRAIN SCAN
@@ -523,16 +575,22 @@ export interface ScanInput {
    * fault whose `history-integrity-disposition` named the CANONICAL
    * twin act (faultIdentity → canonical receipt, see
    * `CanonicalTwinRuling`). Consumed by the DRAIN's residual-twins
-   * branch ONLY (see `p1MatchCount` hold site): a fault dispositioned
+   * branch (see `p1MatchCount` hold site): a fault dispositioned
    * closed WITH a ruling releases its entry — predicates evaluate
    * against the adjudicated act alone; the same fault closed WITHOUT
    * a ruling keeps the residual-twins hold (closing a record never
-   * repaired the log — status quo). The scan is ruling-blind BY
+   * repaired the log — status quo). EMISSION is ruling-blind BY
    * DESIGN: an OPEN ambiguity fault blocks through the fault views
    * regardless of any ruling (an adjudication without disposition is
    * not a closure), and a CLOSED fault is never re-emitted (T1-F2),
-   * so emission suppression would change nothing. Materialized ONCE
-   * at drain entry (the one-shot-Iterable trap — T5-F3/T6-F1). */
+   * so emission suppression would change nothing. The DRIFT/P2
+   * REFERENCE is NOT ruling-blind (round-7 terra-F1): a ruled entry
+   * compares against the adjudicated act via `rulingAwareMatch`, so
+   * entry-vs-canonical drift is recorded as a durable
+   * `queue-receipt-divergence`/`queue-payload-divergence` fault
+   * rather than surprising the caller at evaluation with no record.
+   * Materialized ONCE at drain entry (the one-shot-Iterable trap —
+   * T5-F3/T6-F1; a standalone scan call materializes it itself). */
   readonly canonicalTwinRulings?: Iterable<CanonicalTwinRuling>;
 }
 
@@ -610,6 +668,18 @@ export function preDrainScan(input: ScanInput): ScanResult {
   // collision entries never pair-form: their identity is distinct by
   // construction — the TRIPLE keeps the streams apart).
   const faults: ScanFault[] = [];
+  // Terra v39 round-7 F1 (MAJOR): rule-aware drift/P2 reference. The
+  // adjudication view is consumed by the SCAN too — an entry the
+  // owner already ruled on must compare against the RULED act (the
+  // drain releases it against exactly that act; a scan that ignored
+  // the ruling kept anchoring on the group-internal twin and never
+  // recorded entry-vs-canonical drift). Materialized ONCE here (the
+  // one-shot-Iterable trap — T5-F3/T6-F1; drain hands over its own
+  // materialization, and this call is idempotent over Maps per
+  // `materializeCanonicalTwinRulings`). NO ruling present ⇒ the map
+  // is empty and `rulingAwareMatch` degenerates to the plain
+  // `uniqueMatch` — every pre-v39 behavior is bit-for-bit unchanged.
+  const rulings = materializeCanonicalTwinRulings(input.canonicalTwinRulings);
   // Postqueue C1 T1-F2: disposition view — a detected fault whose
   // durable identity is CLOSED is never re-emitted (identity =
   // `kind:seq`; a closed fault is never reopened by re-detection).
@@ -693,7 +763,7 @@ export function preDrainScan(input: ScanInput): ScanResult {
       // receipt AND bytes are pre-drain conditions even though the
       // refusal already holds the row (v38: no P2 check is
       // refused-channel-exempt).
-      const keptMatch = uniqueMatch(g[0]!, input.acts) // T3-F2: ambiguous set -> null, never an arbitrary twin;
+      const keptMatch = rulingAwareMatch(g[0]!, input.acts, rulings) // T3-F2: ambiguous set -> null, never an arbitrary twin; r7-F1: ruled twin resolves;
       if (keptMatch !== null) {
         for (const e of g) {
           if (e.queueReceiptId !== keptMatch.queueReceiptId) {
@@ -743,7 +813,7 @@ export function preDrainScan(input: ScanInput): ScanResult {
     // could never see the drift side of the same rows. Same reference
     // rule as the live path: the matched owner-act's receipt when the
     // act exists, else the first-appended entry's own receipt.
-    const matched = uniqueMatch(g[0]!, input.acts) // T3-F2: ambiguous set -> null, never an arbitrary twin;
+    const matched = rulingAwareMatch(g[0]!, input.acts, rulings) // T3-F2: ambiguous set -> null, never an arbitrary twin; r7-F1: ruled twin resolves;
     const reference = matched !== null ? matched.queueReceiptId : g[0]!.queueReceiptId;
     for (const e of g) {
       if (e.queueReceiptId !== reference) {
@@ -787,7 +857,7 @@ export function preDrainScan(input: ScanInput): ScanResult {
     // first-appended entry's own receipt (no fault possible).
     if (group.length < 2) {
       const solo = group[0]!;
-      const soloMatch = uniqueMatch(solo, input.acts);
+      const soloMatch = rulingAwareMatch(solo, input.acts, rulings);
       if (soloMatch !== null && solo.queueReceiptId !== soloMatch.queueReceiptId) {
         faults.push({
           kind: "queue-receipt-divergence",
@@ -839,7 +909,7 @@ export function preDrainScan(input: ScanInput): ScanResult {
       // coverage spans every durable entry. Reference for the receipt
       // half is the matched act (the group has no single reference:
       // payloads differ).
-      const keptMatch = uniqueMatch(group[0]!, input.acts) // T5-F1 (v38 round-2 C5): live branches too — ambiguous set -> null, anchor fallback below;
+      const keptMatch = rulingAwareMatch(group[0]!, input.acts, rulings) // T5-F1 (v38 round-2 C5): live branches too — ambiguous set -> null, anchor fallback below; r7-F1: ruled twin resolves;
       if (keptMatch !== null) {
         for (const e of group) {
           if (e.queueReceiptId !== keptMatch.queueReceiptId) {
@@ -875,7 +945,7 @@ export function preDrainScan(input: ScanInput): ScanResult {
       continue;
     }
     // Byte-identical payloads: the §14.12.3 drift algorithm.
-    const matched = uniqueMatch(group[0]!, input.acts) // T5-F1 (v38 round-2 C5): live branches too — ambiguous set -> null, anchor fallback below;
+    const matched = rulingAwareMatch(group[0]!, input.acts, rulings) // T5-F1 (v38 round-2 C5): live branches too — ambiguous set -> null, anchor fallback below; r7-F1: ruled twin resolves;
     const reference = matched !== null ? matched.queueReceiptId : group[0]!.queueReceiptId;
     for (const e of group) {
       if (e.queueReceiptId !== reference) {
@@ -1010,24 +1080,19 @@ export function drain(input: ScanInput, alreadyLoggedReceiptIds: Iterable<QueueR
   const openIds = new Set(input.openFaultIdentities ?? []);
   const closedIds = new Set(input.closedFaultIdentities ?? []);
   // v39 owner ruling: materialize the canonical-twin adjudication view
-  // ONCE (the same one-shot-Iterable trap as T5-F3/T6-F1). Entry
-  // validation is FAIL-CLOSED-by-omission: a malformed ruling is
+  // ONCE (the same one-shot-Iterable trap as T5-F3/T6-F1 — and since
+  // round-7 F1 the SCAN consumes it too, so the array view is what
+  // drain hands the scan's `...input` spread: every consumer below
+  // re-iterates the pinned array, never the raw view a second time).
+  // Entry validation is FAIL-CLOSED-by-omission: a malformed ruling is
   // DROPPED (the entry keeps its residual hold rather than trusting
   // garbage). CONFLICTING rulings for one fault identity (the same id
   // naming two different receipts) POISON the id: the entry's hold
   // stands — an owner record set that contradicts itself adjudicates
-  // nothing.
-  const twinRulings = new Map<string, QueueReceiptId>();
-  {
-    const poisoned = new Set<string>();
-    for (const r of input.canonicalTwinRulings ?? []) {
-      if (!r || typeof r.faultIdentity !== "string" || r.faultIdentity.length === 0 || typeof r.canonicalQueueReceiptId !== "string" || r.canonicalQueueReceiptId.length === 0) continue;
-      const prev = twinRulings.get(r.faultIdentity);
-      if (prev === undefined) twinRulings.set(r.faultIdentity, r.canonicalQueueReceiptId);
-      else if (prev !== r.canonicalQueueReceiptId) poisoned.add(r.faultIdentity);
-    }
-    for (const id of poisoned) twinRulings.delete(id);
-  }
+  // nothing. Shared with the scan via `materializeCanonicalTwinRulings`
+  // (r7-F1: one validation implementation, two consumers).
+  const twinRulingsView: CanonicalTwinRuling[] = [...(input.canonicalTwinRulings ?? [])];
+  const twinRulings = materializeCanonicalTwinRulings(twinRulingsView);
   const scan = preDrainScan({
     ...input,
     duplicateChannelOpenRecordIds: dupChannels,
@@ -1037,6 +1102,8 @@ export function drain(input: ScanInput, alreadyLoggedReceiptIds: Iterable<QueueR
     // recorded on an earlier pass (no longer re-detected) keeps the
     // queue non-drainable until dispositioned.
     openFaultIdentities: openIds,
+    // r7-F1: the RULED array view (not the raw one-shot iterable).
+    canonicalTwinRulings: twinRulingsView,
   });
   const logged = new Set(alreadyLoggedReceiptIds);
   const drainedSeqs: number[] = [];

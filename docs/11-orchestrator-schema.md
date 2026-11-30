@@ -7644,10 +7644,21 @@ v5 finalizes under a protocol, in ONE S5 critical section:
    documented repair must drop the set), or CONFLICTING rulings for
    one fault identity name two different receipts (a self-
    contradicting adjudication view decides nothing — the id is
-   poisoned and dropped). The scan is ruling-blind BY DESIGN: an
+   poisoned and dropped). The scan's fault EMISSION is
+   ruling-blind BY DESIGN: an
    OPEN ambiguity fault blocks through the fault views regardless
    (an adjudication without a closing disposition is not a
-   closure), and a CLOSED fault is never re-emitted (T1-F2). Once
+   closure), and a CLOSED fault is never re-emitted (T1-F2).
+   The scan's drift/P2 REFERENCE is NOT ruling-blind (round-7
+   terra-F1): a ruled entry compares against the ADJUDICATED act
+   (`rulingAwareMatch` — the unique match when one exists, else the
+   ruling-resolved canonical act, else the group-internal anchor),
+   so entry-vs-canonical drift is recorded as a durable
+   `queue-receipt-divergence`/`queue-payload-divergence` fault for
+   disposition instead of surfacing at evaluation with no record.
+   Both scan and drain materialize the same
+   `materializeCanonicalTwinRulings` validation (malformed entries
+   dropped, conflicting ids poisoned) exactly once per pass. Once
    the view holds the canonical act alone the ordinary predicate
    path decides on the act's own merits — release or class-hold;
    the ruling NEVER releases by itself (it is neither an effect nor
