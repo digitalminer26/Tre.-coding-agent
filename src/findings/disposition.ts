@@ -40,7 +40,19 @@
  *    `PrefixView.strandProofOf` (the caller resolves the two strand
  *    citations from durable records — NDR-q inventory: both citations
  *    live in the update's authority chain); `null` = no live strand,
- *    fail closed (`edge2-no-strand-proof`).
+ *    fail closed (`edge2-no-strand-proof`). The RE-DERIVATION here is
+ *    identity-bound (cycle-1 terra F1/F2/F3): the edge is carried
+ *    ONLY by an owner finding-disposition ACT resolving from the
+ *    update's authority whose payload names this finding+transition;
+ *    BOTH strands bind the cited survivor to the MEMBER: it must be
+ *    the member's own effective survivor per the visit-once walk of
+ *    `ownEffectiveSurvivor` (NDR-n step 2, cycle-2 terra F1/F2);
+ *    strand (a)'s withdrawal disposition must bind (via its fault) to
+ *    the SURVIVOR's own damaged filing act; strand (b)'s cited run
+ *    must back the survivor's CURRENT `rejected-refuted` closure. No
+ *    new wire fields are invented for these bindings — every hop is
+ *    resolved from records this module already knows (§14.10.3 record
+ *    shapes) through fail-closed `PrefixView` lookups.
  *  - Refusal codes returned here are DISPOSITION-SIDE diagnostics
  *    (declarative strings like `supersede-bad-target` per the v35
  *    cycle-4 closed-set precedent: NO TS wire enum, the nine-code
@@ -76,9 +88,66 @@ export interface PrefixView {
   findOwnerAct(id: string): OwnerAct | null;
   /** the `filing-integrity-disposition` fact for
    * NDR-p edge (2) strand (a): retired-by-withdrawal evidence, null
-   * if absent (the fault→finding binding is step 5's `faults.ts`;
-   * the outcome string is what governs here) */
-  findIntegrityDisposition(id: string): { outcome: "refiled" | "withdrawn" } | null;
+   * if absent. The FULL identity triple (§14.10.3 record shape —
+   * G1 step-4 cycle-1 terra F1: the outcome string alone let an
+   * UNRELATED withdrawn disposition carry the edge) is re-derived
+   * against the survivor here: `faultId` → the fault record, whose
+   * damaged `actId` must be the filing act that produced the
+   * survivor. */
+  findIntegrityDisposition(
+    id: string,
+  ): { outcome: "refiled" | "withdrawn"; faultId: string; actId: string } | null;
+  /** the `owner-filing-integrity-fault` record for an id, null if
+   * absent — the strand-(a) binding hop disposition→fault (cycle-1
+   * terra F1); only the damaged `actId` is consumed here */
+  findIntegrityFault(id: string): { actId: string } | null;
+  /** the filing ACT id that produced a finding. CONTRACT (cycle-2
+   * terra F4 — pinned to the §14.10.1 entry-mode table, the single
+   * normative statement): owner-act mode ⇒ its `ownerActRef`;
+   * auditor-intake and supervisor-derived findings have NO owner
+   * filing act ⇒ MUST return null (`filingActIdFromFinding` is the
+   * record-derived reference implementation — an implementation may
+   * only AGREE with it, never manufacture an association the
+   * records do not carry, e.g. answering for an intake-origin
+   * finding). NULL elsewhere = unresolvable — strand (a) FAILS
+   * CLOSED (cycle-1 terra F1: the disposition's fault must name the
+   * survivor's OWN damaged filing act, not any withdrawn
+   * disposition's). */
+  filingActIdOf(finding: AuditFinding): string | null;
+  /** the update record that CURRENTLY closed a finding. CONTRACT
+   * (cycle-2 terra F5 — the open-vs-unresolvable conformance this
+   * module DEPENDS on and CHECKS): the record when the finding is
+   * CLOSED; `null` EXACTLY when the finding is OPEN. A null for a
+   * finding whose `closureOf` says closed (or a record whose `to`
+   * contradicts `closureOf`) is an inconsistent view —
+   * `ownEffectiveSurvivor` treats it as an UNRESOLVABLE REQUIRED
+   * closer and fails closed (`null`), never as open — AND the
+   * CONVERSE (a record on a finding `closureOf` says open) fails the
+   * walk closed too (terra F5 cycle 3: the gate compares record and
+   * declaration at every hop, in both directions). Cycle-1 terra
+   * F2: the edge-(2) survivor must be the target's OWN effective
+   * link (via `ownEffectiveSurvivor`), the member's OWN link must be
+   * owner-authorized for strand (b) (cycle-2 terra F2 — NDR-n step
+   * 2: intermediate hops are judged by THEIR OWN links, never
+   * aggregated), and strand (b)'s cited run must be the run backing
+   * the survivor's CURRENT `rejected-refuted` closure. */
+  closureUpdateOf(findingId: string): AuditFindingUpdate | null;
+  /** the findings whose `correctionOf` names `targetId` (the
+   * correction-SUCCESSOR lookup the NDR-n total fold needs —
+   * cycle-2 terra F1: a live corrector of a refuted member IS the
+   * effective survivor). Linearity (step 1) admits AT MOST ONE live
+   * correction per target; an implementation returns every successor
+   * it holds (two ⇒ the fold sees the `correction-ambiguity` case
+   * and fails closed). Retired edges (v35 `lineage-edge-retire`)
+   * MUST still be returned — the fold consults
+   * `isCorrectionEdgeRetired` per successor, so retirement stays a
+   * fold-level exclusion, not a lookup omission. Empty array = none. */
+  correctorsOf(targetId: string): readonly AuditFinding[];
+  /** true iff the finding's OWN `correctionOf` edge is retired by a
+   * durable `lineage-edge-retire` act (v35 D2(i): forward-only
+   * exclusion of the retired edge from fold-level traversal — walks
+   * included; §14.10.3). False = edge live (default). */
+  isCorrectionEdgeRetired(correctorId: string): boolean;
   /** the refutation PRE-FIX BASELINE for a finding: the round
    * manifest's `targetDigest` for the finding's cycle where one
    * exists, else the episode policy `baseCommit` (NDR-s / §14.10.2).
@@ -106,6 +175,15 @@ export interface PrefixView {
    * the proof here for re-derivation. `null` = no live strand of
    * either kind — edge (2) FAILS CLOSED (`edge2-no-strand-proof`). */
   strandProofOf(update: AuditFindingUpdate, finding: AuditFinding): Edge2StrandProof | null;
+  /** Terra F5 (round 2, cycle 3): authority-chain PLACEMENT of a
+   * strand proof. The proof object handed to this module is only
+   * valid evidence if the view can place it — the cited disposition
+   * record / refutation run and the proof's stated authorship must
+   * live in the update's authority chain (the caller resolves that;
+   * this module never re-walks the chain). FALSE = unplaced: the
+   * proof never reaches the strand obligations
+   * (`edge2-strand-proof-unplaced`). */
+  strandProofPlacementOk(update: AuditFindingUpdate, proof: Edge2StrandProof): boolean;
 }
 
 /* ================= refusal codes (disposition-side) ================= */
@@ -123,10 +201,15 @@ export type DispositionRefusal =
   | "edge2-not-owner" // closed-residual over a closed target, by the orchestrator
   | "edge2-bad-closure" // strand cure over a closure other than rejected-duplicate/superseded
   | "edge2-no-strand-proof" // no live strand of either kind (fail closed)
+  | "edge2-strand-proof-not-owner-provenanced" // terra F5: proof unsigned or authored by non-owner (auditor/machine) — fail closed at the door
+  | "edge2-strand-proof-unplaced" // terra F5: view cannot place the proof in the update's authority chain
   | "edge2-chain-not-unclean" // r4 evaluation does not currently fire UNCLEAN+needs-owner
-  | "edge2-strand-a-unresolved" // withdrawal disposition record absent / wrong outcome
-  | "edge2-strand-b-bad-survivor" // survivor not rejected-refuted-closed
+  | "edge2-strand-a-unresolved" // withdrawal disposition record absent / wrong outcome / not bound to the survivor's own damaged filing act / survivor not the member's own effective survivor (terra F1/F1c)
+  | "edge2-strand-b-bad-survivor" // survivor not rejected-refuted-closed / not the member's own effective survivor / chain not owner-authorized (terra F2)
   | "edge2-strand-b-refutation-invalid" // survivor's refutation fails NDR-s re-derivation
+  | "edge2-strandb-run-closure-mismatch" // cited run is not the run backing the survivor's CURRENT rejected-refuted closure (terra F2)
+  | "edge2-act-unresolved" // closed-residual authority names no owner finding-disposition act (cycle-1 terra F3)
+  | "edge2-act-payload-mismatch" // act resolves but payload names another finding/transition (terra F3)
   | "edge2-strand-b-minor-takes-edge1" // non-minor required (minor case keeps edge 1)
   | "accepted-fix-shape" // severity ≠ minor with null reproRunRef
   | "accepted-fix-none-needs-exception" // kind:none accepted-fix outside the exception
@@ -197,22 +280,85 @@ export function greenRunOk(
 /** The owner finding-disposition ACT behind an owner update (act-bound
  * authority): resolves, op `finding-disposition`, payload names this
  * finding and this transition. */
+/** The owner finding-disposition ACT behind an owner update (act-bound
+ * authority): resolves, op `finding-disposition`, payload names this
+ * finding and this transition. The refusal codes are supplied per
+ * route (edge (1) and edge (2) name their own codes). */
 function ownerDispositionActOk(
   view: PrefixView,
   update: AuditFindingUpdate,
   findingId: string,
   toStatus: UpdateTo,
+  refusals: { unresolved: DispositionRefusal; mismatch: DispositionRefusal },
 ): { ok: true; act: OwnerAct } | { ok: false; refusal: DispositionRefusal } {
-  if (update.authority === null) return { ok: false, refusal: "edge1-act-unresolved" };
+  if (update.authority === null) return { ok: false, refusal: refusals.unresolved };
   const act = view.findOwnerAct(update.authority);
   if (act === null || act.op !== "finding-disposition") {
-    return { ok: false, refusal: "edge1-act-unresolved" };
+    return { ok: false, refusal: refusals.unresolved };
   }
   const p = act.payload as { findingId?: string; toStatus?: string };
   if (p.findingId !== findingId || p.toStatus !== toStatus) {
-    return { ok: false, refusal: "edge1-act-payload-mismatch" };
+    return { ok: false, refusal: refusals.mismatch };
   }
   return { ok: true, act };
+}
+
+/**
+ * `PrefixView.filingActIdOf`'s §14.10.1 entry-mode contract made
+ * executable (cycle-2 terra F4): owner-act mode findings carry their
+ * `ownerActRef`; auditor-intake and supervisor-derived findings have
+ * NO owner filing act. Implementations may only AGREE with this
+ * reference (never manufacture an association the records do not
+ * carry) — a view that answers for an intake-origin finding fails
+ * the pinned conformance test.
+ */
+export function filingActIdFromFinding(finding: AuditFinding): string | null {
+  return finding.origin === "owner" && finding.originRef === null
+    ? finding.ownerActRef
+    : null;
+}
+
+/**
+ * The member's OWN effective survivor (NDR-n step 2 closure): walk
+ * the `supersedes` chain from `findingId`, visiting each id at most
+ * once (a revisited id = a cycle → fail closed, `null`), following
+ * the CURRENT closer (`closureUpdateOf`) of each link. `null` when
+ * the chain dead-ends (no owner-authorized closure) or cycles.
+ * `allHopsOwnerAuthorized` is false iff any hop closed with
+ * `supersededBy !== "owner"` (cycle-2 terra F2: strand (b) requires
+ * the whole chain owner-authorized, so the test can distinguish a
+ * mid-chain non-owner hop from a dead end).
+ */
+export function ownEffectiveSurvivor(
+  view: PrefixView,
+  findingId: string,
+): { survivorId: string; allHopsOwnerAuthorized: boolean } | null {
+  const visited = new Set<string>([findingId]);
+  let current = findingId;
+  let ownerAuthorized = true;
+  for (;;) {
+    const closer = view.closureUpdateOf(current);
+    // terra F5 (cycle 3): the documented `closureUpdateOf`
+    // conformance gate — the record exists EXACTLY when the finding
+    // is closed and its `to` must equal the declared closure. A
+    // closed-declared finding with no record (or a record
+    // contradicting `closureOf`, or a record on an open finding) is
+    // an inconsistent view: UNRESOLVABLE required closer → fail
+    // closed, NEVER treated as open.
+    const declared = view.closureOf(current);
+    if (closer === null ? declared !== null : closer.to !== declared) {
+      return null;
+    }
+    // Open, or a closer with no backward link: the walk ends HERE —
+    // `current` is the effective survivor.
+    if (closer === null || closer.supersedes === null) {
+      return { survivorId: current, allHopsOwnerAuthorized: ownerAuthorized };
+    }
+    if (closer.dispositionBy !== "owner") ownerAuthorized = false;
+    if (visited.has(closer.supersedes)) return null; // CYCLE → fail closed
+    visited.add(closer.supersedes);
+    current = closer.supersedes;
+  }
 }
 
 /**
@@ -240,7 +386,10 @@ export function acceptedFixOk(
     update.dispositionBy === "owner" &&
     update.reproRunRef === null;
   if (exceptionCandidate) {
-    const actRes = ownerDispositionActOk(view, update, finding.id, "accepted-fix");
+    const actRes = ownerDispositionActOk(view, update, finding.id, "accepted-fix", {
+      unresolved: "edge1-act-unresolved",
+      mismatch: "edge1-act-payload-mismatch",
+    });
     if (!actRes.ok) return { ok: false, refusal: actRes.refusal };
     const reason = (actRes.act.payload as { reason: string | null }).reason;
     if (reason === null || reason === "") return { ok: false, refusal: "edge1-reason-missing" };
@@ -330,11 +479,15 @@ export function refutationOk(
  * asserted NOT refused — the pin against over-implementation.
  *
  * CONSUMER OBLIGATION (G1 step-4 cycle-1 F3 adjudication — the
- * minimal honest fold; NO wire fields are invented): this clause is
- * enforced HERE and at the reopening door (`reopenEdgesOk` strand
- * (b) re-derivation); the fold's `resolveNoLiveTip` site is the
- * other place its three operands would be assembled (see the
- * matching note at `fold.ts#resolveNoLiveTip`). That site CANNOT
+ * minimal honest fold; NO wire fields are invented): this predicate
+ * is the ONLY enforcement site — it is enforced at EVERY discharge
+ * door that assembles its three operands (cycle-2 terra F5 wording
+ * fold: `reopenEdgesOk` does NOT call it — a strand-(b) reopening
+ * appends a residual, it never discharges refuted evidence, so the
+ * reopening door is outside this clause's scope by construction).
+ * The fold's `resolveNoLiveTip` site is the other place its three
+ * operands would be assembled (see the matching note at
+ * `fold.ts#resolveNoLiveTip`). That site CANNOT
  * supply `duplicateOfCorrectedClaim` truthfully today — a lineage
  * with a live corrector never reaches the refuted-survivor gate (the
  * walk continues to the corrector: `refutedSurvivor: false`), and a
@@ -368,9 +521,27 @@ export function refutedEvidenceDischargeOk(in_: {
 
 /* ================= NDR-p — the two reopening edges ================== */
 
+/** Terra F5 (round 2, cycle 3) — WHO authored a strand proof. A
+ * strand proof is the cure's ONLY basis for believing the durable
+ * chain contradicts itself, so its provenance is part of its
+ * validity: an auditor-authored or unsigned proof is the machine
+ * laundering its own conclusion (§14.10.2 — authority chain vs.
+ * the model's say-so). Absence is NOT a pass: a view that ignores
+ * the field fails the clause. */
+export interface OwnerProvenance {
+  readonly role: "owner" | "auditor" | "machine";
+  readonly principal?: string;
+}
+
+/** The edge-(2) strand proof — WHICH strand's obligations the cure
+ * discharges (§14.10.2/§14.12.2). Absent with an unclean closure ⇒
+ * `edge2-strand-proof-missing` (fail closed). `provenance` (terra
+ * F5, cycle 3) is checked via `strandProofPlacementOk` BEFORE
+ * either strand's obligations are walked — an unplaced or
+ * non-owner proof never reaches them. */
 export type Edge2StrandProof =
-  | { strand: "a"; survivorFindingId: string; withdrawalDispositionRecordId: string }
-  | { strand: "b"; survivorFindingId: string; survivorReproRunRef: string };
+  | { strand: "a"; survivorFindingId: string; withdrawalDispositionRecordId: string; provenance?: OwnerProvenance }
+  | { strand: "b"; survivorFindingId: string; survivorReproRunRef: string; provenance?: OwnerProvenance };
 
 export interface ReopenEdgeInput {
   view: PrefixView;
@@ -441,7 +612,10 @@ export function reopenEdgesOk(in_: ReopenEdgeInput): UpdateVerdict {
     if (update.reproRunRef !== null) return { ok: false, refusal: "already-closed" };
     if (update.dispositionBy !== "owner") return { ok: false, refusal: "edge1-not-owner" };
     if (finding.severity !== "minor") return { ok: false, refusal: "edge1-not-minor" };
-    const actRes = ownerDispositionActOk(view, update, finding.id, "accepted-fix");
+    const actRes = ownerDispositionActOk(view, update, finding.id, "accepted-fix", {
+      unresolved: "edge1-act-unresolved",
+      mismatch: "edge1-act-payload-mismatch",
+    });
     if (!actRes.ok) return { ok: false, refusal: actRes.refusal };
     const reason = (actRes.act.payload as { reason: string | null }).reason;
     if (reason === null || reason === "") return { ok: false, refusal: "edge1-reason-missing" };
@@ -460,18 +634,71 @@ export function reopenEdgesOk(in_: ReopenEdgeInput): UpdateVerdict {
     }
     if (update.dispositionBy !== "owner") return { ok: false, refusal: "edge2-not-owner" };
     if (update.authority === null) return { ok: false, refusal: "residual-authority-missing" };
+    // cycle-1 terra F3: "owner authority" is NOT a bare non-null
+    // string — the edge is carried only by an owner finding-disposition
+    // ACT resolving from the authority whose payload names THIS
+    // finding and THIS transition (same adjudication as edge (1),
+    // edge-2 refusal codes).
+    const actRes = ownerDispositionActOk(view, update, finding.id, "closed-residual", {
+      unresolved: "edge2-act-unresolved",
+      mismatch: "edge2-act-payload-mismatch",
+    });
+    if (!actRes.ok) return { ok: false, refusal: actRes.refusal };
     if (in_.r4UncleanNeedsOwner !== true) {
       return { ok: false, refusal: "edge2-chain-not-unclean" };
     }
     const proof = in_.strandProof ?? null;
     if (proof === null) return { ok: false, refusal: "edge2-no-strand-proof" };
+    // Terra F5 (round 2, cycle 3): proof PROVENANCE is a door
+    // obligation, checked BEFORE either strand's obligations are
+    // walked. A strand proof is only ever the OWNER's statement that
+    // the durable chain contradicts itself — an unsigned proof, or
+    // one authored by the auditor/machine seeking the reopening, is
+    // the machine laundering its own conclusion; and a proof the
+    // view cannot PLACE in the authority chain never reaches the
+    // strand obligations at all. (The unknown-discriminant fail-closed
+    // tail below is checked first so a structurally bogus proof keeps
+    // its structural refusal.)
+    if (proof.strand === "a" || proof.strand === "b") {
+      const prov = proof.provenance ?? null;
+      if (prov === null || prov.role !== "owner" || prov.principal === undefined || prov.principal === "") {
+        return { ok: false, refusal: "edge2-strand-proof-not-owner-provenanced" };
+      }
+      if (!view.strandProofPlacementOk(update, proof)) {
+        return { ok: false, refusal: "edge2-strand-proof-unplaced" };
+      }
+    }
+
+    // cycle-1/2 terra F1/F2 (BLOCKER): BOTH strands bind the cited
+    // survivor to the MEMBER — it must be the member's OWN effective
+    // survivor per the visit-once walk of `ownEffectiveSurvivor`
+    // (NDR-n step 2). An unrelated finding with a self-consistent
+    // withdrawal/refutation chain carries NOTHING; an unresolvable
+    // or cyclic own-chain fails closed.
+    const own = ownEffectiveSurvivor(view, finding.id);
 
     if (proof.strand === "a") {
+      if (own === null || own.survivorId !== proof.survivorFindingId) {
+        return { ok: false, refusal: "edge2-strand-a-unresolved" };
+      }
       const d = view.findIntegrityDisposition(proof.withdrawalDispositionRecordId);
       if (d === null || d.outcome !== "withdrawn") {
         return { ok: false, refusal: "edge2-strand-a-unresolved" };
       }
-      if (view.findFinding(proof.survivorFindingId) === null) {
+      const survivor = view.findFinding(proof.survivorFindingId);
+      if (survivor === null) {
+        return { ok: false, refusal: "edge2-strand-a-unresolved" };
+      }
+      // cycle-1 terra F1: the withdrawal disposition is bound to the
+      // SURVIVOR via its fault — the fault's damaged act must be the
+      // survivor's own filing act (§14.10.3 record shapes, resolved
+      // through fail-closed view lookups; no invented wire fields).
+      const fault = view.findIntegrityFault(d.faultId);
+      if (fault === null || fault.actId === "") {
+        return { ok: false, refusal: "edge2-strand-a-unresolved" };
+      }
+      const survivorFilingAct = view.filingActIdOf(survivor);
+      if (survivorFilingAct === null || survivorFilingAct !== fault.actId) {
         return { ok: false, refusal: "edge2-strand-a-unresolved" };
       }
       return { ok: true, reopened: true, edge: 2 };
@@ -481,12 +708,31 @@ export function reopenEdgesOk(in_: ReopenEdgeInput): UpdateVerdict {
       if (view.closureOf(survivor.id) !== "rejected-refuted") {
         return { ok: false, refusal: "edge2-strand-b-bad-survivor" };
       }
+      // cycle-2 terra F2: the survivor is the member's own effective
+      // survivor AND every hop of that chain is owner-authorized —
+      // a machine-made hop (transshipment or otherwise) strips the
+      // strand (never launders it).
+      if (own === null || !own.allHopsOwnerAuthorized || own.survivorId !== survivor.id) {
+        return { ok: false, refusal: "edge2-strand-b-bad-survivor" };
+      }
       if (finding.severity === "minor") {
         // the minor case keeps edge (1); strand (b) is the non-minor route
         return { ok: false, refusal: "edge2-strand-b-minor-takes-edge1" };
       }
       const ref = refutationOk(view, survivor, proof.survivorReproRunRef);
       if (!ref.ok) return { ok: false, refusal: "edge2-strand-b-refutation-invalid" };
+      // cycle-1 terra F2: the cited run must be the run backing the
+      // survivor's CURRENT `rejected-refuted` closure — a valid
+      // refutation the current closure does not cite is stale/unused
+      // and cannot carry the edge.
+      const survivorClosure = view.closureUpdateOf(survivor.id);
+      if (
+        survivorClosure === null ||
+        survivorClosure.to !== "rejected-refuted" ||
+        survivorClosure.reproRunRef !== proof.survivorReproRunRef
+      ) {
+        return { ok: false, refusal: "edge2-strandb-run-closure-mismatch" };
+      }
       return { ok: true, reopened: true, edge: 2 };
     }
     // C1-F10 (exhaustive dispatch): anything that is neither strand
@@ -660,10 +906,15 @@ const __DISPOSITION_REFUSAL_LIST = [
   "edge2-not-owner",
   "edge2-bad-closure",
   "edge2-no-strand-proof",
+  "edge2-strand-proof-not-owner-provenanced",
+  "edge2-strand-proof-unplaced",
   "edge2-chain-not-unclean",
+  "edge2-act-unresolved",
+  "edge2-act-payload-mismatch",
   "edge2-strand-a-unresolved",
   "edge2-strand-b-bad-survivor",
   "edge2-strand-b-refutation-invalid",
+  "edge2-strandb-run-closure-mismatch",
   "edge2-strand-b-minor-takes-edge1",
   "accepted-fix-shape",
   "accepted-fix-none-needs-exception",

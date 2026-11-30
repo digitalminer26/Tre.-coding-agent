@@ -25,6 +25,8 @@ import { reproDigestOf, effectiveLiveTip, type TipMember } from "../src/findings
 import {
   acceptedFixOk,
   greenRunOk,
+  ownEffectiveSurvivor,
+  filingActIdFromFinding,
   refutationOk,
   refutedEvidenceDischargeOk,
   reopenEdgesOk,
@@ -142,7 +144,15 @@ interface Fixture {
   closures: Map<string, UpdateTo>;
   runs: Map<string, ReproRun>;
   acts: Map<string, OwnerAct>;
-  integrity: Map<string, { outcome: "refiled" | "withdrawn" }>;
+  /** cycle-1 terra F1: the FULL identity triple (§14.10.3 record
+   * shape) — outcome alone let an unrelated withdrawn disposition
+   * carry edge (2) */
+  integrity: Map<string, { outcome: "refiled" | "withdrawn"; faultId: string; actId: string }>;
+  /** cycle-1 terra F1: the fault hop disposition→fault (damaged actId) */
+  faults: Map<string, { actId: string }>;
+  /** cycle-1 terra F2: findingId -> the update record that CURRENTLY
+   * closed it (absent = open/unresolvable) */
+  closureUpdates: Map<string, AuditFindingUpdate>;
   order: string[];
   unclean: Set<string>;
   baselines: Map<string, string | null>;
@@ -153,6 +163,27 @@ interface Fixture {
   /** C1-F2: caller-resolved edge-(2) strand proofs, keyed by the
    * update's findingId (absent = null = no live strand) */
   strandProofs?: Map<string, Edge2StrandProof | null>;
+  /** terra F5 (cycle 3): the view's placement witness — TRUE (default)
+   * iff the proof lives in the update's authority chain; false = the
+   * chain does not carry it (fail closed). */
+  proofPlacementOk?: boolean;
+  /** terra F1 (cycle 2): correction-successor index for
+   * `correctorsOf` (NDR-n fold lookup; default empty = none). */
+  correctors?: Map<string, AuditFinding[]>;
+  /** ids whose OWN `correctionOf` edge is retired (v35
+   * `lineage-edge-retire`); default empty = all edges live. */
+  retiredCorrectionEdges?: Set<string>;
+}
+
+/** terra F5 (cycle 3): sign a proof as the owner unless it already
+ * states provenance — placement in the authority chain includes its
+ * authorship, and the fixture models a well-formed caller. Probes of
+ * the provenance door pass their proof literals directly or clear
+ * the field. */
+function ownerProof<T extends Edge2StrandProof>(proof: T): T {
+  return proof.provenance === undefined
+    ? { ...proof, provenance: { role: "owner", principal: "owner@host" } }
+    : proof;
 }
 
 function view(f: Fixture): PrefixView {
@@ -162,6 +193,14 @@ function view(f: Fixture): PrefixView {
     findRun: (id) => f.runs.get(id) ?? null,
     findOwnerAct: (id) => f.acts.get(id) ?? null,
     findIntegrityDisposition: (id) => f.integrity.get(id) ?? null,
+    findIntegrityFault: (id) => f.faults.get(id) ?? null,
+    // cycle-2 terra F4: the view resolves the filing act FROM THE
+    // RECORD per the §14.10.1 entry-mode table (owner-act mode ⇒
+    // ownerActRef; every other mode ⇒ null). The old fixture answered
+    // from a standalone map, which could manufacture the association
+    // for a finding whose records carry none.
+    filingActIdOf: (finding) => filingActIdFromFinding(finding),
+    closureUpdateOf: (findingId) => f.closureUpdates.get(findingId) ?? null,
     baselineOf: (finding) =>
       f.baselines.has(finding.id) ? (f.baselines.get(finding.id) ?? null) : BASELINE,
     precedesStrict: (beforeId, afterId) => {
@@ -176,13 +215,25 @@ function view(f: Fixture): PrefixView {
     // C1-F2: the caller resolves strand citations from durable
     // records; absent key = null = no live strand.
     strandProofOf: (update) => f.strandProofs?.get(update.findingId) ?? null,
+    // terra F5 (cycle 3): placement witness — default TRUE (the
+    // chain carries the proof); fixture variant false = unplaced.
+    strandProofPlacementOk: () => f.proofPlacementOk !== false,
+    // terra F1 (cycle 2): correction-successor lookup — index over
+    // `correctors`, else scan `findings` by correctionOf.
+    correctorsOf: (targetId) => {
+      const listed = f.correctors?.get(targetId);
+      if (listed) return listed;
+      return [...f.findings.values()].filter((c) => c.correctionOf === targetId);
+    },
+    isCorrectionEdgeRetired: (correctorId) => f.retiredCorrectionEdges?.has(correctorId) === true,
   };
 }
 
 function fx(p: Partial<Fixture>): Fixture {
   return {
     findings: new Map(), closures: new Map(), runs: new Map(), acts: new Map(),
-    integrity: new Map(), order: [], unclean: new Set(), baselines: new Map(),
+    integrity: new Map(), faults: new Map(), closureUpdates: new Map(),
+    order: [], unclean: new Set(), baselines: new Map(),
     ...p,
   } as Fixture;
 }
@@ -504,20 +555,64 @@ test("ndr-p-edges: edge (1) over rejected-duplicate AND superseded; every third 
 
 test("ndr-p edge (2) strand (a): withdrawal disposition cite required, fail closed per strand", () => {
   const member = finding({ id: "M1" }); // non-minor member over a dup closure
+  // C2-F3 (cycle-1b terra F3): S0 is an OWNER-ACT-MODE finding — the
+  // durable records themselves carry the filing act (ownerActRef =
+  // FA-S0), so the fixture cannot manufacture the association for an
+  // intake-origin finding (the §14.10.1 entry-mode derivation).
+  const survivorS0 = finding({ id: "S0", origin: "owner", originRef: null, ownerActRef: "FA-S0" });
   const f = fx({
-    findings: new Map([["M1", member]]),
-    integrity: new Map([["D-WD", { outcome: "withdrawn" as const }], ["D-RF", { outcome: "refiled" as const }]]),
-    order: ["S0", "M1"],
+    findings: new Map([["M1", member], ["S0", survivorS0], ["X", finding({ id: "X", origin: "owner", originRef: null, ownerActRef: "FA-X" })]]),
+    // C1B-F1: full identity triple — the fault's damaged actId must
+    // be the survivor's OWN filing act. C2-F3: D-OTHER is the
+    // coherent disposition of a DIFFERENT survivor X's own fault
+    // (FLT-X damaged FA-X) — structurally valid, but not M1's.
+    integrity: new Map([
+      ["D-WD", { outcome: "withdrawn" as const, faultId: "FLT", actId: "DA-1" }],
+      ["D-RF", { outcome: "refiled" as const, faultId: "FLT", actId: "DA-1" }],
+      ["D-OTHER", { outcome: "withdrawn" as const, faultId: "FLT-X", actId: "DA-2" }],
+      ["D-NOFAULT", { outcome: "withdrawn" as const, faultId: "FLT-GONE", actId: "DA-1" }],
+    ]),
+    faults: new Map([["FLT", { actId: "FA-S0" }], ["FLT-X", { actId: "FA-X" }]]),
+    // C1B-F3: the authority must resolve to an owner finding-disposition
+    // act naming this finding + this transition.
+    acts: new Map([
+      ["A-RES", dispositionAct({ id: "A-RES", findingId: "M1", toStatus: "closed-residual" })],
+      ["A-WRONG", dispositionAct({ id: "A-WRONG", findingId: "M1", toStatus: "accepted-fix" })],
+    ]),
+    order: ["S0", "X", "M1"],
   });
   dupClosure("M1", f);
+  // C2-F1 (cycle-1b terra F1, BLOCKER): M1's OWN closure link points
+  // at S0 — strand (a) fires because the member's own chain is
+  // UNCLEAN, so the cited survivor must BE that chain's effective
+  // survivor. Without this link no strand (a) proof passes at all.
+  f.closureUpdates.set("M1", update({
+    id: "U-M1", findingId: "M1", to: "rejected-duplicate", dispositionBy: "owner", supersedes: "S0",
+  }));
   const v = view(f);
-  const base = (proof: Edge2StrandProof | null | undefined, unclean: boolean) =>
+  const base = (proof: Edge2StrandProof | null | undefined, unclean: boolean, authority = "A-RES") =>
     reopenEdgesOk({
       view: v, finding: member, currentClosure: "rejected-duplicate",
-      update: update({ findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "policy:X" }),
-      r4UncleanNeedsOwner: unclean, strandProof: proof,
+      update: update({ findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority }),
+      r4UncleanNeedsOwner: unclean,
+      // terra F5 (cycle 3): the fixture models a well-formed caller
+      // — proofs arrive owner-signed & placed; the provenance door
+      // itself has its own probe test below.
+      strandProof: proof === null || proof === undefined ? proof : ownerProof(proof),
     });
 
+  // C1B-F3 (terra F3): a bare non-null authority that resolves to no
+  // owner act is NOT an act — refused before any strand is touched.
+  assert.equal(
+    (base({ strand: "a", survivorFindingId: "S0", withdrawalDispositionRecordId: "D-WD" }, true, "policy:X") as { refusal: string }).refusal,
+    "edge2-act-unresolved",
+    "terra F3: 'policy:X' authority with no owner act => edge2-act-unresolved",
+  );
+  assert.equal(
+    (base({ strand: "a", survivorFindingId: "S0", withdrawalDispositionRecordId: "D-WD" }, true, "A-WRONG") as { refusal: string }).refusal,
+    "edge2-act-payload-mismatch",
+    "terra F3: act payload names another transition => mismatch",
+  );
   // no live strand ⇒ refused, closure untouched — even with unclean
   assert.equal((base(null, true) as { refusal: string }).refusal, "edge2-no-strand-proof");
   // chain not currently UNCLEAN+needs-owner ⇒ refused
@@ -539,8 +634,45 @@ test("ndr-p edge (2) strand (a): withdrawal disposition cite required, fail clos
     (base({ strand: "a", survivorFindingId: "SGONE", withdrawalDispositionRecordId: "D-WD" }, true) as { refusal: string }).refusal,
     "edge2-strand-a-unresolved",
   );
-  // full strand (a) proof: accepted
-  f.findings.set("S0", finding({ id: "S0" }));
+  // C1B-F1 (terra F1): a coherent WITHDRAWN disposition of an
+  // UNRELATED filing (X's own fault damaged X's own filing act)
+  // still does NOT carry M1's edge — the damaged act must be the
+  // SURVIVOR's filing act.
+  assert.equal(
+    (base({ strand: "a", survivorFindingId: "S0", withdrawalDispositionRecordId: "D-OTHER" }, true) as { refusal: string }).refusal,
+    "edge2-strand-a-unresolved",
+    "terra F1: withdrawn disposition of another finding's act fails closed",
+  );
+  // …and neither does one whose fault hop is unresolvable.
+  assert.equal(
+    (base({ strand: "a", survivorFindingId: "S0", withdrawalDispositionRecordId: "D-NOFAULT" }, true) as { refusal: string }).refusal,
+    "edge2-strand-a-unresolved",
+    "terra F1: unresolvable fault hop fails closed",
+  );
+  // C2-F1 (cycle-1b terra F1, BLOCKER): the FULLY coherent chain of
+  // an UNRELATED refuted survivor X (X's fault damaged X's own
+  // filing act; X closed rejected-refuted) is refused — the cited
+  // survivor must be M1's OWN effective survivor, not any finding
+  // with a self-consistent withdrawal chain.
+  f.closures.set("X", "rejected-refuted");
+  assert.equal(
+    (base({ strand: "a", survivorFindingId: "X", withdrawalDispositionRecordId: "D-OTHER" }, true) as { refusal: string }).refusal,
+    "edge2-strand-a-unresolved",
+    "terra C2-F1: unrelated survivor with a coherent chain fails closed",
+  );
+  // A chain whose member link is UNRESOLVABLE fails closed too.
+  f.closureUpdates.delete("M1");
+  assert.equal(
+    (base({ strand: "a", survivorFindingId: "S0", withdrawalDispositionRecordId: "D-WD" }, true) as { refusal: string }).refusal,
+    "edge2-strand-a-unresolved",
+    "terra C2-F1: unresolvable own-link walk fails closed",
+  );
+  f.closureUpdates.set("M1", update({
+    id: "U-M1", findingId: "M1", to: "rejected-duplicate", dispositionBy: "owner", supersedes: "S0",
+  }));
+  // full strand (a) proof: accepted (withdrawn disposition whose
+  // fault damaged the survivor's OWN filing act, the survivor being
+  // the member's own effective survivor)
   assert.deepEqual(
     base({ strand: "a", survivorFindingId: "S0", withdrawalDispositionRecordId: "D-WD" }, true),
     { ok: true, reopened: true, edge: 2 },
@@ -551,24 +683,35 @@ test("ndr-p edge (2) strand (b): refuted survivor + valid refutation re-derived;
   const member = finding({ id: "M1" }); // major
   const survivor = finding({ id: "S1" });
   const refRun = run({ id: "RREF", findingId: "S1", result: "not-reproduced", executedArtifactDigest: BASELINE });
+  const refRun2 = run({ id: "RREF2", findingId: "S1", result: "not-reproduced", executedArtifactDigest: BASELINE });
   const badRefRun = run({ id: "RBAD", findingId: "S1", result: "green" });
   const f = fx({
     findings: new Map([["M1", member], ["S1", survivor], ["S2", finding({ id: "S2" })]]),
-    runs: new Map([["RREF", refRun], ["RBAD", badRefRun]]),
+    runs: new Map([["RREF", refRun], ["RREF2", refRun2], ["RBAD", badRefRun]]),
+    // C1B-F3: owner finding-disposition act for M1/closed-residual
+    acts: new Map([["A-RES", dispositionAct({ id: "A-RES", findingId: "M1", toStatus: "closed-residual" })]]),
     order: ["S1", "S2", "M1"],
   });
   f.closures.set("S1", "rejected-refuted");
   f.closures.set("S2", "accepted-fix"); // NOT refuted-closed
   dupClosure("M1", f, "superseded");
+  // C1B-F2 (terra F2): M1's CURRENT closure link is its OWN owner
+  // update superseding S1; S1's current closure cites RREF.
+  f.closureUpdates.set("M1", update({
+    id: "U-M1", findingId: "M1", to: "superseded", dispositionBy: "owner", supersedes: "S1",
+  }));
+  f.closureUpdates.set("S1", update({
+    id: "U-S1", findingId: "S1", to: "rejected-refuted", reproRunRef: "RREF",
+  }));
   const v = view(f);
   const go = (sev: Severity, survivorId: string, runRef: string) =>
     reopenEdgesOk({
       view: v,
       finding: finding({ id: "M1", severity: sev }),
       currentClosure: "superseded",
-      update: update({ findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "policy:X" }),
+      update: update({ findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "A-RES" }),
       r4UncleanNeedsOwner: true,
-      strandProof: { strand: "b", survivorFindingId: survivorId, survivorReproRunRef: runRef },
+      strandProof: ownerProof({ strand: "b", survivorFindingId: survivorId, survivorReproRunRef: runRef }),
     });
 
   // valid strand (b): survivor refuted + refutation re-validates via NDR-s
@@ -578,6 +721,27 @@ test("ndr-p edge (2) strand (b): refuted survivor + valid refutation re-derived;
   // survivor must be CLOSED rejected-refuted
   assert.equal((go("major", "S2", "RREF") as { refusal: string }).refusal, "edge2-strand-b-bad-survivor");
   assert.equal((go("major", "SGONE", "RREF") as { refusal: string }).refusal, "edge2-strand-b-bad-survivor");
+  // C1B-F2 (terra F2): a VALID refutation the survivor's CURRENT
+  // closure does not cite is a stale/unused refutation — refused.
+  assert.equal((go("major", "S1", "RREF2") as { refusal: string }).refusal, "edge2-strandb-run-closure-mismatch");
+  // C1B-F2 (terra F2): a survivor that is NOT the member's own
+  // closure link refuses (unrelated refuted finding X cannot carry
+  // the edge even with a valid cited refutation).
+  f.findings.set("X", finding({ id: "X" }));
+  f.closures.set("X", "rejected-refuted");
+  f.closureUpdates.set("X", update({ id: "U-X", findingId: "X", to: "rejected-refuted", reproRunRef: "RX" }));
+  f.runs.set("RX", run({ id: "RX", findingId: "X", result: "not-reproduced", executedArtifactDigest: BASELINE }));
+  assert.equal((go("major", "X", "RX") as { refusal: string }).refusal, "edge2-strand-b-bad-survivor",
+    "terra F2: unrelated refuted finding is not the member's own closure link");
+  // …and neither is the member's own link when it is MACHINE-made.
+  f.closureUpdates.set("M1", update({
+    id: "U-M1-M", findingId: "M1", to: "superseded", dispositionBy: "orchestrator", supersedes: "S1",
+  }));
+  assert.equal((go("major", "S1", "RREF") as { refusal: string }).refusal, "edge2-strand-b-bad-survivor",
+    "terra F2: a machine-made closure link is not owner-authorized");
+  f.closureUpdates.set("M1", update({
+    id: "U-M1", findingId: "M1", to: "superseded", dispositionBy: "owner", supersedes: "S1",
+  }));
   // the minor case keeps edge (1): strand (b) is the non-minor route
   assert.equal((go("minor", "S1", "RREF") as { refusal: string }).refusal, "edge2-strand-b-minor-takes-edge1");
   // strand cure requires OWNER authority; a closure outside the two cured closures refuses
@@ -594,6 +758,182 @@ test("ndr-p edge (2) strand (b): refuted survivor + valid refutation re-derived;
   });
   assert.equal((refutedTarget as { refusal: string }).refusal, "edge2-bad-closure",
     "a rejected-refuted closure admits neither named edge (v35 cycle-3 fold)");
+});
+
+test("C2-F2 (cycle-1b terra F2): strand (b) admits the TRANSITIVE own-effective-link chain (NDR-n step-2 transshipment M -> E -> S)", () => {
+  // Append order S, E, M: E closed as duplicate of S; M closed by an
+  // OWNER link to E; S later refuted with run R. M's RAW link names
+  // E, its EFFECTIVE survivor (NDR-n step 2) is S — the v1 raw-link
+  // equality refused this register-admitted case (an OVER); the
+  // visit-once walk admits it.
+  const survivor = finding({ id: "S" });
+  const f = fx({
+    findings: new Map([["S", survivor], ["E", finding({ id: "E" })], ["M", finding({ id: "M" })]]),
+    runs: new Map([["RREF", run({ id: "RREF", findingId: "S", result: "not-reproduced", executedArtifactDigest: BASELINE })]]),
+    acts: new Map([["A-RES", dispositionAct({ id: "A-RES", findingId: "M", toStatus: "closed-residual" })]]),
+    order: ["S", "E", "M"],
+  });
+  f.closures.set("S", "rejected-refuted");
+  f.closures.set("E", "rejected-duplicate");
+  f.closures.set("M", "superseded");
+  f.closureUpdates.set("M", update({ id: "U-M", findingId: "M", to: "superseded", dispositionBy: "owner", supersedes: "E" }));
+  f.closureUpdates.set("E", update({ id: "U-E", findingId: "E", to: "rejected-duplicate", dispositionBy: "owner", supersedes: "S" }));
+  f.closureUpdates.set("S", update({ id: "U-S", findingId: "S", to: "rejected-refuted", reproRunRef: "RREF" }));
+  const v = view(f);
+  const go = () =>
+    reopenEdgesOk({
+      view: v,
+      finding: finding({ id: "M" }), // major
+      currentClosure: "superseded",
+      update: update({ findingId: "M", to: "closed-residual", dispositionBy: "owner", authority: "A-RES" }),
+      r4UncleanNeedsOwner: true,
+      strandProof: ownerProof({ strand: "b", survivorFindingId: "S", survivorReproRunRef: "RREF" }),
+    });
+  assert.deepEqual(go(), { ok: true, reopened: true, edge: 2 },
+    "transshipment: M judged by its own effective link to S");
+  // The intermediate hop being MACHINE-MADE strips the chain of
+  // owner authorization (transshipment never launders it).
+  f.closureUpdates.set("E", update({ id: "U-E2", findingId: "E", to: "rejected-duplicate", dispositionBy: "orchestrator", supersedes: "S" }));
+  assert.equal((go() as { refusal: string }).refusal, "edge2-strand-b-bad-survivor",
+    "a machine-made intermediate hop is not an owner-authorized own chain");
+  f.closureUpdates.set("E", update({ id: "U-E", findingId: "E", to: "rejected-duplicate", dispositionBy: "owner", supersedes: "S" }));
+  // A CYCLE in the member's own chain (M -> E -> M) has no effective
+  // survivor: visit-once repeat fails closed (NDR-n R5-C18-4).
+  f.closureUpdates.set("E", update({ id: "U-E3", findingId: "E", to: "rejected-duplicate", dispositionBy: "owner", supersedes: "M" }));
+  assert.equal((go() as { refusal: string }).refusal, "edge2-strand-b-bad-survivor",
+    "cyclic own-chain: no effective survivor, fails closed");
+});
+
+test("C2-F4 (cycle-1b terra F4): filingActIdFromFinding follows the §14.10.1 entry-mode table — only owner-act mode HAS a filing act", () => {
+  const ownerAct = finding({ id: "O", origin: "owner", originRef: null, ownerActRef: "AO" });
+  // auditor-intake (fixture default origin/originRef): even a STRAY
+  // ownerActRef field must not manufacture a filing act (terra F4 —
+  // the entry-mode table governs, not the bare field).
+  const intake = finding({ id: "I", ownerActRef: "STALE-I" });
+  const derived = finding({
+    id: "D", origin: "auditor", originRef: { origin: "supervisor-derived", fromRefusalId: "RF1" }, ownerActRef: null,
+  });
+  assert.equal(filingActIdFromFinding(ownerAct), "AO");
+  assert.equal(filingActIdFromFinding(intake), null,
+    "auditor intake has NO owner filing act — strand (a) fails closed for it");
+  assert.equal(filingActIdFromFinding(derived), null,
+    "supervisor-derived has NO owner filing act");
+});
+
+/* ================= terra F5 (cycle 3) — strand-proof provenance ===== */
+
+test("terra F5 (cycle 3): a strand proof must be OWNER-provenanced and PLACED in the authority chain — unsigned/auditor/machine/unplaced fail closed at the door", () => {
+  const member = finding({ id: "M1" });
+  const survivor = finding({ id: "S0", origin: "owner", originRef: null, ownerActRef: "FA-S0" });
+  const f = fx({
+    findings: new Map([["M1", member], ["S0", survivor]]),
+    integrity: new Map([["D-WD", { outcome: "withdrawn" as const, faultId: "FLT", actId: "DA-1" }]]),
+    faults: new Map([["FLT", { actId: "FA-S0" }]]),
+    acts: new Map([["A-RES", dispositionAct({ id: "A-RES", findingId: "M1", toStatus: "closed-residual" })]]),
+    order: ["S0", "M1"],
+    unclean: new Set(["M1"]),
+  });
+  f.closures.set("M1", "rejected-duplicate");
+  f.closureUpdates.set("M1", update({
+    id: "U-M1", findingId: "M1", to: "rejected-duplicate", dispositionBy: "owner", supersedes: "S0",
+  }));
+  const v = view(f);
+  const goodStrandA = { strand: "a", survivorFindingId: "S0", withdrawalDispositionRecordId: "D-WD" } as const;
+  const go = (proof: Edge2StrandProof) =>
+    reopenEdgesOk({
+      view: v, finding: member, currentClosure: "rejected-duplicate",
+      update: update({ findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "A-RES" }),
+      r4UncleanNeedsOwner: true, strandProof: proof,
+    });
+
+  // baseline: owner-signed + placed passes (the door does not eat
+  // well-formed proofs).
+  assert.deepEqual(go(ownerProof(goodStrandA)), { ok: true, reopened: true, edge: 2 });
+  // UNSIGNED proof — the machine laundered its own conclusion.
+  assert.equal((go(goodStrandA) as { refusal: string }).refusal,
+    "edge2-strand-proof-not-owner-provenanced",
+    "terra F5: absence of provenance is NOT a pass");
+  // AUDITOR-authored and MACHINE-authored proofs are refused outright.
+  for (const role of ["auditor", "machine"] as const) {
+    assert.equal(
+      (go({ ...goodStrandA, provenance: { role, principal: `${role}@host` } }) as { refusal: string }).refusal,
+      "edge2-strand-proof-not-owner-provenanced",
+      `terra F5: a ${role}-authored strand proof never carries the edge`,
+    );
+  }
+  // owner role WITHOUT a principal is anonymous — same refusal.
+  assert.equal((go({ ...goodStrandA, provenance: { role: "owner" } }) as { refusal: string }).refusal,
+    "edge2-strand-proof-not-owner-provenanced");
+  // OWNER-signed but UNPLACED: the authority chain does not carry it.
+  const f2 = fx({ ...f, proofPlacementOk: false });
+  assert.equal(
+    (reopenEdgesOk({
+      view: view(f2), finding: member, currentClosure: "rejected-duplicate",
+      update: update({ findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "A-RES" }),
+      r4UncleanNeedsOwner: true, strandProof: ownerProof(goodStrandA),
+    }) as { refusal: string }).refusal,
+    "edge2-strand-proof-unplaced",
+    "terra F5: an unplaced proof fails before the strand obligations are walked",
+  );
+  // provenance door precedes the strand obligations: an UNSIGNED
+  // proof whose strand would otherwise FAIL is refused for the
+  // provenance reason (no laundering around the door).
+  assert.equal((go({ strand: "a", survivorFindingId: "SGONE", withdrawalDispositionRecordId: "D-WD" }) as { refusal: string }).refusal,
+    "edge2-strand-proof-not-owner-provenanced",
+    "terra F5: provenance is checked BEFORE strand obligations");
+});
+
+test("terra F5 (cycle 3): closureUpdateOf open-vs-unresolvable conformance is ENFORCED — a self-contradicting view fails the own-chain walk closed, never reads as open", () => {
+  const member = finding({ id: "M1" });
+  const survivor = finding({ id: "S0", origin: "owner", originRef: null, ownerActRef: "FA-S0" });
+  const f = fx({
+    findings: new Map([["M1", member], ["S0", survivor]]),
+    integrity: new Map([["D-WD", { outcome: "withdrawn" as const, faultId: "FLT", actId: "DA-1" }]]),
+    faults: new Map([["FLT", { actId: "FA-S0" }]]),
+    acts: new Map([["A-RES", dispositionAct({ id: "A-RES", findingId: "M1", toStatus: "closed-residual" })]]),
+    order: ["S0", "M1"],
+    unclean: new Set(["M1"]),
+  });
+  f.closures.set("M1", "rejected-duplicate");
+  f.closureUpdates.set("M1", update({
+    id: "U-M1", findingId: "M1", to: "rejected-duplicate", dispositionBy: "owner", supersedes: "S0",
+  }));
+  const go = () =>
+    reopenEdgesOk({
+      view: view(f), finding: member, currentClosure: "rejected-duplicate",
+      update: update({ findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "A-RES" }),
+      r4UncleanNeedsOwner: true,
+      strandProof: ownerProof({ strand: "a", survivorFindingId: "S0", withdrawalDispositionRecordId: "D-WD" }),
+    });
+  assert.deepEqual(go(), { ok: true, reopened: true, edge: 2 }, "consistent view: baseline");
+
+  // (1) closed-declared with NO current-closure record → the walk's
+  // required closer is unresolvable — refused, NOT read as open
+  // (open M1 would have left M1 itself as the 'survivor' and taken a
+  // different refusal path).
+  f.closureUpdates.delete("M1");
+  assert.equal((go() as { refusal: string }).refusal, "edge2-strand-a-unresolved",
+    "terra F5: closed-declared with a missing record fails the walk closed");
+
+  // (2) record whose `to` contradicts the declared closure → same.
+  f.closureUpdates.set("M1", update({
+    id: "U-M1B", findingId: "M1", to: "superseded", dispositionBy: "owner", supersedes: "S0",
+  }));
+  assert.equal((go() as { refusal: string }).refusal, "edge2-strand-a-unresolved",
+    "terra F5: a record contradicting closureOf fails the walk closed");
+
+  // (3) the CONVERSE on a HOP: an OPEN-declared survivor carrying a
+  // closer record (impossible per the contract) — the walk hits the
+  // lie at S0 and fails closed rather than trusting it.
+  f.closureUpdates.delete("M1");
+  f.closureUpdates.set("S0", update({
+    id: "U-S0-LIE", findingId: "S0", to: "superseded", dispositionBy: "owner", supersedes: "M1",
+  }));
+  f.closureUpdates.set("M1", update({
+    id: "U-M1", findingId: "M1", to: "rejected-duplicate", dispositionBy: "owner", supersedes: "S0",
+  }));
+  assert.equal((go() as { refusal: string }).refusal, "edge2-strand-a-unresolved",
+    "terra F5: a closer record on an open-declared hop fails the walk closed");
 });
 
 /* ================= NDR-t(3) — supersede route ======================== */
@@ -684,27 +1024,49 @@ test("updateIntakeVerdict: shape floor, open-target routing, closed-target goes 
   // closed-target branch resolves the strand proof via the view
   // (never an unreachable `undefined` operand).
   const f3 = fx({
-    findings: new Map([["M1", finding({ id: "M1" })]]),
-    integrity: new Map([["D-WD", { outcome: "withdrawn" as const }]]),
+    findings: new Map([
+      ["M1", finding({ id: "M1" })],
+      // C2-F3/C2-F1: S0 owner-ACT-mode (records carry the filing act)
+      ["S0", finding({ id: "S0", origin: "owner", originRef: null, ownerActRef: "FA-S0" })],
+    ]),
+    integrity: new Map([["D-WD", { outcome: "withdrawn" as const, faultId: "FLT", actId: "DA-1" }]]),
+    faults: new Map([["FLT", { actId: "FA-S0" }]]),
+    // C1B-F3: the composing door now requires the authority to
+    // resolve to an owner finding-disposition act for this pair.
+    acts: new Map([["A-RES", dispositionAct({ id: "A-RES", findingId: "M1", toStatus: "closed-residual" })]]),
     order: ["S0", "M1"],
     unclean: new Set(["M1"]),
     strandProofs: new Map([
-      ["M1", { strand: "a", survivorFindingId: "S0", withdrawalDispositionRecordId: "D-WD" } as Edge2StrandProof],
+      ["M1", ownerProof({ strand: "a", survivorFindingId: "S0", withdrawalDispositionRecordId: "D-WD" }) as Edge2StrandProof],
     ]),
   });
   f3.closures.set("M1", "rejected-duplicate");
-  f3.findings.set("S0", finding({ id: "S0" }));
+  // C2-F1: M1's own closure link names S0 (the effective survivor).
+  f3.closureUpdates.set("M1", update({
+    id: "U-M1", findingId: "M1", to: "rejected-duplicate", dispositionBy: "owner", supersedes: "S0",
+  }));
   const v3 = view(f3);
   assert.deepEqual(
     updateIntakeVerdict(v3, update({
-      findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "policy:X",
+      findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "A-RES",
     })),
     { ok: true, reopened: true, edge: 2 },
     "composing path: closed finding + owner closed-residual + live strand (a) resolved via view => edge 2",
   );
+  // C1B-F3 (terra F3) through the composing door: a bare non-null
+  // authority string (no owner act) is refused — the old test
+  // explicitly accepted this sequence; it no longer does.
+  assert.equal(
+    (updateIntakeVerdict(v3, update({
+      findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "policy:X",
+    })) as { refusal: string }).refusal,
+    "edge2-act-unresolved",
+    "terra F3: composing door refuses a non-act authority",
+  );
   // null proof via the view: no live strand, fail closed.
   const f4 = fx({
     findings: new Map([["M1", finding({ id: "M1" })]]),
+    acts: new Map([["A-RES", dispositionAct({ id: "A-RES", findingId: "M1", toStatus: "closed-residual" })]]),
     order: ["M1"],
     unclean: new Set(["M1"]),
     strandProofs: new Map([["M1", null]]),
@@ -712,7 +1074,7 @@ test("updateIntakeVerdict: shape floor, open-target routing, closed-target goes 
   f4.closures.set("M1", "rejected-duplicate");
   assert.equal(
     (updateIntakeVerdict(view(f4), update({
-      findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "policy:X",
+      findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "A-RES",
     })) as { refusal: string }).refusal,
     "edge2-no-strand-proof",
     "C1-F2: view resolves no strand => edge2-no-strand-proof through the door",
@@ -721,13 +1083,14 @@ test("updateIntakeVerdict: shape floor, open-target routing, closed-target goes 
   // (absent = null = fail closed).
   const f5 = fx({
     findings: new Map([["M1", finding({ id: "M1" })]]),
+    acts: new Map([["A-RES", dispositionAct({ id: "A-RES", findingId: "M1", toStatus: "closed-residual" })]]),
     order: ["M1"],
     unclean: new Set(["M1"]),
   });
   f5.closures.set("M1", "superseded");
   assert.equal(
     (updateIntakeVerdict(view(f5), update({
-      findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "policy:X",
+      findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "A-RES",
     })) as { refusal: string }).refusal,
     "edge2-no-strand-proof",
     "absent proof key fails closed exactly like an explicit null",
@@ -815,6 +1178,7 @@ test("C1-F10: an unknown strand discriminant is NOT walked into strand (b) — f
   const survivor = finding({ id: "S1" });
   const f = fx({
     findings: new Map([["M1", member], ["S1", survivor]]),
+    acts: new Map([["A-RES", dispositionAct({ id: "A-RES", findingId: "M1", toStatus: "closed-residual" })]]),
     order: ["S1", "M1"],
   });
   f.closures.set("S1", "rejected-refuted"); // (b)'s checks WOULD pass — must never run
@@ -823,7 +1187,7 @@ test("C1-F10: an unknown strand discriminant is NOT walked into strand (b) — f
   assert.equal(
     (reopenEdgesOk({
       view: view(f), finding: member, currentClosure: "rejected-duplicate",
-      update: update({ findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "policy:X" }),
+      update: update({ findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "A-RES" }),
       r4UncleanNeedsOwner: true, strandProof: bogus,
     }) as { refusal: string }).refusal,
     "edge2-no-strand-proof",
