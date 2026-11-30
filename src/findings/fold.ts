@@ -122,6 +122,26 @@ export function digestOf(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value), "utf8").digest("hex");
 }
 
+/**
+ * `reproDigest(F)` — THE repro-definition digest of a finding (NDR-u
+ * para (3), docs/11 §14.12.4: sha256 over the `tre-canonical-json/1`
+ * bytes of the finding's `repro` object). ONE OPERATION, EVERY SITE
+ * (v30 fold): every consumer — the disposition-side run-binding check
+ * (`disposition.ts`, step 4), the r4 refuted row, and the cure
+ * settlement check (`cure.ts`, step 8) — calls THIS function; no
+ * consumer re-implements the serialization (a divergent local digest
+ * silently accepts runs against the wrong repro definition).
+ * The domain is the repro OBJECT alone (not the finding): two
+ * findings with identical repro definitions share the digest; a run
+ * binds its finding by `findingId` AND this digest (records.ts
+ * `ReproRun.reproDigest`).
+ */
+export function reproDigestOf(
+  repro: { kind: string; command: string; preFixObserved: string; postFixExpected: string },
+): string {
+  return digestOf(repro);
+}
+
 /* ────────────────────────────────────────────────────────────────────────
  * Lineage fold (NDR-n)
  * ──────────────────────────────────────────────────────────────────────── */

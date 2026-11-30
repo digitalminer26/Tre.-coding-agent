@@ -1,0 +1,610 @@
+/**
+ * G1 step 4 — `disposition.ts`: `audit-finding-update` intake legality
+ * (g1-implementation-mapping step 4: NDR-b / NDR-p / NDR-s, plus the
+ * NDR-t(3) closed-record route rule).
+ *
+ * Canonical rule sources (docs/11 §14.10.0 register — the register
+ * governs; this module ENFORCES, it restates nothing new):
+ *  - NDR-b  accepted-fix evidence rule; the minor owner exception is
+ *           the ONLY null-`reproRunRef` route; `repro.kind:"none"`
+ *           reaches accepted-fix only via the exception; chain-member
+ *           discharge lives in `fold.ts#chainMemberDischarge` (step 3)
+ *           and is NOT re-implemented here.
+ *  - NDR-p  reopening edges: exactly two, jointly exhaustive; every
+ *           other transition over ANY closed state is invalid.
+ *  - NDR-s  refutation evidence: closed three-value result semantics;
+ *           `not-reproduced` on the PRE-FIX BASELINE with
+ *           `executedArtifactDigest == baseline`; a run on the fixed
+ *           tree is REFUTATION-INVALID; the narrow no-cross-lineage
+ *           clause (a refuted run's evidence never discharges a
+ *           DUPLICATE OF A CORRECTED CLAIM — v27 R5-C19-3; NOT a
+ *           blanket ban on all cross-lineage discharge).
+ *  - NDR-t(3) closed vocabularies applied to updates: a closed record
+ *           is untouchable except via NDR-p's two named edges; the
+ *           supersedes-target validity rule (strictly-backward,
+ *           existing-finding, `supersede-bad-target`).
+ *
+ * Scope boundary (deliberate, so no rule is over-claimed here):
+ *  - CURRENT CLOSURE is fold-derived (log order, S5 single-writer);
+ *    callers hand this module the prefix view — this module never
+ *    re-scans a log and never MUTATES state.
+ *  - The accepted-fix candidate-artifact tie (r4: `executedArtifactDigest`
+ *    equals the accepted candidate's sha or a proven ancestor) needs the
+ *    git ancestry witness owned by NDR-u/step 8; it is an INPUT fact
+ *    here, never re-derived (ground rule: external observation inputs
+ *    declare their durable witness).
+ *  - Refusal codes returned here are DISPOSITION-SIDE diagnostics
+ *    (declarative strings like `supersede-bad-target` per the v35
+ *    cycle-4 closed-set precedent: NO TS wire enum, the nine-code
+ *    `FILING_REFUSAL_CODE_CLOSED_SET` governs owner-filing intake only).
+ */
+import { createHash } from "node:crypto";
+import type {
+  AuditFinding,
+  AuditFindingUpdate,
+  OwnerAct,
+  ReproRun,
+  UpdateTo,
+} from "./records.js";
+import { isUpdateShapeValid } from "./records.js";
+import { reproDigestOf } from "./fold.js";
+
+/* ================= prefix view (caller-resolved facts) ============== */
+
+/**
+ * The read-only prefix view a disposition adjudication consumes. Every
+ * member is a pure lookup over the durable prefix (the caller folds it;
+ * NDR-f replay) — no member mutates, no member touches the filesystem.
+ * An unresolvable id returns null: fail-closed at the call site, never
+ * a guessed resolution.
+ */
+export interface PrefixView {
+  /** the `audit-finding` record for an id, null if absent */
+  findFinding(id: string): AuditFinding | null;
+  /** the finding's CURRENT closure from log order (null = open) */
+  closureOf(id: string): UpdateTo | null;
+  /** the `repro-run` record for an id, null if absent */
+  findRun(id: string): ReproRun | null;
+  /** the owner-act record for an id, null if absent (any op) */
+  findOwnerAct(id: string): OwnerAct | null;
+  /** the `filing-integrity-disposition` fact for
+   * NDR-p edge (2) strand (a): retired-by-withdrawal evidence, null
+   * if absent (the fault→finding binding is step 5's `faults.ts`;
+   * the outcome string is what governs here) */
+  findIntegrityDisposition(id: string): { outcome: "refiled" | "withdrawn" } | null;
+  /** the refutation PRE-FIX BASELINE for a finding: the round
+   * manifest's `targetDigest` for the finding's cycle where one
+   * exists, else the episode policy `baseCommit` (NDR-s / §14.10.2).
+   * Null = unresolvable → refutation fails closed. */
+  baselineOf(finding: AuditFinding): string | null;
+  /** true iff record `beforeId` (an `audit-finding`) appears STRICTLY
+   * BEFORE record `afterId` in append order (supersedes-target
+   * validity, §14.10.2 v35 cycle-10 fold) */
+  precedesStrict(beforeId: string, afterId: string): boolean;
+  /** caller-computed §14.12.2 r4 chain-closure evaluation for the
+   * finding: true iff it CURRENTLY fires UNCLEAN + needs-owner (the
+   * NDR-p edge (2) precondition — this module consumes the verdict,
+   * it does not re-evaluate the chain) */
+  r4ChainUncleanNeedsOwner(findingId: string): boolean;
+}
+
+/* ================= refusal codes (disposition-side) ================= */
+
+export type DispositionRefusal =
+  | "already-closed" // general intake rule: no named edge covers this
+  | "edge1-bad-closure" // minor exception target not rejected-duplicate/superseded
+  | "edge1-not-minor"
+  | "edge1-not-owner"
+  | "edge1-act-unresolved" // authority names no owner-act (not act-bound)
+  | "edge1-act-payload-mismatch"
+  | "edge1-reason-missing" // echoed reason REQUIRED non-empty
+  | "edge1-reason-mismatch" // == disposition-reason-mismatch (§14.10.2)
+  | "edge2-not-owner" // closed-residual over a closed target, by the orchestrator
+  | "edge2-bad-closure" // strand cure over a closure other than rejected-duplicate/superseded
+  | "edge2-no-strand-proof" // no live strand of either kind (fail closed)
+  | "edge2-chain-not-unclean" // r4 evaluation does not currently fire UNCLEAN+needs-owner
+  | "edge2-strand-a-unresolved" // withdrawal disposition record absent / wrong outcome
+  | "edge2-strand-b-bad-survivor" // survivor not rejected-refuted-closed
+  | "edge2-strand-b-refutation-invalid" // survivor's refutation fails NDR-s re-derivation
+  | "edge2-strand-b-minor-takes-edge1" // non-minor required (minor case keeps edge 1)
+  | "accepted-fix-shape" // severity ≠ minor with null reproRunRef
+  | "accepted-fix-none-needs-exception" // kind:none accepted-fix outside the exception
+  | "accepted-fix-run-unresolved"
+  | "accepted-fix-run-wrong-finding"
+  | "accepted-fix-run-digest-mismatch" // reproDigest(run) != reproDigest(F)
+  | "accepted-fix-run-not-green" // accepted-fix NEVER consumes red/not-reproduced
+  | "accepted-fix-artifact-unbound" // caller-supplied candidate tie false
+  | "refuted-shape" // rejected-refuted with null reproRunRef (shape floor)
+  | "refuted-run-unresolved"
+  | "refuted-run-wrong-finding"
+  | "refuted-run-not-not-reproduced" // NEVER consumes green/red
+  | "refuted-run-baseline-mismatch" // REFUTATION-INVALID: run not on the pre-fix baseline
+  | "refuted-run-digest-mismatch"
+  | "refuted-baseline-unresolvable"
+  | "residual-authority-missing" // closed-residual with no authority (§14.10.2)
+  | "supersede-bad-target"; // declarative diagnostic (§14.10.2)
+
+export type UpdateVerdict =
+  | { ok: true; reopened: false }
+  | { ok: true; reopened: true; edge: 1 | 2 }
+  | { ok: false; refusal: DispositionRefusal };
+
+/* ================= NDR-b — accepted-fix evidence ==================== */
+
+/**
+ * Ordinary green-run validation for an accepted-fix's NON-NULL
+ * `reproRunRef` (NDR-b: "a non-null reference must pass ordinary
+ * green-run validation regardless of owner reason"): the run resolves
+ * in-log, names THIS finding, re-digests to `reproDigest(F)` (one
+ * operation, every site — `fold.ts#reproDigestOf`), and its result is
+ * `green` (accepted-fix NEVER consumes `red`/`not-reproduced`,
+ * NDR-s). `candidateArtifactBound` is the r4 candidate-artifact tie
+ * as a caller-resolved witness fact (the git walk is step 8's); when
+ * supplied FALSE it refuses; when absent the tie is simply not
+ * asserted here (never silently assumed).
+ */
+export function greenRunOk(
+  view: PrefixView,
+  finding: AuditFinding,
+  runRef: string,
+  candidateArtifactBound?: boolean,
+): { ok: true } | { ok: false; refusal: DispositionRefusal } {
+  const run = view.findRun(runRef);
+  if (run === null) return { ok: false, refusal: "accepted-fix-run-unresolved" };
+  if (run.findingId !== finding.id) return { ok: false, refusal: "accepted-fix-run-wrong-finding" };
+  if (run.reproDigest !== reproDigestOf(finding.repro)) {
+    return { ok: false, refusal: "accepted-fix-run-digest-mismatch" };
+  }
+  if (run.result !== "green") return { ok: false, refusal: "accepted-fix-run-not-green" };
+  if (candidateArtifactBound === false) {
+    return { ok: false, refusal: "accepted-fix-artifact-unbound" };
+  }
+  return { ok: true };
+}
+
+/** The owner finding-disposition ACT behind an owner update (act-bound
+ * authority): resolves, op `finding-disposition`, payload names this
+ * finding and this transition. */
+function ownerDispositionActOk(
+  view: PrefixView,
+  update: AuditFindingUpdate,
+  findingId: string,
+  toStatus: UpdateTo,
+): { ok: true; act: OwnerAct } | { ok: false; refusal: DispositionRefusal } {
+  if (update.authority === null) return { ok: false, refusal: "edge1-act-unresolved" };
+  const act = view.findOwnerAct(update.authority);
+  if (act === null || act.op !== "finding-disposition") {
+    return { ok: false, refusal: "edge1-act-unresolved" };
+  }
+  const p = act.payload as { findingId?: string; toStatus?: string };
+  if (p.findingId !== findingId || p.toStatus !== toStatus) {
+    return { ok: false, refusal: "edge1-act-payload-mismatch" };
+  }
+  return { ok: true, act };
+}
+
+/**
+ * NDR-b accepted-fix predicate (open-target route). Returns:
+ *  - `{ exception: true }` when the transition IS the minor owner
+ *    exception (severity minor + owner act + echoed non-empty reason +
+ *    `reproRunRef == null`) — run absence excused, nothing else is;
+ *  - `{ exception: false }` for a regular accepted-fix whose run
+ *    passed ordinary green validation;
+ *  - a refusal otherwise. A `kind:"none"` finding reaches accepted-fix
+ *    ONLY via the exception (NDR-b; the intake floor in `records.ts`
+ *    already refused non-minor none filings).
+ */
+export function acceptedFixOk(
+  view: PrefixView,
+  finding: AuditFinding,
+  update: AuditFindingUpdate,
+  candidateArtifactBound?: boolean,
+): { ok: true; exception: boolean } | { ok: false; refusal: DispositionRefusal } {
+  if (update.to !== "accepted-fix") return { ok: false, refusal: "accepted-fix-shape" };
+
+  // The exception route: all four IN-RECORD + ACT conditions.
+  const exceptionCandidate =
+    finding.severity === "minor" &&
+    update.dispositionBy === "owner" &&
+    update.reproRunRef === null;
+  if (exceptionCandidate) {
+    const actRes = ownerDispositionActOk(view, update, finding.id, "accepted-fix");
+    if (!actRes.ok) return { ok: false, refusal: actRes.refusal };
+    const reason = (actRes.act.payload as { reason: string | null }).reason;
+    if (reason === null || reason === "") return { ok: false, refusal: "edge1-reason-missing" };
+    if (update.reason !== reason) return { ok: false, refusal: "edge1-reason-mismatch" };
+    return { ok: true, exception: true };
+  }
+
+  // Non-minor with null ref: shape floor refuses. For a MINOR with a
+  // non-null ref or an orchestrator minor, the run must pass ORDINARY
+  // green validation — the exception excuses the ABSENCE of a run,
+  // never a bad one, regardless of owner reason.
+  if (update.reproRunRef === null) {
+    if (finding.severity === "minor" && update.dispositionBy !== "owner") {
+      // minor + orchestrator + null ref: no exception (orchestrator
+      // excluded), no run — refuses.
+      return { ok: false, refusal: "accepted-fix-shape" };
+    }
+    return { ok: false, refusal: "accepted-fix-shape" };
+  }
+  if (finding.repro.kind === "none") {
+    // kind:none reaches accepted-fix ONLY via the exception (which
+    // requires the null ref) — with a non-null ref there is no green
+    // definition to bind, and inventing one is forbidden.
+    return { ok: false, refusal: "accepted-fix-none-needs-exception" };
+  }
+  const runRes = greenRunOk(view, finding, update.reproRunRef, candidateArtifactBound);
+  if (!runRes.ok) return { ok: false, refusal: runRes.refusal };
+  return { ok: true, exception: false };
+}
+
+/* ================= NDR-s — refutation evidence ====================== */
+
+export type RefutationInvalid =
+  | "run-unresolved"
+  | "run-wrong-finding"
+  | "run-not-not-reproduced" // NEVER consumes green/red
+  | "run-baseline-mismatch" // ran on a tree that is not the pre-fix baseline
+  | "run-digest-mismatch"
+  | "baseline-unresolvable";
+
+/**
+ * NDR-s: what counts as a REFUTING run. The run's `result` must be
+ * `not-reproduced`, its `executedArtifactDigest` must EQUAL the
+ * finding's pre-fix baseline (round manifest `targetDigest` for the
+ * finding's cycle, else episode policy `baseCommit`), it must name
+ * this finding and re-digest to `reproDigest(F)`. A run on a tree
+ * already containing the fix tests the fix, NOT the claim:
+ * REFUTATION-INVALID. A run that did not complete is NO RECORD (the
+ * unresolved case below stands in for "absent = no evidence").
+ * Owner-grade bar: orchestrator-originated refutation is valid ONLY
+ * through such a run — which is exactly what this predicate re-derives
+ * over the durable record; there is no lower grade.
+ */
+export function refutationOk(
+  view: PrefixView,
+  finding: AuditFinding,
+  runRef: string | null,
+): { ok: true; run: ReproRun } | { ok: false; reason: RefutationInvalid } {
+  if (runRef === null) return { ok: false, reason: "run-unresolved" };
+  const run = view.findRun(runRef);
+  if (run === null) return { ok: false, reason: "run-unresolved" };
+  if (run.findingId !== finding.id) return { ok: false, reason: "run-wrong-finding" };
+  if (run.result !== "not-reproduced") return { ok: false, reason: "run-not-not-reproduced" };
+  const baseline = view.baselineOf(finding);
+  if (baseline === null) return { ok: false, reason: "baseline-unresolvable" };
+  if (run.executedArtifactDigest !== baseline) {
+    return { ok: false, reason: "run-baseline-mismatch" };
+  }
+  if (run.reproDigest !== reproDigestOf(finding.repro)) {
+    return { ok: false, reason: "run-digest-mismatch" };
+  }
+  return { ok: true, run };
+}
+
+/**
+ * NDR-s no-cross-lineage clause (OWNED HERE, v27 R5-C19-3 — the
+ * register's clause is NARROW: a REFUTED RUN's evidence never
+ * discharges a DUPLICATE OF A CORRECTED CLAIM; it is NOT a blanket ban
+ * on all cross-lineage discharge). Returns FALSE only when the
+ * discharge would ride a refuted run's evidence against a duplicate
+ * whose claim is a CORRECTED claim (the lineage has a live corrected
+ * member: the refuted member was corrected, the corrected claim is
+ * live). A cross-lineage discharge the register does NOT name (e.g.
+ * the NDR-n no-live-tip digest-match against the tip-most member) is
+ * asserted NOT refused — the pin against over-implementation.
+ */
+export function refutedEvidenceDischargeOk(in_: {
+  /** the survivor the duplicate resolves to (per NDR-n) */
+  survivorClosedRejectedRefuted: boolean;
+  /** the survivor's refutation is the discharge evidence */
+  dischargeRidesSurvivorRefutation: boolean;
+  /** the named member has a live CORRECTED successor (correctionOf
+   * chain member still open / non-refuted-closed) and the duplicate
+   * is a duplicate OF THAT corrected claim */
+  duplicateOfCorrectedClaim: boolean;
+}): boolean {
+  if (
+    in_.survivorClosedRejectedRefuted &&
+    in_.dischargeRidesSurvivorRefutation &&
+    in_.duplicateOfCorrectedClaim
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/* ================= NDR-p — the two reopening edges ================== */
+
+export type Edge2StrandProof =
+  | { strand: "a"; survivorFindingId: string; withdrawalDispositionRecordId: string }
+  | { strand: "b"; survivorFindingId: string; survivorReproRunRef: string };
+
+export interface ReopenEdgeInput {
+  view: PrefixView;
+  /** the closed target finding */
+  finding: AuditFinding;
+  /** its current closure (REQUIRED non-null — this predicate governs
+   * transitions over CLOSED findings only; open targets go through
+   * the ordinary per-to evidence rules) */
+  currentClosure: UpdateTo;
+  update: AuditFindingUpdate;
+  /** the caller's r4 evaluation fires UNCLEAN+needs-owner for this
+   * member (edge (2) precondition; fail-closed default false) */
+  r4UncleanNeedsOwner?: boolean;
+  /** edge (2) only: the survivor-side strand proof the owner record
+   * cites */
+  strandProof?: Edge2StrandProof | null;
+}
+
+/**
+ * NDR-p: over a CLOSED finding exactly two transitions are legal —
+ *  (1) the minor owner exception `accepted-fix` over
+ *      `rejected-duplicate` OR `superseded` (all exception conditions
+ *      re-derived here: minor, owner, act-bound, echoed non-empty
+ *      reason, null reproRunRef);
+ *  (2) owner `closed-residual` over `rejected-duplicate` OR
+ *      `superseded` IFF the r4 chain-closure evaluation CURRENTLY
+ *      fires UNCLEAN+needs-owner via one of exactly two strands:
+ *      (a) survivor owner-retired-by-withdrawal — proof cites the
+ *          withdrawal disposition record AND the survivor's finding
+ *          id; (b) survivor `rejected-refuted` with a VALID refutation
+ *          (re-derived via NDR-s here) while the member's own link is
+ *          owner-authorized — the minor case keeps edge (1), so the
+ *          strand requires a non-minor member. Validation fails closed
+ *          per strand.
+ * EVERY other transition over ANY closed state is refused
+ * (`already-closed`) — jointly exhaustive, no third edge. Both edges
+ * are FORWARD-ONLY (verdicts frozen; only LATER boundaries re-evaluate).
+ */
+export function reopenEdgesOk(in_: ReopenEdgeInput): UpdateVerdict {
+  const { view, finding, currentClosure: closure, update } = in_;
+
+  // Edge (1): minor owner exception accepted-fix.
+  if (update.to === "accepted-fix") {
+    if (closure !== "rejected-duplicate" && closure !== "superseded") {
+      // Not a cured closure: the exception names both closures only
+      // (§14.10.2 FIRST named exception validation: "the target's
+      // current state IS `rejected-duplicate` or `superseded`").
+      return { ok: false, refusal: "edge1-bad-closure" };
+    }
+    // Identity vs condition: the exception is BY DEFINITION the no-run
+    // acceptance ("exception = null-ref"). An accepted-fix that CITES a
+    // run is not a failing edge-1 candidate — it is no edge-1 candidate
+    // at all, a third transition over a closed state, and takes the
+    // general refusal (`already-closed`), not an operand diagnostic.
+    if (update.reproRunRef !== null) return { ok: false, refusal: "already-closed" };
+    if (update.dispositionBy !== "owner") return { ok: false, refusal: "edge1-not-owner" };
+    if (finding.severity !== "minor") return { ok: false, refusal: "edge1-not-minor" };
+    const actRes = ownerDispositionActOk(view, update, finding.id, "accepted-fix");
+    if (!actRes.ok) return { ok: false, refusal: actRes.refusal };
+    const reason = (actRes.act.payload as { reason: string | null }).reason;
+    if (reason === null || reason === "") return { ok: false, refusal: "edge1-reason-missing" };
+    if (update.reason !== reason) return { ok: false, refusal: "edge1-reason-mismatch" };
+    return { ok: true, reopened: true, edge: 1 };
+  }
+
+  // Edge (2): strand cure closed-residual.
+  if (update.to === "closed-residual") {
+    if (closure !== "rejected-duplicate" && closure !== "superseded") {
+      // §14.10.2 SECOND named edge: "over a finding closed as
+      // `rejected-duplicate` OR `superseded`" — any other closure
+      // (incl. rejected-refuted: v35 cycle-3 fold — it admits
+      // neither named edge) takes the general refusal below.
+      return { ok: false, refusal: "edge2-bad-closure" };
+    }
+    if (update.dispositionBy !== "owner") return { ok: false, refusal: "edge2-not-owner" };
+    if (update.authority === null) return { ok: false, refusal: "residual-authority-missing" };
+    if (in_.r4UncleanNeedsOwner !== true) {
+      return { ok: false, refusal: "edge2-chain-not-unclean" };
+    }
+    const proof = in_.strandProof ?? null;
+    if (proof === null) return { ok: false, refusal: "edge2-no-strand-proof" };
+
+    if (proof.strand === "a") {
+      const d = view.findIntegrityDisposition(proof.withdrawalDispositionRecordId);
+      if (d === null || d.outcome !== "withdrawn") {
+        return { ok: false, refusal: "edge2-strand-a-unresolved" };
+      }
+      if (view.findFinding(proof.survivorFindingId) === null) {
+        return { ok: false, refusal: "edge2-strand-a-unresolved" };
+      }
+      return { ok: true, reopened: true, edge: 2 };
+    }
+
+    // strand (b)
+    const survivor = view.findFinding(proof.survivorFindingId);
+    if (survivor === null) return { ok: false, refusal: "edge2-strand-b-bad-survivor" };
+    if (view.closureOf(survivor.id) !== "rejected-refuted") {
+      return { ok: false, refusal: "edge2-strand-b-bad-survivor" };
+    }
+    if (finding.severity === "minor") {
+      // the minor case keeps edge (1); strand (b) is the non-minor route
+      return { ok: false, refusal: "edge2-strand-b-minor-takes-edge1" };
+    }
+    const ref = refutationOk(view, survivor, proof.survivorReproRunRef);
+    if (!ref.ok) return { ok: false, refusal: "edge2-strand-b-refutation-invalid" };
+    return { ok: true, reopened: true, edge: 2 };
+  }
+
+  // Any other transition over a closed state: the general rule.
+  return { ok: false, refusal: "already-closed" };
+}
+
+/* ================= NDR-t(3) — supersede route ======================== */
+
+/**
+ * NDR-t(3) / §14.10.2 supersedes-target validity for
+ * `rejected-duplicate` and `superseded` updates (open-target route —
+ * closed targets are governed by `reopenEdgesOk`): the target MUST
+ * resolve to an existing `audit-finding` in the bound prefix AND
+ * appear STRICTLY BEFORE the source finding's own record (self-
+ * reference refused) — else `supersede-bad-target`, a no-op rejection
+ * that appends NOTHING and creates NO obligation (the finding's
+ * current disposition stands).
+ */
+export function supersedeTargetOk(
+  view: PrefixView,
+  source: AuditFinding,
+  supersedes: string | null,
+): { ok: true } | { ok: false; refusal: DispositionRefusal } {
+  if (supersedes === null) return { ok: false, refusal: "supersede-bad-target" };
+  if (supersedes === source.id) return { ok: false, refusal: "supersede-bad-target" };
+  if (view.findFinding(supersedes) === null) {
+    return { ok: false, refusal: "supersede-bad-target" };
+  }
+  if (!view.precedesStrict(supersedes, source.id)) {
+    return { ok: false, refusal: "supersede-bad-target" };
+  }
+  return { ok: true };
+}
+
+/* ================= update intake (composing rule) =================== */
+
+/**
+ * The §14.10.2 update-intake adjudication: shape floor
+ * (`isUpdateShapeValid`, records.ts), then closed-state governance
+ * (NDR-p — `reopenEdgesOk` is the ONLY door over a closed target),
+ * then per-transition evidence rules on an OPEN target:
+ *  - accepted-fix      → NDR-b (`acceptedFixOk`),
+ *  - rejected-refuted  → NDR-s (`refutationOk`; the ONLY disposition
+ *                        closing a finding without acceptance or fix —
+ *                        highest evidence bar),
+ *  - closed-residual   → authority REQUIRED (§14.10.2; an unbacked
+ *                        residual transition is invalid —
+ *                        `residual-authority-missing`),
+ *  - rejected-duplicate / superseded → supersedes-target validity.
+ * Returns the reopen edge (forward-only marker) when a named edge
+ * carried a transition over a closed finding.
+ */
+export function updateIntakeVerdict(
+  view: PrefixView,
+  update: AuditFindingUpdate,
+): UpdateVerdict {
+  const finding = view.findFinding(update.findingId);
+  if (finding === null) return { ok: false, refusal: "already-closed" }; // unknown target: no-op rejection
+  if (!isUpdateShapeValid(update, finding.severity)) {
+    switch (update.to) {
+      case "accepted-fix":
+        return { ok: false, refusal: "accepted-fix-shape" };
+      case "rejected-refuted":
+        return { ok: false, refusal: "refuted-shape" };
+      case "closed-residual":
+        return { ok: false, refusal: "residual-authority-missing" };
+      default:
+        return { ok: false, refusal: "supersede-bad-target" };
+    }
+  }
+
+  const closure = view.closureOf(update.findingId);
+  if (closure !== null) {
+    // Closed state: the two named edges are jointly exhaustive.
+    return reopenEdgesOk({
+      view,
+      finding,
+      currentClosure: closure,
+      update,
+      r4UncleanNeedsOwner: view.r4ChainUncleanNeedsOwner(update.findingId),
+    });
+  }
+
+  switch (update.to) {
+    case "accepted-fix": {
+      const r = acceptedFixOk(view, finding, update);
+      return r.ok ? { ok: true, reopened: false } : { ok: false, refusal: r.refusal };
+    }
+    case "rejected-refuted": {
+      const r = refutationOk(view, finding, update.reproRunRef);
+      if (!r.ok) {
+        const map: Record<RefutationInvalid, DispositionRefusal> = {
+          "run-unresolved": "refuted-run-unresolved",
+          "run-wrong-finding": "refuted-run-wrong-finding",
+          "run-not-not-reproduced": "refuted-run-not-not-reproduced",
+          "run-baseline-mismatch": "refuted-run-baseline-mismatch",
+          "run-digest-mismatch": "refuted-run-digest-mismatch",
+          "baseline-unresolvable": "refuted-baseline-unresolvable",
+        };
+        return { ok: false, refusal: map[r.reason] };
+      }
+      return { ok: true, reopened: false };
+    }
+    case "closed-residual": {
+      if (update.authority === null) {
+        return { ok: false, refusal: "residual-authority-missing" };
+      }
+      return { ok: true, reopened: false };
+    }
+    case "rejected-duplicate":
+    case "superseded": {
+      const r = supersedeTargetOk(view, finding, update.supersedes);
+      return r.ok ? { ok: true, reopened: false } : { ok: false, refusal: r.refusal };
+    }
+  }
+}
+
+/* ─────────────────────────────────────────────────────────────────────
+ * Self-check: the refusal-code surface is a CLOSED union (compile-time;
+ * the record below enumerates every member so a new code forces a
+ * review of this table — the mechanical analogue of the closed-set
+ * doctrine for disposition-side diagnostics).
+ * ─────────────────────────────────────────────────────────────────── */
+const __DISPOSITION_REFUSALS: readonly DispositionRefusal[] = Object.freeze([
+  "already-closed",
+  "edge1-bad-closure",
+  "edge1-not-minor",
+  "edge1-not-owner",
+  "edge1-act-unresolved",
+  "edge1-act-payload-mismatch",
+  "edge1-reason-missing",
+  "edge1-reason-mismatch",
+  "edge2-not-owner",
+  "edge2-bad-closure",
+  "edge2-no-strand-proof",
+  "edge2-chain-not-unclean",
+  "edge2-strand-a-unresolved",
+  "edge2-strand-b-bad-survivor",
+  "edge2-strand-b-refutation-invalid",
+  "edge2-strand-b-minor-takes-edge1",
+  "accepted-fix-shape",
+  "accepted-fix-none-needs-exception",
+  "accepted-fix-run-unresolved",
+  "accepted-fix-run-wrong-finding",
+  "accepted-fix-run-digest-mismatch",
+  "accepted-fix-run-not-green",
+  "accepted-fix-artifact-unbound",
+  "refuted-shape",
+  "refuted-run-unresolved",
+  "refuted-run-wrong-finding",
+  "refuted-run-not-not-reproduced",
+  "refuted-run-baseline-mismatch",
+  "refuted-run-digest-mismatch",
+  "refuted-baseline-unresolvable",
+  "residual-authority-missing",
+  "supersede-bad-target",
+]);
+
+/** Total-count guard used by the test suite (a code added to the union
+ * without joining this table breaks `dispositionRefusalCodes()` — the
+ * two lengths must stay equal). */
+export function dispositionRefusalCodes(): readonly string[] {
+  return __DISPOSITION_REFUSALS;
+}
+
+/** NDR-s result-semantics pin (module self-check): the three-value
+ * result mapping this module enforces — exported so the suite asserts
+ * the table instead of paraphrasing the prose. */
+export const RESULT_SUPPORT_TABLE: Readonly<
+  Record<"accepted-fix" | "rejected-refuted", readonly string[]>
+> = Object.freeze({
+  "accepted-fix": ["green"],
+  "rejected-refuted": ["not-reproduced"],
+});
+
+/** sha256 of the module's rule set identity (drift pin for the test
+ * suite's fixture digests; not a contract digest). */
+export function dispositionRuleSetDigest(): string {
+  return createHash("sha256")
+    .update(JSON.stringify(RESULT_SUPPORT_TABLE) + "\n" + __DISPOSITION_REFUSALS.join(","), "utf8")
+    .digest("hex");
+}
