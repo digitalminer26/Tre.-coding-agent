@@ -184,8 +184,8 @@ export interface PrefixView {
   /** Terra F5 (round 2, cycle 3): authority-chain PLACEMENT of a
    * strand proof. The proof object handed to this module is only
    * valid evidence if the view can place it — the cited disposition
-   * record / refutation run and the proof's stated authorship must
-   * live in the update's authority chain (the caller resolves that;
+   * record / refutation run must live in the update's authority chain
+   * (a trusted caller attests placement; no proof authorship is required;
    * this module never re-walks the chain). FALSE = unplaced: the
    * proof never reaches the strand obligations
    * (`edge2-strand-proof-unplaced`). */
@@ -333,8 +333,8 @@ export function filingActIdFromFinding(finding: AuditFinding): string | null {
  * once (a revisited id = a cycle → fail closed, `null`), following
  * the CURRENT closer (`closureUpdateOf`) of each link. ROUND-3 F1
  * fold (NDR-n step 2 link effectivization over BOTH edge kinds): at
- * every node the walk reaches, a LIVE correction successor makes
- * that successor the effective survivor — the chain ENDS there
+ * every node the walk reaches, a LIVE correction successor replaces
+ * that node; traversal continues to a fixed point across both edge kinds
  * (raw intermediate links are REPLACED, not composed):
  *  - a node closed `rejected-refuted` with live correctors:
  *    linearity (step 1) admits AT MOST ONE live correction per
@@ -388,9 +388,8 @@ export function ownEffectiveSurvivor(
       ownLinkOwner = closer !== null && closer.dispositionBy === "owner";
       firstHop = false;
     }
-    // ROUND-3 F1 (NDR-n step 2): a refuted-closed node with a live
-    // correction successor ends the walk AT the successor — the
-    // stale refuted survivor is replaced, never composed with.
+    // NDR-n step 2: replace a refuted node with its live corrector,
+    // then continue the visit-once walk through the corrector's own link.
     if (declared === "rejected-refuted") {
       const live = view
         .correctorsOf(current)
@@ -402,10 +401,10 @@ export function ownEffectiveSurvivor(
         // successor (its own refutation superseded the correction):
         // its edge is inert for this walk.
         if (corrector !== undefined && view.closureOf(corrector.id) !== "rejected-refuted") {
-          return {
-            survivorId: corrector.id,
-            ownLinkOwnerAuthorized: ownLinkOwner,
-          };
+          if (visited.has(corrector.id)) return null;
+          visited.add(corrector.id);
+          current = corrector.id;
+          continue;
         }
       }
     }
@@ -981,6 +980,8 @@ export function updateIntakeVerdict(
     }
     case "rejected-duplicate":
     case "superseded": {
+      const actCheck = ownerActPayloadOk(view, update);
+      if (!actCheck.ok) return { ok: false, refusal: actCheck.refusal };
       const r = supersedeTargetOk(view, finding, update.supersedes);
       return r.ok ? { ok: true, reopened: false } : { ok: false, refusal: r.refusal };
     }
@@ -989,8 +990,7 @@ export function updateIntakeVerdict(
 
 /**
  * ROUND-3 F6: the owner-exception operand checks on an OPEN target.
- * When an owner-signed update carries an owner-exception transition
- * (`accepted-fix` / `rejected-refuted` / `closed-residual`) and its
+ * When an owner-signed update carries any open-target transition and its
  * authority resolves to an owner finding-disposition act (§14.10.3),
  * the update must transcribe the act's canonical payload: its
  * `reason` equals the act's `reason`, and the act's `fromStatus`
@@ -1020,20 +1020,11 @@ function ownerActPayloadOk(
 }
 
 /* ─────────────────────────────────────────────────────────────────────
- * Self-check: the refusal-code surface is a CLOSED union (C1-F7 —
- * two lists, two directions, so neither check is vacuous):
- *  - `__DISPOSITION_REFUSALS` (frozen runtime table): its entries are
- *    typed `DispositionRefusal`, so an entry OUTSIDE the union fails
- *    compilation — the SUBSET direction. A member added to the union
- *    but NOT joined here compiles (that is why the table alone was
- *    the vacuous self-check the audit named).
- *  - `__REFUSAL_TOTALITY` (compile-time totality map,
- *    `Record<DispositionRefusal, true>` over the same literal list):
- *    a union member MISSING from this map fails compilation — the
- *    TOTALITY direction.
- * The test suite pins the two agree (map keys === table entries), so
- * a new code forces a review of both, mirroring the closed-set
- * doctrine for disposition-side diagnostics.
+ * Self-check: the compile-time union and literal list are independent.
+ * `satisfies` checks list ⊆ union; the conditional type below checks
+ * union ⊆ list. The runtime table and exported map both derive from
+ * that same list: their equality is not an independent enumeration.
+ * The test also checks for duplicate runtime entries.
  * ─────────────────────────────────────────────────────────────────── */
 const __DISPOSITION_REFUSAL_LIST = [
   "already-closed",
@@ -1095,7 +1086,7 @@ void __refusalTotality;
 
 /** Exported for the test suite's closed-set self-check: its key set
  * MUST equal `dispositionRefusalCodes()` (runtime agreement of the
- * two enumerations). Key COMPLETENESS over the union is the
+ * same-source representations). Key COMPLETENESS over the union is the
  * compile-time proof above (`__RefusalTotalityComplete`) — the cast
  * here is safe precisely because that check fails compilation when
  * the literal list omits (or duplicates away) a member. */

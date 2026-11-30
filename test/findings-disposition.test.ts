@@ -671,6 +671,8 @@ test("ndr-p edge (2) strand (a): withdrawal disposition cite required, fail clos
   // survivor must be M1's OWN effective survivor, not any finding
   // with a self-consistent withdrawal chain.
   f.closures.set("X", "rejected-refuted");
+  f.runs.set("RX", run({ id: "RX", findingId: "X", result: "not-reproduced" }));
+  f.closureUpdates.set("X", update({ id: "UX", findingId: "X", to: "rejected-refuted", reproRunRef: "RX" }));
   assert.equal(
     (base({ strand: "a", survivorFindingId: "X", withdrawalDispositionRecordId: "D-OTHER" }, true) as { refusal: string }).refusal,
     "edge2-strand-a-unresolved",
@@ -819,7 +821,8 @@ test("C2-F2 (cycle-1b terra F2): strand (b) admits the TRANSITIVE own-effective-
   assert.deepEqual(go(), { ok: true, reopened: true, edge: 2 },
     "terra round-3 F2: a machine-made intermediate hop never launders, but does not refuse either — M is judged by its own link");
   f.closureUpdates.set("E", update({ id: "U-E", findingId: "E", to: "rejected-duplicate", dispositionBy: "owner", supersedes: "S" }));
-  // A CYCLE in the member's own chain (M -> E -> M) has no effective
+  // Intake-invalid robustness probe (docs/11:2086–2109): a CYCLE
+  // in the member's own chain (M -> E -> M) has no effective
   // survivor: visit-once repeat fails closed (NDR-n R5-C18-4).
   f.closureUpdates.set("E", update({ id: "U-E3", findingId: "E", to: "rejected-duplicate", dispositionBy: "owner", supersedes: "M" }));
   assert.equal((go() as { refusal: string }).refusal, "edge2-strand-b-bad-survivor",
@@ -1198,13 +1201,13 @@ test("disposition-side refusal codes are a closed table (union members join the 
   }
 });
 
-test("C1-F7: the compile-time totality map and the frozen table agree (both self-check directions are non-vacuous)", () => {
+test("C1-F7: same-source runtime map and frozen table agree", () => {
   // `__REFUSAL_TOTALITY` is Record<DispositionRefusal, true> built
   // from the same literal list — a union member missing from the
   // list FAILS COMPILATION (totality direction); the list is typed
   // `readonly DispositionRefusal[]` — an entry outside the union
-  // fails compilation too (subset direction). Runtime equality pins
-  // the two enumerations:
+  // fails compilation too (subset direction). Runtime equality compares
+  // two representations of the same list, not independent enumerations:
   const mapKeys = Object.keys(__REFUSAL_TOTALITY).sort();
   const table = [...dispositionRefusalCodes()].sort();
   assert.deepEqual(mapKeys, table, "totality map keys === frozen table entries");
@@ -1224,8 +1227,16 @@ test("C1-F10: an unknown strand discriminant is NOT walked into strand (b) — f
     acts: new Map([["A-RES", dispositionAct({ id: "A-RES", findingId: "M1", toStatus: "closed-residual", fromStatus: "rejected-duplicate" })]]),
     order: ["S1", "M1"],
   });
-  f.closures.set("S1", "rejected-refuted"); // (b)'s checks WOULD pass — must never run
+  f.closures.set("S1", "rejected-refuted");
+  f.runs.set("RREF", run({ id: "RREF", findingId: "S1", result: "not-reproduced" }));
+  f.closureUpdates.set("S1", update({ id: "US1", findingId: "S1", to: "rejected-refuted", reproRunRef: "RREF" }));
   dupClosure("M1", f);
+  f.closureUpdates.set("M1", update({ id: "UM1", findingId: "M1", to: "rejected-duplicate", dispositionBy: "owner", supersedes: "S1" }));
+  const good = { strand: "b", survivorFindingId: "S1", survivorReproRunRef: "RREF" } as const;
+  const input = { view: view(f), finding: member, currentClosure: "rejected-duplicate" as const,
+    update: update({ findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "A-RES", reason: "owner reason" }),
+    r4UncleanNeedsOwner: true };
+  assert.deepEqual(reopenEdgesOk({ ...input, strandProof: good }), { ok: true, reopened: true, edge: 2 });
   const bogus = { strand: "c", survivorFindingId: "S1", survivorReproRunRef: "RREF" } as unknown as Edge2StrandProof;
   assert.equal(
     (reopenEdgesOk({
@@ -1348,7 +1359,8 @@ test("ROUND-3 F1/F2 (mutation-pinned): ownEffectiveSurvivor direct vectors — c
     { survivorId: "OLD", ownLinkOwnerAuthorized: false },
     "ROUND-3 F2: own-link verdict comes from the START's closer alone (orchestrator => false)");
 
-  // (e) cycle: M1 -> OLD -> M1 — visited set fails the walk closed.
+  // (e) intake-invalid robustness probe (docs/11:2086–2109):
+  // cycle M1 -> OLD -> M1 — visited set fails the walk closed.
   const j = fx({
     findings: new Map([["M1", finding({ id: "M1" })], ["OLD", finding({ id: "OLD" })]]),
     order: ["OLD", "M1"],
@@ -1460,4 +1472,32 @@ test("ROUND-3 F6 (mutation-pinned): open-target ownerActPayloadOk — all four o
   // (4) stale fromStatus over an OPEN finding.
   assert.equal((go("A-STALE", "owner reason") as { refusal: string }).refusal,
     "disposition-from-status-mismatch", "F6: a stale act fromStatus over an open target refuses disposition-from-status-mismatch");
+});
+
+test("cycle 1: correction successor continues through its duplicate closer to the fixed point", () => {
+  // S and R precede C; C corrects refuted R and duplicates S; M duplicates R.
+  const f = fx({ findings: new Map([
+    ["S", finding({ id: "S" })], ["R", finding({ id: "R" })],
+    ["C", finding({ id: "C", correctionOf: "R" })], ["M", finding({ id: "M" })],
+  ]), order: ["S", "R", "C", "M"] });
+  f.closures.set("R", "rejected-refuted");
+  f.runs.set("RR", run({ id: "RR", findingId: "R", result: "not-reproduced" }));
+  f.closureUpdates.set("R", update({ id: "UR", findingId: "R", to: "rejected-refuted", reproRunRef: "RR" }));
+  f.closures.set("C", "rejected-duplicate");
+  f.closureUpdates.set("C", update({ id: "UC", findingId: "C", to: "rejected-duplicate", supersedes: "S" }));
+  f.closures.set("M", "superseded");
+  f.closureUpdates.set("M", update({ id: "UM", findingId: "M", to: "superseded", dispositionBy: "owner", supersedes: "R" }));
+  assert.deepEqual(ownEffectiveSurvivor(view(f), "M"), { survivorId: "S", ownLinkOwnerAuthorized: true });
+});
+
+test("cycle 1: open duplicate and superseded owner updates transcribe their act", () => {
+  for (const to of ["rejected-duplicate", "superseded"] as const) {
+    const f = fx({ findings: new Map([["OLD", finding({ id: "OLD" })], ["F1", finding({ id: "F1" })]]), order: ["OLD", "F1"] });
+    f.acts.set("OK", dispositionAct({ id: "OK", toStatus: to, fromStatus: "open" }));
+    f.acts.set("STALE", dispositionAct({ id: "STALE", toStatus: to, fromStatus: "superseded" }));
+    const go = (authority: string, reason: string) => updateIntakeVerdict(view(f), update({ to, dispositionBy: "owner", authority, reason, supersedes: "OLD" }));
+    assert.deepEqual(go("OK", "owner reason"), { ok: true, reopened: false });
+    assert.deepEqual(go("OK", "different"), { ok: false, refusal: "disposition-reason-mismatch" });
+    assert.deepEqual(go("STALE", "owner reason"), { ok: false, refusal: "disposition-from-status-mismatch" });
+  }
 });
