@@ -21,7 +21,7 @@ import type {
   Severity,
   UpdateTo,
 } from "../src/findings/records.js";
-import { reproDigestOf } from "../src/findings/fold.js";
+import { reproDigestOf, effectiveLiveTip, type TipMember } from "../src/findings/fold.js";
 import {
   acceptedFixOk,
   greenRunOk,
@@ -31,6 +31,7 @@ import {
   supersedeTargetOk,
   updateIntakeVerdict,
   dispositionRefusalCodes,
+  __REFUSAL_TOTALITY,
   RESULT_SUPPORT_TABLE,
   type PrefixView,
   type Edge2StrandProof,
@@ -145,6 +146,13 @@ interface Fixture {
   order: string[];
   unclean: Set<string>;
   baselines: Map<string, string | null>;
+  /** C1-F1: the candidate-artifact tie witness (default true = the
+   * run's artifact is the accepted candidate or a proven ancestor;
+   * false = unbound, fail closed) */
+  artifactBound?: boolean;
+  /** C1-F2: caller-resolved edge-(2) strand proofs, keyed by the
+   * update's findingId (absent = null = no live strand) */
+  strandProofs?: Map<string, Edge2StrandProof | null>;
 }
 
 function view(f: Fixture): PrefixView {
@@ -162,6 +170,12 @@ function view(f: Fixture): PrefixView {
       return bi >= 0 && ai >= 0 && bi < ai;
     },
     r4ChainUncleanNeedsOwner: (id) => f.unclean.has(id),
+    // C1-F1: the tie is a view input fact; default witness TRUE, with
+    // a fixture variant returning false (unbound → fail closed).
+    acceptedCandidateArtifactBound: () => f.artifactBound !== false,
+    // C1-F2: the caller resolves strand citations from durable
+    // records; absent key = null = no live strand.
+    strandProofOf: (update) => f.strandProofs?.get(update.findingId) ?? null,
   };
 }
 
@@ -222,11 +236,31 @@ test("ndr-b-minor-exception (4 cases): exception accepted; non-null ref still va
 
   // (3) non-null ref NOT green: refused regardless of owner reason —
   // the exception excuses the ABSENCE of a run, never a bad one.
-  const badRef = acceptedFixOk(v, minor, update({
+  // C1-F5: "R1b" resolves to NO run — the refusal is exactly the
+  // unresolved code (a different-DEFINITION run is the separate
+  // digest-mismatch vector below, never conflated). Uses a
+  // falsifiable-probe minor so the kind:none gate (which refuses
+  // before run resolution) cannot mask the operand check.
+  const probeMinor = finding({ id: "F1", severity: "minor", repro: { ...repro } });
+  const badRef = acceptedFixOk(v, probeMinor, update({
     to: "accepted-fix", dispositionBy: "owner", authority: "A1", reproRunRef: "R1b", reason: "owner reason",
   }));
-  assert.equal(badRef.ok, false, "a ref to a run of a different definition refuses");
-  f.findings.set("F3", minor); // same shape; R2 is red for F1
+  assert.equal(badRef.ok, false);
+  assert.equal((badRef as { refusal: string }).refusal, "accepted-fix-run-unresolved",
+    "an unresolved run reference refuses accepted-fix-run-unresolved");
+  // C1-F5: a run of a DIFFERENT definition (wrong reproDigest) is
+  // refused with the distinct digest-mismatch code — via the full
+  // acceptedFixOk route with a falsifiable minor repro.
+  const minorProbe = finding({ id: "F5", severity: "minor", repro: { ...repro } });
+  const wrongDef = run({ id: "RWDEF", findingId: "F5", reproDigest: "f".repeat(64) });
+  f.findings.set("F5", minorProbe);
+  f.runs.set("RWDEF", wrongDef);
+  const mismatch = acceptedFixOk(v, minorProbe, update({
+    to: "accepted-fix", dispositionBy: "owner", authority: "A1", reproRunRef: "RWDEF", reason: "owner reason",
+  }));
+  assert.equal(mismatch.ok, false);
+  assert.equal((mismatch as { refusal: string }).refusal, "accepted-fix-run-digest-mismatch",
+    "a ref to a run of a different definition refuses accepted-fix-run-digest-mismatch");
   const badRun = acceptedFixOk(v, finding({ id: "F1", severity: "minor", repro: { ...repro } }), update({
     to: "accepted-fix", dispositionBy: "owner", authority: "A1", reproRunRef: "R2", reason: "owner reason",
   }));
@@ -242,6 +276,21 @@ test("ndr-b-minor-exception (4 cases): exception accepted; non-null ref still va
   assert.equal(orch.ok, false);
   assert.equal((orch as { refusal: string }).refusal, "accepted-fix-shape",
     "case 4: the orchestrator never takes the exception");
+
+  // C1-F6 (mapping row b, 5th case): minor + owner + NON-NULL ref +
+  // green run + act-bound — NOT the exception (exception = null-ref),
+  // a regular accepted-fix that passes ordinary green validation.
+  const minorProbe2 = finding({ id: "F6", severity: "minor" });
+  const greenF6 = run({ id: "R6", findingId: "F6", result: "green" });
+  f.findings.set("F6", minorProbe2);
+  f.runs.set("R6", greenF6);
+  assert.deepEqual(
+    acceptedFixOk(v, minorProbe2, update({
+      to: "accepted-fix", dispositionBy: "owner", authority: "A1", reproRunRef: "R6", reason: "owner reason",
+    })),
+    { ok: true, exception: false },
+    "row b: minor + owner + non-null ref still takes ordinary green validation (exception: false)",
+  );
 });
 
 test("ndr-b exception operand checks: missing/mismatched echoed reason refuses (disposition-reason-mismatch)", () => {
@@ -283,10 +332,30 @@ test("ndr-b green-run operand checks: unresolved / wrong finding / digest mismat
   assert.equal((greenRunOk(v, maj, "NOPE") as { refusal: string }).refusal, "accepted-fix-run-unresolved");
   assert.equal((greenRunOk(v, maj, "RWROnG") as { refusal: string }).refusal, "accepted-fix-run-wrong-finding");
   assert.equal((greenRunOk(v, maj, "RDIgEo") as { refusal: string }).refusal, "accepted-fix-run-digest-mismatch");
-  assert.deepEqual(greenRunOk(v, maj, "RGREEN"), { ok: true });
+  assert.deepEqual(greenRunOk(v, maj, "RGREEN"), { ok: true },
+    "view witness true (fixture default): the tie is consulted, not skipped");
   // the candidate-artifact witness is consumed, never assumed: an
-  // explicit false refuses; absent never asserts the tie.
+  // explicit false refuses; when the explicit arg is ABSENT the view
+  // method is consulted and a false witness refuses (fail closed —
+  // C1-F1; the tie is never silently skipped).
   assert.equal((greenRunOk(v, maj, "RGREEN", false) as { refusal: string }).refusal, "accepted-fix-artifact-unbound");
+  const unboundF = fx({
+    findings: new Map([["F1", maj]]),
+    runs: new Map([["RGREEN", run({ id: "RGREEN", findingId: "F1" })]]),
+    order: ["F1"],
+    artifactBound: false,
+  });
+  assert.equal((greenRunOk(view(unboundF), maj, "RGREEN") as { refusal: string }).refusal, "accepted-fix-artifact-unbound",
+    "C1-F1: undefined explicit arg + view witness false => accepted-fix-artifact-unbound (fail closed)");
+  // the intake door routes through the view: updateIntakeVerdict
+  // never passes an explicit arg, so an unbound artifact refuses at
+  // the composing door too.
+  unboundF.closures.delete("F1");
+  assert.equal(
+    (updateIntakeVerdict(view(unboundF), update({ findingId: "F1", to: "accepted-fix", reproRunRef: "RGREEN" })) as { refusal: string }).refusal,
+    "accepted-fix-artifact-unbound",
+    "C1-F1: composing door fail-closed on the unresolvable witness",
+  );
   // reproDigest(F) is the single operation: definition-sensitive,
   // stable, independent of the finding id.
   assert.equal(reproDigestOf(repro), reproDigestOf({ ...repro }), "stable");
@@ -415,19 +484,19 @@ test("ndr-p-edges: edge (1) over rejected-duplicate AND superseded; every third 
   const v2 = view(f2);
   const reRefute = reopenEdgesOk({
     view: v2, finding: closedMajor, currentClosure: "rejected-duplicate",
-    update: update({ to: "rejected-refuted", reproRunRef: "R" }), r4UncleanNeedsOwner: true,
+    update: update({ findingId: "F9", to: "rejected-refuted", reproRunRef: "R" }), r4UncleanNeedsOwner: true,
   });
   assert.equal((reRefute as { refusal: string }).refusal, "already-closed",
     "re-refuting a closed finding is a third edge — refused");
   const reDupe = reopenEdgesOk({
-    view: v2, finding: closedMajor, currentClosure: "superseded",
-    update: update({ to: "superseded", supersedes: "F0" }), r4UncleanNeedsOwner: true,
+    view: v2, finding: closedMajor, currentClosure: "rejected-duplicate", // matches view (C1-F3)
+    update: update({ findingId: "F9", to: "superseded", supersedes: "F0" }), r4UncleanNeedsOwner: true,
   });
   assert.equal((reDupe as { refusal: string }).refusal, "already-closed");
   // even a run-backed accepted-fix over a closed target is the third edge
   const greenBacked = reopenEdgesOk({
     view: v2, finding: closedMajor, currentClosure: "rejected-duplicate",
-    update: update({ to: "accepted-fix", reproRunRef: "RGOOD" }), r4UncleanNeedsOwner: true,
+    update: update({ findingId: "F9", to: "accepted-fix", reproRunRef: "RGOOD" }), r4UncleanNeedsOwner: true,
   });
   assert.equal((greenBacked as { refusal: string }).refusal, "already-closed",
     "exception = null-ref; a run-backed accepted-fix over closed is refused");
@@ -445,7 +514,7 @@ test("ndr-p edge (2) strand (a): withdrawal disposition cite required, fail clos
   const base = (proof: Edge2StrandProof | null | undefined, unclean: boolean) =>
     reopenEdgesOk({
       view: v, finding: member, currentClosure: "rejected-duplicate",
-      update: update({ to: "closed-residual", dispositionBy: "owner", authority: "policy:X" }),
+      update: update({ findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "policy:X" }),
       r4UncleanNeedsOwner: unclean, strandProof: proof,
     });
 
@@ -497,7 +566,7 @@ test("ndr-p edge (2) strand (b): refuted survivor + valid refutation re-derived;
       view: v,
       finding: finding({ id: "M1", severity: sev }),
       currentClosure: "superseded",
-      update: update({ to: "closed-residual", dispositionBy: "owner", authority: "policy:X" }),
+      update: update({ findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "policy:X" }),
       r4UncleanNeedsOwner: true,
       strandProof: { strand: "b", survivorFindingId: survivorId, survivorReproRunRef: runRef },
     });
@@ -513,14 +582,14 @@ test("ndr-p edge (2) strand (b): refuted survivor + valid refutation re-derived;
   assert.equal((go("minor", "S1", "RREF") as { refusal: string }).refusal, "edge2-strand-b-minor-takes-edge1");
   // strand cure requires OWNER authority; a closure outside the two cured closures refuses
   const orchestrator = reopenEdgesOk({
-    view: v, finding: member, currentClosure: "rejected-duplicate",
-    update: update({ to: "closed-residual", dispositionBy: "orchestrator", authority: "policy:X" }),
+    view: v, finding: member, currentClosure: "superseded", // matches view (C1-F3 check)
+    update: update({ findingId: "M1", to: "closed-residual", dispositionBy: "orchestrator", authority: "policy:X" }),
     r4UncleanNeedsOwner: true, strandProof: { strand: "a", survivorFindingId: "S1", withdrawalDispositionRecordId: "D" },
   });
   assert.equal((orchestrator as { refusal: string }).refusal, "edge2-not-owner");
   const refutedTarget = reopenEdgesOk({
     view: v, finding: survivor, currentClosure: "rejected-refuted",
-    update: update({ to: "closed-residual", dispositionBy: "owner", authority: "policy:X" }),
+    update: update({ findingId: "S1", to: "closed-residual", dispositionBy: "owner", authority: "policy:X" }),
     r4UncleanNeedsOwner: true, strandProof: { strand: "a", survivorFindingId: "S1", withdrawalDispositionRecordId: "D" },
   });
   assert.equal((refutedTarget as { refusal: string }).refusal, "edge2-bad-closure",
@@ -584,8 +653,9 @@ test("updateIntakeVerdict: shape floor, open-target routing, closed-target goes 
     updateIntakeVerdict(v, update({ findingId: "F1", to: "rejected-duplicate", supersedes: "OLD" })),
     { ok: true, reopened: false },
   );
-  // unknown target: no-op rejection
-  assert.equal((updateIntakeVerdict(v, update({ findingId: "GONE", to: "accepted-fix", reproRunRef: "R1" })) as { refusal: string }).refusal, "already-closed");
+  // C1-F9: an unknown target is NOT a closure claim — the update
+  // names no audit-finding in the prefix (no-op rejection).
+  assert.equal((updateIntakeVerdict(v, update({ findingId: "GONE", to: "accepted-fix", reproRunRef: "R1" })) as { refusal: string }).refusal, "target-not-found");
 
   // closed target routes through the edge doors ONLY: a minor owner
   // exception accepted-fix reopens with edge 1.
@@ -609,6 +679,109 @@ test("updateIntakeVerdict: shape floor, open-target routing, closed-target goes 
     (updateIntakeVerdict(v2, update({ findingId: "F7", to: "accepted-fix", reproRunRef: "R1" })) as { refusal: string }).refusal,
     "already-closed",
   );
+
+  // C1-F2: edge (2) is reachable THROUGH the composing door — the
+  // closed-target branch resolves the strand proof via the view
+  // (never an unreachable `undefined` operand).
+  const f3 = fx({
+    findings: new Map([["M1", finding({ id: "M1" })]]),
+    integrity: new Map([["D-WD", { outcome: "withdrawn" as const }]]),
+    order: ["S0", "M1"],
+    unclean: new Set(["M1"]),
+    strandProofs: new Map([
+      ["M1", { strand: "a", survivorFindingId: "S0", withdrawalDispositionRecordId: "D-WD" } as Edge2StrandProof],
+    ]),
+  });
+  f3.closures.set("M1", "rejected-duplicate");
+  f3.findings.set("S0", finding({ id: "S0" }));
+  const v3 = view(f3);
+  assert.deepEqual(
+    updateIntakeVerdict(v3, update({
+      findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "policy:X",
+    })),
+    { ok: true, reopened: true, edge: 2 },
+    "composing path: closed finding + owner closed-residual + live strand (a) resolved via view => edge 2",
+  );
+  // null proof via the view: no live strand, fail closed.
+  const f4 = fx({
+    findings: new Map([["M1", finding({ id: "M1" })]]),
+    order: ["M1"],
+    unclean: new Set(["M1"]),
+    strandProofs: new Map([["M1", null]]),
+  });
+  f4.closures.set("M1", "rejected-duplicate");
+  assert.equal(
+    (updateIntakeVerdict(view(f4), update({
+      findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "policy:X",
+    })) as { refusal: string }).refusal,
+    "edge2-no-strand-proof",
+    "C1-F2: view resolves no strand => edge2-no-strand-proof through the door",
+  );
+  // a strandProofs map with NO entry for the finding behaves the same
+  // (absent = null = fail closed).
+  const f5 = fx({
+    findings: new Map([["M1", finding({ id: "M1" })]]),
+    order: ["M1"],
+    unclean: new Set(["M1"]),
+  });
+  f5.closures.set("M1", "superseded");
+  assert.equal(
+    (updateIntakeVerdict(view(f5), update({
+      findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "policy:X",
+    })) as { refusal: string }).refusal,
+    "edge2-no-strand-proof",
+    "absent proof key fails closed exactly like an explicit null",
+  );
+});
+
+test("C1-F3: reopenEdgesOk re-checks the caller operands against the view (divergent closure / foreign finding refuse already-closed)", () => {
+  const minor = finding({ id: "F1", severity: "minor", repro: reproNoNone });
+  const act = dispositionAct({ id: "A1" });
+  const f = fx({
+    findings: new Map([["F1", minor], ["F2x", finding({ id: "F2x", severity: "minor", repro: reproNoNone })]]),
+    closures: new Map([["F1", "accepted-fix" as UpdateTo]]), // the LOG says accepted-fix…
+    acts: new Map([["A1", act]]),
+    order: ["F1"],
+    unclean: new Set(["F1"]),
+  });
+  const v = view(f);
+  // …yet the caller supplies `rejected-duplicate` (a cured closure the
+  // edge-1 door would otherwise accept). The view wins: refusal.
+  const divergent = reopenEdgesOk({
+    view: v,
+    finding: minor,
+    currentClosure: "rejected-duplicate",
+    update: update({
+      to: "accepted-fix", dispositionBy: "owner", authority: "A1", reproRunRef: null, reason: "owner reason",
+    }),
+    r4UncleanNeedsOwner: true,
+  });
+  assert.deepEqual(divergent, { ok: false, refusal: "already-closed" },
+    "a stale caller closure diverging from view.closureOf refuses already-closed");
+  // Consistent closure passes the check (control):
+  const ok = reopenEdgesOk({
+    view: v,
+    finding: minor,
+    currentClosure: "accepted-fix",
+    update: update({
+      to: "accepted-fix", dispositionBy: "owner", authority: "A1", reproRunRef: null, reason: "owner reason",
+    }),
+    r4UncleanNeedsOwner: true,
+  });
+  assert.equal((ok as { refusal: string }).refusal, "edge1-bad-closure",
+    "consistent closure proceeds to the real edge adjudication (accepted-fix is not a cured closure)");
+  // A finding carried for a DIFFERENT target id: same refusal.
+  const foreign = reopenEdgesOk({
+    view: v,
+    finding: f.findings.get("F2x")!,
+    currentClosure: "accepted-fix", // matches F1's closure — the id check must fire
+    update: update({
+      findingId: "F1", to: "accepted-fix", dispositionBy: "owner", authority: "A1", reproRunRef: null, reason: "owner reason",
+    }),
+    r4UncleanNeedsOwner: true,
+  });
+  assert.deepEqual(foreign, { ok: false, refusal: "already-closed" },
+    "a carried finding whose id ≠ update.findingId refuses already-closed");
 });
 
 /* ================= closed-code-set guards ============================ */
@@ -617,7 +790,90 @@ test("disposition-side refusal codes are a closed table (union members join the 
   const codes = dispositionRefusalCodes();
   assert.equal(new Set(codes).size, codes.length, "no duplicate codes");
   // The mapping-named vectors all live inside the closed table:
-  for (const c of ["already-closed", "edge1-not-minor", "edge1-reason-mismatch", "edge2-no-strand-proof", "edge2-strand-b-minor-takes-edge1", "supersede-bad-target", "accepted-fix-run-not-green", "refuted-run-baseline-mismatch"]) {
+  for (const c of ["already-closed", "target-not-found", "edge1-not-minor", "edge1-reason-mismatch", "edge2-no-strand-proof", "edge2-strand-b-minor-takes-edge1", "supersede-bad-target", "accepted-fix-run-not-green", "refuted-run-baseline-mismatch", "accepted-fix-artifact-unbound"]) {
     assert.ok(codes.includes(c), `table carries ${c}`);
   }
+});
+
+test("C1-F7: the compile-time totality map and the frozen table agree (both self-check directions are non-vacuous)", () => {
+  // `__REFUSAL_TOTALITY` is Record<DispositionRefusal, true> built
+  // from the same literal list — a union member missing from the
+  // list FAILS COMPILATION (totality direction); the list is typed
+  // `readonly DispositionRefusal[]` — an entry outside the union
+  // fails compilation too (subset direction). Runtime equality pins
+  // the two enumerations:
+  const mapKeys = Object.keys(__REFUSAL_TOTALITY).sort();
+  const table = [...dispositionRefusalCodes()].sort();
+  assert.deepEqual(mapKeys, table, "totality map keys === frozen table entries");
+  assert.equal(table.length, mapKeys.length);
+  // the new C1-F9 code joined both enumerations:
+  assert.equal(__REFUSAL_TOTALITY["target-not-found"], true);
+});
+
+test("C1-F10: an unknown strand discriminant is NOT walked into strand (b) — fails closed as no-strand-proof", () => {
+  const member = finding({ id: "M1" });
+  const survivor = finding({ id: "S1" });
+  const f = fx({
+    findings: new Map([["M1", member], ["S1", survivor]]),
+    order: ["S1", "M1"],
+  });
+  f.closures.set("S1", "rejected-refuted"); // (b)'s checks WOULD pass — must never run
+  dupClosure("M1", f);
+  const bogus = { strand: "c", survivorFindingId: "S1", survivorReproRunRef: "RREF" } as unknown as Edge2StrandProof;
+  assert.equal(
+    (reopenEdgesOk({
+      view: view(f), finding: member, currentClosure: "rejected-duplicate",
+      update: update({ findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "policy:X" }),
+      r4UncleanNeedsOwner: true, strandProof: bogus,
+    }) as { refusal: string }).refusal,
+    "edge2-no-strand-proof",
+    "the two strands are jointly exhaustive; an unknown discriminant fails closed",
+  );
+});
+
+test("C1-F11 (NDR-s clause consumer contract, F3 fold site): a refuted survivor's evidence can only ever be consumed where the register's clause CANNOT fire — a live corrected claim never discharges through resolveNoLiveTip", () => {
+  // The fold's ONLY admissible discharge gate against a refuted
+  // survivor is `refutedSurvivor && !correctionViewMissing &&
+  // !ambiguousCorrector` (resolveNoLiveTip's precondition). Pin the
+  // documented contract (no wire fields invented):
+  //   1. CORRECTED CLAIM LIVE (a resolvable corrector exists): the
+  //      walk CONTINUES to the corrector — `refutedSurvivor` is
+  //      false, so `dischargeRidesSurvivorRefutation` is structurally
+  //      false: the duplicate resolves through the live tip's row,
+  //      never the refuted member's evidence.
+  const refuted = { id: "M", closure: "rejected-refuted" as const, refutationValid: true, reproDigest: "dM" };
+  const dupe = { id: "X", closure: "rejected-duplicate" as const, survivor: "M" };
+  const corrector: TipMember = { id: "D", closure: "open", corrects: "M", reproDigest: "dD" };
+  const liveRes = effectiveLiveTip([refuted, dupe], undefined, (rid) => (rid === "M" ? corrector : null));
+  assert.equal(liveRes.refutedSurvivor, false, "a live corrector (the corrected claim) — the walk never lands on the refuted member");
+  assert.equal(liveRes.effectiveTip, "D", "the duplicate resolves through the LIVE corrected claim's row");
+
+  //   2. UNPROBED correction lineage (no resolver): the branch is
+  //      needs-owner — no discharge rides the refuted evidence.
+  const unprobed = effectiveLiveTip([refuted, dupe]);
+  assert.equal(unprobed.refutedSurvivor, true);
+  assert.equal(unprobed.correctionViewMissing, true, "unprobed — the resolveNoLiveTip gate is INADMISSIBLE");
+
+  //   3. REFUTED SURVIVOR WITH A PROVED-ABSENT corrector (resolver
+  //      called, returned null): the gate is admissible, but then
+  //      `duplicateOfCorrectedClaim` is FALSE by proof (no corrector
+  //      exists ⇒ the claim is not a corrected claim) — the exact
+  //      operand the refutedEvidenceDischargeOk clause needs is
+  //      structurally unavailable at this site, so no wiring can add
+  //      protection the gate does not already carry.
+  const proved = effectiveLiveTip([refuted, dupe], undefined, () => null);
+  assert.equal(proved.refutedSurvivor, true);
+  assert.equal(proved.correctionViewMissing, false, "resolver PROVED no corrector exists");
+  assert.equal(proved.ambiguousCorrector, false);
+  // and the predicate itself is the documented refusal for the triple
+  // the gate cannot produce simultaneously:
+  assert.equal(
+    refutedEvidenceDischargeOk({
+      survivorClosedRejectedRefuted: proved.refutedSurvivor,
+      dischargeRidesSurvivorRefutation: true, // hypothetical consumer
+      duplicateOfCorrectedClaim: true, // unreachable here — proved ABSENT
+    }),
+    false,
+    "consumer obligation (docs/11 NDR-s): a duplicate of a CORRECTED claim never rides a refuted survivor's evidence",
+  );
 });

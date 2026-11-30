@@ -1059,6 +1059,22 @@ export type NoLiveTipOutcome =
  * an ambiguous pair is exactly the stale-evidence defect); an
  * UNPROBED lineage (`correctionViewMissing: true`) is needs-owner,
  * never this call.
+ *
+ * G1 step-4 cycle-1 (folding raw finding F3): this is the fold site
+ * where a duplicate's discharge rides a REFUTED survivor's evidence.
+ * The NDR-s no-cross-lineage clause lives in
+ * `disposition.ts#refutedEvidenceDischargeOk` and its third operand
+ * (`duplicateOfCorrectedClaim`) is FALSE-BY-PROOF at this gate: a
+ * lineage with a live corrector never arrives here (the walk
+ * continues to the corrector, `refutedSurvivor: false`), and an
+ * admissible arrival means the resolver PROVED no corrector exists.
+ * Wiring the predicate here would consume a constant, so no wire
+ * fields are invented; the structural contract is pinned by test
+ * `C1-F11` (test/findings-disposition.test.ts). A consumer that
+ * observes the correction view OUTSIDE this gate — and discharges a
+ * duplicate of a corrected claim on refuted-run evidence — MUST
+ * consult `refutedEvidenceDischargeOk` (register text: docs/11
+ * NDR-s).
  */
 export function resolveNoLiveTip(lineage: readonly TipMember[], dupe: NoLiveTipInput): NoLiveTipOutcome {
   const T = lineage[lineage.length - 1];

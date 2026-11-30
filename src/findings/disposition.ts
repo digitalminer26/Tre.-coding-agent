@@ -31,14 +31,21 @@
  *  - The accepted-fix candidate-artifact tie (r4: `executedArtifactDigest`
  *    equals the accepted candidate's sha or a proven ancestor) needs the
  *    git ancestry witness owned by NDR-u/step 8; it is an INPUT fact
- *    here, never re-derived (ground rule: external observation inputs
- *    declare their durable witness).
+ *    here via `PrefixView.acceptedCandidateArtifactBound`, never
+ *    re-derived (ground rule: external observation inputs declare
+ *    their durable witness). FAIL-CLOSED: an unresolvable/absent
+ *    witness is `false` (`accepted-fix-artifact-unbound`), never a
+ *    silent pass.
+ *  - The NDR-p edge (2) strand citations are likewise INPUT facts via
+ *    `PrefixView.strandProofOf` (the caller resolves the two strand
+ *    citations from durable records — NDR-q inventory: both citations
+ *    live in the update's authority chain); `null` = no live strand,
+ *    fail closed (`edge2-no-strand-proof`).
  *  - Refusal codes returned here are DISPOSITION-SIDE diagnostics
  *    (declarative strings like `supersede-bad-target` per the v35
  *    cycle-4 closed-set precedent: NO TS wire enum, the nine-code
  *    `FILING_REFUSAL_CODE_CLOSED_SET` governs owner-filing intake only).
  */
-import { createHash } from "node:crypto";
 import type {
   AuditFinding,
   AuditFindingUpdate,
@@ -86,12 +93,26 @@ export interface PrefixView {
    * NDR-p edge (2) precondition — this module consumes the verdict,
    * it does not re-evaluate the chain) */
   r4ChainUncleanNeedsOwner(findingId: string): boolean;
+  /** Caller-resolved r4 candidate-artifact tie for an accepted-fix's
+   * repro run (the git ancestry walk is NDR-u/step 8's): TRUE iff the
+   * run's artifact is the accepted candidate's sha or a proven
+   * ancestor of it. FALSE = unbound/unverifiable — the tie FAILS
+   * CLOSED (`accepted-fix-artifact-unbound`), never silently passes
+   * (input fact, never re-derived here). */
+  acceptedCandidateArtifactBound(finding: AuditFinding, run: ReproRun): boolean;
+  /** Caller-resolved NDR-p edge (2) strand proof: the caller resolves
+   * the two strand citations from DURABLE records (NDR-q inventory —
+   * both citations live in the update's authority chain) and hands
+   * the proof here for re-derivation. `null` = no live strand of
+   * either kind — edge (2) FAILS CLOSED (`edge2-no-strand-proof`). */
+  strandProofOf(update: AuditFindingUpdate, finding: AuditFinding): Edge2StrandProof | null;
 }
 
 /* ================= refusal codes (disposition-side) ================= */
 
 export type DispositionRefusal =
   | "already-closed" // general intake rule: no named edge covers this
+  | "target-not-found" // update names no `audit-finding` in the prefix (no-op rejection — NOT a closure claim)
   | "edge1-bad-closure" // minor exception target not rejected-duplicate/superseded
   | "edge1-not-minor"
   | "edge1-not-owner"
@@ -139,9 +160,13 @@ export type UpdateVerdict =
  * operation, every site — `fold.ts#reproDigestOf`), and its result is
  * `green` (accepted-fix NEVER consumes `red`/`not-reproduced`,
  * NDR-s). `candidateArtifactBound` is the r4 candidate-artifact tie
- * as a caller-resolved witness fact (the git walk is step 8's); when
- * supplied FALSE it refuses; when absent the tie is simply not
- * asserted here (never silently assumed).
+ * as a caller-resolved witness fact (the git walk is step 8's): when
+ * the optional explicit arg is supplied it IS the witness (true
+ * passes, false refuses); when undefined the tie is consulted from
+ * the view (`PrefixView.acceptedCandidateArtifactBound`) — a false or
+ * unresolvable witness refuses `accepted-fix-artifact-unbound`
+ * (FAIL CLOSED; the tie is never silently assumed, never silently
+ * skipped).
  */
 export function greenRunOk(
   view: PrefixView,
@@ -156,7 +181,14 @@ export function greenRunOk(
     return { ok: false, refusal: "accepted-fix-run-digest-mismatch" };
   }
   if (run.result !== "green") return { ok: false, refusal: "accepted-fix-run-not-green" };
-  if (candidateArtifactBound === false) {
+  // C1-F1: fail CLOSED on the artifact tie — an absent explicit arg
+  // consults the view (the caller-resolved input fact); any
+  // resolved-false (unbound/unverifiable) refuses.
+  const artifactBound =
+    candidateArtifactBound === undefined
+      ? view.acceptedCandidateArtifactBound(finding, run)
+      : candidateArtifactBound;
+  if (artifactBound === false) {
     return { ok: false, refusal: "accepted-fix-artifact-unbound" };
   }
   return { ok: true };
@@ -216,16 +248,13 @@ export function acceptedFixOk(
     return { ok: true, exception: true };
   }
 
-  // Non-minor with null ref: shape floor refuses. For a MINOR with a
-  // non-null ref or an orchestrator minor, the run must pass ORDINARY
-  // green validation — the exception excuses the ABSENCE of a run,
-  // never a bad one, regardless of owner reason.
+  // Past the exception route, a null `reproRunRef` has no admissible
+  // shape: the exception is the ONLY null-ref route to accepted-fix,
+  // so a null ref outside it refuses at the shape floor. (For a
+  // non-null ref, the run must pass ORDINARY green validation — the
+  // exception excuses the ABSENCE of a run, never a bad one,
+  // regardless of owner reason.)
   if (update.reproRunRef === null) {
-    if (finding.severity === "minor" && update.dispositionBy !== "owner") {
-      // minor + orchestrator + null ref: no exception (orchestrator
-      // excluded), no run — refuses.
-      return { ok: false, refusal: "accepted-fix-shape" };
-    }
     return { ok: false, refusal: "accepted-fix-shape" };
   }
   if (finding.repro.kind === "none") {
@@ -258,9 +287,14 @@ export type RefutationInvalid =
  * already containing the fix tests the fix, NOT the claim:
  * REFUTATION-INVALID. A run that did not complete is NO RECORD (the
  * unresolved case below stands in for "absent = no evidence").
- * Owner-grade bar: orchestrator-originated refutation is valid ONLY
- * through such a run — which is exactly what this predicate re-derives
- * over the durable record; there is no lower grade.
+ * Owner-grade bar: this predicate does NOT inspect `run.runner` — the
+ * owner-grade qualification is INHERITED from the intake-closed
+ * runner vocabulary (§14.12.4: `REPRO_RUNNER_CLOSED_SET` — every
+ * wire-valid `repro-run` is supervisor-authored, owner-grade), so no
+ * wire-valid non-owner-grade run exists for this predicate to
+ * screen. Re-checking `runner` here would invent a constraint the
+ * register does not state (supervisor adjudication, G1 step-4 cycle
+ * 1 F6).
  */
 export function refutationOk(
   view: PrefixView,
@@ -294,6 +328,23 @@ export function refutationOk(
  * live). A cross-lineage discharge the register does NOT name (e.g.
  * the NDR-n no-live-tip digest-match against the tip-most member) is
  * asserted NOT refused — the pin against over-implementation.
+ *
+ * CONSUMER OBLIGATION (G1 step-4 cycle-1 F3 adjudication — the
+ * minimal honest fold; NO wire fields are invented): this clause is
+ * enforced HERE and at the reopening door (`reopenEdgesOk` strand
+ * (b) re-derivation); the fold's `resolveNoLiveTip` site is the
+ * other place its three operands would be assembled (see the
+ * matching note at `fold.ts#resolveNoLiveTip`). That site CANNOT
+ * supply `duplicateOfCorrectedClaim` truthfully today — a lineage
+ * with a live corrector never reaches the refuted-survivor gate (the
+ * walk continues to the corrector: `refutedSurvivor: false`), and a
+ * survivor reached through `corrects` is by definition NOT tip-most
+ * (`correctionViewMissing`/cycle flags). So at the admissible gate
+ * the corrected-claim operand is false-by-proof, and wiring the
+ * predicate there would consume a constant. The pin test
+ * `C1-F11` asserts exactly this structural fact; step 8/9 consumers
+ * that DO observe the live-correction view must call this predicate
+ * before riding a refuted survivor's evidence.
  */
 export function refutedEvidenceDischargeOk(in_: {
   /** the survivor the duplicate resolves to (per NDR-n) */
@@ -361,6 +412,19 @@ export interface ReopenEdgeInput {
 export function reopenEdgesOk(in_: ReopenEdgeInput): UpdateVerdict {
   const { view, finding, currentClosure: closure, update } = in_;
 
+  // C1-F3 (input consistency, A2): the caller's closure/carry-over
+  // operands must agree with the durable view before ANY edge is
+  // adjudicated. A stale `currentClosure` (or a finding that is not
+  // the update's target) would have an edge re-derived against a
+  // closure the log does not carry — the closed-state governance
+  // refuses the same way the general rule does.
+  if (view.closureOf(update.findingId) !== closure) {
+    return { ok: false, refusal: "already-closed" };
+  }
+  if (finding.id !== update.findingId) {
+    return { ok: false, refusal: "already-closed" };
+  }
+
   // Edge (1): minor owner exception accepted-fix.
   if (update.to === "accepted-fix") {
     if (closure !== "rejected-duplicate" && closure !== "superseded") {
@@ -411,21 +475,25 @@ export function reopenEdgesOk(in_: ReopenEdgeInput): UpdateVerdict {
         return { ok: false, refusal: "edge2-strand-a-unresolved" };
       }
       return { ok: true, reopened: true, edge: 2 };
+    } else if (proof.strand === "b") {
+      const survivor = view.findFinding(proof.survivorFindingId);
+      if (survivor === null) return { ok: false, refusal: "edge2-strand-b-bad-survivor" };
+      if (view.closureOf(survivor.id) !== "rejected-refuted") {
+        return { ok: false, refusal: "edge2-strand-b-bad-survivor" };
+      }
+      if (finding.severity === "minor") {
+        // the minor case keeps edge (1); strand (b) is the non-minor route
+        return { ok: false, refusal: "edge2-strand-b-minor-takes-edge1" };
+      }
+      const ref = refutationOk(view, survivor, proof.survivorReproRunRef);
+      if (!ref.ok) return { ok: false, refusal: "edge2-strand-b-refutation-invalid" };
+      return { ok: true, reopened: true, edge: 2 };
     }
-
-    // strand (b)
-    const survivor = view.findFinding(proof.survivorFindingId);
-    if (survivor === null) return { ok: false, refusal: "edge2-strand-b-bad-survivor" };
-    if (view.closureOf(survivor.id) !== "rejected-refuted") {
-      return { ok: false, refusal: "edge2-strand-b-bad-survivor" };
-    }
-    if (finding.severity === "minor") {
-      // the minor case keeps edge (1); strand (b) is the non-minor route
-      return { ok: false, refusal: "edge2-strand-b-minor-takes-edge1" };
-    }
-    const ref = refutationOk(view, survivor, proof.survivorReproRunRef);
-    if (!ref.ok) return { ok: false, refusal: "edge2-strand-b-refutation-invalid" };
-    return { ok: true, reopened: true, edge: 2 };
+    // C1-F10 (exhaustive dispatch): anything that is neither strand
+    // discriminant is no live strand — the two strands are jointly
+    // exhaustive, an unknown discriminant fails CLOSED (never falls
+    // through into strand (b)'s checks).
+    return { ok: false, refusal: "edge2-no-strand-proof" };
   }
 
   // Any other transition over a closed state: the general rule.
@@ -443,6 +511,13 @@ export function reopenEdgesOk(in_: ReopenEdgeInput): UpdateVerdict {
  * reference refused) — else `supersede-bad-target`, a no-op rejection
  * that appends NOTHING and creates NO obligation (the finding's
  * current disposition stands).
+ * SCOPE (G1 step-4 cycle-1 ledger NOTE): the register's clause that
+ * a supersedes target "must be OPEN" (§14.10.2 / mapping row t)
+ * governs the findingRef APPEND-ONLY edit route (a NEW finding
+ * supersedes an old one — the old record must still be open), NOT
+ * this update-to-supersedEd TARGET route enforced here; this
+ * predicate deliberately scopes to existing + strictly-backward +
+ * non-self (supervisor-adjudicated, not a violation of this module).
  */
 export function supersedeTargetOk(
   view: PrefixView,
@@ -476,14 +551,20 @@ export function supersedeTargetOk(
  *                        `residual-authority-missing`),
  *  - rejected-duplicate / superseded → supersedes-target validity.
  * Returns the reopen edge (forward-only marker) when a named edge
- * carried a transition over a closed finding.
+ * carried a transition over a closed finding. An update naming no
+ * `audit-finding` in the prefix refuses `target-not-found` (a no-op
+ * rejection — the target is ABSENT, not closed).
  */
 export function updateIntakeVerdict(
   view: PrefixView,
   update: AuditFindingUpdate,
 ): UpdateVerdict {
   const finding = view.findFinding(update.findingId);
-  if (finding === null) return { ok: false, refusal: "already-closed" }; // unknown target: no-op rejection
+  if (finding === null) {
+    // C1-F9: an unknown target is NOT a closure claim — the update
+    // names no `audit-finding` in the prefix (no-op rejection).
+    return { ok: false, refusal: "target-not-found" };
+  }
   if (!isUpdateShapeValid(update, finding.severity)) {
     switch (update.to) {
       case "accepted-fix":
@@ -500,12 +581,19 @@ export function updateIntakeVerdict(
   const closure = view.closureOf(update.findingId);
   if (closure !== null) {
     // Closed state: the two named edges are jointly exhaustive.
+    // C1-F2: edge (2)'s strand proof is a caller-resolved input
+    // fact (NDR-q inventory — both citations live in the update's
+    // authority chain); the view resolves it (null = no live strand,
+    // fail closed inside reopenEdgesOk). C1-F3: `currentClosure` and
+    // the carried finding are the view's own resolutions — reopen-
+    // EdgesOk re-checks them as a defense against divergent callers.
     return reopenEdgesOk({
       view,
       finding,
       currentClosure: closure,
       update,
       r4UncleanNeedsOwner: view.r4ChainUncleanNeedsOwner(update.findingId),
+      strandProof: view.strandProofOf(update, finding),
     });
   }
 
@@ -544,13 +632,24 @@ export function updateIntakeVerdict(
 }
 
 /* ─────────────────────────────────────────────────────────────────────
- * Self-check: the refusal-code surface is a CLOSED union (compile-time;
- * the record below enumerates every member so a new code forces a
- * review of this table — the mechanical analogue of the closed-set
- * doctrine for disposition-side diagnostics).
+ * Self-check: the refusal-code surface is a CLOSED union (C1-F7 —
+ * two lists, two directions, so neither check is vacuous):
+ *  - `__DISPOSITION_REFUSALS` (frozen runtime table): its entries are
+ *    typed `DispositionRefusal`, so an entry OUTSIDE the union fails
+ *    compilation — the SUBSET direction. A member added to the union
+ *    but NOT joined here compiles (that is why the table alone was
+ *    the vacuous self-check the audit named).
+ *  - `__REFUSAL_TOTALITY` (compile-time totality map,
+ *    `Record<DispositionRefusal, true>` over the same literal list):
+ *    a union member MISSING from this map fails compilation — the
+ *    TOTALITY direction.
+ * The test suite pins the two agree (map keys === table entries), so
+ * a new code forces a review of both, mirroring the closed-set
+ * doctrine for disposition-side diagnostics.
  * ─────────────────────────────────────────────────────────────────── */
-const __DISPOSITION_REFUSALS: readonly DispositionRefusal[] = Object.freeze([
+const __DISPOSITION_REFUSAL_LIST = [
   "already-closed",
+  "target-not-found",
   "edge1-bad-closure",
   "edge1-not-minor",
   "edge1-not-owner",
@@ -582,7 +681,31 @@ const __DISPOSITION_REFUSALS: readonly DispositionRefusal[] = Object.freeze([
   "refuted-baseline-unresolvable",
   "residual-authority-missing",
   "supersede-bad-target",
-]);
+] as const satisfies readonly DispositionRefusal[];
+// (subset direction: `satisfies` fails compilation if an entry is
+// outside the union; totality direction is the check below)
+
+const __DISPOSITION_REFUSALS: readonly DispositionRefusal[] =
+  Object.freeze(__DISPOSITION_REFUSAL_LIST);
+
+// Compile-time TOTALITY proof (C1-F7): resolves to `true` ONLY when
+// the literal list covers EVERY `DispositionRefusal` member — a
+// member missing from the list makes the type `never` and the pinned
+// assignment FAILS compilation.
+type __RefusalTotalityComplete =
+  DispositionRefusal extends (typeof __DISPOSITION_REFUSAL_LIST)[number] ? true : never;
+const __refusalTotality: __RefusalTotalityComplete = true;
+void __refusalTotality;
+
+/** Exported for the test suite's closed-set self-check: its key set
+ * MUST equal `dispositionRefusalCodes()` (runtime agreement of the
+ * two enumerations). Key COMPLETENESS over the union is the
+ * compile-time proof above (`__RefusalTotalityComplete`) — the cast
+ * here is safe precisely because that check fails compilation when
+ * the literal list omits (or duplicates away) a member. */
+export const __REFUSAL_TOTALITY: Record<DispositionRefusal, true> = Object.fromEntries(
+  __DISPOSITION_REFUSAL_LIST.map((c) => [c, true] as const),
+) as Record<DispositionRefusal, true>;
 
 /** Total-count guard used by the test suite (a code added to the union
  * without joining this table breaks `dispositionRefusalCodes()` — the
@@ -600,11 +723,3 @@ export const RESULT_SUPPORT_TABLE: Readonly<
   "accepted-fix": ["green"],
   "rejected-refuted": ["not-reproduced"],
 });
-
-/** sha256 of the module's rule set identity (drift pin for the test
- * suite's fixture digests; not a contract digest). */
-export function dispositionRuleSetDigest(): string {
-  return createHash("sha256")
-    .update(JSON.stringify(RESULT_SUPPORT_TABLE) + "\n" + __DISPOSITION_REFUSALS.join(","), "utf8")
-    .digest("hex");
-}
