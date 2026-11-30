@@ -1471,3 +1471,20 @@ test("v39 ruling: a ruling on a UNIQUE-match entry is a no-op (the ordinary path
   assert.equal(res.quiescent, true, "count-1 triple never enters the residual branch");
   assert.deepEqual(res.ownerHeld, []);
 });
+
+test("r8c1-F1 group rulings use each entry's own canonical act", () => {
+  const acts = [act({queueReceiptId: "r1"}), act({queueReceiptId: "r2", payload: "other"})];
+  const closed = ["ambiguous-log-match:1", "ambiguous-log-match:2"];
+  for (const refused of [false, true]) for (const mixed of [false, true]) {
+    const entries = [entry({seq: 1}), entry({seq: 2, queueReceiptId: "r3", payload: mixed ? "different" : "{}"})];
+    for (const ruled of [1, 2]) {
+      const scan = preDrainScan({ entries, acts, closedFaultIdentities: closed,
+        duplicateChannelOpenRecordIds: refused ? ["cor-1"] : [],
+        canonicalTwinRulings: [{faultIdentity: `ambiguous-log-match:${ruled}`, canonicalQueueReceiptId: "r2"}] });
+      const drift = scan.faults.filter(f => f.kind === "queue-receipt-divergence");
+      assert.deepEqual(drift.map(f => [f.seq, f.referenceReceiptId]), ruled === 1 ? [[1, "r2"], [2, "r1"]] : [[2, "r2"]]);
+      const payload = scan.faults.filter(f => f.kind === "queue-payload-divergence");
+      assert.deepEqual(payload.map(f => f.seq), [ruled]);
+    }
+  }
+});

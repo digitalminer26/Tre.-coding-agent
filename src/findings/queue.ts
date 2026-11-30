@@ -763,42 +763,19 @@ export function preDrainScan(input: ScanInput): ScanResult {
       // receipt AND bytes are pre-drain conditions even though the
       // refusal already holds the row (v38: no P2 check is
       // refused-channel-exempt).
-      const keptMatch = rulingAwareMatch(g[0]!, input.acts, rulings) // T3-F2: ambiguous set -> null, never an arbitrary twin; r7-F1: ruled twin resolves;
-      if (keptMatch !== null) {
-        for (const e of g) {
-          if (e.queueReceiptId !== keptMatch.queueReceiptId) {
-            faults.push({
-              kind: "queue-receipt-divergence",
-              seq: e.seq,
-              identity: triple(e),
-              entryReceiptId: e.queueReceiptId,
-              referenceReceiptId: keptMatch.queueReceiptId,
-            });
-          }
-          if (e.payload !== keptMatch.payload) {
-            faults.push({ kind: "queue-payload-divergence", seq: e.seq, identity: triple(e) });
-          }
+      // §14.12.2: a ruled entry compares against its own adjudicated act;
+      // without one, the §14.12.3 group anchor remains the drift reference.
+      for (const e of g) {
+        const matched = rulingAwareMatch(e, input.acts, rulings);
+        const reference = matched?.queueReceiptId ?? g[0]!.queueReceiptId;
+        if (e.queueReceiptId !== reference) {
+          faults.push({
+            kind: "queue-receipt-divergence", seq: e.seq, identity: triple(e),
+            entryReceiptId: e.queueReceiptId, referenceReceiptId: reference,
+          });
         }
-      } else {
-        // Terra v38 round-2 C3 T3-F1 (MAJOR): with NO unique matched
-        // act the mixed group still runs the drift pass ANCHOR-
-        // RELATIVE (reference = the first-appended row's receipt) —
-        // §14.12.3: a row byte-equal to the anchor has no payload
-        // conflict and its receipt drift IS `queue-receipt-divergence`
-        // (the three-row example (A,R1)(B,R1)(A,R2): seq 2 append-
-        // conflict, seq 3 receipt drift). v1 skipped the drift pass
-        // entirely on mixed groups, so with no act the drift side of
-        // the conflict never reached the retirement barrier.
-        for (const e of g) {
-          if (e.queueReceiptId !== g[0]!.queueReceiptId) {
-            faults.push({
-              kind: "queue-receipt-divergence",
-              seq: e.seq,
-              identity: triple(e),
-              entryReceiptId: e.queueReceiptId,
-              referenceReceiptId: g[0]!.queueReceiptId,
-            });
-          }
+        if (matched !== null && e.payload !== matched.payload) {
+          faults.push({ kind: "queue-payload-divergence", seq: e.seq, identity: triple(e) });
         }
       }
       continue; // conflicted group: anchor-P2/anchor-drift above, not the identical-payload pass
@@ -813,9 +790,11 @@ export function preDrainScan(input: ScanInput): ScanResult {
     // could never see the drift side of the same rows. Same reference
     // rule as the live path: the matched owner-act's receipt when the
     // act exists, else the first-appended entry's own receipt.
-    const matched = rulingAwareMatch(g[0]!, input.acts, rulings) // T3-F2: ambiguous set -> null, never an arbitrary twin; r7-F1: ruled twin resolves;
-    const reference = matched !== null ? matched.queueReceiptId : g[0]!.queueReceiptId;
+    // §14.12.2: each ruled entry uses its own adjudicated act;
+    // §14.12.3 falls back to the first entry when no act resolves.
     for (const e of g) {
+      const matched = rulingAwareMatch(e, input.acts, rulings);
+      const reference = matched?.queueReceiptId ?? g[0]!.queueReceiptId;
       if (e.queueReceiptId !== reference) {
         faults.push({
           kind: "queue-receipt-divergence",
@@ -909,45 +888,29 @@ export function preDrainScan(input: ScanInput): ScanResult {
       // coverage spans every durable entry. Reference for the receipt
       // half is the matched act (the group has no single reference:
       // payloads differ).
-      const keptMatch = rulingAwareMatch(group[0]!, input.acts, rulings) // T5-F1 (v38 round-2 C5): live branches too — ambiguous set -> null, anchor fallback below; r7-F1: ruled twin resolves;
-      if (keptMatch !== null) {
-        for (const e of group) {
-          if (e.queueReceiptId !== keptMatch.queueReceiptId) {
-            faults.push({
-              kind: "queue-receipt-divergence",
-              seq: e.seq,
-              identity: triple(e),
-              entryReceiptId: e.queueReceiptId,
-              referenceReceiptId: keptMatch.queueReceiptId,
-            });
-          }
-          if (e.payload !== keptMatch.payload) {
-            faults.push({ kind: "queue-payload-divergence", seq: e.seq, identity: triple(e) });
-          }
+      // §14.12.2: a ruled entry compares against its own adjudicated act;
+      // without one, the §14.12.3 group anchor remains the drift reference.
+      for (const e of group) {
+        const matched = rulingAwareMatch(e, input.acts, rulings);
+        const reference = matched?.queueReceiptId ?? group[0]!.queueReceiptId;
+        if (e.queueReceiptId !== reference) {
+          faults.push({
+            kind: "queue-receipt-divergence", seq: e.seq, identity: triple(e),
+            entryReceiptId: e.queueReceiptId, referenceReceiptId: reference,
+          });
         }
-      } else {
-        // Terra v38 round-2 C3 T3-F1 (MAJOR): live-path twin of the
-        // refused fix — no unique act, reference = the anchor row's
-        // receipt (§14.12.3 three-row example: seq 2 append-conflict,
-        // seq 3 queue-receipt-divergence, no matched act).
-        for (const e of group) {
-          if (e.queueReceiptId !== group[0]!.queueReceiptId) {
-            faults.push({
-              kind: "queue-receipt-divergence",
-              seq: e.seq,
-              identity: triple(e),
-              entryReceiptId: e.queueReceiptId,
-              referenceReceiptId: group[0]!.queueReceiptId,
-            });
-          }
+        if (matched !== null && e.payload !== matched.payload) {
+          faults.push({ kind: "queue-payload-divergence", seq: e.seq, identity: triple(e) });
         }
       }
       continue;
     }
     // Byte-identical payloads: the §14.12.3 drift algorithm.
-    const matched = rulingAwareMatch(group[0]!, input.acts, rulings) // T5-F1 (v38 round-2 C5): live branches too — ambiguous set -> null, anchor fallback below; r7-F1: ruled twin resolves;
-    const reference = matched !== null ? matched.queueReceiptId : group[0]!.queueReceiptId;
+    // §14.12.2: each ruled entry uses its own adjudicated act;
+    // §14.12.3 falls back to the first entry when no act resolves.
     for (const e of group) {
+      const matched = rulingAwareMatch(e, input.acts, rulings);
+      const reference = matched?.queueReceiptId ?? group[0]!.queueReceiptId;
       if (e.queueReceiptId !== reference) {
         faults.push({
           kind: "queue-receipt-divergence",
