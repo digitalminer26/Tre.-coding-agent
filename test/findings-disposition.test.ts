@@ -98,7 +98,7 @@ function run(over: Partial<ReproRun> & { id: string }): ReproRun {
 }
 
 function dispositionAct(
-  over: Partial<OwnerAct> & { id: string; reason?: string | null; findingId?: string; toStatus?: UpdateTo; fromStatus?: string },
+  over: Partial<OwnerAct> & { id: string; reason?: string | null; findingId?: string; toStatus?: UpdateTo; fromStatus?: string; reproRunRef?: string | null },
 ): OwnerAct {
   return {
     schema: "tre-supervisor/1",
@@ -111,7 +111,7 @@ function dispositionAct(
       fromStatus: over.fromStatus ?? "open",
       toStatus: over.toStatus ?? "accepted-fix",
       basisRef: null,
-      reproRunRef: null,
+      reproRunRef: over.reproRunRef ?? null,
       reason: over.reason === undefined ? "owner reason" : over.reason,
     },
     payloadDigest: "0".repeat(64),
@@ -1898,4 +1898,54 @@ test("cycle 3 terra: correction and duplicate edges interleave to a fixed point"
   assert.deepEqual(ownEffectiveSurvivor(view(f),"A"), {survivorId:"W",ownLinkOwnerAuthorized:false});
   f.retiredCorrectionEdges = new Set(["W"]);
   assert.deepEqual(ownEffectiveSurvivor(view(f),"M"), {survivorId:"V",ownLinkOwnerAuthorized:true});
+});
+
+test("owner disposition binds the act's repro run reference across open and reopening routes", () => {
+  const major = finding({ id: "F1" });
+  const minor = finding({ id: "M1", severity: "minor" });
+  const f = fx({
+    findings: new Map([["F1", major], ["M1", minor]]),
+    runs: new Map([
+      ["R1", run({ id: "R1", result: "green" })],
+      ["R2", run({ id: "R2", result: "green" })],
+      ["RR1", run({ id: "RR1", result: "not-reproduced" })],
+      ["RR2", run({ id: "RR2", result: "not-reproduced" })],
+    ]),
+    order: ["F1", "M1"],
+  });
+  const v = view(f);
+  for (const [to, authorized, substituted] of [
+    ["accepted-fix", "R1", "R2"],
+    ["rejected-refuted", "RR1", "RR2"],
+  ] as const) {
+    f.acts.set("A", dispositionAct({ id: "A", toStatus: to, reproRunRef: authorized }));
+    const candidate = update({ to, dispositionBy: "owner", authority: "A", reason: "owner reason", reproRunRef: authorized });
+    assert.deepEqual(updateIntakeVerdict(v, candidate), { ok: true, reopened: false });
+    assert.deepEqual(updateIntakeVerdict(v, { ...candidate, reproRunRef: substituted }),
+      { ok: false, refusal: "disposition-act-payload-mismatch" });
+  }
+  f.closures.set("M1", "superseded");
+  f.acts.set("A1", dispositionAct({ id: "A1", findingId: "M1", fromStatus: "superseded" }));
+  const edge1 = update({ findingId: "M1", dispositionBy: "owner", authority: "A1", reason: "owner reason" });
+  assert.deepEqual(reopenEdgesOk({ view: v, finding: minor, currentClosure: "superseded", update: edge1 }),
+    { ok: true, reopened: true, edge: 1 });
+  f.acts.set("A1", dispositionAct({ id: "A1", findingId: "M1", fromStatus: "superseded", reproRunRef: "R1" }));
+  assert.deepEqual(reopenEdgesOk({ view: v, finding: minor, currentClosure: "superseded", update: edge1 }),
+    { ok: false, refusal: "edge1-act-payload-mismatch" });
+
+  // Edge (2), strand (a): a fully placed withdrawal proof and member
+  // closure provide a valid control; only the act's run reference changes.
+  const survivor = finding({ id: "S0", origin: "owner", originRef: null, ownerActRef: "FA-S0" });
+  f.findings.set("S0", survivor);
+  f.order.unshift("S0");
+  f.closureUpdates.set("M1", update({ id: "U-M1", findingId: "M1", to: "superseded", dispositionBy: "owner", supersedes: "S0" }));
+  f.integrity.set("D-WD", { outcome: "withdrawn", faultId: "FLT", actId: "DA" });
+  f.faults.set("FLT", { actId: "FA-S0" });
+  const edge2 = update({ findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "A2", reason: "owner reason" });
+  const edge2Input = { view: v, finding: minor, currentClosure: "superseded" as const, update: edge2,
+    r4UncleanNeedsOwner: true, strandProof: { strand: "a" as const, survivorFindingId: "S0", withdrawalDispositionRecordId: "D-WD" } };
+  f.acts.set("A2", dispositionAct({ id: "A2", findingId: "M1", fromStatus: "superseded", toStatus: "closed-residual" }));
+  assert.deepEqual(reopenEdgesOk(edge2Input), { ok: true, reopened: true, edge: 2 });
+  f.acts.set("A2", dispositionAct({ id: "A2", findingId: "M1", fromStatus: "superseded", toStatus: "closed-residual", reproRunRef: "R1" }));
+  assert.deepEqual(reopenEdgesOk(edge2Input), { ok: false, refusal: "edge2-act-payload-mismatch" });
 });

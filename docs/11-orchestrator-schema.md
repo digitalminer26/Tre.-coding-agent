@@ -3649,6 +3649,14 @@ structural, same posture as F53 (mint, don't trust):
     Validation: the `audit-finding-update` record's `reason` must
     EQUAL the act payload's `reason` (both single-line, ≤1000 chars);
     mismatch ⇒ the update is refused (`disposition-reason-mismatch`).
+    Owner direction (2026-12-01): for every owner-authored disposition,
+    the update's `reproRunRef` MUST equal the referenced act payload's
+    `reproRunRef`, including explicit null; a mismatch is refused as
+    `disposition-act-payload-mismatch` on open targets,
+    `edge1-act-payload-mismatch` on reopening edge (1), or
+    `edge2-act-payload-mismatch` on reopening edge (2). This binds the
+    run selected in the owner-confirmed payload to the resulting update;
+    it does not replace the applicable run-evidence validation.
     Vectors: minor accepted-fix, act reason "docs-only, owner accepted"
     + record reason equal ⇒ VALID; same with record reason "" ⇒
     refused; record reason differing by one char ⇒ refused.

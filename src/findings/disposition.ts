@@ -218,7 +218,7 @@ export type DispositionRefusal =
   | "edge2-no-strand-proof" // no live strand of either kind (fail closed)
   | "edge2-strand-proof-unplaced" // terra F5: view's placement witness false — the proof is not carried by the update's authority chain (NDR-q: "both citations in the update's authority")
   | "disposition-act-unresolved" // open-target owner route: authority names no owner finding-disposition act (round-3 F6)
-  | "disposition-act-payload-mismatch" // act resolves but names another finding/transition (round-3 F6)
+  | "disposition-act-payload-mismatch" // act names a different finding, transition, or repro run
   | "disposition-reason-mismatch" // update.reason != act payload.reason (§14.10.3 canonical code; every owner route but edge (1), which pins its own codes)
   | "disposition-from-status-mismatch" // act payload.fromStatus != the finding's current state (§14.10.3 closed payload; round-3 F6)
   | "edge2-chain-not-unclean" // r4 evaluation does not currently fire UNCLEAN+needs-owner
@@ -297,10 +297,7 @@ export function greenRunOk(
 
 /** The owner finding-disposition ACT behind an owner update (act-bound
  * authority): resolves, op `finding-disposition`, payload names this
- * finding and this transition. */
-/** The owner finding-disposition ACT behind an owner update (act-bound
- * authority): resolves, op `finding-disposition`, payload names this
- * finding and this transition. The refusal codes are supplied per
+ * finding, transition and repro run. The refusal codes are supplied per
  * route (edge (1) and edge (2) name their own codes). */
 function ownerDispositionActOk(
   view: PrefixView,
@@ -314,8 +311,10 @@ function ownerDispositionActOk(
   if (act === null || act.op !== "finding-disposition") {
     return { ok: false, refusal: refusals.unresolved };
   }
-  const p = act.payload as { findingId?: string; toStatus?: string };
-  if (p.findingId !== findingId || p.toStatus !== toStatus) {
+  const p = act.payload as { findingId?: string; toStatus?: string; reproRunRef?: string | null };
+  // The owner authorizes the referenced run as well as the transition:
+  // a different update reference cannot be substituted after confirmation.
+  if (p.findingId !== findingId || p.toStatus !== toStatus || p.reproRunRef !== update.reproRunRef) {
     return { ok: false, refusal: refusals.mismatch };
   }
   return { ok: true, act };
@@ -1021,7 +1020,11 @@ function ownerActPayloadOk(
   if (update.dispositionBy !== "owner") return { ok: true };
   const act = view.findOwnerDispositionAct(update);
   if (act === undefined) return { ok: false, refusal: "disposition-act-unresolved" };
-  if (act.payload.findingId !== update.findingId || act.payload.toStatus !== update.to) {
+  if (
+    act.payload.findingId !== update.findingId ||
+    act.payload.toStatus !== update.to ||
+    act.payload.reproRunRef !== update.reproRunRef
+  ) {
     return { ok: false, refusal: "disposition-act-payload-mismatch" };
   }
   if (update.reason !== act.payload.reason) {
