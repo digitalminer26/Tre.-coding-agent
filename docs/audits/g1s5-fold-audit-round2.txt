@@ -1,0 +1,87 @@
+## Confirmation audit
+
+**Audited code:** commit `46e7863`; the checked-out HEAD was `24387d0`, a subsequent prompt-only commit. The five fold files had no differences from `46e7863`. The working tree remained clean.
+
+### Findings
+
+#### MAJOR 1 — The condition carrier cannot identify eventful faults
+
+**Register:** NDR-h, §14.10.0, lines 1871–1888, defines an intake-refusal fault’s identity as `(actId, failingCheck, refusalRecordId)`. NDR-m, lines 2025–2030, makes each **undispositioned fault condition** the relevant finalization predicate. NDR-h also requires a later distinct forged-refusal attempt not to be suppressed by a disposed fault.
+
+**Executed repro:** calling `terminalStateOf` with disposed damage and two open intake-refusal entries returned:
+
+```text
+openConditions: ["intake-refusal", "intake-refusal"]
+class: O
+```
+
+Converting that list to a set produces only `["intake-refusal"]`. More fundamentally, `ActFaultView` does not accept `refusalRecordId`, so the output cannot distinguish *which* two refusal events remain open. Array order preserves multiplicity, and the current `stateClassMembership` boolean correctly remains O; I did **not** demonstrate a current consumer incorrectly closing a boundary. But this list is documented as carrying condition identities, and it cannot supply the identities required to associate independent conditions with their dispositions. The convergence note discloses the collision, but disclosure does not make the carrier an identity.
+
+**Fix direction:** carry an event identifier in `ActFaultView` and a structured or otherwise unambiguous condition identity in the result; the enclosing act can supply `actId` if its scope is explicit. Test two distinct open refusal IDs, then disposition each independently.
+
+#### MAJOR 2 — Drift-resolution target liveness remains unexpressed
+
+**Register:** NDR-o, §14.10.0, lines 2181–2194, requires the named refusal to be **currently live**: valid, terminal-by-refusal, and standing after replay. It separately excludes resolved and fault-invalid refusals, and says re-adjudication replaces the act’s terminality.
+
+**Executed repro:** `driftResolution` returned `null` for a withdrawn resolution naming R1 with a matching refusal record, `faultInvalid: false`, and `alreadyResolved: false`. The view has no field for whether R1 is the *current terminal-by-refusal* target. Consequently the same input represents both a live target and a valid, unresolved record that replay does not classify as the current terminal refusal; the classifier cannot distinguish them.
+
+The new laterness and filing-kind booleans appropriately establish a caller-verified-fact boundary for those facts, and both fail closed when absent or false. But the general JSDoc statement that the view is “verified” does not add an expressible liveness fact: `faultInvalid: false` and `alreadyResolved: false` are not themselves an assertion of current terminality. No production replay caller exists to close that gap.
+
+**Fix direction:** require a replay-verified current-live-target fact, or provide sufficient replay state to derive it, and reject its absence or false value. Pin a non-current but unresolved target as well as the existing invalid and resolved cases.
+
+## Round-1 dispositions
+
+| Finding | Assessment | Evidence |
+|---|---|---|
+| **F1** | **PARTIALLY FIXED** | Later filing kind and strict laterness are required verified facts and checked fail-closed. Current target liveness remains unexpressed; see Major 2. |
+| **F2** | **PARTIALLY FIXED** | The executed disposed-damage/open-refusal vector returns `terminal-by-damage`, carries the open condition, and returns O. Eventful identity is lost; see Major 1. |
+| **F3** | **FIXED** | HANDOFF now describes the singleton/fresh-instance test as a seam contract, explicitly defers the fold fake-vs-real differential, and acknowledges existing fold effect/finalization logic. |
+| **F4** | **FIXED** | The blanket every-guard claim was narrowed; the diff adds the requested coupling, terminal-state, and cycle-detection mutants and pins. I inspected these additions but did not independently run the mutation sweep. |
+
+## Other checks and limitations
+
+- **Cancellation and retirement:** I executed both combinations with an open refusal. They retain an O condition. NDR-l says the cancelled act or retired claim itself owes nothing, while NDR-m describes independent undispositioned fault conditions. I cannot establish from the register that these combinations are reachable or that an independent fault is extinguished by cancellation/retirement, so I am **not filing** either as a defect.
+- **O dominance:** The implemented short-circuit preserves the tested independent open fault’s O classification. It does not by itself prove that a single `"B" | "O"` return preserves simultaneous boundary append-blocking information for every future consumer; no such consumer was demonstrated here.
+- **Worker invariant deviation:** **REGISTER-CORRECT.** An ordinary outstanding effect can be `open` without any fault. NDR-l’s taxonomy and the §14.12.2 B row distinguish that from an undispositioned fault condition. Therefore `state === "open" ⇒ openConditions.length > 0` is not a valid universal invariant.
+- **Verification:** `node --test dist/test/findings-faults.test.js` passed **40/40**. I did not rerun the build, mutation sweep, or full gate: those commands write build output or temporarily mutate tracked source, so their reported harness results remain unverified by this read-only audit. All findings above were reproduced with executed probes.
+
+**Verdict: CHANGES REQUESTED**  
+**Counts: 0 blockers / 2 majors / 0 minors**  
+**Blockers:** none.  
+**Majors:** eventful open-condition identities are lost; current drift-resolution target liveness cannot be expressed or checked.  
+**Minors:** none.
+
+---
+
+## Harness triage of round-2 findings (register-checked, HEAD `46e7863`)
+
+- **MAJOR 1 — VALID.** `ActFaultView` carries no `refusalRecordId`
+  (confirmed in source), so `openConditions` (failingCheck-alone)
+  cannot distinguish distinct eventful intake-refusal identities,
+  while NDR-h defines the fault identity as
+  `(actId, failingCheck, refusalRecordId)` and NDR-m makes each
+  undispositioned condition the finalization predicate. Fix shape:
+  add `refusalRecordId: string | null` to `ActFaultView` (required
+  non-null for `intake-refusal`, null otherwise — mirroring the
+  existing `faultIdentity` rule at faults.ts ~427), carry
+  `faultIdentity`-shaped strings in `openConditions`; two-open-
+  distinct-IDs + independent-disposition pin tests; mutants for the
+  identity downgrade.
+- **MAJOR 2 — VALID.** NDR-o requires the resolution target be a
+  CURRENTLY LIVE (terminal-by-refusal, standing) refusal;
+  `faultInvalid:false` + `alreadyResolved:false` are negative flags
+  and cannot express positive current-liveness (auditor's executed
+  probe: withdrawn resolution on a non-current, valid, unresolved
+  record admits). Fix shape: same caller-verified-fact pattern as
+  F1 — add required `currentLiveTarget: boolean` to
+  `ResolutionTargetView`, reject `!== true` fail-closed, pin the
+  non-current-but-unresolved case; mutants.
+- Round-1 dispositions accepted: F3/F4 FIXED; F1/F2 PARTIALLY FIXED
+  via the two majors above.
+- Auditor's non-filings accepted (cancellation/retirement + O-
+  dominance: register silent, not filed; invariant deviation ruled
+  REGISTER-CORRECT).
+
+**Recommended next step:** one more terra worker fold (two view-
+field additions + fail-closed checks + pin tests + mutants), then
+round-3 confirmation. Awaiting owner go.

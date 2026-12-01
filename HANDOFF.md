@@ -1,3 +1,16 @@
+## 2026-12-01 — g1s5 fold CONFIRMATION AUDIT (terra, round 2): CHANGES REQUESTED 0/2/0 — both majors VALID; owner go requested for fold-2
+
+Round-2 adversarial audit of the fold at `46e7863` (raw report +
+register-checked triage: `docs/audits/g1s5-fold-audit-round2.txt`):
+F3/F4 **FIXED**, F1/F2 **PARTIALLY FIXED** — MAJOR 1: `openConditions`
+cannot carry eventful identity (`ActFaultView` lacks
+`refusalRecordId`; NDR-h identity is `(actId, failingCheck,
+refusalRecordId)`); MAJOR 2: NDR-o current-target liveness still
+unexpressible (negative flags only). Worker invariant deviation ruled
+REGISTER-CORRECT by the auditor. Fix shapes for both majors are the
+established caller-verified-fact pattern (small, fail-closed).
+Awaiting owner go for a second worker fold + round-3 confirmation.
+
 ## 2026-12-01 — g1s5 post-close audit fold — VERIFIED BY HARNESS, COMMITTED
 
 F1–F4 addressed by terra as worker (work-order
