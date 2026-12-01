@@ -1,3 +1,42 @@
+## 2026-12-01 — G1 STEP 4 (`disposition.ts`, g1s4) CLOSED; evidence-note correction committed; NEXT = step 5 (`faults.ts`), owner-started
+
+**g1s4 arc (steps table: `docs/audits/g1-implementation-mapping.md`):**
+`disposition.ts` — NDR-b/p/s — landed at `79fdc11` and converged through
+four review cycles (`0e4245f`…`b7a807d`): terra rounds 1–3 folded
+(NDR-n total fold wired, own-effective-survivor binding on both edge-2
+strands, owner-act authority resolution, reproRunRef bound to the update
+across open/reopening routes); cycle-4 was mutation testing — the full
+82-mutant single-suite sweep (`scratch/c4/sweep8-single.out`, scratch is
+unversioned) reported 82/82 killed, 0 survivors, after 14 pin-tests were
+written against the sweep's survivors (`9fd194b`).
+
+**Final fold (`cde34f5`):** all three cyclic own-chain walk probes now run
+in directly spawned killable children with 5 s deadlines
+(`cycle 4 pin own-correction-cycle-off`, `C2-F2e`, `ROUND-3 F2e`) — a
+cycle-guard regression fails a test instead of hanging the suite. Gate at
+close: `npx tsc` clean, full suite **3,466 tests, 3,452 pass / 0 fail /
+14 skipped** (rerun; the first run's single `attempt-kill-window` W2 fail
+is the known load-flaky real-SIGTERM timing test, green in isolation).
+
+**Evidence honesty note (post-commit audit of `cde34f5`, in
+`docs/audits/g1-disposition-cycle4-mutation.md`):** the sweep's two
+timeout classifications were NOT reclassified to assertion-level kills —
+the bounded-child reruns fail the PARENT via the child hitting its 5 s
+deadline (consistent with the removed guards looping, but slow child
+startup could also trigger the deadline). They remain recorded as timeout
+kills; the suite-hang fix stands regardless. The earlier "reclassified as
+genuine behavioral kills" wording (and the matching clause of the
+`cde34f5` message) is corrected by the follow-up commit here.
+
+**Lane state:** `src/` untouched by this follow-up; cycle-4 has no
+schema Change-Ledger row (test-only cycle, per the note). The
+`--all`-parallel sweep mode stays unreliable under load — sequential
+single-suite (~13 s/mutant) is the reliable path. NEXT: **step 5
+`faults.ts`** (NDR-g/h/o, real impl behind the `FaultsIfc` seam; the
+fold fake-vs-real differential test lands with it) — owner starts it.
+
+---
+
 ## 2026-11-27 — BACKLOG ITEM 2 DONE: README CI status badge (last optional item closed — backlog EMPTY)
 
 `README.md` Status section gains the shields dynamic badge for the CI
