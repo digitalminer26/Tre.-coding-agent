@@ -340,8 +340,8 @@ export function filingActIdFromFinding(finding: AuditFinding): string | null {
  *    linearity (step 1) admits AT MOST ONE live correction per
  *    target — zero ⇒ the walk continues along the closer's
  *    `supersedes`; exactly one (its `correctionOf` edge unretired,
- *    and the corrector itself not closed `rejected-refuted`) ⇒ it IS
- *    the effective survivor; two-or-more unretired successors ⇒ the
+ *    including a refuted intermediate) ⇒ traverse it toward the live
+ *    tip or tip-most refuted member; two-or-more unretired successors ⇒ the
  *    `correction-ambiguity` case — no effective survivor, fail
  *    closed (`null`). Retired edges (v35 `lineage-edge-retire`) are
  *    excluded from the live set (D2(i): forward-only exclusion from
@@ -397,10 +397,10 @@ export function ownEffectiveSurvivor(
       if (live.length > 1) return null; // `correction-ambiguity` → fail closed
       if (live.length === 1) {
         const corrector: AuditFinding | undefined = live[0];
-        // A corrector itself closed `rejected-refuted` is not a LIVE
-        // successor (its own refutation superseded the correction):
-        // its edge is inert for this walk.
-        if (corrector !== undefined && view.closureOf(corrector.id) !== "rejected-refuted") {
+        // Refuted intermediate correctors remain lineage members: their
+        // successors may be live, and otherwise the last refuted member
+        // is the tip-most survivor of the no-live-tip branch.
+        if (corrector !== undefined) {
           if (visited.has(corrector.id)) return null;
           visited.add(corrector.id);
           current = corrector.id;

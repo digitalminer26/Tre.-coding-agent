@@ -1522,6 +1522,10 @@ test("cycle 2: edge (1) refuses a non-owner attempt with edge1-not-owner (act-sh
   });
   f.closures.set("F1", "superseded");
   const v = view(f);
+  f.acts.set("A1", dispositionAct({ id: "A1", fromStatus: "superseded" }));
+  assert.deepEqual(reopenEdgesOk({ view: v, finding: minor, currentClosure: "superseded",
+    update: update({ dispositionBy: "owner", authority: "A1", reason: "owner reason" }) }),
+    { ok: true, reopened: true, edge: 1 });
   // orchestrator carrying a perfect exception-shaped update: the
   // identity gate is the FIRST edge-1 condition after the closure
   // check — it fires before the (valid) act is ever consulted.
@@ -1557,12 +1561,14 @@ test("cycle 2: edge (1) act for another finding/transition refuses edge1-act-pay
     order: ["F1"],
   });
   f.closures.set("F1", "superseded");
+  f.acts.set("A-OK", dispositionAct({ id: "A-OK", fromStatus: "superseded" }));
   const v = view(f);
   const go = (authority: string) => reopenEdgesOk({
     view: v, finding: minor, currentClosure: "superseded",
     update: update({ to: "accepted-fix", dispositionBy: "owner", authority, reproRunRef: null, reason: "owner reason" }),
     r4UncleanNeedsOwner: true,
   });
+  assert.deepEqual(go("A-OK"), { ok: true, reopened: true, edge: 1 });
   assert.equal((go("A-FOREIGN") as { refusal: string }).refusal, "edge1-act-payload-mismatch",
     "cycle 2: an edge-(1) act naming another finding refuses edge1-act-payload-mismatch");
   assert.equal((go("A-TOSTATUS") as { refusal: string }).refusal, "edge1-act-payload-mismatch",
@@ -1677,4 +1683,28 @@ test("cycle 2: composing rule re-maps every refutationOk sub-reason to its top-l
   );
   // Control: the same run resolves fine once the baseline exists.
   assert.deepEqual(go("RBASE"), { ok: true, reopened: false });
+});
+
+test("cycle 2 terra: refuted correction intermediates reach live or tip-most survivor, including branches and retirement", () => {
+  const entries = [finding({id: "A"}), finding({id: "B", correctionOf: "A"}),
+    finding({id: "C", correctionOf: "B"}), finding({id: "D"}), finding({id: "E"})];
+  const f = fx({findings: new Map(entries.map(x => [x.id, x])), order: entries.map(x => x.id)});
+  for (const id of ["A", "B"]) {
+    f.closures.set(id, "rejected-refuted");
+    f.closureUpdates.set(id, update({findingId: id, to: "rejected-refuted", reproRunRef: `R${id}`}));
+    f.runs.set(`R${id}`, run({id: `R${id}`, findingId: id, result: "not-reproduced"}));
+  }
+  for (const id of ["D", "E"]) {
+    f.closures.set(id, "rejected-duplicate");
+    f.closureUpdates.set(id, update({findingId: id, to: "rejected-duplicate", supersedes: "A", dispositionBy: "owner"}));
+  }
+  for (const id of ["D", "E"]) assert.deepEqual(ownEffectiveSurvivor(view(f), id), {survivorId: "C", ownLinkOwnerAuthorized: true});
+  f.closures.set("C", "rejected-refuted");
+  f.closureUpdates.set("C", update({findingId: "C", to: "rejected-refuted", reproRunRef: "RC"}));
+  f.runs.set("RC", run({id: "RC", findingId: "C", result: "not-reproduced"}));
+  assert.deepEqual(ownEffectiveSurvivor(view(f), "D"), {survivorId: "C", ownLinkOwnerAuthorized: true});
+  f.retiredCorrectionEdges = new Set(["C"]);
+  assert.deepEqual(ownEffectiveSurvivor(view(f), "D"), {survivorId: "B", ownLinkOwnerAuthorized: true});
+  f.findings = new Map([...f.findings].reverse());
+  assert.deepEqual(ownEffectiveSurvivor(view(f), "E"), {survivorId: "B", ownLinkOwnerAuthorized: true});
 });
