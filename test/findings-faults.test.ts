@@ -378,7 +378,9 @@ test("kind tables: damage / withdrawn-only / disjointness pin", () => {
 
 /* ── NDR-l: terminal taxonomy, state-by-state table vector ─────────── */
 
-const fault = (failingCheck: ActFaultView["failingCheck"], disposed: boolean, outcome: ActFaultView["dispositionOutcome"] = null): ActFaultView => ({
+const fault = (failingCheck: ActFaultView["failingCheck"], disposed: boolean, outcome: ActFaultView["dispositionOutcome"] = null, refusalId = "R1"): ActFaultView => ({
+  actId: "A1",
+  refusalRecordId: failingCheck === "intake-refusal" ? refusalId : null,
   failingCheck,
   disposed,
   dispositionOutcome: disposed ? outcome : null,
@@ -499,7 +501,7 @@ test("ndr-l pin: damage terminality preserves the open refusal condition", () =>
   );
   assert.equal(r.state, "terminal-by-damage");
   assert.equal(r.claimRetired, false);
-  assert.deepEqual(r.openConditions, ["intake-refusal"]);
+  assert.deepEqual(r.openConditions, ["A1|intake-refusal|R1"]);
   assert.equal(stateClassMembership(r), "O");
   // withdrawn damage retires the claim even with a refusal fault in
   // the set — retirement keys on the DAMAGE set only:
@@ -517,6 +519,17 @@ test("ndr-l pin: damage terminality preserves the open refusal condition", () =>
   assert.deepEqual(r2.openConditions, []);
 });
 
+test("ndr-h/m: distinct open refusal identities survive independent disposition", () => {
+  const r1 = fault("intake-refusal", false, null, "R1");
+  const r2 = fault("intake-refusal", false, null, "R2");
+  const both = terminalStateOf(ts({ faults: [r1, r2] }));
+  assert.deepEqual(both.openConditions, ["A1|intake-refusal|R1", "A1|intake-refusal|R2"]);
+  assert.equal(stateClassMembership(both), "O");
+  const remaining = terminalStateOf(ts({ faults: [{ ...r1, disposed: true, dispositionOutcome: "refiled" }, r2] }));
+  assert.deepEqual(remaining.openConditions, ["A1|intake-refusal|R2"]);
+  assert.equal(stateClassMembership(remaining), "O");
+});
+
 test("ndr-l pin: MIXED intake-refusal dispositions — WITHDRAWN dominates refiled", () => {
   // one refiled + one withdrawn refusal ⇒ the withdrawn chain decides
   // (a preference for refiled would wrongly reach terminal-by-
@@ -532,6 +545,7 @@ test("ndr-l pin: MIXED intake-refusal dispositions — WITHDRAWN dominates refil
 function targetView(over: Partial<ResolutionTargetView> = {}): ResolutionTargetView {
   return {
     refusal: refusal(),
+    currentLiveTarget: true,
     faultInvalid: false,
     alreadyResolved: false,
     refusedActClaim: "claim text",
@@ -546,6 +560,13 @@ const op = (over: Partial<DriftResolutionOperands> = {}): DriftResolutionOperand
   outcome: "withdrawn",
   newActId: null,
   ...over,
+});
+
+test("ndr-o: a valid unresolved non-current target fails closed for both outcomes", () => {
+  const view = targetView({ currentLiveTarget: false, newAct: { isAuditFiling: true, laterThanRefusedAct: true, effectApplied: true, claim: "claim text" } });
+  assert.equal(driftResolution(op(), view), "resolution-target-not-live");
+  assert.equal(driftResolution(op({ outcome: "refiled", newActId: "A2" }), view), "resolution-target-not-live");
+  assert.equal(driftResolution(op(), { ...view, currentLiveTarget: undefined as unknown as boolean }), "resolution-target-not-live");
 });
 
 test("ndr-o-liveness: withdrawn against a live refusal is admissible; newActId must be null", () => {
@@ -613,10 +634,10 @@ test("ndr-o: same or earlier act and non-filing cannot resolve", () => {
 test("ndr-l: open fault conditions survive independently and in order", () => {
   const r = terminalStateOf(ts({ faults: [fault("effect-record", false), fault("intake-refusal", false)] }));
   assert.equal(r.state, "open");
-  assert.deepEqual(r.openConditions, ["effect-record", "intake-refusal"]);
+  assert.deepEqual(r.openConditions, ["A1|effect-record", "A1|intake-refusal|R1"]);
   assert.ok(r.openConditions.length >= 1);
   assert.equal(stateClassMembership(r), "O");
-  assert.equal(stateClassMembership({ state: "readjudication-owed", claimRetired: false, openConditions: ["intake-refusal"] }), "O");
+  assert.equal(stateClassMembership({ state: "readjudication-owed", claimRetired: false, openConditions: ["A1|intake-refusal|R1"] }), "O");
 });
 
 test("ndr-o pin: refiled WITHOUT newActId is refused even when a live applied newAct exists", () => {

@@ -534,6 +534,10 @@ export function isTerminalEffectState(s: ActEffectState): boolean {
 
 /** One fault as the terminal-state fold consumes it. */
 export interface ActFaultView {
+  /** Faulted act; callers scope this view to the act being folded. */
+  actId: string;
+  /** NDR-h mint nullability: non-null iff intake-refusal, null otherwise. */
+  refusalRecordId: string | null;
   failingCheck: FailingCheck;
   /** disposed by a `filing-integrity-disposition` record */
   disposed: boolean;
@@ -566,8 +570,10 @@ export interface TerminalStateInput {
 /** Classification and independent surviving fault conditions. NDR-l: "An
  * `intake-refusal` fault: open ⇒ class O"; NDR-m counts the
  * UNDISPOSITIONED fault CONDITION. Per-kind effect results do not erase
- * other faults. Identities use failingCheck alone: distinct eventful
- * intake-refusal identities can collide because this view lacks record IDs. */
+ * other faults. Conditions carry NDR-h faultIdentity identities; multiplicity
+ * is retained in array order. Consumers MUST NOT deduplicate: doing so is
+ * a consumer defect for eventful kinds. Inputs assume mint-validated records,
+ * including NDR-h nullability and per-act scoping; no new validation is done. */
 export interface TerminalStateResult {
   state: ActEffectState;
   claimRetired: boolean;
@@ -605,7 +611,7 @@ export interface TerminalStateResult {
  *  5. applied ⇒ applied; else "open".
  */
 export function terminalStateOf(in_: TerminalStateInput): TerminalStateResult {
-  const openConditions = in_.faults.filter((f) => !f.disposed).map((f) => f.failingCheck);
+  const openConditions = in_.faults.filter((f) => !f.disposed).map((f) => faultIdentity(f));
   if (in_.cancelledCure) return { state: "terminal-by-cancellation", claimRetired: false, openConditions };
 
   const damage = in_.faults.filter((f) => isDamageKind(f.failingCheck));
@@ -706,6 +712,9 @@ export interface ResolutionTargetView {
   /** the refusal record named by `refusalRecordId` (null ⇒ no record
    * with that id resolves at all) */
   readonly refusal: AuditFilingIntakeRefusal | null;
+  /** Replay-verified: the named refusal is the act's current standing
+   * terminal-by-refusal target, not merely a valid unresolved record. */
+  readonly currentLiveTarget: boolean;
   /** the refusal was adjudicated fault-INVALID (fault-superseded —
    * e.g. the group withdrawal permanently superseded R1): NEVER a
    * resolution target, regardless of anything else */
@@ -733,6 +742,7 @@ export interface ResolutionTargetView {
  * `cure-*` precedent; §14.10.3 op entry + NDR-o):
  *  - `resolution-target-unknown` — refusalRecordId resolves to no
  *    refusal record of `refusedActId`;
+ *  - `resolution-target-not-live` — caller has not verified current live target;
  *  - `resolution-target-fault-invalid` — names a fault-superseded
  *    INVALID refusal (excluded from the target set by definition;
  *    replay needs no case split);
@@ -754,6 +764,7 @@ export function driftResolution(t: DriftResolutionOperands, view: ResolutionTarg
   if (view.refusal === null) return "resolution-target-unknown";
   if (view.refusal.refusedActId !== t.refusedActId) return "resolution-target-unknown";
   if (view.refusal.id !== t.refusalRecordId) return "resolution-target-unknown";
+  if (view.currentLiveTarget !== true) return "resolution-target-not-live";
   if (view.faultInvalid) return "resolution-target-fault-invalid";
   if (view.alreadyResolved) return "resolution-already-resolved";
   if (t.outcome === "withdrawn") {

@@ -132,3 +132,20 @@ gate runs exited 0 using workspace-external log files; `/tmp` redirection
 was denied by the sandbox. The requested vitest invocation exits 1 because
 these tests use `node:test`, not Vitest; the native Node runner passes all
 40 tests, including after sweep restoration.
+
+## Round-2 audit fold-2 — event identities and current liveness
+
+NDR-h and NDR-m: the terminal view assumes mint-validated, per-act
+records; it carries actId and the NDR-h nullable refusalRecordId and
+uses the existing `faultIdentity` authority for each open condition.
+Order and multiplicity are preserved; consumers must not deduplicate.
+Tests pin two distinct refusal events, independent disposition, and the
+coexisting disposed-damage/open-refusal case.
+
+NDR-o: `currentLiveTarget` is a required caller/replay-verified fact;
+false or omitted fails closed with `resolution-target-not-live`, for
+both outcomes. The earlier resolved and invalid checks remain separate.
+Three mutants target the two identity downgrades and the deleted live
+check. The previous invariant limitation remains register-correct under
+NDR-l and §14.12.2; no additional register contradiction was found.
+Gate logs are retained in `.terra-work/` for this run.

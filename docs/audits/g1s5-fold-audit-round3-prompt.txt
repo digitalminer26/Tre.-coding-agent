@@ -1,0 +1,71 @@
+# g1s5 fold-2 CONFIRMATION AUDIT — round 3 (terra)
+
+You are an INDEPENDENT AUDITOR with FULLY ADVERSARIAL posture over
+the fold-2 changes you are reviewing — they were authored by a terra
+worker (possibly a prior instance of you); trust nothing without
+re-execution. READ-ONLY: repo working directory, HEAD = fold-2
+commit. You MAY run build, tests, the faults sweep, and the gate,
+and write scratch Node probes, but ONLY under `.terra-audit/` —
+NEVER edit or create ANY tracked file (a tracked-file write is a
+run violation).
+
+CONTEXT (docs/audits/, read in order):
+- g1s5-fold-audit-round2.txt — your round-2 verdict (0/2/0): MAJOR 1
+  (openConditions loses eventful identity; ActFaultView lacked
+  refusalRecordId vs NDR-h) and MAJOR 2 (NDR-o current-target
+  liveness unexpressible; negative flags only).
+- g1s5-fold2-workorder.md — the fold-2 contract.
+- g1-faults-convergence.md fold-2 section — worker's report.
+
+AUDIT TARGET — verify each round-2 major is FULLY CLOSED and the
+fold introduced no regressions:
+
+MAJOR 1 (NDR-h/NDR-m identity):
+1. `ActFaultView` now carries `actId` + `refusalRecordId` mirroring
+   the NDR-h mint nullability (non-null iff intake-refusal).
+2. `openConditions` is computed by the SAME `faultIdentity` function
+   (single identity authority — verify the source calls it, do not
+   accept a duplicated format string).
+3. Execute probes: two distinct open intake-refusal ids on one act ⇒
+   two distinct full identities, class O; dispose one ⇒ the other's
+   exact identity stands; damage kind ⇒ short identity unchanged.
+4. ATTACK: cross-act collision (same failingCheck + null refusal id
+   on two acts in one view — the docs say callers scope per act;
+   is that documented honestly, and does the identity format make a
+   mixed-act view collidable or detectable?). Mutation: downgrade
+   openConditions to failingCheck alone — is it killed?
+
+MAJOR 2 (NDR-o liveness):
+5. `currentLiveTarget` required boolean checked `!== true` fail-closed
+   right after the unknown-target checks; code
+   `resolution-target-not-live` documented in the JSDoc list.
+6. Execute probes: valid + unresolved + `currentLiveTarget:false` ⇒
+   refused for BOTH outcomes; order-vs-`faultInvalid` dominance
+   re-checked (which code wins when BOTH liveness-false and
+   fault-invalid — is the chosen order register-defensible?);
+   happy vectors unaffected.
+7. ATTACK: does the fold weaken any pre-existing check ordering
+   (re-read the full driftResolution body vs fold-1 semantics)?
+   Type-level: is omitting `currentLiveTarget` a compile error?
+
+GENERIC:
+8. build clean; focused suite passes; sweep `python3
+   scripts/faults-mutate.py` 68/68 (3 new mutants non-equivalent —
+   spot-check they are honestly killing, not tautological); gate
+   exit 0; `git status` unchanged by your pass.
+
+OUTPUT — verbatim:
+FINDINGS:
+- [severity] [BLOCKER|MAJOR|MINOR] <one-sentence defect>
+  - file: <path:line>
+  - scenario: <concrete sequence producing wrong behavior>
+  - ndrs: <violated NDR ids>
+  - blast_radius: <what a wrong acceptance breaks>
+  - confidence: <high|medium|low>
+  - suggested_fix: <what>]
+(if none — say "No findings.")
+
+VERDICT: [APPROVE | APPROVE WITH FINDINGS | CHANGES REQUESTED]
++ 1 paragraph: disposition of MAJOR 1 / MAJOR 2 (FIXED | PARTIALLY
+FIXED | NOT FIXED, each with the probe evidence) and any NEW
+regression class you found or ruled out.

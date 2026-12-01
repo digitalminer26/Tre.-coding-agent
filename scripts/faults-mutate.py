@@ -194,8 +194,16 @@ MUTS = {
         "    if (true) {",
     ),
     "open-conditions-walk-off": (
-        '  const openConditions = in_.faults.filter((f) => !f.disposed).map((f) => f.failingCheck);',
+        '  const openConditions = in_.faults.filter((f) => !f.disposed).map((f) => faultIdentity(f));',
         '  const openConditions: string[] = [];',
+    ),
+    "conditions-identity-downgrade": (
+        '  const openConditions = in_.faults.filter((f) => !f.disposed).map((f) => faultIdentity(f));',
+        '  const openConditions = in_.faults.filter((f) => !f.disposed).map((f) => f.failingCheck);',
+    ),
+    "conditions-eventful-branch-off": (
+        '  const openConditions = in_.faults.filter((f) => !f.disposed).map((f) => faultIdentity(f));',
+        '  const openConditions = in_.faults.filter((f) => !f.disposed).map((f) => `${f.actId}|${f.failingCheck}`);',
     ),
     "membership-conditions-off": (
         '  if (r.openConditions.length > 0) return "O";',
@@ -206,6 +214,10 @@ MUTS = {
         '  return true;',
     ),
     # ── NDR-o: the drift-resolution operator ──
+    "drift-current-live-off": (
+        '  if (view.currentLiveTarget !== true) return "resolution-target-not-live";',
+        '',
+    ),
     "drift-faultinvalid-off": (
         '  if (view.faultInvalid) return "resolution-target-fault-invalid";',
         "",

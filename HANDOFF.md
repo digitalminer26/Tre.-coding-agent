@@ -1,3 +1,12 @@
+## 2026-12-01 — g1s5 fold-2: round-2 majors addressed; confirmation pending
+
+`ActFaultView` carries act and event identity, and `openConditions` uses
+`faultIdentity` for each undisposed fault. Drift resolutions require the
+caller’s replay-verified current-live-target fact, fail-closed. Independent
+refusal identities, dispositions, and both non-current resolution outcomes
+are pinned; three targeted mutants were added. See the fold-2 convergence
+section for gate evidence and limitations. No commit was requested.
+
 ## 2026-12-01 — g1s5 fold CONFIRMATION AUDIT (terra, round 2): CHANGES REQUESTED 0/2/0 — both majors VALID; owner go requested for fold-2
 
 Round-2 adversarial audit of the fold at `46e7863` (raw report +
