@@ -210,6 +210,7 @@ test("ndr-g-only-list: cause/checkClass coupling — near-miss classes raise not
   assert.equal(causeAppliesToCheckClass("rederivation-log-failed", "log-derivative"), true);
   assert.equal(causeAppliesToCheckClass("rederivation-log-failed", "mixed"), false);
   assert.equal(causeAppliesToCheckClass("rederivation-draft-failed", "draft-derivative"), true);
+  assert.equal(causeAppliesToCheckClass("rederivation-draft-failed", "mixed"), false);
   assert.equal(causeAppliesToCheckClass("rederivation-mixed-failed", "mixed"), true);
   assert.equal(causeAppliesToCheckClass("rederivation-mixed-failed", "draft-derivative"), false);
   // the binding-pair / self-contradiction causes are class-agnostic
@@ -458,18 +459,18 @@ test("ndr-l: damage precedence — an OPEN damage fault is the act's item (class
 });
 
 test("ndr-l class membership per state: readjudication-owed = class B; terminal states owe nothing", () => {
-  assert.equal(stateClassMembership({ state: "readjudication-owed", claimRetired: false }), "B");
-  assert.equal(stateClassMembership({ state: "terminal-by-refusal", claimRetired: false }), "O", "the unresolved refusal CONDITION is the class-O item");
+  assert.equal(stateClassMembership({ state: "readjudication-owed", claimRetired: false, openConditions: [] }), "B");
+  assert.equal(stateClassMembership({ state: "terminal-by-refusal", claimRetired: false, openConditions: [] }), "O", "the unresolved refusal CONDITION is the class-O item");
   assert.equal(
-    stateClassMembership({ state: "terminal-by-refusal", claimRetired: false }, { permanentRefusalConditionOpen: false }),
+    stateClassMembership({ state: "terminal-by-refusal", claimRetired: false, openConditions: [] }, { permanentRefusalConditionOpen: false }),
     "none",
     "refusal resolved by NDR-o ⇒ the condition is gone; nothing owed",
   );
-  assert.equal(stateClassMembership({ state: "terminal-by-damage", claimRetired: true }), "none");
-  assert.equal(stateClassMembership({ state: "terminal-by-disposition", claimRetired: false }), "none");
-  assert.equal(stateClassMembership({ state: "applied", claimRetired: false }), "none");
-  assert.equal(stateClassMembership({ state: "open", claimRetired: false }), "none");
-  assert.equal(stateClassMembership({ state: "open", claimRetired: false }, { openUndisposedFault: true }), "O");
+  assert.equal(stateClassMembership({ state: "terminal-by-damage", claimRetired: true, openConditions: [] }), "none");
+  assert.equal(stateClassMembership({ state: "terminal-by-disposition", claimRetired: false, openConditions: [] }), "none");
+  assert.equal(stateClassMembership({ state: "applied", claimRetired: false, openConditions: [] }), "none");
+  assert.equal(stateClassMembership({ state: "open", claimRetired: false, openConditions: [] }), "none");
+  assert.equal(stateClassMembership({ state: "open", claimRetired: false, openConditions: [] }, { openUndisposedFault: true }), "O");
 });
 
 test("ndr-l pin: MIXED damage dispositions — `some` withdrew, claim retired once, not twice", () => {
@@ -486,12 +487,8 @@ test("ndr-l pin: MIXED damage dispositions — `some` withdrew, claim retired on
   assert.equal(r2.claimRetired, false, "no withdrawal ⇒ claim stays live");
 });
 
-test("ndr-l pin: damage standing MASKS the intake-refusal branch (precedence rule 2 > 3)", () => {
-  // Disposed damage + an UNDISPOSED intake-refusal fault: the state
-  // is the damage classification — the damage branch governs once
-  // damage record-existence stands (rule 3 is scoped to "no damage
-  // kind standing"). The open refusal condition stays owed via its
-  // own class-O item at the fold (NDR-m lives there, not here).
+test("ndr-l pin: damage terminality preserves the open refusal condition", () => {
+  // Damage determines effect state; the independent open condition remains O.
   const r = terminalStateOf(
     ts({
       faults: [
@@ -502,6 +499,8 @@ test("ndr-l pin: damage standing MASKS the intake-refusal branch (precedence rul
   );
   assert.equal(r.state, "terminal-by-damage");
   assert.equal(r.claimRetired, false);
+  assert.deepEqual(r.openConditions, ["intake-refusal"]);
+  assert.equal(stateClassMembership(r), "O");
   // withdrawn damage retires the claim even with a refusal fault in
   // the set — retirement keys on the DAMAGE set only:
   const r2 = terminalStateOf(
@@ -515,6 +514,7 @@ test("ndr-l pin: damage standing MASKS the intake-refusal branch (precedence rul
   );
   assert.equal(r2.state, "terminal-by-damage", "not 'applied' — the readjudication branch is unreachable under damage standing");
   assert.equal(r2.claimRetired, true);
+  assert.deepEqual(r2.openConditions, []);
 });
 
 test("ndr-l pin: MIXED intake-refusal dispositions — WITHDRAWN dominates refiled", () => {
@@ -557,7 +557,7 @@ test("ndr-o-liveness: refiled binds a LATER APPLIED equal-claim filing", () => {
   assert.equal(
     driftResolution(
       op({ outcome: "refiled", newActId: "A2" }),
-      targetView({ newAct: { effectApplied: true, claim: "claim text" } }),
+      targetView({ newAct: { isAuditFiling: true, laterThanRefusedAct: true, effectApplied: true, claim: "claim text" } }),
     ),
     null,
   );
@@ -568,7 +568,7 @@ test("ndr-o-liveness: refiled binds a LATER APPLIED equal-claim filing", () => {
       op({ outcome: "refiled", newActId: "A2" }),
       targetView({
         refusedActClaim: "bim caf\u0065\u0301 probe", // decomposed
-        newAct: { effectApplied: true, claim: "bim café probe" }, // composed
+        newAct: { isAuditFiling: true, laterThanRefusedAct: true, effectApplied: true, claim: "bim café probe" }, // composed
       }),
     ),
     null,
@@ -585,19 +585,38 @@ test("ndr-o-liveness: refiled near-misses are all refused drift-resolution-misma
   );
   // newAct NOT effectApplied (a conforming act that drifted/was refused must NOT clear the hold):
   assert.equal(
-    driftResolution(op({ outcome: "refiled", newActId: "A2" }), targetView({ newAct: { effectApplied: false, claim: "claim text" } })),
+    driftResolution(op({ outcome: "refiled", newActId: "A2" }), targetView({ newAct: { isAuditFiling: true, laterThanRefusedAct: true, effectApplied: false, claim: "claim text" } })),
     "drift-resolution-mismatch",
   );
   // claim NOT equal (case-differ is NOT an NFC pair — stays unequal):
   assert.equal(
-    driftResolution(op({ outcome: "refiled", newActId: "A2" }), targetView({ newAct: { effectApplied: true, claim: "Claim text" } })),
+    driftResolution(op({ outcome: "refiled", newActId: "A2" }), targetView({ newAct: { isAuditFiling: true, laterThanRefusedAct: true, effectApplied: true, claim: "Claim text" } })),
     "drift-resolution-mismatch",
   );
   // refused act's claim unestablishable from durable evidence ⇒ fail closed:
   assert.equal(
-    driftResolution(op({ outcome: "refiled", newActId: "A2" }), targetView({ refusedActClaim: null, newAct: { effectApplied: true, claim: "claim text" } })),
+    driftResolution(op({ outcome: "refiled", newActId: "A2" }), targetView({ refusedActClaim: null, newAct: { isAuditFiling: true, laterThanRefusedAct: true, effectApplied: true, claim: "claim text" } })),
     "drift-resolution-mismatch",
   );
+});
+
+test("ndr-o: same or earlier act and non-filing cannot resolve", () => {
+  for (const [id, isAuditFiling, laterThanRefusedAct] of [
+    ["A1", true, false], ["A0", true, false], ["A2", false, true],
+  ] as const) {
+    assert.equal(driftResolution(op({ outcome: "refiled", newActId: id }),
+      targetView({ newAct: { isAuditFiling, laterThanRefusedAct, effectApplied: true, claim: "claim text" } })),
+      "drift-resolution-mismatch");
+  }
+});
+
+test("ndr-l: open fault conditions survive independently and in order", () => {
+  const r = terminalStateOf(ts({ faults: [fault("effect-record", false), fault("intake-refusal", false)] }));
+  assert.equal(r.state, "open");
+  assert.deepEqual(r.openConditions, ["effect-record", "intake-refusal"]);
+  assert.ok(r.openConditions.length >= 1);
+  assert.equal(stateClassMembership(r), "O");
+  assert.equal(stateClassMembership({ state: "readjudication-owed", claimRetired: false, openConditions: ["intake-refusal"] }), "O");
 });
 
 test("ndr-o pin: refiled WITHOUT newActId is refused even when a live applied newAct exists", () => {
@@ -606,7 +625,7 @@ test("ndr-o pin: refiled WITHOUT newActId is refused even when a live applied ne
   assert.equal(
     driftResolution(
       op({ outcome: "refiled", newActId: null }),
-      targetView({ newAct: { effectApplied: true, claim: "claim text" } }),
+      targetView({ newAct: { isAuditFiling: true, laterThanRefusedAct: true, effectApplied: true, claim: "claim text" } }),
     ),
     "drift-resolution-mismatch",
   );
@@ -619,7 +638,7 @@ test("ndr-o pin: a null newAct claim fails closed (never coerced equal to an emp
   assert.equal(
     driftResolution(
       op({ outcome: "refiled", newActId: "A2" }),
-      targetView({ refusedActClaim: "", newAct: { effectApplied: true, claim: null as unknown as string } }),
+      targetView({ refusedActClaim: "", newAct: { isAuditFiling: true, laterThanRefusedAct: true, effectApplied: true, claim: null as unknown as string } }),
     ),
     "drift-resolution-mismatch",
   );
@@ -672,6 +691,7 @@ test("cycle clearing predicate + exit admissibility (v35 D2(i))", () => {
   assert.equal(classifyCycle(["correctionOf", "correctionOf"]), "pure-correctionOf");
   assert.equal(classifyCycle(["duplicate", "superseded"]), "pure-duplicate-superseded");
   assert.equal(classifyCycle(["correctionOf", "superseded"]), "mixed-kind");
+  assert.equal(classifyCycle(["correctionOf", "duplicate"]), "mixed-kind");
 });
 
 test("NDR-v effect-binding exception membership is the closed set check", () => {

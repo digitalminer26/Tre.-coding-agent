@@ -563,13 +563,15 @@ export interface TerminalStateInput {
   readjudicationOutcome: ReadjudicationOutcome;
 }
 
-/** Classification result: the state plus the claim-retirement flag
- * (terminal-by-damage + claim-retired ⇒ NOTHING is owed — neither a
- * class-B item nor a class-O item; the disposition record IS the
- * clearing evidence replay checks). */
+/** Classification and independent surviving fault conditions. NDR-l: "An
+ * `intake-refusal` fault: open ⇒ class O"; NDR-m counts the
+ * UNDISPOSITIONED fault CONDITION. Per-kind effect results do not erase
+ * other faults. Identities use failingCheck alone: distinct eventful
+ * intake-refusal identities can collide because this view lacks record IDs. */
 export interface TerminalStateResult {
   state: ActEffectState;
   claimRetired: boolean;
+  openConditions: readonly string[];
 }
 
 /**
@@ -583,12 +585,13 @@ export interface TerminalStateResult {
  *     terminal-by-damage once DISPOSED):
  *       - undisposed ⇒ "open" with class O (via `faultClassO` — the
  *         UNDISPOSITIONED fault CONDITION is the owed-owner item,
- *         NDR-m); reported here as state "open" + damage flag;
+ *         NDR-m); reported here as state "open" + openConditions;
  *       - disposed `refiled` ⇒ terminal-by-damage (fresh finding is
  *         live evidence, no O/B item remains);
  *       - disposed `withdrawn` ⇒ terminal-by-damage + claim-retired
  *         (needs-owner was cleared BY the disposition).
- *  3. `intake-refusal` faults (no damage kind standing):
+ *  3. `intake-refusal` effect-state branch (when no damage kind stands;
+ *     its open condition is retained independently in every state):
  *       - undisposed ⇒ "open", class O (NDR-l: open ⇒ class O);
  *       - disposed `refiled` ⇒ terminal-by-disposition (claim stands
  *         via the accepted fresh filing, NOTHING owed, ever);
@@ -602,7 +605,8 @@ export interface TerminalStateResult {
  *  5. applied ⇒ applied; else "open".
  */
 export function terminalStateOf(in_: TerminalStateInput): TerminalStateResult {
-  if (in_.cancelledCure) return { state: "terminal-by-cancellation", claimRetired: false };
+  const openConditions = in_.faults.filter((f) => !f.disposed).map((f) => f.failingCheck);
+  if (in_.cancelledCure) return { state: "terminal-by-cancellation", claimRetired: false, openConditions };
 
   const damage = in_.faults.filter((f) => isDamageKind(f.failingCheck));
   const intakeRefusals = in_.faults.filter(
@@ -611,7 +615,7 @@ export function terminalStateOf(in_: TerminalStateInput): TerminalStateResult {
 
   if (damage.length > 0) {
     const openDamage = damage.some((f) => !f.disposed);
-    if (openDamage) return { state: "open", claimRetired: false }; // class O via the open fault condition
+    if (openDamage) return { state: "open", claimRetired: false, openConditions }; // class O via the open fault condition
     // Every damage fault disposed: terminal-by-damage; a `withdrawn`
     // disposition retires the claim (the group kind's withdrawn
     // behaves EXACTLY like damage-kind withdrawn — v19 R5-C13-1/2),
@@ -623,12 +627,13 @@ export function terminalStateOf(in_: TerminalStateInput): TerminalStateResult {
     return {
       state: "terminal-by-damage",
       claimRetired: anyWithdrew,
+      openConditions,
     };
   }
 
   if (intakeRefusals.length > 0) {
     const openRefusal = intakeRefusals.find((f) => !f.disposed);
-    if (openRefusal !== undefined) return { state: "open", claimRetired: false }; // class O
+    if (openRefusal !== undefined) return { state: "open", claimRetired: false, openConditions }; // class O
     // All intake-refusal faults disposed. `refiled` ⇒ terminal-by-
     // disposition; `withdrawn` ⇒ the readjudication chain decides.
     const withdrawn = intakeRefusals.find(
@@ -637,20 +642,20 @@ export function terminalStateOf(in_: TerminalStateInput): TerminalStateResult {
     if (withdrawn !== undefined) {
       switch (in_.readjudicationOutcome) {
         case "applied":
-          return { state: "applied", claimRetired: false };
+          return { state: "applied", claimRetired: false, openConditions };
         case "refused":
-          return { state: "terminal-by-refusal", claimRetired: false };
+          return { state: "terminal-by-refusal", claimRetired: false, openConditions };
         default:
-          return { state: "readjudication-owed", claimRetired: false };
+          return { state: "readjudication-owed", claimRetired: false, openConditions };
       }
     }
-    return { state: "terminal-by-disposition", claimRetired: false };
+    return { state: "terminal-by-disposition", claimRetired: false, openConditions };
   }
 
   if (in_.permanentRefusalLive)
-    return { state: "terminal-by-refusal", claimRetired: false };
-  if (in_.applied) return { state: "applied", claimRetired: false };
-  return { state: "open", claimRetired: false };
+    return { state: "terminal-by-refusal", claimRetired: false, openConditions };
+  if (in_.applied) return { state: "applied", claimRetired: false, openConditions };
+  return { state: "open", claimRetired: false, openConditions };
 }
 
 /** Class membership of a classified state (NDR-l class-B / class-O
@@ -660,11 +665,13 @@ export function terminalStateOf(in_: TerminalStateInput): TerminalStateResult {
  * UNRESOLVED refusal condition is the act's class-O item (never
  * simultaneously terminal and class-B); `readjudication-owed` is
  * class B (drain-progressing); `open` is classified by the caller's
- * ordinary predicates (or by an open fault condition ⇒ class O). */
+ * ordinary predicates (or by an open fault condition ⇒ class O). Any
+ * surviving openConditions dominates these state and option axes. */
 export function stateClassMembership(
   r: TerminalStateResult,
   opts: { openUndisposedFault?: boolean; permanentRefusalConditionOpen?: boolean } = {},
 ): "none" | "B" | "O" {
+  if (r.openConditions.length > 0) return "O";
   switch (r.state) {
     case "terminal-by-cancellation":
     case "terminal-by-damage":
@@ -692,7 +699,9 @@ export type DriftResolutionOperands = Pick<
   "refusedActId" | "refusalRecordId" | "outcome" | "newActId"
 >;
 
-/** The resolution target's status, resolved in-log by the caller. */
+/** The resolution target's status, verified by the caller against the
+ * replayed prefix. Required newAct facts make kind and lateness
+ * unverifiable-by-omission: missing fields fail the type. */
 export interface ResolutionTargetView {
   /** the refusal record named by `refusalRecordId` (null ⇒ no record
    * with that id resolves at all) */
@@ -710,6 +719,8 @@ export interface ResolutionTargetView {
   /** the `newActId` candidate: the later audit-filing act named by a
    * `refiled` resolution (null ⇒ it does not resolve) */
   readonly newAct: {
+    readonly isAuditFiling: boolean;
+    readonly laterThanRefusedAct: boolean;
     readonly effectApplied: boolean;
     readonly claim: string | null;
   } | null;
@@ -732,7 +743,8 @@ export interface ResolutionTargetView {
  *    terminal-by-refusal refusal of an act is UNIQUE at every
  *    prefix);
  *  - `drift-resolution-mismatch` — `refiled` without newActId, or
- *    newActId's act is not replay-derived `effectApplied === true`,
+ *    newActId does not resolve to a later audit-filing, its verified facts
+ *    are absent or false, or its act is not replay-derived `effectApplied === true`,
  *    or its filed claim is not NDR-c-equal to the refused act's
  *    payload claim;
  *  - `withdrawn-carries-new-act` — `withdrawn` names newActId:null
@@ -750,6 +762,8 @@ export function driftResolution(t: DriftResolutionOperands, view: ResolutionTarg
   // refiled
   if (t.newActId === null) return "drift-resolution-mismatch";
   if (view.newAct === null) return "drift-resolution-mismatch";
+  if (view.newAct.isAuditFiling !== true) return "drift-resolution-mismatch";
+  if (view.newAct.laterThanRefusedAct !== true) return "drift-resolution-mismatch";
   if (view.newAct.effectApplied !== true) return "drift-resolution-mismatch";
   if (view.refusedActClaim === null || view.newAct.claim === null) {
     return "drift-resolution-mismatch";

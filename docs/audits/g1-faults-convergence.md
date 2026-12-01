@@ -107,3 +107,28 @@ are reproducible with the commands at the head of this doc.)
 - The masking-precedence determination cites the register mapping;
   if a future register round re-scopes rule 3, the pin-tests fail
   loudly by construction (that is their purpose).
+
+## Post-close terra audit fold — F1–F4
+
+The earlier cycle-1 masking interpretation above is superseded: NDR-l's
+per-kind damage result does not erase a distinct open fault; NDR-m counts
+the undispositioned condition. `openConditions` carries those conditions
+in order and membership gives them O dominance. The view uses failingCheck
+alone and can therefore collide for distinct intake-refusal events.
+NDR-o now requires replay-verified laterness and filing-kind facts. The
+module singleton test is a seam contract only; the fold fake-vs-real
+differential is deferred to fault-consumption wiring.
+
+The requested invariant `state === "open"` implies a nonempty
+`openConditions` cannot hold for the existing ordinary, fault-free open
+state: NDR-l distinguishes open faults from ordinary outstanding effects
+(§14.10.3 precedence expansion and §14.12.2 B row). Inventing a fault
+condition or changing that state would contradict the register and the
+contract that the list contains only undisposed faults. The test asserts
+the invariant for a fault-open vector, not all possible open states.
+
+Expanded sweep: **65 mutants, 65 killed, 0 survived**. Both full findings
+gate runs exited 0 using workspace-external log files; `/tmp` redirection
+was denied by the sandbox. The requested vitest invocation exits 1 because
+these tests use `node:test`, not Vitest; the native Node runner passes all
+40 tests, including after sweep restoration.

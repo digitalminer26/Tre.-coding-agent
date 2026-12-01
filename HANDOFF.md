@@ -1,3 +1,17 @@
+## 2026-12-01 — g1s5 post-close audit fold — VERIFIED BY HARNESS, COMMITTED
+
+F1–F4 addressed by terra as worker (work-order
+`docs/audits/g1s5-fold-workorder.md`): verified later filing facts,
+independent open fault conditions (`openConditions`, O-dominant),
+corrected seam description, and expanded targeted sweep (55→65
+mutants). Harness independent verification (separate run): build
+clean; native `node --test` faults suite 40/40; sweep 65/65 killed
+with source restored; `scripts/findings-gate.sh` exit 0 TWICE with
+zero source drift between runs; diff scope exactly the five
+work-order files. The fold fake-vs-real differential remains
+deferred to fault-consumption wiring. See the convergence fold for
+test results and the open-state invariant limitation.
+
 ## 2026-12-01 — G1 STEP 5 (`faults.ts`, g1s5) CLOSED; post-close terra audit 2 HIGH / 2 MED — OWNER DECISION REQUESTED; NEXT = audit fold
 
 **Post-close terra audit (`gpt-6.1-terra`, read-only one-shot against
@@ -42,15 +56,14 @@ plus the step-4 seam semantics (`blocksEdge`, `failingCheckOfCode`,
 **Tests + sweep:** `test/findings-faults.test.ts` — 38 tests
 (vectors for every NDR rule, the fold-seam contract, the
 effect-binding exception, NFC pair pinning);
-`scripts/faults-mutate.py` — 55 mutants over every guard/branch.
+`scripts/faults-mutate.py` — 55 targeted mutants (historical sweep; see the audit fold for expanded coverage).
 `scripts/findings-gate.sh` now runs the faults suite + the
 disposition suite and the faults sweep inside the findings gate.
 
 **Convergence (evidence: `docs/audits/g1-faults-convergence.md`):**
 cycle 1 probed `terminalStateOf`'s damage-before-refusal masking
-(determined SPEC-CORRECT per the NDR-l precedence scoping — the open
-refusal stays owed via its own class-O item at the fold; pinned, not
-fixed) + multi-refusal withdrawn-dominance (pinned); cycle 2 pinned
+(the original determination was superseded by the post-close triage;
+the independent open condition must be carried) + multi-refusal withdrawn-dominance (pinned); cycle 2 pinned
 totality-helper liveness (`totality-guard-true-off`) and confirmed
 the NDR-o newAct-null guard is compiler-killed (`killed (build)`,
 TS18047) with existing runtime coverage; cycles 3–4 clean gate runs,
@@ -61,15 +74,12 @@ zero source changes. Close-out gate: `gate-exit=0`,
 **Lane state:** step-5 files only (`faults.ts`, its test, its
 mutate script, the gate wiring, the evidence doc); `intake.ts` and
 the other steps untouched. No schema Change-Ledger row (implementation
-step per the mapping doc, not a register round). **Seam note:** the
-mapping's step-5 clause "fold's fake-vs-real differential test lands
-here" is PARTIALLY met — the seam-contract test (concrete `Faults`
-≡ injected `FAULTS` singleton, `test/findings-faults.test.ts` "the
-concrete Faults implements the seam…") lands; but `fold.ts` as
-landed carries only the lineage fold and never imports
-`FaultsIfc` (its B/O finalization predicates are step-6+ sites), so
-there is no fold-side consumer to diff against yet. Flagged for
-owner review. NEXT: step 6 (`adjudicate.ts` — NDR-d/e/f/i/j) per the
+step per the mapping doc, not a register round). **Seam note:** the singleton-versus-fresh-instance test is a
+module-level seam contract against state leakage, not a fold-side
+fake-vs-real differential. The differential is explicitly deferred until
+fold fault-consumption wiring (step 6+). `fold.ts` already carries
+lineage, effectException, and finalization logic, but does not consume
+`FaultsIfc`. NEXT: step 6 (`adjudicate.ts` — NDR-d/e/f/i/j) per the
 steps table in `docs/audits/g1-implementation-mapping.md` — owner
 starts it.
 

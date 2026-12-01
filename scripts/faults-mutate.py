@@ -2,7 +2,7 @@
 """
 findings-mutate.py — G1 step-5 (faults.ts) mutation sweep.
 
-One targeted semantic mutation per guard/branch of
+Targeted semantic mutations of selected guards and branches of
 src/findings/faults.ts (the NDR-g/h/o/l rule implementations). For
 each mutation: apply it, rebuild, run the faults suite (and the
 disposition suite for the blocksEdge seam), require the suite to FAIL
@@ -87,6 +87,14 @@ MUTS = {
         '      return checkClass === "mixed";',
         '      return true;',
     ),
+    "cause-log-mixed-on": (
+        '      return checkClass === "log-derivative";',
+        '      return checkClass === "log-derivative" || checkClass === "mixed";',
+    ),
+    "cause-draft-mixed-on": (
+        '      return checkClass === "draft-derivative";',
+        '      return checkClass === "draft-derivative" || checkClass === "mixed";',
+    ),
     # ── NDR-h: identity, mint gates, class-B exclusion ──
     "eventful-identity-off": (
         '  return f.failingCheck === "intake-refusal"\n    ? `${f.actId}|${f.failingCheck}|${f.refusalRecordId}`\n    : `${f.actId}|${f.failingCheck}`;',
@@ -134,39 +142,39 @@ MUTS = {
         '    const withdrawn = intakeRefusals.every((f) => f.dispositionOutcome !== "refiled")\n      ? intakeRefusals.find((f) => f.dispositionOutcome === "withdrawn")\n      : undefined;',
     ),
     "terminal-cancel-dominate-off": (
-        '  if (in_.cancelledCure) return { state: "terminal-by-cancellation", claimRetired: false };',
+        '  if (in_.cancelledCure) return { state: "terminal-by-cancellation", claimRetired: false, openConditions };',
         "",
     ),
     "terminal-open-damage-off": (
-        '    if (openDamage) return { state: "open", claimRetired: false }; // class O via the open fault condition',
-        '    if (openDamage) return { state: "terminal-by-damage", claimRetired: false };',
+        '    if (openDamage) return { state: "open", claimRetired: false, openConditions }; // class O via the open fault condition',
+        '    if (openDamage) return { state: "terminal-by-damage", claimRetired: false, openConditions };',
     ),
     "terminal-retire-some-off": (
         '    const anyWithdrew = damage.some((f) => f.dispositionOutcome === "withdrawn");',
         '    const anyWithdrew = damage.every((f) => f.dispositionOutcome === "withdrawn");',
     ),
     "terminal-refusal-open-off": (
-        '    if (openRefusal !== undefined) return { state: "open", claimRetired: false }; // class O',
-        '    if (openRefusal !== undefined) return { state: "terminal-by-disposition", claimRetired: false };',
+        '    if (openRefusal !== undefined) return { state: "open", claimRetired: false, openConditions }; // class O',
+        '    if (openRefusal !== undefined) return { state: "terminal-by-disposition", claimRetired: false, openConditions };',
     ),
     "terminal-refusal-branch-off": (
         "    if (withdrawn !== undefined) {",
         "    if (false) {",
     ),
     "terminal-outcome-refused-off": (
-        '        case "refused":\n          return { state: "terminal-by-refusal", claimRetired: false };',
-        '        case "refused":\n          return { state: "terminal-by-disposition", claimRetired: false };',
+        '        case "refused":\n          return { state: "terminal-by-refusal", claimRetired: false, openConditions };',
+        '        case "refused":\n          return { state: "terminal-by-disposition", claimRetired: false, openConditions };',
     ),
     "terminal-default-disposition-off": (
-        '    return { state: "terminal-by-disposition", claimRetired: false };',
-        '    return { state: "terminal-by-damage", claimRetired: false };',
+        '    return { state: "terminal-by-disposition", claimRetired: false, openConditions };',
+        '    return { state: "terminal-by-damage", claimRetired: false, openConditions };',
     ),
     "terminal-permanent-refusal-off": (
-        '  if (in_.permanentRefusalLive)\n    return { state: "terminal-by-refusal", claimRetired: false };',
+        '  if (in_.permanentRefusalLive)\n    return { state: "terminal-by-refusal", claimRetired: false, openConditions };',
         "",
     ),
     "terminal-applied-off": (
-        '  if (in_.applied) return { state: "applied", claimRetired: false };',
+        '  if (in_.applied) return { state: "applied", claimRetired: false, openConditions };',
         "",
     ),
     "membership-refusal-none-on": (
@@ -184,6 +192,18 @@ MUTS = {
     "totality-guard-true-off": (
         '    if (c.faultClass !== "A" && c.faultClass !== "B" && c.faultClass !== "O") {',
         "    if (true) {",
+    ),
+    "open-conditions-walk-off": (
+        '  const openConditions = in_.faults.filter((f) => !f.disposed).map((f) => f.failingCheck);',
+        '  const openConditions: string[] = [];',
+    ),
+    "membership-conditions-off": (
+        '  if (r.openConditions.length > 0) return "O";',
+        '',
+    ),
+    "terminal-state-always-on": (
+        '  return (TERMINAL_EFFECT_STATES as readonly ActEffectState[]).includes(s);',
+        '  return true;',
     ),
     # ── NDR-o: the drift-resolution operator ──
     "drift-faultinvalid-off": (
@@ -236,6 +256,12 @@ MUTS = {
         '  if (view.refusal.id !== t.refusalRecordId) return "resolution-target-unknown";',
         "",
     ),
+    "drift-filing-kind-off": (
+        '  if (view.newAct.isAuditFiling !== true) return "drift-resolution-mismatch";', '',
+    ),
+    "drift-later-off": (
+        '  if (view.newAct.laterThanRefusedAct !== true) return "drift-resolution-mismatch";', '',
+    ),
     # ── cycle conditions (v35) ──
     "cycle-clear-nonzero-off": (
         "  return remainingCycleCount === 0;",
@@ -248,6 +274,18 @@ MUTS = {
     "cycle-classify-order-off": (
         '  if (hasCorrection && hasOther) return "mixed-kind";\n  if (hasCorrection) return "pure-correctionOf";',
         '  if (hasOther) return "mixed-kind";\n  if (hasCorrection) return "pure-correctionOf";',
+    ),
+    "cycle-detect-correction-off": (
+        '  const hasCorrection = edgeKinds.includes("correctionOf");',
+        '  const hasCorrection = false;',
+    ),
+    "cycle-detect-duplicate-off": (
+        '    (k) => k === "duplicate" || k === "superseded",',
+        '    (k) => k === "superseded",',
+    ),
+    "cycle-detect-superseded-off": (
+        '    (k) => k === "duplicate" || k === "superseded",',
+        '    (k) => k === "duplicate",',
     ),
     # ── NDR-v: the effect-binding exception closed set ──
     "effect-exc-member-off": (
