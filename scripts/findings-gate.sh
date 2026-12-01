@@ -17,7 +17,9 @@ node_modules/.bin/tsc
 node --test dist/test/findings-records.test.js dist/test/findings-intake.test.js \
   dist/test/findings-intake-probes.test.js dist/test/findings-s5log.test.js \
   dist/test/findings-mutate.test.js dist/test/findings-fold.test.js \
-  dist/test/findings-queue.test.js dist/test/findings-finalization-driver.test.js
+  dist/test/findings-queue.test.js dist/test/findings-finalization-driver.test.js \
+  dist/test/findings-disposition.test.js dist/test/findings-faults.test.js
 if [ "$1" != "--no-mutate" ]; then
   python3 scripts/findings-mutate.py
+  python3 scripts/faults-mutate.py
 fi

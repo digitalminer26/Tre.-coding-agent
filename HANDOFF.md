@@ -1,3 +1,60 @@
+## 2026-12-01 — G1 STEP 5 (`faults.ts`, g1s5) CLOSED; convergence 4/4; NEXT = owner review
+
+**g1s5:** `src/findings/faults.ts` (761 lines) — the real
+implementation behind the `FaultsIfc` seam: NDR-g intake-refusal
+ONLY-list (closed set + `causeAppliesToCheckClass` coupling +
+`intakeRefusalFaultMintable` eligibility — necessary-not-sufficient),
+NDR-h fault identity/exclusion (`faultIdentity`,
+`faultIdentityExists`, `damageFaultMintable` gate,
+`excludedFromClassB`), NDR-o the `driftResolution` operator
+(target-unknown/fault-invalid/already-resolved/withdrawn/
+refiled-binding ladder over `ResolutionTargetView`, claim equality
+via the intake `claimEqual`), NDR-l `terminalStateOf` (precedence:
+applied → damage standing → intake-refusal branch (withdrawn ⇒
+readjudication-owed) → cancelled-cure → readjudication outcome) +
+`stateClassMembership`, NDR-v `isEffectBindingException` (closed
+set as data), cycle classification (`classifyCycle`,
+`cycleConditionClearsAfterRetire`, `cycleRetireExitAdmissible`),
+plus the step-4 seam semantics (`blocksEdge`, `failingCheckOfCode`,
+`integrityFaultCode`) and the §14.12.2 totality helper
+(`unclassifiedConditions`).
+
+**Tests + sweep:** `test/findings-faults.test.ts` — 38 tests
+(vectors for every NDR rule, the fold-seam contract, the
+effect-binding exception, NFC pair pinning);
+`scripts/faults-mutate.py` — 55 mutants over every guard/branch.
+`scripts/findings-gate.sh` now runs the faults suite + the
+disposition suite and the faults sweep inside the findings gate.
+
+**Convergence (evidence: `docs/audits/g1-faults-convergence.md`):**
+cycle 1 probed `terminalStateOf`'s damage-before-refusal masking
+(determined SPEC-CORRECT per the NDR-l precedence scoping — the open
+refusal stays owed via its own class-O item at the fold; pinned, not
+fixed) + multi-refusal withdrawn-dominance (pinned); cycle 2 pinned
+totality-helper liveness (`totality-guard-true-off`) and confirmed
+the NDR-o newAct-null guard is compiler-killed (`killed (build)`,
+TS18047) with existing runtime coverage; cycles 3–4 clean gate runs,
+zero source changes. Close-out gate: `gate-exit=0`,
+**ALL MUTANTS KILLED (baseline green, every kill attributed)**,
+**55 mutants, 55 killed, 0 survived**.
+
+**Lane state:** step-5 files only (`faults.ts`, its test, its
+mutate script, the gate wiring, the evidence doc); `intake.ts` and
+the other steps untouched. No schema Change-Ledger row (implementation
+step per the mapping doc, not a register round). **Seam note:** the
+mapping's step-5 clause "fold's fake-vs-real differential test lands
+here" is PARTIALLY met — the seam-contract test (concrete `Faults`
+≡ injected `FAULTS` singleton, `test/findings-faults.test.ts` "the
+concrete Faults implements the seam…") lands; but `fold.ts` as
+landed carries only the lineage fold and never imports
+`FaultsIfc` (its B/O finalization predicates are step-6+ sites), so
+there is no fold-side consumer to diff against yet. Flagged for
+owner review. NEXT: step 6 (`adjudicate.ts` — NDR-d/e/f/i/j) per the
+steps table in `docs/audits/g1-implementation-mapping.md` — owner
+starts it.
+
+---
+
 ## 2026-12-01 — G1 STEP 4 (`disposition.ts`, g1s4) CLOSED; evidence-note correction committed; NEXT = step 5 (`faults.ts`), owner-started
 
 **g1s4 arc (steps table: `docs/audits/g1-implementation-mapping.md`):**
