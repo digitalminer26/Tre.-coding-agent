@@ -13,6 +13,8 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import type {
   AuditFinding,
   AuditFindingUpdate,
@@ -821,11 +823,51 @@ test("C2-F2 (cycle-1b terra F2): strand (b) admits the TRANSITIVE own-effective-
   assert.deepEqual(go(), { ok: true, reopened: true, edge: 2 },
     "terra round-3 F2: a machine-made intermediate hop never launders, but does not refuse either — M is judged by its own link");
   f.closureUpdates.set("E", update({ id: "U-E", findingId: "E", to: "rejected-duplicate", dispositionBy: "owner", supersedes: "S" }));
+});
+
+test("C2-F2e (bounded, own-dup-cycle-off): a cyclic own-chain has no effective survivor — killable child", () => {
   // Intake-invalid robustness probe (docs/11:2086–2109): a CYCLE
   // in the member's own chain (M -> E -> M) has no effective
-  // survivor: visit-once repeat fails closed (NDR-n R5-C18-4).
+  // survivor: visit-once repeat fails closed (NDR-n R5-C18-4). The
+  // walk is synchronous, so it runs in a killable child with a
+  // deadline: removing the dup-cycle guard (mutant
+  // own-dup-cycle-off) must FAIL this test, not hang the suite. The
+  // env flag is set only on the child and prevents recursion.
+  if (process.env.TRE_C2F2_CYCLE_PIN_CHILD !== "1") {
+    const env: NodeJS.ProcessEnv = { ...process.env, TRE_C2F2_CYCLE_PIN_CHILD: "1" };
+    delete env.NODE_TEST_CONTEXT;
+    const child = spawnSync(process.execPath, [
+      "--test-name-pattern=^C2-F2e \\(bounded, own-dup-cycle-off\\):", fileURLToPath(import.meta.url),
+    ], { env, timeout: 5000, killSignal: "SIGKILL", encoding: "utf8" });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, `cyclic own-chain subprocess failed:\n${child.stdout}\n${child.stderr}`);
+    assert.match(child.stdout, /# pass 1\b/, "the isolated cyclic own-chain test must actually execute");
+    return;
+  }
+  const f = fx({
+    findings: new Map([["S", finding({ id: "S" })], ["E", finding({ id: "E" })], ["M", finding({ id: "M" })]]),
+    runs: new Map([["RREF", run({ id: "RREF", findingId: "S", result: "not-reproduced", executedArtifactDigest: BASELINE })]]),
+    acts: new Map([["A-RES", dispositionAct({ id: "A-RES", findingId: "M", toStatus: "closed-residual", fromStatus: "superseded" })]]),
+    order: ["S", "E", "M"],
+  });
+  f.closures.set("S", "rejected-refuted");
+  f.closures.set("E", "rejected-duplicate");
+  f.closures.set("M", "superseded");
+  f.closureUpdates.set("M", update({ id: "U-M", findingId: "M", to: "superseded", dispositionBy: "owner", supersedes: "E" }));
+  // CYCLE: E duplicates M while M is superseded by E.
   f.closureUpdates.set("E", update({ id: "U-E3", findingId: "E", to: "rejected-duplicate", dispositionBy: "owner", supersedes: "M" }));
-  assert.equal((go() as { refusal: string }).refusal, "edge2-strand-b-bad-survivor",
+  f.closureUpdates.set("S", update({ id: "U-S", findingId: "S", to: "rejected-refuted", reproRunRef: "RREF" }));
+  const v = view(f);
+  assert.equal(
+    (reopenEdgesOk({
+      view: v,
+      finding: finding({ id: "M" }), // major
+      currentClosure: "superseded",
+      update: update({ findingId: "M", to: "closed-residual", dispositionBy: "owner", authority: "A-RES", reason: "owner reason" }),
+      r4UncleanNeedsOwner: true,
+      strandProof: ownerProof({ strand: "b", survivorFindingId: "S", survivorReproRunRef: "RREF" }),
+    }) as { refusal: string }).refusal,
+    "edge2-strand-b-bad-survivor",
     "cyclic own-chain: no effective survivor, fails closed");
 });
 
@@ -1359,8 +1401,28 @@ test("ROUND-3 F1/F2 (mutation-pinned): ownEffectiveSurvivor direct vectors — c
     { survivorId: "OLD", ownLinkOwnerAuthorized: false },
     "ROUND-3 F2: own-link verdict comes from the START's closer alone (orchestrator => false)");
 
-  // (e) intake-invalid robustness probe (docs/11:2086–2109):
-  // cycle M1 -> OLD -> M1 — visited set fails the walk closed.
+  // (e) moved to its own bounded test (cycle-guard regression must not
+  // hang the suite): "ROUND-3 F2e (bounded, own-dup-cycle-off)".
+});
+
+test("ROUND-3 F2e (bounded, own-dup-cycle-off): a supersedes cycle fails the walk closed — killable child", () => {
+  // intake-invalid robustness probe (docs/11:2086–2109): cycle
+  // M1 -> OLD -> M1 — the visited set fails the walk closed. The walk
+  // is synchronous, so it runs in a killable child with a deadline:
+  // removing the dup-cycle guard (mutant own-dup-cycle-off) must FAIL
+  // this test, not hang the suite. The env flag is set only on the
+  // child and prevents recursion.
+  if (process.env.TRE_DUP_CYCLE_PIN_CHILD !== "1") {
+    const env: NodeJS.ProcessEnv = { ...process.env, TRE_DUP_CYCLE_PIN_CHILD: "1" };
+    delete env.NODE_TEST_CONTEXT;
+    const child = spawnSync(process.execPath, [
+      "--test-name-pattern=^ROUND-3 F2e \\(bounded, own-dup-cycle-off\\):", fileURLToPath(import.meta.url),
+    ], { env, timeout: 5000, killSignal: "SIGKILL", encoding: "utf8" });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, `dup-cycle subprocess failed:\n${child.stdout}\n${child.stderr}`);
+    assert.match(child.stdout, /# pass 1\b/, "the isolated dup-cycle test must actually execute");
+    return;
+  }
   const j = fx({
     findings: new Map([["M1", finding({ id: "M1" })], ["OLD", finding({ id: "OLD" })]]),
     order: ["OLD", "M1"],
@@ -2227,10 +2289,22 @@ test("cycle 4 pin ref-ref-null-off: refutationOk refuses a null run reference it
 });
 
 test("cycle 4 pin own-correction-cycle-off: mutually-correcting refuted findings fail the own-chain walk closed (no infinite walk)", () => {
-  // Mutant removes `if (visited.has(corrector.id)) return null` in
-  // the CORRECTION branch: A refuted with live corrector B, B refuted
-  // with live corrector A — pristine terminates the visit-once walk
-  // with null; the mutant loops forever (the sweep sees a HANG).
+  // Run the synchronous walk in a separately killable process: a missing
+  // cycle guard must fail this test within a deadline, not hang the suite.
+  // The environment flag is set only on the child and prevents recursion.
+  if (process.env.TRE_CYCLE_PIN_CHILD !== "1") {
+    const env: NodeJS.ProcessEnv = { ...process.env, TRE_CYCLE_PIN_CHILD: "1" };
+    delete env.NODE_TEST_CONTEXT;
+    const child = spawnSync(process.execPath, [
+      "--test-name-pattern=^cycle 4 pin own-correction-cycle-off:", fileURLToPath(import.meta.url),
+    ], { env, timeout: 5000, killSignal: "SIGKILL", encoding: "utf8" });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, `cycle subprocess failed:\n${child.stdout}\n${child.stderr}`);
+    assert.match(child.stdout, /# pass 1\b/, "the isolated cycle test must actually execute");
+    return;
+  }
+  // A refuted with corrector B, B refuted with corrector A: the
+  // visit-once walk must terminate with null.
   const A = finding({ id: "A", correctionOf: "B" });
   const B = finding({ id: "B", correctionOf: "A" });
   const M = finding({ id: "M" });
