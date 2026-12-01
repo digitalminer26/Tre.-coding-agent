@@ -1708,3 +1708,165 @@ test("cycle 2 terra: refuted correction intermediates reach live or tip-most sur
   f.findings = new Map([...f.findings].reverse());
   assert.deepEqual(ownEffectiveSurvivor(view(f), "E"), {survivorId: "B", ownLinkOwnerAuthorized: true});
 });
+
+/* ================= cycle 3 — zero-hit branch closure ================
+ * Cycle-3 audit sweep of every branch in disposition.ts against the
+ * register (docs/11 §14.10.0): three branches had ZERO test hits —
+ *  1. `ownerDispositionActOk`'s OP gate: a resolved authority whose
+ *     act is NOT a `finding-disposition` act is no disposition act
+ *     at all — the route's `*-act-unresolved` code, never a payload
+ *     `*-mismatch` (§14.10.3: the edge is carried by an owner
+ *     finding-disposition act, op inclusion first);
+ *  2. the EMPTY-STRING half of the missing-reason clause
+ *     (`reason === null || reason === ""`): only null was ever
+ *     proven, so deleting the `""` disjunct was mutation-invisible;
+ *  3. the `correction-ambiguity` branch of `ownEffectiveSurvivor`
+ *     (NDR-n step 2: two unretired successors on a refuted node —
+ *     no effective survivor, fail closed).
+ * Each negative ships with a same-fixture positive control. */
+
+test("cycle 3: a resolved authority whose act op is NOT finding-disposition refuses *-act-unresolved (never mismatch), all three doors", () => {
+  // Door 1: the NDR-b exception route (edge (1) codes).
+  const minor = finding({ id: "F1", severity: "minor", repro: reproNoNone });
+  const holdAct = { ...dispositionAct({ id: "A-HOLD", findingId: "F1", toStatus: "accepted-fix" }), op: "finding-hold" } as unknown as OwnerAct;
+  const f = fx({
+    findings: new Map([["F1", minor]]),
+    acts: new Map<string, OwnerAct>([["A-HOLD", holdAct], ["A-OK", dispositionAct({ id: "A-OK" })]]),
+    order: ["F1"],
+  });
+  const v = view(f);
+  assert.equal(
+    (acceptedFixOk(v, minor, update({ to: "accepted-fix", dispositionBy: "owner", authority: "A-HOLD", reproRunRef: null, reason: "owner reason" })) as { refusal: string }).refusal,
+    "edge1-act-unresolved",
+    "cycle 3: a finding-hold act behind the authority is NO disposition act — edge1-act-unresolved, not edge1-act-payload-mismatch",
+  );
+  assert.deepEqual(
+    acceptedFixOk(v, minor, update({ to: "accepted-fix", dispositionBy: "owner", authority: "A-OK", reproRunRef: null, reason: "owner reason" })),
+    { ok: true, exception: true },
+    "control: the same update behind a real finding-disposition act passes the exception",
+  );
+
+  // Door 2: edge (2)'s act gate (edge-2 codes) — refused BEFORE any
+  // reason/fromStatus transcription check (the op gate precedes).
+  const member = finding({ id: "M1" });
+  const f2 = fx({
+    findings: new Map([["M1", member]]),
+    acts: new Map<string, OwnerAct>([
+      ["A-HOLD2", { ...dispositionAct({ id: "A-HOLD2", findingId: "M1", toStatus: "closed-residual", fromStatus: "rejected-duplicate" }), op: "finding-hold" } as unknown as OwnerAct],
+      ["A-RES", dispositionAct({ id: "A-RES", findingId: "M1", toStatus: "closed-residual", fromStatus: "rejected-duplicate" })],
+    ]),
+    order: ["M1"],
+  });
+  f2.closures.set("M1", "rejected-duplicate");
+  const go2 = (authority: string) =>
+    reopenEdgesOk({
+      view: view(f2), finding: member, currentClosure: "rejected-duplicate",
+      update: update({ findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority, reason: "owner reason" }),
+      r4UncleanNeedsOwner: true,
+    });
+  assert.equal((go2("A-HOLD2") as { refusal: string }).refusal, "edge2-act-unresolved",
+    "cycle 3: non-disposition op behind an edge-(2) authority refuses edge2-act-unresolved");
+  assert.equal((go2("A-RES") as { refusal: string }).refusal, "edge2-no-strand-proof",
+    "control: the disposition act clears the act gate and fails only later, at the absent strand");
+
+  // Door 3: the open-target ownerActPayloadOk contract — the view's
+  // `findOwnerDispositionAct` filters the op too, so the same
+  // finding-hold act refuses `disposition-act-unresolved` there.
+  const f3 = fx({ findings: new Map([["F1", minor]]), acts: f.acts, order: ["F1"] });
+  assert.equal(
+    (updateIntakeVerdict(view(f3), update({ findingId: "F1", to: "closed-residual", dispositionBy: "owner", authority: "A-HOLD", reason: "owner reason" })) as { refusal: string }).refusal,
+    "disposition-act-unresolved",
+    "cycle 3: open-target door — a non-finding-disposition act resolves to NO disposition act",
+  );
+});
+
+test("cycle 3: an EMPTY-STRING act reason refuses edge1-reason-missing — the '' half of the missing clause (both edge-1 routes)", () => {
+  // Route 1: the NDR-b predicate (open target).
+  const minor = finding({ id: "F1", severity: "minor", repro: reproNoNone });
+  const f = fx({
+    findings: new Map([["F1", minor]]),
+    acts: new Map([["A-EMPTY", dispositionAct({ id: "A-EMPTY", reason: "" })]]),
+    order: ["F1"],
+  });
+  assert.equal(
+    (acceptedFixOk(view(f), minor, update({ to: "accepted-fix", dispositionBy: "owner", authority: "A-EMPTY", reproRunRef: null, reason: "" })) as { refusal: string }).refusal,
+    "edge1-reason-missing",
+    "cycle 3: an update faithfully echoing a '' act reason must NOT sneak through — '' is missing, not a reason",
+  );
+  // Route 2: edge (1) over a closed target (reopenEdgesOk).
+  const f2 = fx({
+    findings: new Map([["F1", minor]]),
+    acts: new Map([
+      ["A-EMPTY", dispositionAct({ id: "A-EMPTY", reason: "", fromStatus: "superseded" })],
+      ["A-OK", dispositionAct({ id: "A-OK", fromStatus: "superseded" })],
+    ]),
+    order: ["F1"],
+  });
+  f2.closures.set("F1", "superseded");
+  const v2 = view(f2);
+  assert.equal(
+    (reopenEdgesOk({
+      view: v2, finding: minor, currentClosure: "superseded",
+      update: update({ to: "accepted-fix", dispositionBy: "owner", authority: "A-EMPTY", reproRunRef: null, reason: "" }),
+      r4UncleanNeedsOwner: true,
+    }) as { refusal: string }).refusal,
+    "edge1-reason-missing",
+    "cycle 3: edge-(1) route — the '' disjunct of the missing-reason clause fires, not the echo mismatch",
+  );
+  // control: the non-empty reason passes edge (1) end to end.
+  assert.deepEqual(
+    reopenEdgesOk({
+      view: v2, finding: minor, currentClosure: "superseded",
+      update: update({ to: "accepted-fix", dispositionBy: "owner", authority: "A-OK", reproRunRef: null, reason: "owner reason" }),
+      r4UncleanNeedsOwner: true,
+    }),
+    { ok: true, reopened: true, edge: 1 },
+    "control: non-empty transcribed reason carries edge (1)",
+  );
+});
+
+test("cycle 3: correction-ambiguity — two unretired correctors on a refuted node fail the own-chain walk closed, with single/retired/zero controls", () => {
+  // A refuted; B and C BOTH correct A (two unretired successors —
+  // the `correction-ambiguity` case of NDR-n step 2); D duplicates A
+  // by an owner link. Removing the ambiguity guard would transship D
+  // onto an arbitrary corrector; the register admits no effective
+  // survivor there.
+  const A = finding({ id: "A" }), B = finding({ id: "B", correctionOf: "A" }), C = finding({ id: "C", correctionOf: "A" }), D = finding({ id: "D" });
+  const f = fx({ findings: new Map([["A", A], ["B", B], ["C", C], ["D", D]]), order: ["A", "B", "C", "D"] });
+  f.closures.set("A", "rejected-refuted");
+  f.closureUpdates.set("A", update({ id: "UA", findingId: "A", to: "rejected-refuted", reproRunRef: "RA" }));
+  f.runs.set("RA", run({ id: "RA", findingId: "A", result: "not-reproduced", executedArtifactDigest: BASELINE }));
+  f.correctors = new Map([["A", [B, C]]]);
+  f.closures.set("D", "rejected-duplicate");
+  f.closureUpdates.set("D", update({ id: "UD", findingId: "D", to: "rejected-duplicate", dispositionBy: "owner", supersedes: "A" }));
+  const v = view(f);
+  assert.equal(ownEffectiveSurvivor(v, "D"), null,
+    "cycle 3: two live correctors — correction-ambiguity fails the walk closed, never picks one");
+  // consumer transitively: strand (b) over an ambiguous own-chain
+  // fails closed at the bad-survivor door (own === null).
+  f.acts.set("A-RES", dispositionAct({ id: "A-RES", findingId: "D", toStatus: "closed-residual", fromStatus: "rejected-duplicate" }));
+  assert.equal(
+    (reopenEdgesOk({
+      view: v, finding: D, currentClosure: "rejected-duplicate",
+      update: update({ findingId: "D", to: "closed-residual", dispositionBy: "owner", authority: "A-RES", reason: "owner reason" }),
+      r4UncleanNeedsOwner: true,
+      strandProof: ownerProof({ strand: "b", survivorFindingId: "A", survivorReproRunRef: "RA" }),
+    }) as { refusal: string }).refusal,
+    "edge2-strand-b-bad-survivor",
+    "cycle 3: the ambiguity propagates — an own-chain that fails closed cannot carry strand (b)",
+  );
+  // control 1: retire C's edge — exactly one live corrector, the
+  // walk transships A -> B and B (open) is the survivor.
+  f.retiredCorrectionEdges = new Set(["C"]);
+  assert.deepEqual(ownEffectiveSurvivor(view(f), "D"), { survivorId: "B", ownLinkOwnerAuthorized: true },
+    "control: one unretired corrector after retirement — the walk proceeds, B is the effective survivor");
+  // control 2: zero correctors — the refuted node itself ends the
+  // walk (its closer carries no duplication link). The index entry
+  // must be an explicit EMPTY list: the view's `correctorsOf` falls
+  // back to scanning `findings` by `correctionOf` when the key is
+  // absent, which would re-discover B and C here.
+  f.correctors = new Map([["A", []]]);
+  f.retiredCorrectionEdges = new Set();
+  assert.deepEqual(ownEffectiveSurvivor(view(f), "D"), { survivorId: "A", ownLinkOwnerAuthorized: true },
+    "control: zero live correctors — the refuted node itself is the survivor");
+});
