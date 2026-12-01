@@ -1,0 +1,41 @@
+# g1s5 fold-2 confirmation audit — round 3 (terra, independent auditor, read-only)
+
+Auditor: gpt-6.1-terra (read-only; verification executed in an archived
+copy under `.terra-audit/` — no tracked-file writes; `git status`
+unchanged after the pass).
+Target: HEAD `5608d1a` (fold-2: M1 eventful condition identity,
+M2 NDR-o current-live-target fact).
+Artifacts: prompt `g1s5-fold-audit-round3-prompt.txt`; raw transcript
+`.terra-work/round3-raw.txt` (untracked scratch).
+
+FINDINGS:
+
+No findings.
+
+VERDICT: APPROVE
+
+MAJOR 1 — FIXED. `openConditions` calls the shared `faultIdentity`
+function (single identity authority verified in source). Executed
+probes returned distinct `A1|intake-refusal|R1` and
+`A1|intake-refusal|R2` identities with class O; disposing R1 left
+R2's exact identity standing. A mixed-act probe produced distinct
+short damage identities and the source documents that callers must
+scope the view per act. The identity-downgrade and eventful-branch
+mutants were killed.
+
+MAJOR 2 — FIXED. For both outcomes (`refiled`, `withdrawn`), a valid,
+unresolved but non-live target was refused (`resolution-target-not-live`);
+the corresponding live-target probes were admitted. When liveness was
+false AND `faultInvalid` true, `resolution-target-not-live` won —
+both conditions refuse the operation and the ordering matches the
+work order's specified placement. Omitting `currentLiveTarget` is a
+TypeScript compile error (fail-closed at the type level). Comparison
+with fold-1 showed no other check-order change. No new regression
+class was found.
+
+Independent harness verification (separate run, committed tree):
+build clean; focused suite 42/42; faults sweep 68/68 killed; full
+findings gate exit 0 TWICE with the tree unchanged between runs.
+
+DISPOSITION: g1s5 Step 5 and its entire post-close audit chain
+(rounds 1–3 + two folds) are CLOSED at HEAD `5608d1a`.

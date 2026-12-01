@@ -1,3 +1,17 @@
+## 2026-12-01 — g1s5 round-3 confirmation audit: APPROVE, no findings — STEP 5 + FULL AUDIT CHAIN CLOSED at `5608d1a`
+
+Terra (independent auditor, read-only, verified in an archived copy;
+report `docs/audits/g1s5-fold-audit-round3.txt`): MAJOR 1 FIXED
+(`openConditions` executes the shared `faultIdentity`; executed probes
+returned distinct `A1|intake-refusal|R1`/`R2` identities, dispose-one
+probe preserved the other's exact identity; both new mutants killed);
+MAJOR 2 FIXED (non-live target refused for BOTH outcomes; omission of
+`currentLiveTarget` is a compile error; no check-order regression vs
+fold-1). Harness independent verification: build clean; 42/42 tests;
+sweep 68/68; full findings gate exit 0 twice, tree unchanged. No open
+findings remain anywhere in the g1s5 audit chain (rounds 1–3, folds
+1–2). g1s5 Step 5 is fully closed.
+
 ## 2026-12-01 — g1s5 fold-2: round-2 majors addressed; confirmation pending
 
 `ActFaultView` carries act and event identity, and `openConditions` uses
@@ -5,7 +19,10 @@
 caller’s replay-verified current-live-target fact, fail-closed. Independent
 refusal identities, dispositions, and both non-current resolution outcomes
 are pinned; three targeted mutants were added. See the fold-2 convergence
-section for gate evidence and limitations. No commit was requested.
+section for gate evidence and limitations. Committed by the harness as
+`5608d1a` after independent verification (note: the worker's uncommitted
+tree was twice damaged by externally-killed sweep runs during harness
+verification and reconstructed byte-exact from the captured diff).
 
 ## 2026-12-01 — g1s5 fold CONFIRMATION AUDIT (terra, round 2): CHANGES REQUESTED 0/2/0 — both majors VALID; owner go requested for fold-2
 
