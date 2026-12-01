@@ -1949,3 +1949,370 @@ test("owner disposition binds the act's repro run reference across open and reop
   f.acts.set("A2", dispositionAct({ id: "A2", findingId: "M1", fromStatus: "superseded", toStatus: "closed-residual", reproRunRef: "R1" }));
   assert.deepEqual(reopenEdgesOk(edge2Input), { ok: false, refusal: "edge2-act-payload-mismatch" });
 });
+
+/* ================= cycle-4 mutation pins (sweep survivors) ========== */
+/* One pin per SURVIVOR of the cycle-4 full mutation sweep
+ * (scratch/c4/disposition-mutate.py). Each test names its mutant and
+ * pins the exact refusal the removed guard produces, with a control
+ * (or discriminating input) showing the guard-bearing path differs.
+ * Poisoned-key views (`null` as a Map key) are deliberate: they pin
+ * that the MODULE refuses on the operand itself and never delegates
+ * the decision to a view that happens to resolve it. */
+
+test("cycle 4 pin acf-exception-minor-off: the accepted-fix exception is severity-gated — major+owner+null-ref takes the shape floor", () => {
+  // Mutant removes `finding.severity === "minor"` from the exception
+  // candidate: a MAJOR owner null-ref update would ride the exception.
+  const major = finding({ id: "F1", severity: "major" });
+  const minor = finding({ id: "M1", severity: "minor" });
+  const act = dispositionAct({ id: "A1", findingId: "F1" });
+  const actM = dispositionAct({ id: "A1M", findingId: "M1" });
+  const f = fx({
+    findings: new Map([["F1", major], ["M1", minor]]),
+    acts: new Map([["A1", act], ["A1M", actM]]),
+    order: ["F1", "M1"],
+  });
+  const v = view(f);
+  assert.deepEqual(
+    acceptedFixOk(v, major, update({
+      to: "accepted-fix", dispositionBy: "owner", authority: "A1", reproRunRef: null, reason: "owner reason",
+    })),
+    { ok: false, refusal: "accepted-fix-shape" },
+    "pin acf-exception-minor-off: a non-minor null-ref owner update refuses at the shape floor (the exception is the ONLY null-ref route and it is minor-gated)",
+  );
+  // control: the identical shape on a minor IS the exception.
+  assert.deepEqual(
+    acceptedFixOk(v, minor, update({
+      findingId: "M1", to: "accepted-fix", dispositionBy: "owner", authority: "A1M", reproRunRef: null, reason: "owner reason",
+    })),
+    { ok: true, exception: true },
+    "control: minor + owner + null ref + echoed reason = the exception",
+  );
+});
+
+test("cycle 4 pin acf-shape-floor-off: acceptedFixOk refuses a non-accepted-fix `to` at the shape floor", () => {
+  // Mutant removes `if (update.to !== "accepted-fix") return
+  // accepted-fix-shape`: any `to` would flow into the accepted-fix
+  // machinery. The discriminating input is a well-formed GREEN
+  // run under a different target — pristine refuses, the mutant
+  // would accept it as an accepted-fix.
+  const major = finding({ id: "F1" });
+  const green = run({ id: "R1", findingId: "F1", result: "green" });
+  const f = fx({
+    findings: new Map([["F1", major]]),
+    runs: new Map([["R1", green]]),
+    order: ["F1"],
+  });
+  assert.deepEqual(
+    acceptedFixOk(view(f), major, update({
+      to: "closed-residual", dispositionBy: "orchestrator", reproRunRef: "R1",
+    })),
+    { ok: false, refusal: "accepted-fix-shape" },
+    "pin acf-shape-floor-off: a non-accepted-fix transition never passes this predicate, however green its run",
+  );
+});
+
+test("cycle 4 pin e1-not-minor-off: edge (1) refuses a non-minor target even with a fully valid exception operand set", () => {
+  // Mutant removes `if (finding.severity !== "minor") return
+  // edge1-not-minor`. The rest of the route is set up COMPLETE and
+  // green so the mutant flips this vector to `{ ok: true, edge: 1 }`.
+  const major = finding({ id: "F1", severity: "major" });
+  const act = dispositionAct({ id: "A1", findingId: "F1", fromStatus: "superseded" });
+  const f = fx({
+    findings: new Map([["F1", major]]),
+    acts: new Map([["A1", act]]),
+    order: ["F1"],
+  });
+  f.closures.set("F1", "superseded");
+  assert.deepEqual(
+    reopenEdgesOk({
+      view: view(f), finding: major, currentClosure: "superseded",
+      update: update({ to: "accepted-fix", dispositionBy: "owner", authority: "A1", reproRunRef: null, reason: "owner reason" }),
+    }),
+    { ok: false, refusal: "edge1-not-minor" },
+    "pin e1-not-minor-off: the named edge (1) is exclusively the MINOR owner exception",
+  );
+});
+
+test("cycle 4 pin e1-reason-mismatch-off: edge (1) requires the update to echo the act reason verbatim", () => {
+  // Mutant removes the reason-echo check on edge (1): a deviating
+  // reason would ride the edge.
+  const minor = finding({ id: "M1", severity: "minor" });
+  const act = dispositionAct({ id: "A1", findingId: "M1", fromStatus: "superseded", reason: "canonical reason" });
+  const f = fx({
+    findings: new Map([["M1", minor]]),
+    acts: new Map([["A1", act]]),
+    order: ["M1"],
+  });
+  f.closures.set("M1", "superseded");
+  const v = view(f);
+  assert.deepEqual(
+    reopenEdgesOk({
+      view: v, finding: minor, currentClosure: "superseded",
+      update: update({ findingId: "M1", to: "accepted-fix", dispositionBy: "owner", authority: "A1", reproRunRef: null, reason: "deviating reason" }),
+    }),
+    { ok: false, refusal: "edge1-reason-mismatch" },
+    "pin e1-reason-mismatch-off: a reason that does not transcribe the act cannot carry the edge",
+  );
+  // control: the echoed reason carries it.
+  assert.deepEqual(
+    reopenEdgesOk({
+      view: v, finding: minor, currentClosure: "superseded",
+      update: update({ findingId: "M1", to: "accepted-fix", dispositionBy: "owner", authority: "A1", reproRunRef: null, reason: "canonical reason" }),
+    }),
+    { ok: true, reopened: true, edge: 1 },
+    "control: the verbatim echo carries edge (1)",
+  );
+});
+
+test("cycle 4 pin e2-discriminant-off: an unknown strand discriminant refuses at the dispatch head, BEFORE the placement witness", () => {
+  // Mutant removes the hoisted C1-F10 discriminant check. The
+  // discriminating input: unknown strand "c" AND a placement witness
+  // of FALSE. Pristine refuses `edge2-no-strand-proof` (the hoisted
+  // check runs first — an unknown proof never reaches the view's
+  // placement door); the mutant asks placement first and answers
+  // `edge2-strand-proof-unplaced`.
+  const major = finding({ id: "M1", severity: "major" });
+  const survivor = finding({ id: "S0" });
+  const act = dispositionAct({ id: "A2", findingId: "M1", fromStatus: "superseded", toStatus: "closed-residual" });
+  const f = fx({
+    findings: new Map([["M1", major], ["S0", survivor]]),
+    acts: new Map([["A2", act]]),
+    order: ["S0", "M1"],
+    unclean: new Set(["M1"]),
+    proofPlacementOk: false,
+  });
+  f.closures.set("M1", "superseded");
+  f.closureUpdates.set("M1", update({ id: "U-M1", findingId: "M1", to: "superseded", dispositionBy: "owner", supersedes: "S0" }));
+  const badProof = ownerProof({ strand: "c", survivorFindingId: "S0" } as unknown as Edge2StrandProof);
+  assert.equal(
+    (reopenEdgesOk({
+      view: view(f), finding: major, currentClosure: "superseded",
+      update: update({ findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "A2", reason: "owner reason" }),
+      r4UncleanNeedsOwner: true, strandProof: badProof,
+    }) as { refusal: string }).refusal,
+    "edge2-no-strand-proof",
+    "pin e2-discriminant-off: the hoisted unknown-discriminant refusal precedes every strand obligation AND the placement witness",
+  );
+  // control: with placement TRUE the same unknown proof still takes
+  // the structural refusal (the exhaustive-dispatch tail) — never a
+  // fall-through into strand (b)'s checks.
+  f.proofPlacementOk = true;
+  assert.equal(
+    (reopenEdgesOk({
+      view: view(f), finding: major, currentClosure: "superseded",
+      update: update({ findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "A2", reason: "owner reason" }),
+      r4UncleanNeedsOwner: true, strandProof: badProof,
+    }) as { refusal: string }).refusal,
+    "edge2-no-strand-proof",
+    "control: an unknown discriminant fails closed regardless of placement",
+  );
+});
+
+test("cycle 4 pin e2a-survivor-exists-off: strand (a) refuses when the cited survivor does not resolve, before touching its filing act", () => {
+  // Mutant removes `if (survivor === null) return
+  // edge2-strand-a-unresolved`: the walk continues into
+  // `view.filingActIdOf(null)` (crash) or an unresolved-elsewhere
+  // refusal. The own-chain is built to resolve to a NONEXISTENT
+  // survivor id so this is the FIRST door the mutant removes.
+  const major = finding({ id: "M1", severity: "major" });
+  const act = dispositionAct({ id: "A2", findingId: "M1", fromStatus: "superseded", toStatus: "closed-residual" });
+  const f = fx({
+    findings: new Map([["M1", major]]), // "GHOST" deliberately absent
+    acts: new Map([["A2", act]]),
+    integrity: new Map([["D-WD", { outcome: "withdrawn", faultId: "FLT", actId: "DA" }]]),
+    faults: new Map([["FLT", { actId: "FA-GHOST" }]]),
+    order: ["M1"],
+    unclean: new Set(["M1"]),
+  });
+  f.closures.set("M1", "superseded");
+  f.closureUpdates.set("M1", update({ id: "U-M1", findingId: "M1", to: "superseded", dispositionBy: "owner", supersedes: "GHOST" }));
+  assert.equal(
+    (reopenEdgesOk({
+      view: view(f), finding: major, currentClosure: "superseded",
+      update: update({ findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "A2", reason: "owner reason" }),
+      r4UncleanNeedsOwner: true,
+      strandProof: ownerProof({ strand: "a", survivorFindingId: "GHOST", withdrawalDispositionRecordId: "D-WD" }),
+    }) as { refusal: string }).refusal,
+    "edge2-strand-a-unresolved",
+    "pin e2a-survivor-exists-off: a cited survivor that resolves to no finding fails strand (a) closed at its own door",
+  );
+});
+
+test("cycle 4 pin e2b-survivor-closure-off: strand (b) refuses a survivor whose CURRENT closure is not rejected-refuted, even with a valid refutation run on file", () => {
+  // Mutant removes `if (view.closureOf(survivor.id) !==
+  // "rejected-refuted") return edge2-strand-b-bad-survivor`. The
+  // discriminating survivor: self-consistent `rejected-duplicate`
+  // closure (walk-end legal) plus a technically VALID refutation run
+  // (not-reproduced, baseline, digest) so the mutant walks on and
+  // lands on the different refusal `edge2-strandb-run-closure-mismatch`
+  // — proving pristine refuses EARLIER, at the closure door.
+  const major = finding({ id: "M1", severity: "major" });
+  const survivor = finding({ id: "S0" });
+  const act = dispositionAct({ id: "A2", findingId: "M1", fromStatus: "superseded", toStatus: "closed-residual" });
+  const rr = run({ id: "RR", findingId: "S0", result: "not-reproduced", executedArtifactDigest: BASELINE });
+  const f = fx({
+    findings: new Map([["M1", major], ["S0", survivor]]),
+    runs: new Map([["RR", rr]]),
+    acts: new Map([["A2", act]]),
+    order: ["S0", "M1"],
+    unclean: new Set(["M1"]),
+  });
+  f.closures.set("M1", "superseded");
+  f.closureUpdates.set("M1", update({ id: "U-M1", findingId: "M1", to: "superseded", dispositionBy: "owner", supersedes: "S0" }));
+  f.closures.set("S0", "rejected-duplicate"); // NOT rejected-refuted
+  f.closureUpdates.set("S0", update({ id: "U-S0", findingId: "S0", to: "rejected-duplicate", supersedes: null }));
+  assert.equal(
+    (reopenEdgesOk({
+      view: view(f), finding: major, currentClosure: "superseded",
+      update: update({ findingId: "M1", to: "closed-residual", dispositionBy: "owner", authority: "A2", reason: "owner reason" }),
+      r4UncleanNeedsOwner: true,
+      strandProof: ownerProof({ strand: "b", survivorFindingId: "S0", survivorReproRunRef: "RR" }),
+    }) as { refusal: string }).refusal,
+    "edge2-strand-b-bad-survivor",
+    "pin e2b-survivor-closure-off: a survivor not CURRENTLY closed rejected-refuted is a bad survivor, whatever refutable runs exist",
+  );
+});
+
+test("cycle 4 pin oda-authority-null-off: a null authority refuses at the module door even when the view resolves an act under the null key", () => {
+  // Mutant removes `if (update.authority === null) return
+  // refusals.unresolved`: the predicate would delegate to
+  // `view.findOwnerAct(null)`. The poisoned map entry under key null
+  // (a well-formed act) proves the MODULE — not the view — decides:
+  // pristine refuses `*-act-unresolved`, the mutant resolves the
+  // poisoned act and ACCEPTS.
+  const minor = finding({ id: "F1", severity: "minor" });
+  const poisoned = dispositionAct({ id: "A-NULL", findingId: "F1", reason: "owner reason" });
+  const f = fx({
+    findings: new Map([["F1", minor]]),
+    acts: new Map<string, OwnerAct>([[null as unknown as string, poisoned]]),
+    order: ["F1"],
+  });
+  const v = view(f);
+  assert.deepEqual(
+    acceptedFixOk(v, minor, update({
+      to: "accepted-fix", dispositionBy: "owner", authority: null, reproRunRef: null, reason: "owner reason",
+    })),
+    { ok: false, refusal: "edge1-act-unresolved" },
+    "pin oda-authority-null-off (exception route): a null authority is unresolved BEFORE any view lookup",
+  );
+  // same door on the closed route: edge (1) with a null authority.
+  f.closures.set("F1", "superseded");
+  assert.deepEqual(
+    reopenEdgesOk({
+      view: v, finding: minor, currentClosure: "superseded",
+      update: update({ to: "accepted-fix", dispositionBy: "owner", authority: null, reproRunRef: null, reason: "owner reason" }),
+    }),
+    { ok: false, refusal: "edge1-act-unresolved" },
+    "pin oda-authority-null-off (edge 1): the same unresolved refusal on the reopening route",
+  );
+});
+
+test("cycle 4 pin ref-ref-null-off: refutationOk refuses a null run reference itself — it never asks the view about null", () => {
+  // Mutant removes `if (runRef === null) return run-unresolved`:
+  // the predicate would consult `view.findRun(null)`. The poisoned
+  // entry under key null is a FULLY VALID refuting run — pristine
+  // refuses `run-unresolved`, the mutant returns `{ ok: true }`.
+  const major = finding({ id: "F1" });
+  const poisoned = run({ id: "RR-NULL", findingId: "F1", result: "not-reproduced", executedArtifactDigest: BASELINE });
+  const f = fx({
+    findings: new Map([["F1", major]]),
+    runs: new Map<string, ReproRun>([[null as unknown as string, poisoned]]),
+    order: ["F1"],
+  });
+  assert.deepEqual(
+    refutationOk(view(f), major, null),
+    { ok: false, reason: "run-unresolved" },
+    "pin ref-ref-null-off: no evidence exists without a reference; the module refuses before delegating",
+  );
+});
+
+test("cycle 4 pin own-correction-cycle-off: mutually-correcting refuted findings fail the own-chain walk closed (no infinite walk)", () => {
+  // Mutant removes `if (visited.has(corrector.id)) return null` in
+  // the CORRECTION branch: A refuted with live corrector B, B refuted
+  // with live corrector A — pristine terminates the visit-once walk
+  // with null; the mutant loops forever (the sweep sees a HANG).
+  const A = finding({ id: "A", correctionOf: "B" });
+  const B = finding({ id: "B", correctionOf: "A" });
+  const M = finding({ id: "M" });
+  const f = fx({ findings: new Map([["A", A], ["B", B], ["M", M]]), order: ["A", "B", "M"] });
+  for (const id of ["A", "B"] as const) {
+    f.closures.set(id, "rejected-refuted");
+    f.closureUpdates.set(id, update({ id: `U-${id}`, findingId: id, to: "rejected-refuted", reproRunRef: `R${id}` }));
+    f.runs.set(`R${id}`, run({ id: `R${id}`, findingId: id, result: "not-reproduced" }));
+  }
+  f.closures.set("M", "rejected-duplicate");
+  f.closureUpdates.set("M", update({ id: "UM", findingId: "M", to: "rejected-duplicate", dispositionBy: "owner", supersedes: "A" }));
+  assert.equal(ownEffectiveSurvivor(view(f), "M"), null,
+    "pin own-correction-cycle-off: a correction CYCLE revisits a node — the visit-once walk fails closed, never spins");
+});
+
+test("cycle 4 pin sup-exists-off: a supersedes target must resolve to a finding, strict-backward ordering notwithstanding", () => {
+  // Mutant removes the `findFinding(supersedes) === null` check:
+  // "GHOST" is absent from `findings` but sits in the order BEFORE
+  // the source, so the mutant passes on ordering alone.
+  const source = finding({ id: "F1" });
+  const f = fx({ findings: new Map([["F1", source]]), order: ["GHOST", "F1"] });
+  assert.deepEqual(
+    supersedeTargetOk(view(f), source, "GHOST"),
+    { ok: false, refusal: "supersede-bad-target" },
+    "pin sup-exists-off: strict precedence of a NONEXISTENT target is nothing — existence is checked independently",
+  );
+});
+
+test("cycle 4 pin sup-null-off: a null supersedes target refuses even when the view resolves something under the null key", () => {
+  // Mutant removes `if (supersedes === null) return
+  // supersede-bad-target`: the poisoned `findings` entry (and order
+  // slot) under key null would let the mutant answer ok.
+  const source = finding({ id: "F1" });
+  const ghost = finding({ id: "GHOST" });
+  const f = fx({
+    findings: new Map<string, AuditFinding>([[null as unknown as string, ghost], ["F1", source]]),
+    order: [null as unknown as string, "F1"],
+  });
+  assert.deepEqual(
+    supersedeTargetOk(view(f), source, null),
+    { ok: false, refusal: "supersede-bad-target" },
+    "pin sup-null-off: the null target is refused by the module, never delegated to the view",
+  );
+});
+
+test("cycle 4 pin sup-self-off: self-supersede refuses in the module even when the view (wrongly) says the finding precedes itself", () => {
+  // Mutant removes `if (supersedes === source.id) return
+  // supersede-bad-target`: the index-based `precedesStrict` fixture
+  // would still refuse a duplicate id (indexOf collision), so this
+  // pin arms a view whose ordering witness (wrongly) returns TRUE —
+  // only the module's own self-check stands between it and an ok.
+  const source = finding({ id: "F1" });
+  const f = fx({ findings: new Map([["F1", source]]), order: ["F1"] });
+  const v: PrefixView = { ...view(f), precedesStrict: () => true };
+  assert.deepEqual(
+    supersedeTargetOk(v, source, "F1"),
+    { ok: false, refusal: "supersede-bad-target" },
+    "pin sup-self-off: self-reference is a module-level refusal, independent of the ordering witness",
+  );
+});
+
+test("cycle 4 pin xlineage-rides-refutation-off: the narrow clause fires ONLY when the discharge rides the refutation — a refuted-corrected lineage discharged on other evidence is NOT refused", () => {
+  // Mutant replaces `in_.dischargeRidesSurvivorRefutation` with true:
+  // every refuted+duplicated-claim combination would refuse —
+  // over-implementation the register does not state. The
+  // discriminating vector: refuted survivor + corrected claim but the
+  // discharge does NOT ride the refutation.
+  assert.equal(
+    refutedEvidenceDischargeOk({
+      survivorClosedRejectedRefuted: true,
+      dischargeRidesSurvivorRefutation: false,
+      duplicateOfCorrectedClaim: true,
+    }),
+    true,
+    "pin xlineage-rides-refutation-off: without the rides operand the narrow clause does not fire",
+  );
+  // controls: the named triple still refuses; the other two single-off
+  // variants still pass.
+  assert.equal(refutedEvidenceDischargeOk({ survivorClosedRejectedRefuted: true, dischargeRidesSurvivorRefutation: true, duplicateOfCorrectedClaim: true }), false,
+    "control: the register-named combination refuses");
+  assert.equal(refutedEvidenceDischargeOk({ survivorClosedRejectedRefuted: false, dischargeRidesSurvivorRefutation: true, duplicateOfCorrectedClaim: true }), true,
+    "control: survivor not refuted — not this clause");
+  assert.equal(refutedEvidenceDischargeOk({ survivorClosedRejectedRefuted: true, dischargeRidesSurvivorRefutation: true, duplicateOfCorrectedClaim: false }), true,
+    "control: not a corrected claim — the unnamed cross-lineage discharge the register does NOT ban");
+});
