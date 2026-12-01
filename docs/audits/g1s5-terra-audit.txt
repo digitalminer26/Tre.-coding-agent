@@ -1,0 +1,128 @@
+
+→ bash {"command":"git status --short; git log -1 --oneline; cat scripts/findings-gate.sh; cat scripts/faults-mutate.py","time…
+  ✓ ?? docs/audits/g1s5-terra-audit-prompt.txt ?? docs/audits/g1s5-terra-audit.err ?? docs/audits/g1s5-terra-audit.txt c700966 g1s5 close-out: faults.ts (NDR-g/h/o/l/v + seam) with 38-test suite and 55-m…
+
+→ bash {"command":"cat src/findings/faults.ts","timeout":120000}
+
+→ bash {"command":"rg -n 'NDR-[ghlov]|14\\.10\\.0|14\\.12\\.2' docs/11-orchestrator-schema.md; rg -n 'FaultsIfc|driftResolutio…
+
+→ bash {"command":"cat docs/audits/g1-faults-convergence.md; cat test/findings-faults.test.ts","timeout":120000}
+  ✓ /** * findings/faults.ts — g1-implementation-mapping STEP 5. * * The concrete fault classifier behind the `FaultsIfc` seam declared in * `records.ts` (MINOR-1): `fold.ts` NEVER imports this module — …
+  ✗ exit code 127 [stderr] /bin/bash: rg: command not found /bin/bash: rg: command not found
+  ✓ # G1 step 5 (`faults.ts`) — convergence audit evidence Scope: the four required convergence cycles over the step-5 implementation (`src/findings/faults.ts`: NDR-g ONLY-list + mint eligibility, NDR-h …
+
+→ bash {"command":"grep -n 'NDR-[ghlov]' docs/11-orchestrator-schema.md | head -30; grep -nE 'FaultsIfc|driftResolution|exclud…
+
+→ bash {"command":"git status --short; node --test dist/test/findings-faults.test.js | tail -12; git status --short","timeout"…
+  ✓ [truncated: showing last 127 of 130 lines (49986 of 132086 bytes); full output saved to /var/folders/8l/93gb73md5wz7jfm22_f85w_40000gn/T/coding-agent/bash-f20f6af4-1644-4522-b6c5-7adf2a453e7e.log] 20…
+  ✓ ?? docs/audits/g1s5-terra-audit-prompt.txt ?? docs/audits/g1s5-terra-audit.err ?? docs/audits/g1s5-terra-audit.txt --- duration_ms: 0.029958 ... 1..38 # tests 38 # suites 0 # pass 38 # fail 0 # cance…
+
+→ bash {"command":"sed -n '1858,1925p;1988,2038p;2181,2205p' docs/11-orchestrator-schema.md; sed -n '1,65p' HANDOFF.md; sed -n…
+  ✓ - **NDR-g — `intake-refusal` fault predicate (closed ONLY-list).** An `intake-refusal` fault arises ONLY from: failed LOG-DERIVATIVE re-derivation over the bound prefix; failed DRAFT-DERIVATIVE re-de…
+
+→ bash {"command":"node --input-type=module -e 'import * as f from \"./dist/src/findings/faults.js\"; console.log(\"causes\",f…
+  ✓ causes [ [ 'rederivation-log-failed', [ true, false, false, false ] ], [ 'rederivation-draft-failed', [ false, true, false, false ] ], [ 'rederivation-mixed-failed', [ false, false, true, false ] ], …
+
+→ bash {"command":"grep -n -i 'precedence.by.kind\\|open intake-refusal\\|open.*intake-refusal.*damage\\|damage.*intake-refusa…
+  ✓ 218:| 2026-11-22 | §14.10 (§14.10.1/.3), §14.12.2 r4 | **G1 REVIEW ROUND 4 — CYCLE 13 of 14 — §14.10 draft v18→v19 (auditor gpt-6.1-terra, detached one-shot `~/.tre/audits/g1r4-c13-terra-*` against H…
+
+→ bash {"command":"node --input-type=module -e 'import {driftResolution,terminalStateOf,stateClassMembership,intakeRefusalFaul…
+  ✓ unverified-live null open-fault-membership { state: 'terminal-by-damage', claimRetired: false } none same-event-disposed null src/findings/faults.ts:4: * The concrete fault classifier behind the `Fau…
+## Findings
+
+1. **HIGH — `driftResolution` does not enforce a later filing or establish target liveness**
+
+   **Executed repro:**
+   ```sh
+   node --input-type=module -e '
+   import {driftResolution} from "./dist/src/findings/faults.js";
+   console.log(driftResolution(
+     {refusedActId:"A", refusalRecordId:"R", outcome:"refiled", newActId:"A"},
+     {refusal:{id:"R",refusedActId:"A"}, faultInvalid:false,
+      alreadyResolved:false, refusedActClaim:"x",
+      newAct:{effectApplied:true,claim:"x"}}
+   ));'
+   ```
+   Output: `null` — accepted, even though `newActId` is the refused act itself and therefore cannot be later.
+
+   **Expected:** NDR-o requires a refusal whose condition is “CURRENTLY LIVE” and a `newActId` naming a **“LATER `audit-filing` act”** with an applied, equal-claim filing.
+
+   **Actual:** The view contains no ordering, act-kind, rederivation-validity, or current-terminality information. `faultInvalid: false` and `alreadyResolved: false` do not alone establish current liveness. A separate withdrawn probe with only those flags also returned `null`. The uniqueness statement in NDR-o describes an invariant of live refusals; the operator neither establishes that invariant nor receives a verified live target. `grep -n -E 'faults\.js|FaultsIfc|driftResolution\(' src/findings/*.ts` found no production call to this operator that could supply the missing enforcement.
+
+   **Minimal fix:** Resolve the target and candidate from a validated prefix, or require explicit verified liveness, act kind, identity, and log-position facts in the view and reject when any required condition fails. Test an earlier filing, the same act, a non-filing act, and a non-live but unresolved refusal.
+
+2. **HIGH — Damage classification masks an undispositioned intake-refusal fault**
+
+   **Executed repro:**
+   ```sh
+   node --input-type=module -e '
+   import {terminalStateOf,stateClassMembership} from "./dist/src/findings/faults.js";
+   const r=terminalStateOf({
+     applied:false, cancelledCure:false, permanentRefusalLive:false,
+     readjudicationOutcome:null,
+     faults:[
+       {failingCheck:"effect-record",disposed:true,dispositionOutcome:"refiled"},
+       {failingCheck:"intake-refusal",disposed:false,dispositionOutcome:null}
+     ]
+   });
+   console.log(r,stateClassMembership(r,{openUndisposedFault:true}));'
+   ```
+   Output: `{ state: 'terminal-by-damage', claimRetired: false } none`.
+
+   **Expected:** NDR-l says: **“An `intake-refusal` fault: open ⇒ class O”**. NDR-m says the finalization O predicate is the **“UNDISPOSITIONED fault CONDITION”**. The register does not qualify that rule with “no damage kind standing.” The convergence document’s claim that NDR-l supplies that qualification is therefore unsupported.
+
+   **Actual:** The damage branch wins, and even an explicit `openUndisposedFault: true` is ignored for its resulting terminal state. The convergence document says the open condition remains owed at the disposition fold, but this classifier does not preserve it.
+
+   **Minimal fix:** Track fault-condition obligations independently of the act’s terminal effect state, so any undispositioned fault contributes O. Correct the convergence document and replace its masking pin with a register-conformant test.
+
+3. **MED — The reported fold seam is not wired, and the HANDOFF qualification is incomplete**
+
+   **Executed repro:**
+   ```sh
+   grep -n -E 'faults\.js|FaultsIfc|driftResolution\(' src/findings/*.ts
+   ```
+   Output contains `FaultsIfc` declarations/comments and the implementation in `faults.ts`, but no `fold.ts` consumer or import of `faults.js`. The mapping’s differential requirement is visible with:
+   ```sh
+   grep -n 'fake-vs-real' docs/audits/g1-implementation-mapping.md
+   ```
+   Output includes line 106: **“fold's fake-vs-real differential test lands here”**; no such fold test was found.
+
+   **Expected:** The mapping says fold consumes fault identity/disposition outcomes through `FaultsIfc`, with fake-versus-real differential testing at step 5.
+
+   **Actual:** HANDOFF correctly flags the absent fold differential, but calling the singleton-versus-new-instance test “PARTIALLY” satisfying it overstates coverage: neither side is a fold consumer or fake. HANDOFF also says fold “carries only the lineage fold” and its B/O predicates are future sites; `fold.ts` already contains `effectException` and finalization logic. Queue’s P3 and stall paths exist and use the fold-side classification; `queue.ts` imports `fold.ts#effectException`, as the mapping specifies, rather than `faults.ts`.
+
+   **Minimal fix:** Wire the promised fold interface and test fake versus real through an actual consumer, or explicitly defer the whole seam and differential with an accurate description of existing fold and queue functionality.
+
+4. **MED — The 55-mutant sweep does not cover every guard/branch as claimed**
+
+   **Executed repro:**
+   ```sh
+   grep -n 'export function\|export class' src/findings/faults.ts
+   grep -n 'const hasCorrection\|hasOther\|case "rederivation\|isTerminalEffectState' src/findings/faults.ts
+   grep -n 'cause-redraft\|classify-order\|terminal-applied' scripts/faults-mutate.py
+   ```
+   The source lists separate log-, draft-, and mixed-rederivation cases and `isTerminalEffectState`; the mutant list has a mixed coupling mutant but no individual log/draft coupling or terminal-membership mutant. Likewise `cycle-classify-order-off` changes the final decision order, not each input-detection guard.
+
+   **Expected:** HANDOFF claims **“55 mutants over every guard/branch”**; the sweep header similarly claims one targeted semantic mutation per guard/branch.
+
+   **Actual:** The sweep provides useful targeted coverage, but does not establish that blanket claim. For example, a mutant changing the log-rederivation comparison to accept `mixed`, or making `isTerminalEffectState` always return true, is absent.
+
+   **Minimal fix:** Add targeted mutants and pin tests for the uncovered decisions, including log/draft class near-misses, each cycle edge-detection guard, and terminal versus nonterminal membership; otherwise narrow the evidence claim to the guards actually mutated.
+
+## Question-by-question checks and limitations
+
+1. **NDR-g: PASS on the ONLY-list and stated coupling.** Executed all eight causes against `log-derivative`, `draft-derivative`, `mixed`, and `filesystem-observation`; also tried unlisted `other`. The eight causes match NDR-g’s enumerated categories; bytes are restricted to draft/mixed, and the three named rederivations match their respective classes.
+
+2. **NDR-h: PASS on the tested damage gates and exclusions, with a coverage limitation.** Executed all five kinds through damage/withdrawn-only classification and exclusion with both disposition values. Tried a valid damage mint, non-null refusal ID on damage, and existing identity; results were respectively `null`, `nullability-invalid`, and `identity-exists`. The intake-refusal gate accepted a properly evidenced event when `undispositionedIdentityExists` was false. This does not independently verify that a caller derives that boolean from the correct prefix; no production caller exists.
+
+3. **NDR-o: finding 1.** No later-position check or production caller was found. Uniqueness is stated by the register as a property of the live refusal at a prefix; this implementation does not verify or receive that live-prefix classification.
+
+4. **NDR-l: finding 2.** Executed disposed damage plus open refusal, and separately `applied: true` plus `cancelledCure: true`; the latter returned `terminal-by-cancellation`, contrary to HANDOFF’s stated “applied → … → cancelled-cure” order. I did not establish from the quoted register that this latter combination is reachable or that its result independently violates the register. The tests exercise withdrawn damage as `claimRetired: true` and refiled damage as false; the open-fault masking remains the independently demonstrated violation.
+
+5. **Seam and queue: finding 3.** Queue has NDR-v exclusion sites and shares the fold predicate; the missing connection is the promised fault seam/differential, not proof that every queue exclusion is absent.
+
+6. **Full gate: NOT RUN.** `sh scripts/findings-gate.sh` invokes `tsc` and mutation scripts that rewrite `src/findings/faults.ts` and rebuild `dist/`. Running it would violate the explicit instruction never to write or edit files. Consequently I cannot independently confirm or dispute the documented 524-test, 55/55-mutant, or gate-exit claims. The permitted read-only command `node --test dist/test/findings-faults.test.js` exited 0: **38 tests, 38 passed**.
+
+7. **Sweep: finding 4; restoration not independently verified.** Source inspection confirms anchors are counted before mutation and restoration is attempted in `finally`, followed by a rebuild. I did not execute the sweep because it writes files, so cannot claim it leaves the tree pristine. `git status --short` was unchanged between the read-only checks; it already listed three untracked audit prompt/output files at the start.
+
+**FINDINGS: 2 HIGH / 2 MED / 0 LOW**

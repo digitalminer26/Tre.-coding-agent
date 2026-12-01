@@ -1,3 +1,23 @@
+## 2026-12-01 — G1 STEP 5 (`faults.ts`, g1s5) CLOSED; post-close terra audit 2 HIGH / 2 MED — OWNER DECISION REQUESTED; NEXT = audit fold
+
+**Post-close terra audit (`gpt-6.1-terra`, read-only one-shot against
+`c700966`): 2 HIGH / 2 MED / 0 LOW** — full report
+`docs/audits/g1s5-terra-audit.txt`, register-checked triage
+`docs/audits/g1s5-terra-audit-triage.md`. ALL FOUR ASSESSED VALID:
+F1 `driftResolution` accepts a non-LATER newAct (e.g. the refused
+act itself) — the view carries no position/filing-kind facts; F2 an
+OPEN intake-refusal fault coexisting with disposed damage loses its
+class-O item (the convergence doc's "scoped to no damage kind
+standing" reading does NOT survive the register text — the masking
+pin pins an unauthorized behavior; the API has no channel for the
+coexisting open condition); F3 HANDOFF overstated the seam
+differential (wording); F4 the "every guard/branch" sweep claim
+overstated (log/draft coupling + isTerminalEffectState uncovered).
+Harness awaits the owner call: fix all four, or F2 via a register
+clarification question. (The g1s5 close-out facts below stand; the
+masking-precedence paragraph of the convergence doc is superseded by
+the triage doc.)
+
 ## 2026-12-01 — G1 STEP 5 (`faults.ts`, g1s5) CLOSED; convergence 4/4; NEXT = owner review
 
 **g1s5:** `src/findings/faults.ts` (761 lines) — the real

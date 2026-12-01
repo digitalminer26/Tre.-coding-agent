@@ -1,0 +1,29 @@
+You are a READ-ONLY adversarial code auditor for the Tre.-coding-agent repo (workspace: the current directory). NEVER edit, write, or create ANY file — you may only read files and run read-only commands (node --test on the built dist/, npx tsc --noEmit, grep, git log/show). If you want scratch space do not use it: reason in-place.
+
+CONTEXT: G1 step 5 just landed at HEAD ("g1s5 close-out: ..."). It implements `src/findings/faults.ts` — the concrete fault classifier behind the `FaultsIfc` seam declared in `src/findings/records.ts`, per the NON-NORMATIVE mapping doc `docs/audits/g1-implementation-mapping.md` (step 5 row: NDR-g/h/o; rows g/h/l/m/o/v in the NDR table) and the normative register `docs/11-orchestrator-schema.md` §14.10 / §14.12.2 (read the register sections the code cites — WHERE THE CODE AND THE REGISTER DISAGREE, THE REGISTER GOVERNS; report code bugs, not style).
+
+FILES UNDER AUDIT (all at HEAD):
+- src/findings/faults.ts (761 lines, new)
+- test/findings-faults.test.ts (38 tests, new)
+- scripts/faults-mutate.py (55-mutant sweep, new)
+- scripts/findings-gate.sh (modified: faults suite + faults sweep wired in)
+- docs/audits/g1-faults-convergence.md (convergence evidence claims, new)
+- HANDOFF.md (the g1s5 close-out entry at the top — check its claims against the tree)
+
+AUDIT QUESTIONS — answer EVERY one with a concrete repro or an explicit PASS (list inputs tried):
+
+1. NDR-g ONLY-list vs register: read docs/11 §14.10.0's intake-refusal fault cause list (the NDR-g entry) and compare it EXACTLY against INTAKE_REFUSAL_FAULT_CAUSE_CLOSED_SET + causeAppliesToCheckClass. Any cause in the register missing from the code (or vice versa)? Any class-coupling (bytes-* on draft-derivative/mixed, rederivation-* class-specific) that contradicts the register text? Repro: call the exported predicates via `node --input-type=module -e` against dist/src/findings/faults.js.
+
+2. NDR-h: identity/uniqueness + the damage-mint gate. Does faultIdentity/damageFaultMintable/excludedFromClassB agree with the register's NDR-h clauses (existence-keys-the-exclusion, withdrawn-only kinds, nullability via isFaultRecordNullabilityValid)? Construct adversarial mint contexts and check the answers (run them in node against dist).
+
+3. NDR-o driftResolution: the register requires the binding refusal to be LIVE + UNIQUE and refiled to need an equal-claim APPLIED LATER filing. Does the operator check LATERNESS (newAct later than the refused act)? If not, is lateness enforced at a caller site (grep for call sites; if there are none yet, judge whether the operator's contract statement in docs is honest)? Does the UNIQUE-binding case have any handling, and does the register require it here or elsewhere?
+
+4. NDR-l terminalStateOf: verify the precedence order implemented (applied → damage → intake-refusal → cancelled-cure → outcome) against the register's NDR-l entry clause by clause. Specifically: (a) does the register actually scope rule 3 to "no damage kind standing" the way faults.ts + the convergence doc claim, or is the masking of an open intake-refusal a BUG? Quote the register lines. (b) claimRetired semantics vs register. Run table vectors through dist.
+
+5. Seam honesty: FaultsIfc in records.ts says "fold.ts consumes faults through" it and the mapping says "fold tests run green against the interface with fakes; faults.ts lands step 5 with the real impl... the fold fake-vs-real differential test lands here". But fold.ts never imports FaultsIfc (verify by grep) and no differential test exists (verify). The HANDOFF entry flags this as PARTIALLY met — is that flag ACCURATE and complete, or is there a fold/queue consumer that should have been wired and wasn't? Check queue.ts's NDR-v exclusion sites too (mapping MAJOR-5 says queue P3/drain-excuse/stall each carry their own exclusion clause citing NDR-v tested against the SAME prefix — is any of that wired to faults.ts or missing?).
+
+6. Convergence-doc claims: independently rerun `sh scripts/findings-gate.sh` (it takes ~15-20 min — do it ONCE, wait for it) and check the doc's numbers (524 findings tests, 55/55 mutants, ALL MUTANTS KILLED, gate-exit=0) against YOUR run. Any mismatch is a finding.
+
+7. Sweep soundness: read scripts/faults-mutate.py. Are the anchors unique-at-apply (it claims fail-loud)? Does the finally-restore leave the tree pristine (check git status after the sweep)? Is any guard in faults.ts NOT covered by a mutant (enumerate exports/branches vs mutant names; uncovered = finding, with what a pin-test would look like)?
+
+OUTPUT: numbered findings. Each: severity (HIGH = register/contract violation or false evidence claim; MED = untested path/honesty gap adjacent to a contract; LOW = docs/wording), a MINIMAL repro (a `node --input-type=module -e "..."` snippet against dist/ or a command + exit code + output excerpt — findings WITHOUT an executed repro are invalid), expected (quote the register/mapping line), actual, minimal fix. End with: FINDINGS: N HIGH / N MED / N LOW, or CLEAN. No praise, no fluff.
