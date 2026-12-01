@@ -15,8 +15,9 @@ in directly spawned killable children with 5 s deadlines
 (`cycle 4 pin own-correction-cycle-off`, `C2-F2e`, `ROUND-3 F2e`) — a
 cycle-guard regression fails a test instead of hanging the suite. Gate at
 close: `npx tsc` clean, full suite **3,466 tests, 3,452 pass / 0 fail /
-14 skipped** (rerun; the first run's single `attempt-kill-window` W2 fail
-is the known load-flaky real-SIGTERM timing test, green in isolation).
+14 skipped** (rerun). The first full run had one `attempt-kill-window`
+W2 failure; W2 passed in isolation and in the full rerun. The cause of
+that intermittent failure was not established.
 
 **Evidence honesty note (post-commit audit of `cde34f5`, in
 `docs/audits/g1-disposition-cycle4-mutation.md`):** the sweep's two
