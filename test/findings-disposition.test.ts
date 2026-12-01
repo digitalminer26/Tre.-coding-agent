@@ -1773,6 +1773,10 @@ test("cycle 3: a resolved authority whose act op is NOT finding-disposition refu
   // `findOwnerDispositionAct` filters the op too, so the same
   // finding-hold act refuses `disposition-act-unresolved` there.
   const f3 = fx({ findings: new Map([["F1", minor]]), acts: f.acts, order: ["F1"] });
+  f3.acts.set("A-OPEN-RES", dispositionAct({ id: "A-OPEN-RES", toStatus: "closed-residual" }));
+  f3.acts.set("A-OPEN-HOLD", { ...f3.acts.get("A-OPEN-RES")!, op: "finding-hold" } as unknown as OwnerAct);
+  assert.deepEqual(updateIntakeVerdict(view(f3), update({ findingId: "F1", to: "closed-residual", dispositionBy: "owner", authority: "A-OPEN-RES", reason: "owner reason" })), { ok: true, reopened: false });
+  assert.equal((updateIntakeVerdict(view(f3), update({ findingId: "F1", to: "closed-residual", dispositionBy: "owner", authority: "A-OPEN-HOLD", reason: "owner reason" })) as { refusal: string }).refusal, "disposition-act-unresolved");
   assert.equal(
     (updateIntakeVerdict(view(f3), update({ findingId: "F1", to: "closed-residual", dispositionBy: "owner", authority: "A-HOLD", reason: "owner reason" })) as { refusal: string }).refusal,
     "disposition-act-unresolved",
@@ -1788,6 +1792,8 @@ test("cycle 3: an EMPTY-STRING act reason refuses edge1-reason-missing — the '
     acts: new Map([["A-EMPTY", dispositionAct({ id: "A-EMPTY", reason: "" })]]),
     order: ["F1"],
   });
+  f.acts.set("A-OK", dispositionAct({ id: "A-OK", reason: "owner reason" }));
+  assert.deepEqual(acceptedFixOk(view(f), minor, update({ to: "accepted-fix", dispositionBy: "owner", authority: "A-OK", reproRunRef: null, reason: "owner reason" })), { ok: true, exception: true });
   assert.equal(
     (acceptedFixOk(view(f), minor, update({ to: "accepted-fix", dispositionBy: "owner", authority: "A-EMPTY", reproRunRef: null, reason: "" })) as { refusal: string }).refusal,
     "edge1-reason-missing",
@@ -1869,4 +1875,27 @@ test("cycle 3: correction-ambiguity — two unretired correctors on a refuted no
   f.retiredCorrectionEdges = new Set();
   assert.deepEqual(ownEffectiveSurvivor(view(f), "D"), { survivorId: "A", ownLinkOwnerAuthorized: true },
     "control: zero live correctors — the refuted node itself is the survivor");
+});
+
+test("cycle 3 terra: correction and duplicate edges interleave to a fixed point", () => {
+  // A refuted -> B corrects A -> duplicate T; T refuted -> U corrects T
+  // -> supersedes V; V refuted -> W corrects V. Every duplicate points
+  // to an earlier finding and every correction is filed after refutation.
+  const ids = [finding({id:"V"}), finding({id:"T"}), finding({id:"A"}),
+    finding({id:"B", correctionOf:"A"}), finding({id:"U", correctionOf:"T"}),
+    finding({id:"W", correctionOf:"V"}), finding({id:"M"})];
+  const f = fx({findings:new Map(ids.map(x => [x.id,x])), order:ids.map(x => x.id)});
+  for (const id of ["V", "T", "A"]) {
+    f.closures.set(id,"rejected-refuted");
+    f.closureUpdates.set(id,update({findingId:id,to:"rejected-refuted",reproRunRef:`R${id}`}));
+    f.runs.set(`R${id}`,run({id:`R${id}`,findingId:id,result:"not-reproduced"}));
+  }
+  for (const [id,to,target,by] of [["B","rejected-duplicate","T","orchestrator"], ["U","superseded","V","orchestrator"], ["M","rejected-duplicate","A","owner"]] as const) {
+    f.closures.set(id,to);
+    f.closureUpdates.set(id,update({findingId:id,to,supersedes:target,dispositionBy:by}));
+  }
+  assert.deepEqual(ownEffectiveSurvivor(view(f),"M"), {survivorId:"W",ownLinkOwnerAuthorized:true});
+  assert.deepEqual(ownEffectiveSurvivor(view(f),"A"), {survivorId:"W",ownLinkOwnerAuthorized:false});
+  f.retiredCorrectionEdges = new Set(["W"]);
+  assert.deepEqual(ownEffectiveSurvivor(view(f),"M"), {survivorId:"V",ownLinkOwnerAuthorized:true});
 });

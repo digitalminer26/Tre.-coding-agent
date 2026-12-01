@@ -75,7 +75,16 @@ import { reproDigestOf } from "./fold.js";
  * member is a pure lookup over the durable prefix (the caller folds it;
  * NDR-f replay) — no member mutates, no member touches the filesystem.
  * An unresolvable id returns null: fail-closed at the call site, never
- * a guessed resolution.
+ * a guessed resolution. All methods describe the SAME immutable prefix:
+ * lookup records have the requested identity and were admitted in that
+ * prefix; closureOf and closureUpdateOf agree on the actual latest update
+ * and its findingId, not merely its `to`. Indexes are complete and contain
+ * no duplicate or foreign records. Witnesses describe that prefix and the
+ * exact arguments supplied; placement does not imply authorship. Append
+ * order and retirement are evaluated at that prefix, not a later boundary.
+ * findOwnerDispositionAct resolves exactly update.authority through
+ * findOwnerAct, returning it only for finding-disposition (never a different
+ * latest act). Durable act validation including digest/channel is upstream.
  */
 export interface PrefixView {
   /** the `audit-finding` record for an id, null if absent */
@@ -895,6 +904,12 @@ export function supersedeTargetOk(
  * carried a transition over a closed finding. An update naming no
  * `audit-finding` in the prefix refuses `target-not-found` (a no-op
  * rejection — the target is ABSENT, not closed).
+ * Diagnostic precedence is implementation order, not a register-mandated
+ * priority: target, shape, closed/open dispatch; edge 1 checks closure,
+ * run absence, owner, severity, act resolution/op, payload, reason, status;
+ * edge 2 checks closure, owner, authority, act resolution/op, payload,
+ * reason, status, chain, proof/placement, then strand obligations. Open
+ * owner routes check act resolution, payload, reason, status before evidence.
  */
 export function updateIntakeVerdict(
   view: PrefixView,
