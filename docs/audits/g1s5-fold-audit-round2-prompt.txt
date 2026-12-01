@@ -1,0 +1,90 @@
+# g1s5 audit CONFIRMATION ROUND — auditor: gpt-6.1-terra (you)
+
+You audited this module once (verdict 2 HIGH / 2 MED, HEAD `969f5c8`),
+then implemented the fold yourself as worker. This round you are the
+INDEPENDENT AUDITOR of the fold: your job is to try to REFUTE it.
+Default posture: assume the fold has defects — especially where you
+yourself wrote it (documented deviations, self-audit blind spots,
+trade-offs you talked yourself into). Repo: current working directory,
+HEAD `46e7863` (the fold, harness-verified green). READ-ONLY: do not
+modify, stage, or commit anything; you may RUN builds/tests/sweeps.
+
+## Context to read first
+
+1. `docs/audits/g1s5-terra-audit.txt` — your round-1 report (F1–F4).
+2. `docs/audits/g1s5-terra-audit-triage.md` — harness triage + the
+   fix scope the owner approved.
+3. `docs/audits/g1s5-fold-workorder.md` — the work order you executed.
+4. `git show 46e7863` — the full fold diff (5 files).
+5. The convergence doc's "Post-close terra audit fold" section —
+   including the worker's DEVIATION NOTE (the open-state invariant
+   asserted only for fault-open vectors).
+6. Normative register: `docs/11-orchestrator-schema.md` — NDR-l
+   (terminal taxonomy, precedence-by-kind expansion, ~lines 5300–5400),
+   NDR-m (finalization B/O predicates), NDR-o (§14.10.3
+   filing-drift-resolution), NDR-g/h/v, and the fault-identity rule
+   (`(actId, failingCheck)` / eventful
+   `(actId, failingCheck, refusalRecordId)`).
+
+## What to attack (suggestions, not limits)
+
+- **F2's identity choice**: `openConditions` carries `failingCheck`
+  ALONE. The register's fault identity is `(actId, failingCheck)` and
+  EVENTFUL `(actId, failingCheck, refusalRecordId)`. The worker
+  documented the collision trade-off ("this view lacks record IDs").
+  Is losing the identity components from the O-condition list
+  register-conformant, or does the register require the condition
+  identity to be distinguishable (e.g. two disposed-damage +
+  two distinct open intake-refusals folding to one `"intake-refusal"`
+  entry — does any consumer rule over counts/sets of conditions that
+  the collapse could corrupt)?
+- **F2's cancellation interaction**: `cancelledCure` returns
+  `terminal-by-cancellation` but now also carries `openConditions` —
+  does the register authorize a CANCELLED act to still carry O items
+  from standing faults, or does cure-cancellation extinguish/park
+  fault conditions (check the cure/withdrawal text)? Same question
+  for `applied` and `terminal-by-disposition` carriers.
+- **F2's O-dominance over the options axes**: `stateClassMembership`
+  now short-circuits to "O" before the state switch, so
+  `permanentRefusalConditionOpen:false` + a non-empty conditions list
+  returns "O". Consistent with NDR-m? Any state where the register
+  says a surviving condition must NOT produce class O (e.g. inside a
+  claim-retired withdrawn disposition — retired claim + a coexisting
+  open intake-refusal fault: retired means NOTHING owed, but open ⇒
+  class O; are these reconciled or contradictory in the register)?
+- **F1's contract strength**: the two booleans are caller-asserted
+  verified facts. Is that sufficient for this module's declared
+  operator boundary (declarative classifier, log replay is the
+  future caller), or does the register demand MORE at this seam
+  (e.g. the refusal's own liveness recomputable from the view rather
+  than asserted via `alreadyResolved`/`faultInvalid`)?
+- **Fold completeness**: any round-1 finding element NOT actually
+  fixed; any NEW behavior change smuggled into the fold diff beyond
+  F1–F4 scope; the tests: do the replacement vectors actually pin
+  the register-conformant behavior (masking case: state
+  `terminal-by-damage` AND conditions carry the open refusal AND
+  membership "O")? Mutants honest (non-equivalent deletions)?
+- **Docs**: HANDOFF/convergence claims now true at `46e7863`? The
+  seam note accurate? The invariant deviation honestly stated?
+
+## Contract
+
+- READ-ONLY (files, git index). Running `npm run build`,
+  `node --test`, `python3 scripts/faults-mutate.py`,
+  `sh scripts/findings-gate.sh` is allowed and encouraged (logs: use
+  paths under the repo `.terra-audit/` dir you create — you may
+  create ONLY that dir and files under it; it stays untracked, and
+  do NOT commit it).
+- Reproduce every finding with an executed command (dist/ or a probe
+  script under `.terra-audit/`) before filing it.
+- Severity BLOCKER / MAJOR / MINOR; cite the register passage (NDR +
+  section/lines) for every claim of non-conformance; explicitly
+  state, per round-1 finding F1–F4: FIXED / PARTIALLY FIXED / NOT
+  FIXED / FIX INTRODUCED A WORSE DEFECT, with evidence.
+- If a worker deviation was REGISTER-CORRECT (the register forbids
+  what the work order asked), say so and cite it — do not file the
+  deviation as a defect.
+- End with: verdict line (`APPROVE` / `APPROVE WITH MINORS` /
+  `CHANGES REQUESTED`), counts (blockers/majors/minors), and the
+  one-line per-severity summary. Findings count ONLY what you
+  executed.
