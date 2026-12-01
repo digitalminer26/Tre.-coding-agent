@@ -1501,3 +1501,180 @@ test("cycle 1: open duplicate and superseded owner updates transcribe their act"
     assert.deepEqual(go("STALE", "owner reason"), { ok: false, refusal: "disposition-from-status-mismatch" });
   }
 });
+
+/* ================= cycle 2 — full refusal-table coverage ============
+ * Cycle-2 audit: of the closed 41-code table, 8 codes had ZERO
+ * test-file assertions. The sub-reason enums inside `refutationOk`
+ * are tested, but the COMPOSING rule's top-level `refuted-*` codes
+ * (what consumers actually observe) were never asserted; the edge-1
+ * identity/act-mismatch refusals and both `residual-authority-missing`
+ * routes (shape floor AND the edge-(2) check after edge2-not-owner)
+ * had no vector either. Each vector below asserts the exact refusal
+ * string the public route produces — closing the table's coverage to
+ * 41/41. */
+
+test("cycle 2: edge (1) refuses a non-owner attempt with edge1-not-owner (act-shaped and actless)", () => {
+  const minor = finding({ id: "F1", severity: "minor", repro: reproNoNone });
+  const f = fx({
+    findings: new Map([["F1", minor]]),
+    acts: new Map([["A1", dispositionAct({ id: "A1" })]]),
+    order: ["F1"],
+  });
+  f.closures.set("F1", "superseded");
+  const v = view(f);
+  // orchestrator carrying a perfect exception-shaped update: the
+  // identity gate is the FIRST edge-1 condition after the closure
+  // check — it fires before the (valid) act is ever consulted.
+  assert.equal(
+    (reopenEdgesOk({
+      view: v, finding: minor, currentClosure: "superseded",
+      update: update({ to: "accepted-fix", dispositionBy: "orchestrator", authority: "A1", reproRunRef: null, reason: "owner reason" }),
+      r4UncleanNeedsOwner: true,
+    }) as { refusal: string }).refusal,
+    "edge1-not-owner",
+    "cycle 2: non-owner edge-(1) attempt refuses edge1-not-owner",
+  );
+  // null authority too: still the identity refusal, not the act one.
+  assert.equal(
+    (reopenEdgesOk({
+      view: v, finding: minor, currentClosure: "superseded",
+      update: update({ to: "accepted-fix", dispositionBy: "orchestrator", authority: null, reproRunRef: null, reason: null }),
+      r4UncleanNeedsOwner: true,
+    }) as { refusal: string }).refusal,
+    "edge1-not-owner",
+    "cycle 2: identity precedes act resolution (no act diagnostic leaks past the owner gate)",
+  );
+});
+
+test("cycle 2: edge (1) act for another finding/transition refuses edge1-act-payload-mismatch", () => {
+  const minor = finding({ id: "F1", severity: "minor", repro: reproNoNone });
+  const f = fx({
+    findings: new Map([["F1", minor]]),
+    acts: new Map<string, OwnerAct>([
+      ["A-FOREIGN", dispositionAct({ id: "A-FOREIGN", findingId: "OTHER", toStatus: "accepted-fix" })],
+      ["A-TOSTATUS", dispositionAct({ id: "A-TOSTATUS", findingId: "F1", toStatus: "closed-residual" })],
+    ]),
+    order: ["F1"],
+  });
+  f.closures.set("F1", "superseded");
+  const v = view(f);
+  const go = (authority: string) => reopenEdgesOk({
+    view: v, finding: minor, currentClosure: "superseded",
+    update: update({ to: "accepted-fix", dispositionBy: "owner", authority, reproRunRef: null, reason: "owner reason" }),
+    r4UncleanNeedsOwner: true,
+  });
+  assert.equal((go("A-FOREIGN") as { refusal: string }).refusal, "edge1-act-payload-mismatch",
+    "cycle 2: an edge-(1) act naming another finding refuses edge1-act-payload-mismatch");
+  assert.equal((go("A-TOSTATUS") as { refusal: string }).refusal, "edge1-act-payload-mismatch",
+    "cycle 2: an edge-(1) act naming another transition refuses edge1-act-payload-mismatch");
+});
+
+test("cycle 2: acceptedFixOk's exception route binds its OWN edge-1 act codes (unresolved / payload-mismatch)", () => {
+  // On an OPEN target the composing rule's generic ownerActPayloadOk
+  // gate would answer the same mismatch with the generic code first,
+  // so the exception route's edge-1 codes are exercised directly on
+  // the NDR-b predicate (the open-target half of the edge-1 contract).
+  const minor = finding({ id: "F1", severity: "minor", repro: reproNoNone });
+  const f = fx({
+    findings: new Map([["F1", minor]]),
+    acts: new Map<string, OwnerAct>([
+      ["A-FOREIGN", dispositionAct({ id: "A-FOREIGN", findingId: "OTHER", toStatus: "accepted-fix" })],
+    ]),
+    order: ["F1"],
+  });
+  const v = view(f);
+  assert.equal(
+    (acceptedFixOk(v, minor, update({ to: "accepted-fix", dispositionBy: "owner", authority: null, reproRunRef: null, reason: "x" })) as { refusal: string }).refusal,
+    "edge1-act-unresolved",
+    "cycle 2: null-authority exception refuses edge1-act-unresolved",
+  );
+  assert.equal(
+    (acceptedFixOk(v, minor, update({ to: "accepted-fix", dispositionBy: "owner", authority: "A-FOREIGN", reproRunRef: null, reason: "owner reason" })) as { refusal: string }).refusal,
+    "edge1-act-payload-mismatch",
+    "cycle 2: exception act for another finding refuses edge1-act-payload-mismatch",
+  );
+});
+
+test("cycle 2: residual-authority-missing — BOTH routes (shape floor and edge (2) after edge2-not-owner)", () => {
+  // Route 1 (shape floor, OPEN target): `isUpdateShapeValid` demands
+  // a non-null authority for closed-residual; the composing rule
+  // maps the floor failure to residual-authority-missing.
+  const maj = finding({ id: "F1" });
+  const fOpen = fx({ findings: new Map([["F1", maj]]), order: ["F1"] });
+  assert.equal(
+    (updateIntakeVerdict(view(fOpen), update({ findingId: "F1", to: "closed-residual", authority: null })) as { refusal: string }).refusal,
+    "residual-authority-missing",
+    "cycle 2: open-target closed-residual with null authority refuses at the shape floor",
+  );
+
+  // Route 2 (edge (2), CLOSED target): after edge2-not-owner passes
+  // (the update IS owner-signed), the edge re-checks the authority
+  // before resolving any act — null refuses the same code.
+  const minor = finding({ id: "F1", severity: "minor", repro: reproNoNone });
+  const f = fx({ findings: new Map([["F1", minor]]), order: ["F1"], unclean: new Set(["F1"]) });
+  f.closures.set("F1", "rejected-duplicate");
+  const v = view(f);
+  assert.equal(
+    (reopenEdgesOk({
+      view: v, finding: minor, currentClosure: "rejected-duplicate",
+      update: update({ to: "closed-residual", dispositionBy: "owner", authority: null, reason: null }),
+      r4UncleanNeedsOwner: true,
+    }) as { refusal: string }).refusal,
+    "residual-authority-missing",
+    "cycle 2: owner edge-(2) attempt with null authority refuses residual-authority-missing (not edge2-act-unresolved)",
+  );
+  // Control: the check order — a NON-owner with null authority hits
+  // the identity gate first (edge2-not-owner), proving the authority
+  // check sits strictly after it.
+  assert.equal(
+    (reopenEdgesOk({
+      view: v, finding: minor, currentClosure: "rejected-duplicate",
+      update: update({ to: "closed-residual", dispositionBy: "orchestrator", authority: null, reason: null }),
+      r4UncleanNeedsOwner: true,
+    }) as { refusal: string }).refusal,
+    "edge2-not-owner",
+    "cycle 2: identity gate precedes the authority re-check",
+  );
+});
+
+test("cycle 2: composing rule re-maps every refutationOk sub-reason to its top-level refuted-* code", () => {
+  // `refutationOk`'s sub-reason enum is unit-tested; the codes the
+  // CONSUMER observes are the composing rule's mapped top-level
+  // strings — assert each exact string through updateIntakeVerdict.
+  const maj = finding({ id: "F1" });
+  const runs = new Map<string, ReproRun>([
+    ["RWRONG", run({ id: "RWRONG", findingId: "OTHER" })],
+    ["RGRN", run({ id: "RGRN", findingId: "F1", result: "green" })],
+    ["RDIG", run({ id: "RDIG", findingId: "F1", result: "not-reproduced", reproDigest: "9".repeat(64) })],
+    ["RBASE", run({ id: "RBASE", findingId: "F1", result: "not-reproduced" })],
+  ]);
+  const f = fx({ findings: new Map([["F1", maj]]), runs, order: ["F1"] });
+  const v = view(f);
+  const go = (reproRunRef: string) =>
+    updateIntakeVerdict(v, update({ findingId: "F1", to: "rejected-refuted", reproRunRef }));
+
+  assert.equal((go("NOPE") as { refusal: string }).refusal, "refuted-run-unresolved",
+    "cycle 2: unresolvable run ref maps to refuted-run-unresolved");
+  assert.equal((go("RWRONG") as { refusal: string }).refusal, "refuted-run-wrong-finding",
+    "cycle 2: another finding's run maps to refuted-run-wrong-finding");
+  assert.equal((go("RGRN") as { refusal: string }).refusal, "refuted-run-not-not-reproduced",
+    "cycle 2: a green run maps to refuted-run-not-not-reproduced");
+  assert.equal((go("RDIG") as { refusal: string }).refusal, "refuted-run-digest-mismatch",
+    "cycle 2: a run that re-digests differently maps to refuted-run-digest-mismatch");
+
+  // baseline-unresolvable: same valid run, but the finding's baseline
+  // cannot be resolved from the prefix.
+  const f2 = fx({
+    findings: new Map([["F1", maj]]),
+    runs,
+    order: ["F1"],
+    baselines: new Map([["F1", null]]),
+  });
+  assert.equal(
+    (updateIntakeVerdict(view(f2), update({ findingId: "F1", to: "rejected-refuted", reproRunRef: "RBASE" })) as { refusal: string }).refusal,
+    "refuted-baseline-unresolvable",
+    "cycle 2: unresolvable baseline maps to refuted-baseline-unresolvable",
+  );
+  // Control: the same run resolves fine once the baseline exists.
+  assert.deepEqual(go("RBASE"), { ok: true, reopened: false });
+});
