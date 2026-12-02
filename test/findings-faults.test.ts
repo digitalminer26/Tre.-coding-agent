@@ -250,11 +250,25 @@ test("ndr-g-only-list: a listed cause IN ISOLATION mints nothing (necessary, not
 test("ndr-h-identity: damage identity is (actId, failingCheck); intake-refusal is eventful", () => {
   assert.equal(
     faultIdentity({ actId: "A1", failingCheck: "act-payload", refusalRecordId: null }),
-    "A1|act-payload",
+    '["A1","act-payload"]',
   );
   const e1 = faultIdentity({ actId: "A1", failingCheck: "intake-refusal", refusalRecordId: "R1" });
   const e2 = faultIdentity({ actId: "A1", failingCheck: "intake-refusal", refusalRecordId: "R2" });
   assert.notEqual(e1, e2, "a distinct forged-refusal attempt is a DISTINCT identity");
+});
+
+test("ndr-h-identity: delimiter-bearing IDs retain tuple boundaries", () => {
+  const a = { actId: "A", failingCheck: "intake-refusal" as const, refusalRecordId: "R|intake-refusal|S" };
+  const b = { actId: "A|intake-refusal|R", failingCheck: "intake-refusal" as const, refusalRecordId: "S" };
+  assert.notEqual(faultIdentity(a), faultIdentity(b));
+  assert.equal(faultIdentityExists([a], b), false);
+  assert.equal(faultIdentityExists([a], a), true);
+  const result = terminalStateOf(ts({ faults: [
+    { ...a, disposed: false, dispositionOutcome: null },
+    { ...b, disposed: false, dispositionOutcome: null },
+  ] }));
+  assert.deepEqual(result.openConditions, [faultIdentity(a), faultIdentity(b)]);
+  assert.notEqual(result.openConditions[0], result.openConditions[1]);
 });
 
 test("ndr-h-identity: post-disposition re-observation re-mints nothing (damage, for all time)", () => {
@@ -501,7 +515,7 @@ test("ndr-l pin: damage terminality preserves the open refusal condition", () =>
   );
   assert.equal(r.state, "terminal-by-damage");
   assert.equal(r.claimRetired, false);
-  assert.deepEqual(r.openConditions, ["A1|intake-refusal|R1"]);
+  assert.deepEqual(r.openConditions, ['["A1","intake-refusal","R1"]']);
   assert.equal(stateClassMembership(r), "O");
   // withdrawn damage retires the claim even with a refusal fault in
   // the set — retirement keys on the DAMAGE set only:
@@ -523,10 +537,10 @@ test("ndr-h/m: distinct open refusal identities survive independent disposition"
   const r1 = fault("intake-refusal", false, null, "R1");
   const r2 = fault("intake-refusal", false, null, "R2");
   const both = terminalStateOf(ts({ faults: [r1, r2] }));
-  assert.deepEqual(both.openConditions, ["A1|intake-refusal|R1", "A1|intake-refusal|R2"]);
+  assert.deepEqual(both.openConditions, ['["A1","intake-refusal","R1"]', '["A1","intake-refusal","R2"]']);
   assert.equal(stateClassMembership(both), "O");
   const remaining = terminalStateOf(ts({ faults: [{ ...r1, disposed: true, dispositionOutcome: "refiled" }, r2] }));
-  assert.deepEqual(remaining.openConditions, ["A1|intake-refusal|R2"]);
+  assert.deepEqual(remaining.openConditions, ['["A1","intake-refusal","R2"]']);
   assert.equal(stateClassMembership(remaining), "O");
 });
 
@@ -634,10 +648,10 @@ test("ndr-o: same or earlier act and non-filing cannot resolve", () => {
 test("ndr-l: open fault conditions survive independently and in order", () => {
   const r = terminalStateOf(ts({ faults: [fault("effect-record", false), fault("intake-refusal", false)] }));
   assert.equal(r.state, "open");
-  assert.deepEqual(r.openConditions, ["A1|effect-record", "A1|intake-refusal|R1"]);
+  assert.deepEqual(r.openConditions, ['["A1","effect-record"]', '["A1","intake-refusal","R1"]']);
   assert.ok(r.openConditions.length >= 1);
   assert.equal(stateClassMembership(r), "O");
-  assert.equal(stateClassMembership({ state: "readjudication-owed", claimRetired: false, openConditions: ["A1|intake-refusal|R1"] }), "O");
+  assert.equal(stateClassMembership({ state: "readjudication-owed", claimRetired: false, openConditions: ['["A1","intake-refusal","R1"]'] }), "O");
 });
 
 test("ndr-o pin: refiled WITHOUT newActId is refused even when a live applied newAct exists", () => {

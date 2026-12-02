@@ -1,3 +1,21 @@
+## 2026-12-01 — g1s5 post-close harness audit (round 4): MAJOR — delimiter collision in `faultIdentity`; FIXED in-place (JSON tuple encoding)
+
+A harness audit of the committed fold-2 (the round-3 terra APPROVE
+missed this): `faultIdentity` joined unrestricted string IDs with `|`
+without escaping — reproduced `(A, intake-refusal, "R|intake-refusal|S")`
+colliding with `("A|intake-refusal|R", intake-refusal, S)`, letting
+`faultIdentityExists` suppress a DISTINCT eventful fault and letting
+`openConditions` conflate two identities. Fix: identity is now a JSON
+tuple (`["actId","failingCheck",refusalId]` / 2-tuple for damage),
+preserving boundaries for arbitrary string IDs. Pin test covers both
+lookup and conditions with delimiter-bearing IDs; new
+`identity-delimiter-collision` mutant reverts to the old join and is
+killed (sweep 68→69). Harness-verified: build clean; 43/43 focused
+tests; sweep 69/69; full findings gate exit 0; 81-combination
+delimiter/quote/backslash/newline/Unicode probe — zero collisions.
+NOTE: identity STRING FORMAT changed — any consumer persisting or
+parsing old-format keys must adapt (no in-repo consumer does).
+
 ## 2026-12-01 — g1s5 round-3 confirmation audit: APPROVE, no findings — STEP 5 + FULL AUDIT CHAIN CLOSED at `5608d1a`
 
 Terra (independent auditor, read-only, verified in an archived copy;

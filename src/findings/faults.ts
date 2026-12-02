@@ -426,9 +426,10 @@ export function faultIdentity(f: {
   failingCheck: FailingCheck;
   refusalRecordId: string | null;
 }): string {
-  return f.failingCheck === "intake-refusal"
-    ? `${f.actId}|${f.failingCheck}|${f.refusalRecordId}`
-    : `${f.actId}|${f.failingCheck}`;
+  // JSON tuple encoding preserves boundaries even when IDs contain delimiters.
+  return JSON.stringify(f.failingCheck === "intake-refusal"
+    ? [f.actId, f.failingCheck, f.refusalRecordId]
+    : [f.actId, f.failingCheck]);
 }
 
 /** Whether an identity key matches any existing fault record (the

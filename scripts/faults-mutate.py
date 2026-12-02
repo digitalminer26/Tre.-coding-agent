@@ -97,8 +97,12 @@ MUTS = {
     ),
     # ── NDR-h: identity, mint gates, class-B exclusion ──
     "eventful-identity-off": (
-        '  return f.failingCheck === "intake-refusal"\n    ? `${f.actId}|${f.failingCheck}|${f.refusalRecordId}`\n    : `${f.actId}|${f.failingCheck}`;',
-        "  return `${f.actId}|${f.failingCheck}`;",
+        '  return JSON.stringify(f.failingCheck === "intake-refusal"\n    ? [f.actId, f.failingCheck, f.refusalRecordId]\n    : [f.actId, f.failingCheck]);',
+        "  return JSON.stringify([f.actId, f.failingCheck]);",
+    ),
+    "identity-delimiter-collision": (
+        '  return JSON.stringify(f.failingCheck === "intake-refusal"\n    ? [f.actId, f.failingCheck, f.refusalRecordId]\n    : [f.actId, f.failingCheck]);',
+        '  return f.failingCheck === "intake-refusal" ? `${f.actId}|${f.failingCheck}|${f.refusalRecordId}` : `${f.actId}|${f.failingCheck}`;',
     ),
     "identity-exists-off": (
         "  return existing.some((f) => faultIdentity(f) === key);",
