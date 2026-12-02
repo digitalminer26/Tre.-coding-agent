@@ -224,6 +224,68 @@ test("pass outcomes: P-COMPLETE / P-SYNCFAIL (E-2 rows kept) / P-APPENDFAIL prec
     }),
     RecoveryPrefixContractError,
   );
+  // audit c4-F1: a SKIPPED owed act before any failure is illegal —
+  // the (a)-loop runs in log order, so A unattempted while B's
+  // append FAILED classifies A E-12 and launders the skipped owed
+  // append into a "normal" P-APPENDFAIL. A LATER failure cannot
+  // justify skipping an EARLIER act. Thrown.
+  assert.throws(
+    () => cureGateRecoveryPass({
+      lines: [act("A"), act("B")],
+      origin: allKnown, passSync: "none",
+      appendOutcome: (id: string): OwedAppendOutcome => (id === "A" ? "not-attempted" : "failed"),
+    }),
+    RecoverySemanticViolationError,
+  );
+  // (the legal mirror stays: failure FIRST, then unattempted —
+  //  that is the halt, E-11 + E-12, asserted above)
+  // audit c4-F2: an UNDEMANDED establishing sync cannot report an
+  // outcome — §0 issues no sync when every terminal is established
+  // and every live-gate is established. The old classifier inferred
+  // failure solely from E-5/E-8 rows and ACCEPTED the impossible
+  // "failed" as P-COMPLETE (all rows established → no E-5/E-8).
+  assert.throws(
+    () => cureGateRecoveryPass({
+      lines: [act("A"), gate("gA", "A")],
+      origin: allKnown, passSync: "failed", appendOutcome: () => "not-attempted" as const,
+    }),
+    RecoveryPrefixContractError,
+  );
+  // ...and the "succeeded" face of the same impossible report.
+  assert.throws(
+    () => cureGateRecoveryPass({
+      lines: [act("A"), gate("gA", "A")],
+      origin: allKnown, passSync: "succeeded", appendOutcome: () => "not-attempted" as const,
+    }),
+    RecoveryPrefixContractError,
+  );
+  // legal counterpart: a DEMANDED sync that SUCCEEDED classifies
+  // normally (unsynced live-gate resolved by the pass's own sync,
+  // V-g13 → E-7, no throw). NOTE the (a)-loop is likewise dead once
+  // the sync succeeded (§0: every owed gate is durably established
+  // by the same fsync — appending again is the double-append), so
+  // every appendOutcome is "not-attempted" and an attempted report
+  // under passSync "succeeded" throws like every other mis-scope.
+  const demandedOk = cureGateRecoveryPass({
+    lines: [act("A"), gate("gA", "A")],
+    origin: allUnknown, passSync: "succeeded", appendOutcome: () => "not-attempted" as const,
+  });
+  assert.equal(demandedOk.outcome, "P-COMPLETE");
+  // ...and after a SUCCEEDED demanded sync the (a)-loop IS live: a
+  // gate-absent surviving act's owed append legitimately attempts
+  // (E-7 via own-append provenance — must NOT throw).
+  const postSyncAppend = cureGateRecoveryPass({
+    lines: [act("A"), gate("gA", "A"), act("B")],
+    origin: (rid: string) => (rid === "gA" ? "unknown" : "known-successful"),
+    passSync: "succeeded",
+    appendOutcome: (id: string): OwedAppendOutcome => (id === "B" ? "succeeded" : "not-attempted"),
+  });
+  assert.equal(postSyncAppend.outcome, "P-COMPLETE");
+  if (postSyncAppend.outcome === "P-COMPLETE") {
+    const rows = new Map(postSyncAppend.rows.map((r) => [r.act, r.row]));
+    assert.equal(rows.get("A"), "E-7", "unsynced live-gate resolved by the pass's own sync (V-g13)");
+    assert.equal(rows.get("B"), "E-7", "owed gate appended after the succeeded sync (own-append provenance)");
+  }
 });
 
 /* ==================== TA-5 D1=A sweep (seam c3 m2) ================== */

@@ -979,6 +979,28 @@ export function cureGateRecoveryPass(input: CureGatePassInput): CureGatePassOutc
     throw e;
   }
   const rows: CureGateRow[] = [];
+  // audit c4-F2 (matrix §0, normative): the establishing fsync is
+  // issued ONLY when the prefix demands it, and an issued one always
+  // reports — validate passSync against the demand BEFORE any row is
+  // built, in BOTH directions:
+  // (a) demanded + "none": the caller skipped the demanded (c1b)
+  //     sync — caller-contract fault, never a laundered P-REFUSE
+  //     (audit c3-F2: this UPFRONT check supersedes the post-row
+  //     E-6/E-9 scan; E-6/E-9 are explanatory rows of a directly
+  //     classified act, never the pass's way to report the fault).
+  // (b) undemanded + "succeeded"/"failed": §0 issues NO sync when
+  //     nothing is demanded — a reported outcome for a sync that
+  //     cannot have run is the same mis-spoke pass shape; the old
+  //     classifier inferred failure solely from E-5/E-8 rows and
+  //     ACCEPTED an impossible "failed" as normal completion
+  //     (P-COMPLETE with all-established rows).
+  const demanded = establishingSyncDemanded(facts, input.origin);
+  if (demanded && input.passSync === "none") {
+    throw new RecoveryPrefixContractError("demanded establishing sync missing: the prefix demands the establishing fsync (an UNKNOWN terminal or a present unsynced gate of an otherwise-live act) yet the pass reports passSync \"none\" — the caller skipped the demanded (c1b) sync; this is a caller-contract fault, never a laundered P-REFUSE (matrix §0/C17-5)");
+  }
+  if (!demanded && input.passSync !== "none") {
+    throw new RecoveryPrefixContractError(`undemanded establishing sync reported: passSync "${input.passSync}" but the prefix demands NO establishing fsync (every terminal established, every present gate of a live act established, absent gates demand nothing) — §0 issues no sync in this shape, so its outcome cannot exist; never a P-COMPLETE classification of an impossible report (matrix §0)`);
+  }
   // S7-F6 (V-g9 fail-stop, normative): the (a)-loop attempts owed
   // gate appends in log order and STOPS at the first failure — NO
   // append of any kind is attempted after one (audit c2-F1: even a
@@ -1013,15 +1035,33 @@ export function cureGateRecoveryPass(input: CureGatePassInput): CureGatePassOutc
       }
     }
     if (append === "failed") afterAppendFailure = true;
+    else if (
+      append === "not-attempted" && !afterAppendFailure && input.passSync !== "failed" &&
+      facts.gates.get(act) === undefined && (facts.terminals.get(act)?.length ?? 0) === 0
+    ) {
+      // audit c4-F1 (matrix E-12, C1-2): the (a)-loop attempts owed
+      // gates in LOG order, so an unattempted gate-absent surviving
+      // act is legal ONLY because the loop had already halted — an
+      // EARLIER act's append failure (V-g9) or the failed
+      // establishing sync (§0, before the loop). A LATER act's
+      // failure cannot explain skipping this one: the driver either
+      // mis-attributed outcomes or reordered attempts — E-12 here
+      // would launder the skipped owed append into a "normal"
+      // P-APPENDFAIL. Contract fault, thrown (the old post-row
+      // "E-12 with no failure" scan only caught the all-skipped
+      // pass).
+      throw new RecoverySemanticViolationError(`(a)-loop skipped owed act ${JSON.stringify(act)}: it is gate-absent and surviving, yet its append was never attempted while NO earlier act failed and the establishing sync did not fail — E-12 requires the pass to have halted BEFORE this act's attempt; a later act's failure cannot justify skipping an earlier one (matrix E-12, C1-2)`);
+    }
     rows.push(classifyCureGateAct(facts, act, input.origin, input.passSync, append));
   }
   // audit c3-F2 (matrix C17-5, normative): E-6/E-9 name combinations
   // the axes leave with NO operative row — they arise ONLY when the
   // prefix DEMANDS the establishing sync (unknown terminal or present
-  // unsynced live-gate) yet the pass reports passSync "none": the
-  // driver skipped a demanded sync. That is a violated caller
-  // contract, never a fabricated P-REFUSE (a refusal needs a (c1a)
-  // violation or a (c0) fault; the prefix here is valid).
+  // unsynced live-gate) yet the pass reports passSync "none". The
+  // UPFRONT demand check above makes this UNREACHABLE (same facts,
+  // same origin function); kept belt-and-suspenders so a future edit
+  // to either check cannot re-admit an explanatory row into a
+  // returned pass.
   if (rows.some((r) => r.row === "E-6" || r.row === "E-9")) {
     throw new RecoveryPrefixContractError("demanded establishing sync missing: a row (E-6/E-9) names a combination whose sync the prefix demands while the pass reports passSync \"none\" — the caller skipped the demanded (c1b) sync; this is a caller-contract fault, never a laundered P-REFUSE (matrix C17-5)");
   }
