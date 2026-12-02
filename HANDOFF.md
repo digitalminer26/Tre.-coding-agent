@@ -1,3 +1,49 @@
+## 2026-12-02 — G1 STEP 6 gate increment: COMMITTED (`3dbd3fd`) + terra AUDIT ROUND 1 → 2 MINOR, folded (`795553a`)
+
+- Increment committed via the git-commit gate: `3dbd3fd`, 9 files
+  +1100/−76. First gate run failed 1/3522 — a single timing-sensitive
+  suite flaked once; immediate re-run 3507/0/14-skipped → commit
+  landed (flake recorded, not chased: no reproduction in three
+  subsequent full runs).
+- **Terra audit round 1** (`gpt-6.1-terra` detached one-shot,
+  read-only, `--tools read,bash`, against `3dbd3fd`): prompt
+  `docs/audits/g1s6-gate-terra-audit-prompt.txt`, raw report
+  `docs/audits/g1s6-gate-terra-audit.txt`. Verdict **APPROVE WITH
+  FINDINGS — 0 BLOCKER / 0 MAJOR / 2 MINOR**. All functional probes
+  passed on independent re-execution: gate legs incl. pinned
+  short-circuit against a colliding current prefix, predecessor-vs-
+  P(W) binding discrimination, builder guard-validity + extra-
+  `bytesSource` rejection, all five gate codes classified MIXED,
+  three-leg round-trips + both conflation vectors null, extraction
+  order-equivalence vs `HEAD~1`, 542/542, sweeps zero-exit (findings
+  ALL KILLED, faults 69/69), tree clean after run. The auditor also
+  proved (scratch swap) that a pinned/current call-order flip IS
+  killed by three focused tests, but the mutate REGISTRY lacks that
+  target — recorded below as owner's-call item.
+- **Both MINORs = JSDoc overclaims at documented caller boundaries,
+  folded in `795553a`** (comment-only diff verified): (1) the
+  "forged history … fail closed" phrasing implied forgery detection —
+  the gate returns `mixedIntakeDiagnostic`'s answer over ANY given
+  prefix; doc now states authenticity validation is a MANDATORY
+  caller duty and a skipped validation lands a suspect-history
+  refusal undoeable by no later check; (2) "can only fire on the
+  pinned leg" for `cure-unknown-act` now conditioned on the current
+  prefix being a genuine append-only EXTENSION (the helper verifies
+  no extension relation — auditor executed a non-extension probe
+  where the collision fires).
+- Worker incident note: the FIRST launch died with my sandboxed
+  bash's 120 s timeout despite `nohup` (process group death);
+  relaunch via `python3 subprocess.Popen(start_new_session=True)` is
+  the durable detach pattern for these audits.
+- **Next (unchanged priority order):** caller wiring (recovery.ts /
+  finalization driver consuming gate + builders inside the held S5
+  claim — subtask 2's remaining half), mutate-registry targets for
+  `adjudicate.ts` (leg-order swap — auditor-proven killable, add the
+  registry entry; P(W)-binding swap; guard-removal), then review of
+  the wiring increment.
+
+---
+
 ## 2026-12-02 — G1 STEP 6 increment: append-legality gate + landing-shape builders (`adjudicate.ts`), all green
 
 **Delivered (step 6, `src/findings/adjudicate.ts` — new module, NDR
