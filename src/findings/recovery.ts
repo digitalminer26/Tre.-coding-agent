@@ -980,17 +980,18 @@ export function cureGateRecoveryPass(input: CureGatePassInput): CureGatePassOutc
   }
   const rows: CureGateRow[] = [];
   // S7-F6 (V-g9 fail-stop, normative): the (a)-loop attempts owed
-  // gate appends in log order and STOPS at the first failure — an
-  // append SUCCEEDED after an earlier act's append failure is an
-  // IMPOSSIBLE sequence. A driver claiming it either mis-attributes
-  // outcomes or appended behind a definite/indeterminate failure
-  // (matrix P-APPENDFAIL) — a contract violation, thrown, never a
-  // classified pass.
+  // gate appends in log order and STOPS at the first failure — NO
+  // append of any kind is attempted after one (audit c2-F1: even a
+  // second FAILURE is an impossible attempt, not just a success).
+  // A driver claiming any attempted outcome after a failure either
+  // mis-attributes outcomes or appended behind a definite/
+  // indeterminate failure (matrix P-APPENDFAIL) — a contract
+  // violation, thrown, never a classified pass.
   let afterAppendFailure = false;
   for (const act of facts.acts.keys()) {
     const append = input.appendOutcome(act);
-    if (afterAppendFailure && append === "succeeded") {
-      throw new RecoverySemanticViolationError(`V-g9 fail-stop violated: act ${JSON.stringify(act)}'s append succeeded after an earlier act's append failure — the (a)-loop must halt at the first failure (matrix P-APPENDFAIL)`);
+    if (afterAppendFailure && append !== "not-attempted") {
+      throw new RecoverySemanticViolationError(`V-g9 fail-stop violated: act ${JSON.stringify(act)}'s append reported "${append}" after an earlier act's append failure — the (a)-loop must halt at the first failure, every later act stays unattempted (matrix P-APPENDFAIL)`);
     }
     if (append === "failed") afterAppendFailure = true;
     rows.push(classifyCureGateAct(facts, act, input.origin, input.passSync, append));

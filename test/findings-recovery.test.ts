@@ -158,6 +158,17 @@ test("pass outcomes: P-COMPLETE / P-SYNCFAIL (E-2 rows kept) / P-APPENDFAIL prec
     }),
     RecoverySemanticViolationError,
   );
+  // audit c2-F1: EVERY attempted outcome after the first failure is
+  // the same impossible attempt — a second FAILURE was previously
+  // misclassified as two E-11 rows instead of thrown.
+  assert.throws(
+    () => cureGateRecoveryPass({
+      lines: [act("A"), act("B")],
+      origin: allKnown, passSync: "none",
+      appendOutcome: (id: string): OwedAppendOutcome => (id === "A" ? "failed" : "failed"),
+    }),
+    RecoverySemanticViolationError,
+  );
   // refused prefix ⇒ P-REFUSE, matrix never consulted
   const rf = cureGateRecoveryPass({
     lines: [gate("g1", "A"), act("A")],
@@ -266,13 +277,17 @@ test("S7-F5: an unparseable line in the claimed-validated prefix is a CONTRACT f
 test("S7-F6 omitted matrix cells: E-2 no-demand, E-5 faces, E-7+E-12 cross-product under P-SYNCFAIL", () => {
   // (i) known-successful terminal + present UNSYNCED gate + no pass
   // sync: E-2, and NOTHING demands a sync (C18-1 — the inert gate
-  // demands none, the established terminal demands none).
+  // demands none, the established terminal demands none). audit c2-F2:
+  // the gate's origin is UNKNOWN (gA unsynced) while the terminal
+  // (cA) is known-successful — allKnown never exercised the unsynced
+  // gate the matrix cell is about.
   const established = scanCureGatePrefix([act("A"), gate("gA", "A"), cancel("cA", "A")]);
+  const gateUnsynced: (rid: string) => OriginFsyncOutcome = (rid) => (rid === "gA" ? "unknown" : "known-successful");
   assert.deepEqual(
-    classifyCureGateAct(established, "A", allKnown, "none", noneAppended),
+    classifyCureGateAct(established, "A", gateUnsynced, "none", noneAppended),
     { row: "E-2", act: "A", cls: "extinguished", owed: false, gate: "inert" },
   );
-  assert.equal(establishingSyncDemanded(established, allKnown), false);
+  assert.equal(establishingSyncDemanded(established, gateUnsynced), false);
   // (ii) unknown terminal + gate ABSENT + failed establishing sync: E-5.
   const tNoGate = scanCureGatePrefix([act("A"), cancel("cA", "A")]);
   assert.deepEqual(
