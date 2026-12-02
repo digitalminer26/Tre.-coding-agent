@@ -1670,6 +1670,100 @@ export function mixedIntakeDiagnostic(
 }
 
 /**
+ * THE filing stage ladder — the SINGLE SOURCE of the pure filing-stage
+ * sequence (byte cap -> parse -> vocab -> mapping-shape -> must-equal
+ * (exactly two comparisons) -> shared MIXED -> repro floors). Every
+ * consumer that re-runs the filing eligibility judgment goes through
+ * this function: the live intake (`adjudicateFiling` stages (3)–(10)),
+ * the recovery re-derivation (`rederivePinnedFilingVerdict`), the
+ * gate-legality proof and the pinned-refusal revalidation. A copy of
+ * this sequence anywhere else is the drift the S7-F4 finding named —
+ * the recovery copy omitted `CLAIM_MAX_CHARS` and the
+ * `affectedNorm.sha256` type check and could produce a later
+ * diagnostic (or eligibility) where intake produces
+ * `owner-filing-mapping`.
+ *
+ * The MIXED stage runs at the CALLER-SUPPLIED prefix view: the live
+ * intake passes its read-prefix; the pinned re-derivations pass P(W);
+ * the gate collision proof passes the refusal's append-time prefix.
+ * `transient` reports a parse fault on the RETRYABLE channel
+ * (SpoolIoError); the caller decides (live intake rethrows, recovery
+ * maps to retry).
+ */
+export type FilingStageLadderResult =
+  | { outcome: "refused"; code: FilingRefusalCode }
+  | { outcome: "transient"; reason: string }
+  | { outcome: "eligible"; header: Record<string, unknown> };
+
+export function filingStageLadder(
+  prefix: readonly PrefixRecord[], bytes: Buffer, payload: AuditFilingPayload,
+): FilingStageLadderResult {
+  if (bytes.length > DRAFT_CAP_BYTES) return { outcome: "refused", code: "malformed-input" };
+  let h: Record<string, unknown>;
+  try {
+    h = parseDraft(bytes).header;
+  } catch (e) {
+    if (e instanceof SpoolIoError) return { outcome: "transient", reason: (e as Error).message };
+    if (e instanceof IntakeInputError) return { outcome: "refused", code: "malformed-input" };
+    throw e;
+  }
+  // (4) NDR-t closed vocab + route×surface.
+  if (vocabValidate(h).length > 0) return { outcome: "refused", code: "malformed-input" };
+  // (5) header completeness + scalar shape (owner-filing-mapping).
+  // `cureActRef` REQUIRED-PRESENT (explicit null allowed, v28
+  // R5-C20P-2); evidenceRefs non-empty distinct strings (g1s4-c3);
+  // claim bounded by CLAIM_MAX_CHARS and single-line; affectedNorm
+  // sha256 (when present) must be a string — the FULL intake shape,
+  // the S7-F4 single-source guarantee.
+  if (!("cureActRef" in h) || (h["cureActRef"] !== null && typeof h["cureActRef"] !== "string")) {
+    return { outcome: "refused", code: "owner-filing-mapping" };
+  }
+  if (!("correctionOf" in h) || (h["correctionOf"] !== null && typeof h["correctionOf"] !== "string")) {
+    return { outcome: "refused", code: "owner-filing-mapping" };
+  }
+  if (!("evidenceRefs" in h) || !Array.isArray(h["evidenceRefs"]) || h["evidenceRefs"].length < 1 ||
+      (h["evidenceRefs"] as unknown[]).some((x) => typeof x !== "string" || x === "") ||
+      !(h["evidenceRefs"] as unknown[]).every((x, i, arr) => (arr as unknown[]).indexOf(x) === i)) {
+    return { outcome: "refused", code: "owner-filing-mapping" };
+  }
+  if (!("scopeRefs" in h) || !Array.isArray(h["scopeRefs"]) ||
+      (h["scopeRefs"] as unknown[]).some((x) => typeof x !== "string")) {
+    return { outcome: "refused", code: "owner-filing-mapping" };
+  }
+  const hClaim = h["claim"];
+  if (typeof hClaim !== "string" || hClaim === "" || hClaim.length > CLAIM_MAX_CHARS ||
+      hClaim.includes("\n") || hClaim.includes("\r")) {
+    return { outcome: "refused", code: "owner-filing-mapping" };
+  }
+  const affectedNormPresent = h["affectedNorm"] === null || (
+    typeof h["affectedNorm"] === "object" && h["affectedNorm"] !== null &&
+    typeof (h["affectedNorm"] as AffectedNorm).doc === "string" &&
+    typeof (h["affectedNorm"] as AffectedNorm).anchor === "string" &&
+    ((h["affectedNorm"] as { sha256?: unknown }).sha256 === undefined ||
+      (h["affectedNorm"] as { sha256?: unknown }).sha256 === null ||
+      typeof (h["affectedNorm"] as { sha256?: string }).sha256 === "string")
+  );
+  if (!("affectedNorm" in h) || !affectedNormPresent) {
+    return { outcome: "refused", code: "owner-filing-mapping" };
+  }
+  // (6) header↔payload must-equal — EXACTLY TWO comparisons (v28 R5-C20-4).
+  if (!claimEqual(hClaim as string, payload.claim)) return { outcome: "refused", code: "owner-filing-mapping" };
+  if (h["cureActRef"] !== payload.cureActRef) return { outcome: "refused", code: "owner-filing-mapping" };
+  // (7–8) shared pure MIXED stage, after all earlier header/payload checks.
+  const mixed = mixedIntakeDiagnostic(prefix, h);
+  if (mixed !== null) return { outcome: "refused", code: mixed };
+  // (9–10) NDR-b repro floor + g1s2-c1 MAJOR-4 repro wire-shape floor.
+  // (claim/evidenceRefs floors are already enforced by stage (5) in
+  // this exact order — the schema floor's remaining content is the
+  // repro wire shape.)
+  if (!reproWireShapeOk(h["repro"])) return { outcome: "refused", code: "finding-intake-invalid" };
+  if (!isFindingReproSatisfied({ severity: h["severity"] as AuditFinding["severity"], repro: h["repro"] as AuditFinding["repro"] })) {
+    return { outcome: "refused", code: "finding-intake-invalid" };
+  }
+  return { outcome: "eligible", header: h };
+}
+
+/**
  * Adjudicate ONE `audit-filing` owner act against the prefix and the
  * spool. Order of checks (§14.10.3 staging; first failure supplies the
  * diagnostic; every stage failure routes to a named closed outcome —
@@ -1812,95 +1906,21 @@ export function adjudicateFiling(input: FilingAdjudicationInput): FilingAdjudica
     );
   };
 
-  // (3) header parse.
-  let draft: ParsedDraft;
-  try {
-    draft = parseDraft(draftBytes);
-  } catch (e) {
-    if (e instanceof IntakeInputError) {
-      return refusal("malformed-input", { adjudicatedDraftBytes: embed() });
-    }
-    throw e;
-  }
-  const h = draft.header;
-
-  // (4) NDR-t closed vocab + route×surface.
-  const vf = vocabValidate(h);
-  if (vf.length > 0) {
-    return refusal("malformed-input", { adjudicatedDraftBytes: embed() });
-  }
-
-  // (5) header completeness + scalar shape. `cureActRef` REQUIRED-
-  // PRESENT (explicit null allowed, v28 R5-C20P-2): omission is
-  // `owner-filing-mapping` per §14.10.3 ("a header omitting the
-  // field is malformed (owner-filing-mapping, refused)").
-  if (!("cureActRef" in h) || (h["cureActRef"] !== null && typeof h["cureActRef"] !== "string")) {
-    return refusal("owner-filing-mapping", { adjudicatedDraftBytes: embed() });
-  }
-  if (!("correctionOf" in h) || (h["correctionOf"] !== null && typeof h["correctionOf"] !== "string")) {
-    return refusal("owner-filing-mapping", { adjudicatedDraftBytes: embed() });
-  }
-  if (!("evidenceRefs" in h) || !Array.isArray(h["evidenceRefs"]) || h["evidenceRefs"].length < 1 ||
-      (h["evidenceRefs"] as unknown[]).some((x) => typeof x !== "string" || x === "") ||
-      !(h["evidenceRefs"] as unknown[]).every(
-        (x, i, arr) => (arr as unknown[]).indexOf(x) === i,
-      )) {
-    // g1s4-c3: distinct refs (§14.10.1) — parity with the shared
-    // floor; the terminal claim floor refuses duplicates, so intake
-    // must not admit them either.
-    return refusal("owner-filing-mapping", { adjudicatedDraftBytes: embed() });
-  }
-  if (!("scopeRefs" in h) || !Array.isArray(h["scopeRefs"]) ||
-      (h["scopeRefs"] as unknown[]).some((x) => typeof x !== "string")) {
-    // scopeRefs carry is OPAQUE here (G1 validates string[] shape only,
-    // §14.14.3 semantics DEFERRED to G5).
-    return refusal("owner-filing-mapping", { adjudicatedDraftBytes: embed() });
-  }
-  const hClaim = h["claim"];
-  if (typeof hClaim !== "string" || hClaim === "" || hClaim.length > CLAIM_MAX_CHARS ||
-      hClaim.includes("\n") || hClaim.includes("\r")) {
-    return refusal("owner-filing-mapping", { adjudicatedDraftBytes: embed() });
-  }
-  const affectedNormPresent = h["affectedNorm"] === null || (
-    typeof h["affectedNorm"] === "object" && h["affectedNorm"] !== null &&
-    typeof (h["affectedNorm"] as AffectedNorm).doc === "string" &&
-    typeof (h["affectedNorm"] as AffectedNorm).anchor === "string" &&
-    ((h["affectedNorm"] as { sha256?: unknown }).sha256 === undefined ||
-      (h["affectedNorm"] as { sha256?: unknown }).sha256 === null ||
-      typeof (h["affectedNorm"] as { sha256?: string }).sha256 === "string")
-  );
-  if (!("affectedNorm" in h) || !affectedNormPresent) {
-    return refusal("owner-filing-mapping", { adjudicatedDraftBytes: embed() });
-  }
-
-  // (6) header↔payload must-equal — EXACTLY TWO comparisons (v28
-  // R5-C20-4). `cycle` is NOT compared (no header source).
-  if (!claimEqual(hClaim as string, payload.claim)) {
-    return refusal("owner-filing-mapping", { adjudicatedDraftBytes: embed() });
-  }
-  if (h["cureActRef"] !== payload.cureActRef) {
-    return refusal("owner-filing-mapping", { adjudicatedDraftBytes: embed() });
-  }
-
-  // (7–8) shared pure MIXED stage, after all earlier header/payload checks.
-  const mixedDiagnostic = mixedIntakeDiagnostic(prefix, h);
-  if (mixedDiagnostic !== null) return refusal(mixedDiagnostic, { adjudicatedDraftBytes: embed() });
+  // (3)–(10) the PURE FILING STAGE LADDER (S7-F4 single source):
+  // parse -> vocab -> mapping-shape -> must-equal -> MIXED -> repro
+  // floors, in the one order and with the one set of codes every
+  // recovery re-derivation replays. `transient` cannot fire here
+  // (parseDraft throws only IntakeInputError), but the channel is
+  // honored: a transient fault is rethrown on the retryable channel,
+  // never laundered into a refusal.
+  const ladder = filingStageLadder(prefix, draftBytes, payload);
+  if (ladder.outcome === "transient") throw new SpoolIoError(`draft parse hit a transient fault: ${ladder.reason}`);
+  if (ladder.outcome === "refused") return refusal(ladder.code, { adjudicatedDraftBytes: embed() });
+  const h = ladder.header;
   const correctionOf = h["correctionOf"] as string | null;
-
-  // (9) NDR-b intake floor + g1s2-c1 MAJOR-4 finding-schema floor:
-  // the COMPLETE repro wire shape (§14.10.1: kind + all three operand
-  // strings; a non-"none" kind requires non-empty operands) is
-  // enforced for EVERY admission, and `repro.kind:"none"` is refused
-  // for NON-MINOR findings for EVERY producer (route-free — the
-  // canonical rule).
-  const repro = h["repro"] as Repro;
+  const hClaim = h["claim"] as string;
   const severity = h["severity"] as Severity;
-  if (!reproWireShapeOk(repro)) {
-    return refusal("finding-intake-invalid", { adjudicatedDraftBytes: embed() });
-  }
-  if (!isFindingReproSatisfied({ severity, repro })) {
-    return refusal("finding-intake-invalid", { adjudicatedDraftBytes: embed() });
-  }
+  const repro = h["repro"] as Repro;
 
   // (10) applied: NDR-a mint, immutable artifact copy, claimDigest.
   const id = mintFindingId(existingIds);

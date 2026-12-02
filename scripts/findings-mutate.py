@@ -173,10 +173,12 @@ MUTS = {
     # g1s4-c7: two "if (vf.length > 0)" sites exist (auditor stage 4.5 +
     # owner stage 9) — anchor long enough to hit the OWNER path only. The
     # auditor path has its own mutant below ("auditor-vocab-off").
+    # S7-F4: the owner vocab guard now lives in filingStageLadder (the
+    # single-source stage sequence) — the anchor follows it.
     "vocab-owner-off": (
-        "const vf = vocabValidate(h);\n  if (vf.length > 0) {",
-        "const vf = vocabValidate(h);\n  if (false) {"),
-    "claim-equal-off": ("  if (!claimEqual(hClaim as string, payload.claim)) {", "  if (false) {"),
+        'if (vocabValidate(h).length > 0) return { outcome: "refused", code: "malformed-input" };',
+        'if (false) return { outcome: "refused", code: "malformed-input" };'),
+    "claim-equal-off": ('if (!claimEqual(hClaim as string, payload.claim)) return { outcome: "refused", code: "owner-filing-mapping" };', 'if (false) return { outcome: "refused", code: "owner-filing-mapping" };'),
     "cure-identity-off": ('if (cure !== null && !prefix.some((r) => r.kind === "owner-act" && r.id === cure && (r as { op?: string }).op === "residual-cure"))', 'if (false)'),
     "corr-bad-target-off": ('if (target === undefined || !closedRejectedRefuted(prefix, correctionOf))', 'if (false)'),
     "corr-ambiguity-off": ('if (prefix.some((r) => r.kind === "audit-finding" && (r as { correctionOf: string | null }).correctionOf === correctionOf))', 'if (false)'),
@@ -191,7 +193,8 @@ MUTS = {
     # vocab and is refused ONLY by this guard — so it is reachable and
     # MUST be mutated. Killed by the repro-wire-shape test (minor severity
     # so the NDR-b floor cannot cover for it).
-    "repro-shape-off": ("  if (!reproWireShapeOk(repro)) {", "  if (false) {"),
+    # S7-F4: the owner repro-shape floor moved into filingStageLadder.
+    "repro-shape-off": ('if (!reproWireShapeOk(h["repro"])) return { outcome: "refused", code: "finding-intake-invalid" };', 'if (false) return { outcome: "refused", code: "finding-intake-invalid" };'),
     # g1s5-c1 (C1b): entry-mode actor guards — two of three mutated.
     # The supervisor-derived guard (`mode === "supervisor-derived" &&
     # actor !== "supervisor"`) is a PROVABLY EQUIVALENT mutant: with it
@@ -218,7 +221,8 @@ MUTS = {
     "vocab-repro-object-off": (
         "  if (repro === null || typeof repro !== \"object\") {\n    fails.push({ field: \"repro\", value: repro, closedSet: [\"<object>\"] });\n  } else {",
         "  if (false) {\n    fails.push({ field: \"repro\", value: repro, closedSet: [\"<object>\"] });\n  } else {"),
-    "repro-floor-off": ("  if (!isFindingReproSatisfied({ severity, repro })) {", "  if (false) {"),
+    # S7-F4: the owner repro floor moved into filingStageLadder.
+    "repro-floor-off": ('if (!isFindingReproSatisfied({ severity: h["severity"] as AuditFinding["severity"], repro: h["repro"] as AuditFinding["repro"] })) {', 'if (false) {'),
     "mint-collision-off": ("  if (taken.has(id)) {", "  if (false) {"),
     # g1s5-c1 finding D2: mintFindingId has TWO guards — the collision
     # refusal above AND the conforming-shape refusal below. Only the
@@ -246,8 +250,9 @@ MUTS = {
     # the wrong reason: it tested always-refuse, not distinct-off).
     # Now correctly disables ONLY the distinctness disjunct: `false)`.
     # Killed by the g1s4-c3 duplicate-evidenceRefs test (owner path).
+    # S7-F4: the owner evidence-distinct guard moved into filingStageLadder.
     "evidence-distinct-owner-off": (
-        "      !(h[\"evidenceRefs\"] as unknown[]).every(\n        (x, i, arr) => (arr as unknown[]).indexOf(x) === i,\n      )) {",
+        '      !(h["evidenceRefs"] as unknown[]).every((x, i, arr) => (arr as unknown[]).indexOf(x) === i)) {',
         "      false) {"),
     "originref-shape-off": (
         '    fails.push("originRef");',

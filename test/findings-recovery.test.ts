@@ -1,0 +1,313 @@
+/**
+ * Step-7 (`recovery.ts`) tests — the (c1-M) cure-gate restart
+ * classification port (V-g8…V-g13 semantic rows), the TA-5 D1=A
+ * complete-the-pair sweep against FAKES of the step-1 seam
+ * `CureGateProtocolIfc` (seam c3 m2 — the fake-vs-real differential
+ * lands with step 8's `cure.ts`), and the withdrawn-only guard.
+ */
+import { test } from "node:test";
+import { strict as assert } from "node:assert";
+import {
+  scanCureGatePrefix,
+  classifyCureGateAct,
+  establishingSyncDemanded,
+  cureGateRecoveryPass,
+  RecoverySemanticViolationError,
+  RecoveryPrefixContractError,
+  completeOwedCureGates,
+  dispositionOutcomeExpressible,
+  TA5_ENFORCEMENT_SITE,
+  type OriginFsyncOutcome,
+  type OwedAppendOutcome,
+} from "../src/findings/recovery.js";
+import type { CureGate, CureGateProtocolIfc } from "../src/findings/records.js";
+
+/* line builders (durable-log shape for the classifier's scan) */
+const act = (id: string) => JSON.stringify({ kind: "owner-act", id, op: "residual-cure", payload: { cureActId: id } });
+const gate = (id: string, cureActId: string) => JSON.stringify({ kind: "cure-gate", id, cureActId, nonce: "a".repeat(64) });
+const cancel = (id: string, cureActId: string) => JSON.stringify({ kind: "owner-act", id, op: "residual-cure-cancel", payload: { cureActId } });
+const settlement = (id: string, cureActId: string) => JSON.stringify({ kind: "residual-cure-settlement", id, cureActId, route: "accepted-fix" });
+const gatedRun = (id: string, cureGateId: string | null) => JSON.stringify({ kind: "repro-run", id, cureGateId });
+
+const allKnown = (_recordId: string): OriginFsyncOutcome => "known-successful";
+const allUnknown = (_recordId: string): OriginFsyncOutcome => "unknown";
+const noneAppended: OwedAppendOutcome = "not-attempted";
+
+test("(c1a) O1: a gate not following its act refuses the prefix", () => {
+  assert.throws(() => scanCureGatePrefix([gate("g1", "A"), act("A")]), RecoverySemanticViolationError);
+  // well-formed: act then gate
+  const facts = scanCureGatePrefix([act("A"), gate("g1", "A")]);
+  assert.equal(facts.gates.get("A")?.id, "g1");
+});
+
+test("(c1a) one-gate-per-act + unknown-act gate + terminal-combination refuse (V-g11/R5-C20F-4)", () => {
+  assert.throws(() => scanCureGatePrefix([act("A"), gate("g1", "A"), gate("g2", "A")]), RecoverySemanticViolationError);
+  assert.throws(() => scanCureGatePrefix([gate("g1", "Z")]), RecoverySemanticViolationError);
+  assert.throws(
+    () => scanCureGatePrefix([act("A"), cancel("c1", "A"), settlement("cure-settlement-A", "A")]),
+    RecoverySemanticViolationError,
+  );
+});
+
+test("(c1a) O3 (V-g10): a gate after its act's terminal record refuses", () => {
+  assert.throws(
+    () => scanCureGatePrefix([act("A"), cancel("c1", "A"), gate("g1", "A")]),
+    RecoverySemanticViolationError,
+  );
+  // terminal AFTER the gate is legal history (the gate is then inert)
+  scanCureGatePrefix([act("A"), gate("g1", "A"), cancel("c1", "A")]);
+});
+
+test("(c1a) O2: a gated repro-run must follow its gate (unused gate is valid)", () => {
+  assert.throws(() => scanCureGatePrefix([act("A"), gatedRun("r1", "g1"), gate("g1", "A")]), RecoverySemanticViolationError);
+  assert.throws(() => scanCureGatePrefix([act("A"), gate("g1", "A"), gatedRun("r1", "g9")]), RecoverySemanticViolationError);
+  // unused gate: valid history (v29 R5-C21-9)
+  scanCureGatePrefix([act("A"), gate("g1", "A")]);
+  scanCureGatePrefix([act("A"), gate("g1", "A"), gatedRun("r1", "g1")]);
+});
+
+test("E-1/E-2 (V-g11(i)/V-g10(i)): known-successful terminal extinguishes; gate inert, no demand", () => {
+  const noGate = scanCureGatePrefix([act("A"), settlement("s", "A")]);
+  assert.deepEqual(classifyCureGateAct(noGate, "A", allKnown, "none", noneAppended), { row: "E-1", act: "A", cls: "extinguished", owed: false, gate: "none" });
+  const withGate = scanCureGatePrefix([act("A"), gate("g1", "A"), settlement("s", "A")]);
+  assert.deepEqual(classifyCureGateAct(withGate, "A", allKnown, "none", noneAppended), { row: "E-2", act: "A", cls: "extinguished", owed: false, gate: "inert" });
+  // C18-1: an inert gate + established terminal demands NO sync
+  assert.equal(establishingSyncDemanded(withGate, allKnown), false);
+});
+
+test("E-3/E-4 (V-g12(i)/(iii)): UNKNOWN terminal + succeeded pass sync extinguishes; demanded flag true", () => {
+  const withGate = scanCureGatePrefix([act("A"), gate("g1", "A"), cancel("c1", "A")]);
+  assert.equal(establishingSyncDemanded(withGate, allUnknown), true);
+  assert.deepEqual(classifyCureGateAct(withGate, "A", allUnknown, "succeeded", noneAppended), { row: "E-4", act: "A", cls: "extinguished", owed: false, gate: "inert" });
+  const noGate = scanCureGatePrefix([act("A"), cancel("c1", "A")]);
+  assert.deepEqual(classifyCureGateAct(noGate, "A", allUnknown, "succeeded", noneAppended), { row: "E-3", act: "A", cls: "extinguished", owed: false, gate: "none" });
+});
+
+test("E-5/E-6 (V-g12(ii)/V-g12b): failed sync neither extinguished nor owed; no-result unclassified", () => {
+  const withGate = scanCureGatePrefix([act("A"), gate("g1", "A"), cancel("c1", "A")]);
+  assert.deepEqual(classifyCureGateAct(withGate, "A", allUnknown, "failed", noneAppended), { row: "E-5", act: "A", cls: "neither", owed: false });
+  assert.deepEqual(classifyCureGateAct(withGate, "A", allUnknown, "none", noneAppended), { row: "E-6", act: "A", cls: "unclassified" });
+});
+
+test("E-7/E-8/E-9 (V-g3/V-g6/V-g13): live-act gate branches; establishment provenances equivalent", () => {
+  const live = scanCureGatePrefix([act("A"), gate("g1", "A")]);
+  // own known-successful append ⇒ established, no sync demanded
+  assert.equal(establishingSyncDemanded(live, allKnown), false);
+  assert.deepEqual(classifyCureGateAct(live, "A", allKnown, "none", noneAppended), { row: "E-7", act: "A", cls: "cleared", owed: false });
+  // unknown origin + ANOTHER act's demanding sync that succeeded ⇒ E-7
+  // too (per-FILE, outcome-equivalent provenances — V-g13)
+  assert.deepEqual(classifyCureGateAct(live, "A", allUnknown, "succeeded", noneAppended), { row: "E-7", act: "A", cls: "cleared", owed: false });
+  // unknown origin + failed sync ⇒ under the barrier
+  assert.equal(establishingSyncDemanded(live, allUnknown), true);
+  assert.deepEqual(classifyCureGateAct(live, "A", allUnknown, "failed", noneAppended), { row: "E-8", act: "A", cls: "under-barrier", owed: false });
+  // unknown origin, no sync result ⇒ explanatory E-9
+  assert.deepEqual(classifyCureGateAct(live, "A", allUnknown, "none", noneAppended), { row: "E-9", act: "A", cls: "unclassified" });
+});
+
+test("E-10 resolves to E-7/E-11; E-12 owes unattempted (C28-1/C1-2)", () => {
+  const live = scanCureGatePrefix([act("A")]);
+  assert.deepEqual(classifyCureGateAct(live, "A", allKnown, "none", "succeeded"), { row: "E-7", act: "A", cls: "cleared", owed: false });
+  assert.deepEqual(classifyCureGateAct(live, "A", allKnown, "none", "failed"), { row: "E-11", act: "A", cls: "owed-next-process", owed: true });
+  assert.deepEqual(classifyCureGateAct(live, "A", allKnown, "none", "not-attempted"), { row: "E-12", act: "A", cls: "owed-unattempted", owed: true });
+});
+
+test("pass outcomes: P-COMPLETE / P-SYNCFAIL (E-2 rows kept) / P-APPENDFAIL precedence", () => {
+  const prefix = [act("A"), gate("gA", "A"), act("B"), cancel("cB", "B"), settlement("cure-settlement-B", "B")];
+  void prefix;
+  // clean: A cleared by own append-success provenance, B extinguished
+  const ok = cureGateRecoveryPass({
+    lines: [act("A"), gate("gA", "A"), act("B"), cancel("cB", "B")],
+    origin: allKnown, passSync: "none", appendOutcome: () => "not-attempted" as const,
+  });
+  assert.equal(ok.outcome, "P-COMPLETE");
+  // failed sync ⇒ P-SYNCFAIL, but E-2 (independently ESTABLISHED
+  // terminal) KEEPS its row (v33 C19-1)
+  const sf = cureGateRecoveryPass({
+    lines: [act("A"), gate("gA", "A"), act("B"), gate("gB", "B"), cancel("cB", "B")],
+    origin: (rid) => (rid === "cB" ? "known-successful" : "unknown"),
+    passSync: "failed", appendOutcome: () => "not-attempted" as const,
+  });
+  assert.equal(sf.outcome, "P-SYNCFAIL");
+  if (sf.outcome === "P-SYNCFAIL") {
+    const rows = new Map(sf.rows.map((r) => [r.act, r.row]));
+    assert.equal(rows.get("A"), "E-8");
+    assert.equal(rows.get("B"), "E-2");
+  }
+  // append failure ⇒ P-APPENDFAIL. S7-F6: V-g9 fail-stop means B is
+  // NEVER attempted after A's failure — B stays E-12 owed-unattempted
+  // (the OLD test's "A failed, B succeeded" sequence is IMPOSSIBLE
+  // and is now rejected as a contract violation, see below).
+  const af = cureGateRecoveryPass({
+    lines: [act("A"), act("B")],
+    origin: allKnown, passSync: "none",
+    appendOutcome: (id: string): OwedAppendOutcome => (id === "A" ? "failed" : "not-attempted"),
+  });
+  assert.equal(af.outcome, "P-APPENDFAIL");
+  if (af.outcome === "P-APPENDFAIL") {
+    const rows = new Map(af.rows.map((r) => [r.act, r.row]));
+    assert.equal(rows.get("A"), "E-11");
+    assert.equal(rows.get("B"), "E-12", "the halt leaves B owed-unattempted (C1-2)");
+  }
+  // S7-F6: an append success AFTER an earlier append failure violates
+  // V-g9 fail-stop — rejected, never classified as P-APPENDFAIL.
+  assert.throws(
+    () => cureGateRecoveryPass({
+      lines: [act("A"), act("B")],
+      origin: allKnown, passSync: "none",
+      appendOutcome: (id: string): OwedAppendOutcome => (id === "A" ? "failed" : "succeeded"),
+    }),
+    RecoverySemanticViolationError,
+  );
+  // refused prefix ⇒ P-REFUSE, matrix never consulted
+  const rf = cureGateRecoveryPass({
+    lines: [gate("g1", "A"), act("A")],
+    origin: allKnown, passSync: "none", appendOutcome: () => "not-attempted" as const,
+  });
+  assert.equal(rf.outcome, "P-REFUSE");
+  // E-12 with no failure anywhere is a driver-contract violation
+  assert.throws(
+    () => cureGateRecoveryPass({ lines: [act("A")], origin: allKnown, passSync: "none", appendOutcome: () => noneAppended }),
+    RecoverySemanticViolationError,
+  );
+});
+
+/* ==================== TA-5 D1=A sweep (seam c3 m2) ================== */
+
+function fakeProtocol(opts: {
+  owed: Set<string>;
+  cancelledOrSettled?: Set<string>;
+  appendFail?: Set<string>;
+}): CureGateProtocolIfc & { appended: string[] } {
+  const appended: string[] = [];
+  return {
+    appended,
+    owesGate(cureActId: string): boolean {
+      if (opts.cancelledOrSettled?.has(cureActId)) throw new Error(`${cureActId} is cancelled/settled — gate never expressible`);
+      return opts.owed.has(cureActId);
+    },
+    completePair(cureActId: string): CureGate {
+      if (opts.appendFail?.has(cureActId)) throw new Error("storage failure");
+      if (!opts.owed.has(cureActId)) throw new Error(`${cureActId} owes nothing`);
+      opts.owed.delete(cureActId);
+      appended.push(cureActId);
+      return { id: `gate-${cureActId}`, kind: "cure-gate", cureActId, nonce: "b".repeat(64), schema: "tre-supervisor/1", ts: 0, episodeId: "e" };
+    },
+  } as unknown as CureGateProtocolIfc & { appended: string[] };
+}
+
+test("TA-5 D1=A sweep: owed pairs complete once; not-owed untouched; refusals never force a pair", () => {
+  const owed = new Set(["A", "B"]);
+  const p = fakeProtocol({ owed, cancelledOrSettled: new Set(["C"]), appendFail: new Set(["B"]) });
+  const r = completeOwedCureGates(p, ["A", "B", "C", "D"]);
+  assert.deepEqual(p.appended, ["A"], "one gate per act, after the act, once");
+  // S7-F1: the append-face failure on B HALTS the sweep — C and D
+  // come AFTER B so they are never queried: each stays OWED for the
+  // next process (matrix E-12, C1-2).
+  assert.deepEqual(r.notOwed, []);
+  assert.deepEqual(r.refused, [{ cureActId: "B", face: "append", error: "storage failure" }]);
+  assert.equal(r.halted, true);
+  assert.deepEqual(r.unattempted, ["C", "D"]);
+  // a second sweep over the already-complete act owes nothing (idempotent)
+  const r2 = completeOwedCureGates(p, ["A"]);
+  assert.deepEqual(r2.notOwed, ["A"]);
+  assert.equal(r2.completed.length, 0);
+  assert.equal(r2.halted, false);
+});
+
+test("S7-F1 (V-g9): an indeterminate append failure HALTS the sweep — no further append of any kind", () => {
+  const owed = new Set(["A", "B", "C"]);
+  const p = fakeProtocol({ owed, appendFail: new Set(["B"]) });
+  const r = completeOwedCureGates(p, ["A", "B", "C"]);
+  // A completed before the failure; B's append failed (definite OR
+  // indeterminate — the seam cannot tell, so treat as indeterminate);
+  // C is NEVER attempted even though it owes and could succeed.
+  assert.deepEqual(p.appended, ["A"]);
+  assert.equal(r.halted, true);
+  assert.deepEqual(r.completed.map((g) => g.cureActId), ["A"]);
+  assert.deepEqual(r.refused, [{ cureActId: "B", face: "append", error: "storage failure" }]);
+  assert.deepEqual(r.unattempted, ["C"]);
+  // C remains owed for the next process
+  assert.equal(owed.has("C"), true);
+});
+
+test("S7-F1: owe-check refusals do NOT halt the sweep (nothing was attempted)", () => {
+  const owed = new Set(["A", "B"]);
+  const p = fakeProtocol({ owed, cancelledOrSettled: new Set(["A"]) });
+  const r = completeOwedCureGates(p, ["A", "B"]);
+  assert.equal(r.halted, false);
+  assert.deepEqual(r.refused.map((x) => `${x.cureActId}/${x.face}`), ["A/owe-check"]);
+  assert.deepEqual(p.appended, ["B"], "the sweep continues past an owe-check refusal");
+  assert.deepEqual(r.unattempted, []);
+});
+
+test("S7-F5: an unparseable line in the claimed-validated prefix is a CONTRACT fault, never a laundered P-REFUSE", () => {
+  // (c0) validation + §13.1 repair run BEFORE (c1a): corrupt input
+  // reaching the scan means the caller violated its precondition —
+  // a distinct error class, propagating through the pass.
+  assert.throws(
+    () => scanCureGatePrefix(["{"]),
+    RecoveryPrefixContractError,
+  );
+  assert.throws(
+    () => cureGateRecoveryPass({
+      lines: ["{"], origin: allUnknown, passSync: "none",
+      appendOutcome: () => "not-attempted" as const,
+    }),
+    RecoveryPrefixContractError,
+  );
+  // and it is NOT a RecoverySemanticViolationError (the classes stay
+  // distinguishable: load failure vs semantic refusal)
+  assert.throws(
+    () => scanCureGatePrefix(["not json"]),
+    (e: unknown) => !(e instanceof RecoverySemanticViolationError) && e instanceof RecoveryPrefixContractError,
+  );
+});
+
+test("S7-F6 omitted matrix cells: E-2 no-demand, E-5 faces, E-7+E-12 cross-product under P-SYNCFAIL", () => {
+  // (i) known-successful terminal + present UNSYNCED gate + no pass
+  // sync: E-2, and NOTHING demands a sync (C18-1 — the inert gate
+  // demands none, the established terminal demands none).
+  const established = scanCureGatePrefix([act("A"), gate("gA", "A"), cancel("cA", "A")]);
+  assert.deepEqual(
+    classifyCureGateAct(established, "A", allKnown, "none", noneAppended),
+    { row: "E-2", act: "A", cls: "extinguished", owed: false, gate: "inert" },
+  );
+  assert.equal(establishingSyncDemanded(established, allKnown), false);
+  // (ii) unknown terminal + gate ABSENT + failed establishing sync: E-5.
+  const tNoGate = scanCureGatePrefix([act("A"), cancel("cA", "A")]);
+  assert.deepEqual(
+    classifyCureGateAct(tNoGate, "A", allUnknown, "failed", noneAppended),
+    { row: "E-5", act: "A", cls: "neither", owed: false },
+  );
+  // (iii) unknown terminal + present ESTABLISHED gate + failed sync:
+  // still E-5 (the gate being established does not rescue an
+  // unestablished TERMINAL — the terminal is what must be durable).
+  const tGateOk = scanCureGatePrefix([act("A"), gate("gA", "A"), cancel("cA", "A")]);
+  assert.deepEqual(
+    classifyCureGateAct(tGateOk, "A", (rid) => (rid === "gA" ? "known-successful" : "unknown"), "failed", noneAppended),
+    { row: "E-5", act: "A", cls: "neither", owed: false },
+  );
+  // (iv)+(v) cross-product under P-SYNCFAIL: a live act with an
+  // ESTABLISHED gate keeps E-7 while ANOTHER act's unestablished
+  // terminal fails the demanded sync (E-5), and a live gate-absent
+  // act skipped (unattempted) stays E-12 in the same P-SYNCFAIL pass.
+  const p = cureGateRecoveryPass({
+    lines: [act("A"), gate("gA", "A"), act("B"), act("C"), cancel("cC", "C")],
+    origin: (rid) => (rid === "gA" ? "known-successful" : "unknown"),
+    passSync: "failed", appendOutcome: () => "not-attempted" as const,
+  });
+  assert.equal(p.outcome, "P-SYNCFAIL");
+  if (p.outcome === "P-SYNCFAIL") {
+    const rows = new Map(p.rows.map((r) => [r.act, r.row]));
+    assert.equal(rows.get("A"), "E-7", "established gate survives another act's sync failure (V-g13 per-file establishment)");
+    assert.equal(rows.get("B"), "E-12");
+    assert.equal(rows.get("C"), "E-5", "unknown terminal under a FAILED demanded sync is neither (V-g12(ii))");
+  }
+});
+
+test("withdrawn-only guard: readjudication-group expresses withdrawn ONLY", () => {
+  assert.deepEqual(dispositionOutcomeExpressible("readjudication-group"), ["withdrawn"]);
+  const other = dispositionOutcomeExpressible("findingRef-artifact");
+  assert.ok(other.includes("refiled") && other.includes("withdrawn"));
+  assert.equal(TA5_ENFORCEMENT_SITE, "recovery.ts:completeOwedCureGates");
+});
