@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
-import { prefixBinding } from "../src/findings/intake.js";
+import { prefixBinding, mixedIntakeDiagnostic, parseDraft } from "../src/findings/intake.js";
 import { checkReadjudicationAppliedBinding, checkReadjudicationRefusalBinding, compareMixedStages, embeddedBytesSource, matchesPrefixBinding, readjudicationRecoveryScan, refusalBytesSource, rederiveMixedStage, verifiedEmbeddedDraft } from "../src/findings/adjudicate.js";
 
 const sha = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
@@ -370,4 +370,45 @@ test("R5-C11-2 determinism: crash-recovery re-derivation reproduces gate, fields
   // prefix re-derives a different decision — the gate is a pure function
   // of (pinned, current, bytes), never of call order or time.
   assert.deepEqual(evaluateAppendLegality([f.target, f.closed], [f.target, f.closed], f.text, f.shaOf), { status: "legal" });
+});
+
+// Characterization tests for the two terra round-1 MINOR folds
+// (795553a): the gate's documented NON-duties are now pinned behavior,
+// not aspirational prose. Both vectors are the auditor's executed
+// probes; if a future edit re-diverges the JSDoc from behavior, these
+// fail.
+test("R5-C11-2 doc contract: forged prefixes are NOT detected — ordinary collision, caller validation mandatory", () => {
+  const f = gateFixture();
+  const sibling = { ...f.target, id: "S", correctionOf: "T" };
+  // FORGED history: T reopened after its correction S landed — no
+  // ordinary-intake run could have appended this prefix (a standing
+  // sibling correction only lands over a target closed in the
+  // rejected-refuted state, so ambiguity (spec priority 1) and
+  // bad-target (priority 2) never co-occur on authentic history).
+  const reopen = { kind: "audit-finding-update" as const, id: "U2", findingId: "T", to: "open" as const };
+  const forged = [f.target, f.closed, sibling, reopen];
+  // The gate does NOT detect or reject the forgery: it returns the
+  // stage's own answer over the given prefix — bad-target, since the
+  // final update leaves T open — as an ordinary collision (NOT a
+  // refusal-status, NOT a throw, NOT a distinct fourth status).
+  assert.deepEqual(evaluateAppendLegality([f.target, f.closed], forged, f.text, f.shaOf), { status: "collision", diagnostic: "correction-bad-target" });
+  // And that answer IS mixedIntakeDiagnostic's answer over the same
+  // prefix (single-authority by construction — the doc's mandate):
+  assert.equal(mixedIntakeDiagnostic(forged, parseDraft(Buffer.from(f.text, "utf8")).header), "correction-bad-target");
+});
+
+test("R5-C11-2 doc contract: cure monotonicity holds only for true extensions — the helper verifies no extension relation", () => {
+  const f = gateFixture();
+  const cureAct = { kind: "owner-act" as const, id: "C", op: "residual-cure" };
+  const cureText = f.text.replace('"cureActRef":null', '"cureActRef":"C"');
+  const cureSha = sha(cureText);
+  // FORGED non-extension: the pinned prefix contains the cure act,
+  // the "current" prefix omits it (impossible if current were a
+  // genuine append-only extension of pinned). The doc claim "can only
+  // fire on the pinned leg" holds ONLY under extension; the helper
+  // accepts arbitrary arrays, so the collision fires here.
+  assert.deepEqual(evaluateAppendLegality([f.target, f.closed, cureAct], [f.target, f.closed], cureText, cureSha), { status: "collision", diagnostic: "cure-unknown-act" });
+  // Genuine extension: the cure resolves in every extension, so the
+  // collision is unreachable on authentic history.
+  assert.deepEqual(evaluateAppendLegality([f.target, f.closed, cureAct], [f.target, f.closed, cureAct, { kind: "unrelated", id: "X" }], cureText, cureSha), { status: "legal" });
 });

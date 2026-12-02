@@ -23,4 +23,5 @@ node --test dist/test/findings-records.test.js dist/test/findings-intake.test.js
 if [ "$1" != "--no-mutate" ]; then
   python3 scripts/findings-mutate.py
   python3 scripts/faults-mutate.py
+  python3 scripts/adjudicate-mutate.py
 fi
