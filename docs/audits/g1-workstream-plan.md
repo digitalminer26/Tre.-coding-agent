@@ -677,6 +677,16 @@ TA cited by ≥1 site — completes at step 9 alongside check-10).
   affected step re-audits against the new register text before
   landing (register-governs doctrine).
 - **R5 — step-6/7 ownership-section integration (plan-audit c1 m2).**
+  **Kickoff decision:** owner selected option (i), registry ownership.
+  The option analysis and earlier discrepancy below are historical, not
+  the current register wording. The resulting expanded register and mapping
+  fold is under targeted review; step-6 implementation must not treat the
+  review as clean until its findings have been resolved. The review must
+  cover shared S5 writers, queue/finalization and durability-sensitive
+  readers, not only the NDR-i row. In particular, `s5log.appendUnit` does
+  not expose ownership across separate append calls: the implementation
+  must prove its chosen integration preserves the full section lifetime
+  and any required intermediate durability, with cross-process probes.
   Adjudication (step 6) and recovery (step 7) must run their
   serialized units UNDER ONE CONTINUOUS ownership section — never a
   release-and-reacquire of ownership between the
@@ -684,19 +694,18 @@ TA cited by ≥1 site — completes at step 9 alongside check-10).
   critical section). Layering a second INDEPENDENT
   mutual-exclusion mechanism over the same unit, or dropping
   ownership mid-unit, reintroduces exactly the c4-B1/c7-B1 class
-  the storage arc closed. (The mechanism itself — registry vs
-  flock — is the TERMINOLOGY DISCREPANCY below, pending owner
-  decision; this requirement binds whichever is chosen.) TERMINOLOGY
-  DISCREPANCY, STATED NOT SMOOTHED (plan-audit c2 m1): NDR-i's own
-  text says the unit runs "under the same S5 **flock** critical
+  the storage arc closed. The following option analysis is HISTORICAL;
+  the owner selected registry ownership as stated above. Before that
+  decision, the TERMINOLOGY DISCREPANCY (plan-audit c2 m1) was: NDR-i's
+  then-current text said the unit runs "under the same S5 **flock** critical
   section" (docs/11:1894-1896), while the CLOSED mapping's s5log row
   prescribes sole-claim-admission directory-registry claims,
   explicitly "not flock" (storage-arc c4-B1/c7-B1 folds). What is
   common to both — and what this plan requires — is ONE CONTINUOUS
   EXCLUSIVE OWNERSHIP SECTION spanning W→effect→outcome; the
   mechanism WORDING differs, and the register's "flock" is not
-  silently rewritten to the mapping's registry. Resolution is an
-  OWNER DECISION at step 6 kickoff, ONE OF: (i) amend NDR-i's
+  silently rewritten to the mapping's registry. The kickoff presented an
+  OWNER DECISION, ONE OF: (i) amend NDR-i's
   mechanism word via a docs/11 fold (the register governs, so the
   fold — not the code — reconciles the text), then the registry is
   THE section mechanism and NO second lock may be layered at any

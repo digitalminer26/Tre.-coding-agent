@@ -1,3 +1,73 @@
+## 2026-12-02 — G1 STEP 6 increment: append-legality gate + landing-shape builders (`adjudicate.ts`), all green
+
+**Delivered (step 6, `src/findings/adjudicate.ts` — new module, NDR
+context v17 R5-C11 / v18 R5-C12 / v19 R5-C13):**
+- `evaluateAppendLegality(pinned, current, text, draftSha256)` — the
+  R5-C11-2 gate as a pure function: pinned re-derivation FIRST
+  (eligibility precondition; `pinned-refusal` short-circuits before the
+  current prefix runs), then the SAME MIXED stage over the then-current
+  prefix. A `"collision"` diagnostic is by construction
+  `mixedIntakeDiagnostic`'s own answer over the append-time prefix
+  (R5-C12-3's mandated-code-rejects-itself failure mode is
+  unrepresentable). Bad bytes are `invalid-evidence` on any leg — never
+  a verdict.
+- `gateRefusalFields` — R2's digest-constitutive field set for
+  collisions ONLY (append-time predecessor binding, not P(W); bytes
+  re-verified defense-in-depth; null for non-collision, never a fourth
+  status).
+- Three landing-shape outcome builders (R5-C11-4), all running the
+  four outcome wire guards on the BUILT value:
+  `appliedOutcomeFields` (applied, mandatory eligible/null pinned
+  pair, content-addressed/none-observed provenance),
+  `pinnedRefusalOutcomeFields` (refused×pinned — bytesSource DERIVED
+  from R2's durable evidence via `refusalBytesSource`, never mandated;
+  malformed R2 evidence ⇒ null, no vacuous close),
+  `gateRefusalOutcomeFields` (refused×eligible — the exact pair that
+  distinguishes a gate refusal from a pinned refusal, R5-C12-4 clause
+  (2)).
+- `intake.ts`: the MIXED checks (7–8) extracted into the shared pure
+  `mixedIntakeDiagnostic` (single authority for ordinary intake AND
+  both gate legs — no re-implementation drift).
+- 5 new tests in `test/findings-adjudicate.test.ts` (13 total in the
+  module): gate four-way vectors, refusal-fields collision-only +
+  append-time-vs-P(W) binding discrimination, builder guard-validity
+  + cross-shape discrimination, THREE-LEG ROUND-TRIP (built R2 +
+  built outcome close `checkReadjudicationRefusalBinding` as
+  `"gate"`/`"pinned"` and `checkReadjudicationAppliedBinding` as
+  true — with pinned/gate conflation vectors), and crash-recovery
+  determinism (pure re-derivation byte-identical).
+
+**Gate evidence:** `tsc` clean; findings-adjudicate 13/13; findings
+test-half (11 suites incl. probes) 542/542; `findings-mutate.py` ALL
+MUTANTS KILLED (baseline green, every kill attributed);
+`faults-mutate.py` 69/69 killed; full-repo `node --test` 3522 tests
+0 fail.
+
+**INCIDENT + RESOLUTION (record for sweep hygiene):** a
+timeout-killed mutation sweep left `intake.ts` in a MUTATED state
+(`write-progress-guard-off` residue). Consequences observed and
+diagnosed: `findings-mutate.test.js` C2r-F2 registry-snippet failure
+(snippet no longer matched source) AND `findings-intake-probes`
+HANGING standalone at 600 s (the probe injects 0-return writes; with
+the guard removed the write loop spins — exactly the failure mode the
+registry comment warns about). Both cleared by restoring the
+`written <= 0` throw; post-restore both suites pass standalone in
+seconds. LESSON: a killed sweep must be checked for source residue
+(`grep -c mutant src/findings/intake.ts`) before trusting any
+subsequent run; the sweep restores from memory only if it exits
+cleanly itself.
+
+**Lane state:** `adjudicate.ts` + its test are new files; `intake.ts`
+carries the `mixedIntakeDiagnostic` extraction (guard restored
+byte-exact, zero residue). No schema Change-Ledger row (implementation
+step). Callers (`recovery.ts`/finalization wiring) consume the helpers
+in the NEXT increment — the module is standalone-verified;
+act-identity (`draftSha256` from the act's durable record) and S5
+claim ownership through gate→append remain documented caller duties.
+Registry targets for future mutate coverage of `adjudicate.ts`:
+evaluateAppendLegality leg-order flip, gateRefusalFields P(W)-binding
+swap, builder guard removal — not yet added (noted, owner's call).
+
 ## 2026-12-01 — g1s5 post-close harness audit (round 4): MAJOR — delimiter collision in `faultIdentity`; FIXED in-place (JSON tuple encoding)
 
 A harness audit of the committed fold-2 (the round-3 terra APPROVE

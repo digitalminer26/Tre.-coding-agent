@@ -1651,6 +1651,24 @@ function closedRejectedRefuted(prefix: readonly PrefixRecord[], findingId: strin
   return lastTo === "rejected-refuted";
 }
 
+/** NDR-f shared MIXED stage. Caller supplies a validated prefix and a
+ * digest-verified, parsed header that passed the earlier vocabulary, shape,
+ * and payload equality stages. This function does not establish those facts. */
+export function mixedIntakeDiagnostic(
+  prefix: readonly PrefixRecord[], h: Record<string, unknown>,
+): "cure-unknown-act" | "correction-bad-target" | "correction-ambiguity" | "correction-severity-decrease" | "correction-route-mismatch" | null {
+  const cure = h["cureActRef"] as string | null;
+  if (cure !== null && !prefix.some((r) => r.kind === "owner-act" && r.id === cure && (r as { op?: string }).op === "residual-cure")) return "cure-unknown-act";
+  const correctionOf = h["correctionOf"] as string | null;
+  if (correctionOf === null) return null;
+  const target = prefix.find((r): r is PrefixFindingRecord => isPrefixFinding(r) && r.id === correctionOf);
+  if (target === undefined || !closedRejectedRefuted(prefix, correctionOf)) return "correction-bad-target";
+  if (prefix.some((r) => r.kind === "audit-finding" && (r as { correctionOf: string | null }).correctionOf === correctionOf)) return "correction-ambiguity";
+  if (SEVERITY_RANK[h["severity"] as Severity] < SEVERITY_RANK[target.severity]) return "correction-severity-decrease";
+  if (h["route"] !== target.route) return "correction-route-mismatch";
+  return null;
+}
+
 /**
  * Adjudicate ONE `audit-filing` owner act against the prefix and the
  * spool. Order of checks (§14.10.3 staging; first failure supplies the
@@ -1864,52 +1882,10 @@ export function adjudicateFiling(input: FilingAdjudicationInput): FilingAdjudica
     return refusal("owner-filing-mapping", { adjudicatedDraftBytes: embed() });
   }
 
-  // (7) cureActRef identity resolution (MIXED class; IDENTITY ONLY at
-  // intake per v28 R5-C20P-5 — unknown id or non-cure act ⇒ refusal;
-  // confirmed+unsettled+not-cancelled rides the settlement prefix).
-  if (payload.cureActRef !== null) {
-    const cureAct = prefix.find(
-      (r) => r.kind === "owner-act" && r.id === payload.cureActRef && (r as { op?: string }).op === "residual-cure",
-    );
-    if (cureAct === undefined) {
-      return refusal("cure-unknown-act", { adjudicatedDraftBytes: embed() });
-    }
-  }
-
-  // (8) correction-lineage MIXED checks (header operands from the
-  // digest-verified bytes, target state/lineage from the bound
-  // prefix — NDR-f joint shape).
+  // (7–8) shared pure MIXED stage, after all earlier header/payload checks.
+  const mixedDiagnostic = mixedIntakeDiagnostic(prefix, h);
+  if (mixedDiagnostic !== null) return refusal(mixedDiagnostic, { adjudicatedDraftBytes: embed() });
   const correctionOf = h["correctionOf"] as string | null;
-  if (correctionOf !== null) {
-    const target: PrefixFindingRecord | undefined = prefix.find(
-      (r): r is PrefixFindingRecord => isPrefixFinding(r) && r.id === correctionOf,
-    );
-    if (
-      target === undefined ||
-      !closedRejectedRefuted(prefix, correctionOf)
-    ) {
-      // targets are restricted to `rejected-refuted` closures
-      return refusal("correction-bad-target", { adjudicatedDraftBytes: embed() });
-    }
-    // one correction per target (lineage linearity)
-    const sibling = prefix.find(
-      (r) => r.kind === "audit-finding" &&
-        (r as { correctionOf: string | null }).correctionOf === correctionOf,
-    );
-    if (sibling !== undefined) {
-      return refusal("correction-ambiguity", { adjudicatedDraftBytes: embed() });
-    }
-    // severity/route preservation (the correction fold's intake-time
-    // preservation — a correction may NOT downgrade)
-    const proposedSeverity = h["severity"] as Severity;
-    const proposedRoute = h["route"] as Route;
-    if (SEVERITY_RANK[proposedSeverity] < SEVERITY_RANK[target.severity]) {
-      return refusal("correction-severity-decrease", { adjudicatedDraftBytes: embed() });
-    }
-    if (proposedRoute !== target.route) {
-      return refusal("correction-route-mismatch", { adjudicatedDraftBytes: embed() });
-    }
-  }
 
   // (9) NDR-b intake floor + g1s2-c1 MAJOR-4 finding-schema floor:
   // the COMPLETE repro wire shape (§14.10.1: kind + all three operand

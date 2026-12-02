@@ -177,11 +177,11 @@ MUTS = {
         "const vf = vocabValidate(h);\n  if (vf.length > 0) {",
         "const vf = vocabValidate(h);\n  if (false) {"),
     "claim-equal-off": ("  if (!claimEqual(hClaim as string, payload.claim)) {", "  if (false) {"),
-    "cure-identity-off": ("    if (cureAct === undefined) {", "    if (false) {"),
-    "corr-bad-target-off": ("      target === undefined ||\n      !closedRejectedRefuted(prefix, correctionOf)", "      false"),
-    "corr-ambiguity-off": ("    if (sibling !== undefined) {", "    if (false) {"),
-    "corr-severity-off": ("    if (SEVERITY_RANK[proposedSeverity] < SEVERITY_RANK[target.severity]) {", "  if (false) {"),
-    "corr-route-off": ("    if (proposedRoute !== target.route) {", "    if (false) {"),
+    "cure-identity-off": ('if (cure !== null && !prefix.some((r) => r.kind === "owner-act" && r.id === cure && (r as { op?: string }).op === "residual-cure"))', 'if (false)'),
+    "corr-bad-target-off": ('if (target === undefined || !closedRejectedRefuted(prefix, correctionOf))', 'if (false)'),
+    "corr-ambiguity-off": ('if (prefix.some((r) => r.kind === "audit-finding" && (r as { correctionOf: string | null }).correctionOf === correctionOf))', 'if (false)'),
+    "corr-severity-off": ('if (SEVERITY_RANK[h["severity"] as Severity] < SEVERITY_RANK[target.severity])', 'if (false)'),
+    "corr-route-off": ('if (h["route"] !== target.route)', 'if (false)'),
     # g1s5-c1 C1-F1: the old g1s3-c7 note claiming stage-9 reproWireShapeOk
     # was an equivalent mutant ("stage 4 vocabValidate calls the SAME
     # predicate") was FALSE — vocabValidate checks only repro.kind
