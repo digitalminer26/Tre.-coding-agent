@@ -180,6 +180,50 @@ test("pass outcomes: P-COMPLETE / P-SYNCFAIL (E-2 rows kept) / P-APPENDFAIL prec
     () => cureGateRecoveryPass({ lines: [act("A")], origin: allKnown, passSync: "none", appendOutcome: () => noneAppended }),
     RecoverySemanticViolationError,
   );
+  // audit c3-F1: an ATTEMPTED append for a GATED act (the gate is
+  // already in the prefix — a second gate is the forbidden double-
+  // append; the gate branch would silently swallow the claim into
+  // P-COMPLETE/E-7) is a contract fault, thrown.
+  assert.throws(
+    () => cureGateRecoveryPass({
+      lines: [act("A"), gate("gA", "A")],
+      origin: allKnown, passSync: "none", appendOutcome: () => "failed" as const,
+    }),
+    RecoverySemanticViolationError,
+  );
+  // ...and NO append is attempted after the establishing sync failed
+  // (§0/P-SYNCFAIL precedes the (a) loop, C10-1) — a claimed append
+  // under passSync "failed" must never classify (was: E-7 inside
+  // P-SYNCFAIL). B is gate-absent and unterminated: only the failed
+  // sync forbids the append the driver reports.
+  assert.throws(
+    () => cureGateRecoveryPass({
+      lines: [act("A"), gate("gA", "A"), act("B")],
+      origin: allUnknown, passSync: "failed",
+      appendOutcome: (id: string): OwedAppendOutcome => (id === "B" ? "succeeded" : "not-attempted"),
+    }),
+    RecoverySemanticViolationError,
+  );
+  // audit c3-F2: a DEMANDED establishing sync the driver omitted
+  // (prefix demands it — unknown live-gate — yet passSync "none")
+  // is a caller-contract fault, NEVER a laundered P-REFUSE: the
+  // prefix is valid, no (c1a) violation exists to refuse it for.
+  assert.throws(
+    () => cureGateRecoveryPass({
+      lines: [act("A"), gate("gA", "A")],
+      origin: allUnknown, passSync: "none", appendOutcome: () => "not-attempted" as const,
+    }),
+    RecoveryPrefixContractError,
+  );
+  // ...and the E-6 face (unknown terminal, sync omitted) likewise.
+  assert.throws(
+    () => cureGateRecoveryPass({
+      lines: [act("A"), cancel("cA", "A"), act("B"), gate("gB", "B")],
+      origin: (rid: string) => (rid === "cA" ? "known-successful" : "unknown"),
+      passSync: "none", appendOutcome: () => "not-attempted" as const,
+    }),
+    RecoveryPrefixContractError,
+  );
 });
 
 /* ==================== TA-5 D1=A sweep (seam c3 m2) ================== */

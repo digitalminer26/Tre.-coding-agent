@@ -993,22 +993,43 @@ export function cureGateRecoveryPass(input: CureGatePassInput): CureGatePassOutc
     if (afterAppendFailure && append !== "not-attempted") {
       throw new RecoverySemanticViolationError(`V-g9 fail-stop violated: act ${JSON.stringify(act)}'s append reported "${append}" after an earlier act's append failure — the (a)-loop must halt at the first failure, every later act stays unattempted (matrix P-APPENDFAIL)`);
     }
+    // audit c3-F1 (a)-loop scoping: the loop appends owed gates ONLY
+    // for a surviving act with NO gate (V-g8(c2)) and none after the
+    // establishing sync failed (§0/P-SYNCFAIL: no record whose
+    // durability depends on it is "owed-appended", C10-1). A driver
+    // reporting an ATTEMPTED outcome for a gated/terminated act (the
+    // gate is already in the prefix — appending another is the
+    // double-append the protocol forbids) or after a failed
+    // establishing sync mis-spokes the pass shape; the row builders
+    // would silently swallow the claim (gate branch / terminal branch
+    // ignore `append`), laundering an impossible append into
+    // P-COMPLETE or P-SYNCFAIL. Contract fault, thrown.
+    if (append !== "not-attempted") {
+      if ((facts.terminals.get(act)?.length ?? 0) > 0 || facts.gates.has(act)) {
+        throw new RecoverySemanticViolationError(`(a)-loop scoping violated: act ${JSON.stringify(act)}'s append reported "${append}" but the act has ${facts.gates.has(act) ? "a gate already in the prefix" : "an established-prefix terminal record"} — the owed-gate append applies only to a surviving gate-absent act`);
+      }
+      if (input.passSync === "failed") {
+        throw new RecoverySemanticViolationError(`(a)-loop after failed establishing sync: act ${JSON.stringify(act)}'s append reported "${append}" but the pass's establishing fsync failed — the (c1b) fail-stop precedes the (a) loop; no append is attempted this pass (matrix P-SYNCFAIL, C10-1)`);
+      }
+    }
     if (append === "failed") afterAppendFailure = true;
     rows.push(classifyCureGateAct(facts, act, input.origin, input.passSync, append));
+  }
+  // audit c3-F2 (matrix C17-5, normative): E-6/E-9 name combinations
+  // the axes leave with NO operative row — they arise ONLY when the
+  // prefix DEMANDS the establishing sync (unknown terminal or present
+  // unsynced live-gate) yet the pass reports passSync "none": the
+  // driver skipped a demanded sync. That is a violated caller
+  // contract, never a fabricated P-REFUSE (a refusal needs a (c1a)
+  // violation or a (c0) fault; the prefix here is valid).
+  if (rows.some((r) => r.row === "E-6" || r.row === "E-9")) {
+    throw new RecoveryPrefixContractError("demanded establishing sync missing: a row (E-6/E-9) names a combination whose sync the prefix demands while the pass reports passSync \"none\" — the caller skipped the demanded (c1b) sync; this is a caller-contract fault, never a laundered P-REFUSE (matrix C17-5)");
   }
   if (rows.some((r) => r.row === "E-5" || r.row === "E-8")) {
     return { outcome: "P-SYNCFAIL", rows };
   }
   if (rows.some((r) => r.row === "E-11")) {
-    if (rows.some((r) => r.row === "E-6" || r.row === "E-9")) {
-      // E-6/E-9 name a pass refused BEFORE the demanded sync — it
-      // cannot coexist with a reached (a)-loop failure.
-      return { outcome: "P-REFUSE", reason: "explanatory row (E-6/E-9) alongside an append failure — the pass cannot have reached the (a) loop" };
-    }
     return { outcome: "P-APPENDFAIL", rows };
-  }
-  if (rows.some((r) => r.row === "E-6" || r.row === "E-9")) {
-    return { outcome: "P-REFUSE", reason: "unestablished records with no sync result — the only way to hold them is a (c1a) refusal (E-6/E-9)" };
   }
   if (rows.some((r) => r.row === "E-12")) {
     // E-12 names a pass ABORTED on another act's failure — with no
