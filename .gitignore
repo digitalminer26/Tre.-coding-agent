@@ -162,3 +162,6 @@ tmp/
 # terra worker/audit scratch (untracked logs & sessions)
 .terra-work/
 .terra-audit/
+
+# Isolated adjudication mutation workspaces (may survive SIGKILL).
+.tre/adjudicate-mutation-scratch/

@@ -1,56 +1,24 @@
 #!/usr/bin/env python3
+"""Run the adjudication mutants using the hardened findings sweep in isolation.
+
+The worker uses a private copy of source and build artifacts. A killed worker
+may leave that ignored scratch directory behind, but cannot leave mutants in
+the checkout. Kill attribution and pristine rebuild are delegated to the
+hardened findings driver; its results are never converted into a success.
+Arguments filter mutant names, as in findings-mutate.py.
 """
-adjudicate-mutate.py — G1 step-6 (adjudicate.ts) mutation sweep.
+from __future__ import annotations
 
-Modeled on faults-mutate.py (per-module sweep, anchor-uniqueness
-verified up front, restore-from-memory in finally). Target:
-src/findings/adjudicate.ts — the append-legality gate, gate-refusal
-fields, and the landing-shape builders.
-
-Provenance (terra round-1 audit of `3dbd3fd`): the auditor SCRATCH-
-proved that swapping the gate's two rederiveMixedStage calls (which
-prefix is treated as pinned) IS killed by three focused tests, but
-the registry contained no such target — this sweep closes that gap.
-
-KILL DISCIPLINE (the g1s5-c1 audit finding 2 lesson, applied from day
-one rather than after a masking incident): a mutation that fails to
-COMPILE is NOT a kill — tsc reports errors and still emits JavaScript,
-so only a behavioral test failure counts. Every mutant here is a
-compile-clean patch; a build failure is reported as SURVIVED with a
-BUILD-FAIL tag (it means the mutant patch is broken, and its behavior
-was never exercised).
-
-REGISTER HONESTY — items deliberately NOT in MUTS:
-- guardedOutcomeFields guard-removal mutants are PROVABLY EQUIVALENT
-  for the current three builders: every value they construct passes
-  all four guards by construction (valid dependency shapes, derived
-  bytesSource from refusalBytesSource which never returns the
-  reserved "fresh-spool", and the pinned pair literals), so removing
-  a guard changes no observable output. The guards stay as defense-
-  in-depth for FUTURE builders through the same funnel; the guards
-  themselves are pinned directly by findings-records tests. (Same
-  disposition as findings-mutate.py's entrymode-supervisor-derived.)
-- The P(W)-vs-append-time BINDING swap is a CALLER-boundary property:
-  gateRefusalFields binds the lines it is given (it cannot know they
-  are P(W)), so no helper-side mutant exists. It is pinned by the
-  suite's explicit notEqual(binding, pinned-binding) assertion.
-
-Usage: python3 scripts/adjudicate-mutate.py [suite ...]
-  # default: dist/test/findings-adjudicate.test.js
-Exit 0 only if EVERY mutant is behaviorally killed and the source is
-restored pristine.
-"""
+import importlib.util
+import os
+import pathlib
+import shutil
 import subprocess
 import sys
-import pathlib
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-TARGET = ROOT / "src" / "findings" / "adjudicate.ts"
-DEFAULT_SUITES = ["dist/test/findings-adjudicate.test.js"]
 
-# name -> (anchor, replacement). Every anchor must occur EXACTLY once
-# in TARGET (verified up front, so drift between source and sweep
-# fails loudly instead of mutating the wrong line).
 MUTS = {
     # THE audit-proven target: swap which prefix is treated as pinned
     # vs then-current. Anchor includes the pinned-refusal line (unique
@@ -76,9 +44,8 @@ MUTS = {
     ),
     # Collision must carry the STAGE'S OWN selected diagnostic (the
     # single-authority mandate). Hardcoding one code is type-clean and
-    # survives every legacy vector (they select ambiguity anyway) —
-    # killed ONLY by the forged-history characterization test
-    # (terra round-1 MINOR-1), which pins bad-target selection.
+    # survives the legacy collision vectors; both new characterization
+    # tests kill it with their different append-time diagnostics.
     "collision-diagnostic-hardcode-off": (
         '    : { status: "collision", diagnostic: current.diagnostic };\n}\n\n/** The digest-constitutive',
         '    : { status: "collision", diagnostic: "correction-ambiguity" as FilingRefusalCode };\n}\n\n/** The digest-constitutive',
@@ -98,86 +65,69 @@ MUTS = {
 }
 
 
-def sh(cmd: list[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
 
-
-def build() -> tuple[bool, str]:
-    r = sh(["npx", "tsc"])
-    return r.returncode == 0, (r.stdout + r.stderr).strip()
+def worker() -> int:
+    """Configure the hardened driver for this module in the copied workspace."""
+    # Refuse direct worker invocation in the checkout or any arbitrary cwd.
+    work = pathlib.Path.cwd().resolve()
+    scratch = (ROOT / ".tre" / "adjudicate-mutation-scratch").resolve()
+    if work.parent != scratch or not work.name.startswith("sweep-"):
+        print("worker requires a private sweep workspace", file=sys.stderr)
+        return 1
+    driver_path = ROOT / "scripts" / "findings-mutate.py"
+    spec = importlib.util.spec_from_file_location("findings_sweep", driver_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("cannot load hardened findings sweep")
+    driver = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(driver)
+    driver.SRC = "src/findings/adjudicate.ts"
+    driver.DIST = "dist/src/findings/adjudicate.js"
+    driver.SUITES = ["dist/test/findings-adjudicate.test.js"]
+    driver.MUTS = MUTS
+    # Journal and lock live alongside this disposable source, so normal
+    # workspace cleanup removes them and concurrent runs remain independent.
+    journal_root = work / ".journal"
+    journal_root.mkdir(exist_ok=True)
+    driver._JOURNAL_ROOT = str(journal_root)
+    # Refuse ambiguous anchors and no-op patches before invoking the driver.
+    # Read bytes without newline conversion; tolerate CRLF checkouts.
+    with open(driver.SRC, encoding="utf-8", newline="") as fh:
+        original = fh.read()
+    for name, (old, new) in MUTS.items():
+        if "\n" in old and old not in original and "\r\n" in original:
+            old, new = old.replace("\n", "\r\n"), new.replace("\n", "\r\n")
+        if original.count(old) != 1 or old == new:
+            print(f"invalid mutation anchor or no-op: {name}", file=sys.stderr)
+            return 1
+    # The hardened registry audit parses __file__ to detect duplicate keys.
+    driver.__file__ = str(pathlib.Path(__file__).resolve())
+    return driver.main()
 
 
 def main() -> int:
-    suites = sys.argv[1:] or DEFAULT_SUITES
-    original = TARGET.read_text()
-
-    # 0. The sweep's own baseline: pristine source builds and passes.
-    ok, err = build()
-    if not ok:
-        print("FAIL: pristine build does not compile")
-        print(err[-1000:])
-        return 1
-    base = sh(["node", "--test", *suites])
-    if base.returncode != 0:
-        print("FAIL: baseline suite run does not pass on pristine source")
-        print(base.stdout[-2000:])
-        return 1
-
-    # 1. Every anchor must occur exactly once (fail loudly on drift).
-    bad = []
-    for name, (old, _) in MUTS.items():
-        n = original.count(old)
-        if n != 1:
-            bad.append(f"{name} (anchor count {n})")
-    if bad:
-        print("FAIL: anchor drift — sweep out of sync with the source:")
-        for b in bad:
-            print("  " + b)
-        return 1
-
-    survivors: list[str] = []
-    try:
-        for i, (name, (old, new)) in enumerate(MUTS.items(), 1):
-            mutated = original.replace(old, new, 1)
-            if mutated == original:
-                survivors.append(name)
-                print(f"[{i}/{len(MUTS)}] {name}: NO-OP MUTATION (survivor)")
-                continue
-            TARGET.write_text(mutated)
-            ok, err = build()
-            if not ok:
-                # g1s5-c1 lesson: tsc emits JS even on errors AND a
-                # non-compiling patch was never behaviorally proven —
-                # treat as survivor, never as a free kill.
-                survivors.append(name)
-                print(f"[{i}/{len(MUTS)}] {name}: BUILD-FAIL — NOT a kill "
-                      f"(mutant patch must compile; behavior unexercised)")
-                for line in err.splitlines()[-3:]:
-                    print("      " + line)
-                continue
-            r = sh(["node", "--test", *suites])
-            if r.returncode != 0:
-                print(f"[{i}/{len(MUTS)}] {name}: killed (suite)")
-            else:
-                survivors.append(name)
-                print(f"[{i}/{len(MUTS)}] {name}: SURVIVED")
-    finally:
-        TARGET.write_text(original)
-        ok, _ = build()
-        if not ok:
-            print("WARN: restored source did not rebuild cleanly")
-
-    total = len(MUTS)
-    print(f"\nMUTATION SWEEP: {total} mutants, {total - len(survivors)} killed, "
-          f"{len(survivors)} survived")
-    if survivors:
-        print("survivors (each needs a pin-test or a mutant fix):")
-        for s in survivors:
-            print("  " + s)
-        return 1
-    print(f"all {total} mutants behaviorally killed by the adjudicate suites")
-    return 0
+    # Keep scratch under the checkout's ignored machine state, not /tmp: on
+    # sandboxed hosts the latter may be unavailable. No checkout source or
+    # dist path is ever passed to the worker for mutation/build.
+    scratch_root = ROOT / ".tre" / "adjudicate-mutation-scratch"
+    scratch_root.mkdir(parents=True, exist_ok=True)
+    if scratch_root.is_symlink():
+        raise RuntimeError("scratch root must not be a symlink")
+    with tempfile.TemporaryDirectory(prefix="sweep-", dir=scratch_root) as tmp:
+        work = pathlib.Path(tmp)
+        print(f"isolated mutation workspace: {work}", flush=True)
+        for name in ("src", "test"):
+            shutil.copytree(ROOT / name, work / name, symlinks=False)
+        for name in ("tsconfig.json", "package.json"):
+            shutil.copy2(ROOT / name, work / name)
+        os.symlink(ROOT / "node_modules", work / "node_modules", target_is_directory=True)
+        # Worker inherits terminal signals; never mask a nonzero worker exit.
+        result = subprocess.run([sys.executable, str(pathlib.Path(__file__).resolve()),
+                                 "--worker", *sys.argv[1:]], cwd=work)
+        return result.returncode if result.returncode >= 0 else 1
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--worker":
+        del sys.argv[1]
+        sys.exit(worker())
     sys.exit(main())

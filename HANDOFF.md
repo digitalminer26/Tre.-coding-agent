@@ -10,14 +10,12 @@
   authority); NON-extension cure probe (cure act in pinned, absent
   from "current") fires `collision`/`cure-unknown-act` exactly as the
   folded doc now claims, with the genuine-extension control legal.
-  (b) NEW `scripts/adjudicate-mutate.py` (faults-mutate-style,
-  anchor-uniqueness verified, restore-from-memory, BUILD-FAIL is NOT
-  a kill per the g1s5-c1 lesson) wired into findings-gate.sh — 5
-  targets ALL KILLED: leg-order swap (the auditor-proven registry
-  gap), pinned-shortcircuit-off, collision-diagnostic-hardcode (dies
-  ONLY on the new characterization test — proof the fold has teeth),
-  gateRefusalFields bytes-reverify + lines-validate. REGISTER
-  HONESTY recorded in the script header: guardedOutcomeFields
+  (b) NEW `scripts/adjudicate-mutate.py` wired into findings-gate.sh — 5
+  targets ALL KILLED. It was subsequently hardened with an isolated
+  workspace and shared attributed-kill driver. Targets: leg-order swap,
+  pinned-shortcircuit-off, collision-diagnostic-hardcode (killed by both
+  new characterization tests), and gateRefusalFields bytes-reverify and
+  lines-validate. Registry coverage notes: guardedOutcomeFields
   guard-removal is PROVABLY EQUIVALENT for the current three builders
   (every constructed value passes by construction — guards kept as
   defense-in-depth for future builders, pinned directly in records
