@@ -156,7 +156,7 @@ test("pass outcomes: P-COMPLETE / P-SYNCFAIL (E-2 rows kept) / P-APPENDFAIL prec
       origin: allKnown, passSync: "none",
       appendOutcome: (id: string): OwedAppendOutcome => (id === "A" ? "failed" : "succeeded"),
     }),
-    RecoverySemanticViolationError,
+    RecoveryPrefixContractError,
   );
   // audit c2-F1: EVERY attempted outcome after the first failure is
   // the same impossible attempt — a second FAILURE was previously
@@ -167,7 +167,7 @@ test("pass outcomes: P-COMPLETE / P-SYNCFAIL (E-2 rows kept) / P-APPENDFAIL prec
       origin: allKnown, passSync: "none",
       appendOutcome: (id: string): OwedAppendOutcome => (id === "A" ? "failed" : "failed"),
     }),
-    RecoverySemanticViolationError,
+    RecoveryPrefixContractError,
   );
   // refused prefix ⇒ P-REFUSE, matrix never consulted
   const rf = cureGateRecoveryPass({
@@ -178,7 +178,7 @@ test("pass outcomes: P-COMPLETE / P-SYNCFAIL (E-2 rows kept) / P-APPENDFAIL prec
   // E-12 with no failure anywhere is a driver-contract violation
   assert.throws(
     () => cureGateRecoveryPass({ lines: [act("A")], origin: allKnown, passSync: "none", appendOutcome: () => noneAppended }),
-    RecoverySemanticViolationError,
+    RecoveryPrefixContractError,
   );
   // audit c3-F1: an ATTEMPTED append for a GATED act (the gate is
   // already in the prefix — a second gate is the forbidden double-
@@ -189,7 +189,7 @@ test("pass outcomes: P-COMPLETE / P-SYNCFAIL (E-2 rows kept) / P-APPENDFAIL prec
       lines: [act("A"), gate("gA", "A")],
       origin: allKnown, passSync: "none", appendOutcome: () => "failed" as const,
     }),
-    RecoverySemanticViolationError,
+    RecoveryPrefixContractError,
   );
   // ...and NO append is attempted after the establishing sync failed
   // (§0/P-SYNCFAIL precedes the (a) loop, C10-1) — a claimed append
@@ -202,7 +202,7 @@ test("pass outcomes: P-COMPLETE / P-SYNCFAIL (E-2 rows kept) / P-APPENDFAIL prec
       origin: allUnknown, passSync: "failed",
       appendOutcome: (id: string): OwedAppendOutcome => (id === "B" ? "succeeded" : "not-attempted"),
     }),
-    RecoverySemanticViolationError,
+    RecoveryPrefixContractError,
   );
   // audit c3-F2: a DEMANDED establishing sync the driver omitted
   // (prefix demands it — unknown live-gate — yet passSync "none")
@@ -235,7 +235,7 @@ test("pass outcomes: P-COMPLETE / P-SYNCFAIL (E-2 rows kept) / P-APPENDFAIL prec
       origin: allKnown, passSync: "none",
       appendOutcome: (id: string): OwedAppendOutcome => (id === "A" ? "not-attempted" : "failed"),
     }),
-    RecoverySemanticViolationError,
+    RecoveryPrefixContractError,
   );
   // (the legal mirror stays: failure FIRST, then unattempted —
   //  that is the halt, E-11 + E-12, asserted above)
@@ -394,6 +394,26 @@ test("S7-F5: an unparseable line in the claimed-validated prefix is a CONTRACT f
   assert.throws(
     () => scanCureGatePrefix(["not json"]),
     (e: unknown) => !(e instanceof RecoverySemanticViolationError) && e instanceof RecoveryPrefixContractError,
+  );
+  // audit c7-F1 (throw-type hygiene, normative): a DRIVER-TRACE
+  // contract fault on a VALID prefix — impossible append outcomes —
+  // is the caller's fault, NOT a log-content refusal: it must be a
+  // RecoveryPrefixContractError (driver-repair path) and never a
+  // RecoverySemanticViolationError (which the pass's own catch turns
+  // into a laundered P-REFUSE of a perfectly valid log).
+  assert.throws(
+    () => cureGateRecoveryPass({
+      lines: [act("A"), act("B")],
+      origin: allKnown, passSync: "none",
+      appendOutcome: (id: string): OwedAppendOutcome => (id === "A" ? "failed" : "succeeded"),
+    }),
+    (e: unknown) => !(e instanceof RecoverySemanticViolationError) && e instanceof RecoveryPrefixContractError,
+  );
+  // ...and the inverse: a genuine log-content violation STAYS the
+  // semantic class and is refused (never a contract error).
+  assert.throws(
+    () => scanCureGatePrefix([act("A"), gate("g1", "A"), gate("g2", "A")]),
+    (e: unknown) => e instanceof RecoverySemanticViolationError && !(e instanceof RecoveryPrefixContractError),
   );
 });
 

@@ -704,7 +704,13 @@ export class RecoverySemanticViolationError extends Error {
  * precisely so `cureGateRecoveryPass` NEVER launders it into
  * P-REFUSE: a load failure and a semantic refusal must stay
  * distinguishable to the caller (the driver's repair path vs the
- * matrix's refusal path). */
+ * matrix's refusal path). It ALSO covers driver-trace contract
+ * faults of the pass itself — an impossible append trace (V-g9
+ * fail-stop, (a)-loop scope, skipped owed act): the prefix is
+ * VALID, the caller's REPORT violates its contract, so these throw
+ * THIS class and never route into the scan's P-REFUSE catch
+ * (audit c7-F1: drivers must be able to distinguish "repair the
+ * prefix / your trace" from "refuse this log"). */
 export class RecoveryPrefixContractError extends Error {
   constructor(msg: string) {
     super(msg);
@@ -1050,7 +1056,7 @@ export function cureGateRecoveryPass(input: CureGatePassInput): CureGatePassOutc
   for (const act of facts.acts.keys()) {
     const append = input.appendOutcome(act);
     if (afterAppendFailure && append !== "not-attempted") {
-      throw new RecoverySemanticViolationError(`V-g9 fail-stop violated: act ${JSON.stringify(act)}'s append reported "${append}" after an earlier act's append failure — the (a)-loop must halt at the first failure, every later act stays unattempted (matrix P-APPENDFAIL)`);
+      throw new RecoveryPrefixContractError(`V-g9 fail-stop violated: act ${JSON.stringify(act)}'s append reported "${append}" after an earlier act's append failure — the (a)-loop must halt at the first failure, every later act stays unattempted (matrix P-APPENDFAIL)`);
     }
     // audit c3-F1 (a)-loop scoping: the loop appends owed gates ONLY
     // for a surviving act with NO gate (V-g8(c2)) and none after the
@@ -1065,10 +1071,10 @@ export function cureGateRecoveryPass(input: CureGatePassInput): CureGatePassOutc
     // P-COMPLETE or P-SYNCFAIL. Contract fault, thrown.
     if (append !== "not-attempted") {
       if ((facts.terminals.get(act)?.length ?? 0) > 0 || facts.gates.has(act)) {
-        throw new RecoverySemanticViolationError(`(a)-loop scoping violated: act ${JSON.stringify(act)}'s append reported "${append}" but the act has ${facts.gates.has(act) ? "a gate already in the prefix" : "an established-prefix terminal record"} — the owed-gate append applies only to a surviving gate-absent act`);
+        throw new RecoveryPrefixContractError(`(a)-loop scoping violated: act ${JSON.stringify(act)}'s append reported "${append}" but the act has ${facts.gates.has(act) ? "a gate already in the prefix" : "an established-prefix terminal record"} — the owed-gate append applies only to a surviving gate-absent act`);
       }
       if (input.passSync === "failed") {
-        throw new RecoverySemanticViolationError(`(a)-loop after failed establishing sync: act ${JSON.stringify(act)}'s append reported "${append}" but the pass's establishing fsync failed — the (c1b) fail-stop precedes the (a) loop; no append is attempted this pass (matrix P-SYNCFAIL, C10-1)`);
+        throw new RecoveryPrefixContractError(`(a)-loop after failed establishing sync: act ${JSON.stringify(act)}'s append reported "${append}" but the pass's establishing fsync failed — the (c1b) fail-stop precedes the (a) loop; no append is attempted this pass (matrix P-SYNCFAIL, C10-1)`);
       }
     }
     if (append === "failed") afterAppendFailure = true;
@@ -1087,7 +1093,7 @@ export function cureGateRecoveryPass(input: CureGatePassInput): CureGatePassOutc
       // P-APPENDFAIL. Contract fault, thrown (the old post-row
       // "E-12 with no failure" scan only caught the all-skipped
       // pass).
-      throw new RecoverySemanticViolationError(`(a)-loop skipped owed act ${JSON.stringify(act)}: it is gate-absent and surviving, yet its append was never attempted while NO earlier act failed and the establishing sync did not fail — E-12 requires the pass to have halted BEFORE this act's attempt; a later act's failure cannot justify skipping an earlier one (matrix E-12, C1-2)`);
+      throw new RecoveryPrefixContractError(`(a)-loop skipped owed act ${JSON.stringify(act)}: it is gate-absent and surviving, yet its append was never attempted while NO earlier act failed and the establishing sync did not fail — E-12 requires the pass to have halted BEFORE this act's attempt; a later act's failure cannot justify skipping an earlier one (matrix E-12, C1-2)`);
     }
     rows.push(classifyCureGateAct(facts, act, originOf, input.passSync, append));
   }
@@ -1112,7 +1118,7 @@ export function cureGateRecoveryPass(input: CureGatePassInput): CureGatePassOutc
     // E-12 names a pass ABORTED on another act's failure — with no
     // failure row the driver skipped an owed append it owed to
     // attempt: contract violation, not an outcome.
-    throw new RecoverySemanticViolationError("E-12 row with no failure in the pass — the (a) loop must attempt every owed gate (C1-2 scoping)");
+    throw new RecoveryPrefixContractError("E-12 row with no failure in the pass — the (a) loop must attempt every owed gate (C1-2 scoping)");
   }
   return { outcome: "P-COMPLETE", rows };
 }
