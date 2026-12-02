@@ -406,14 +406,23 @@ export type AppendLegalityGate =
  * order AGREE on every prefix ordinary intake could have produced: a
  * STANDING sibling correction only lands over a target the intake
  * found in the correctable closed-rejected-refuted state, so (1) and
- * (2) cannot co-occur on non-forged history; on forged history both
- * candidate failures could co-occur, and only `mixedIntakeDiagnostic`'s
- * answer survives the mandatory re-derivation — it governs, fail
- * closed. `cure-unknown-act` is monotone (owner-acts are append-only:
- * a cure act resolving in P(W) resolves in every extension), so it
- * can only fire on the pinned leg.
+ * (2) cannot co-occur on non-forged history. On FORGED history both
+ * candidate failures could co-occur: this gate does NOT detect or
+ * reject the forgery — it returns `mixedIntakeDiagnostic`'s answer
+ * over the given prefix (per the mandate above, only that answer
+ * survives the required re-derivation, so it governs BY
+ * CONSTRUCTION). Validating prefix authenticity is the caller's
+ * mandatory duty (below): a caller that skips validation lands a
+ * refusal derived from suspect history, and no later check undoes it.
+ * `cure-unknown-act` fires only on the pinned leg WHEN the current
+ * prefix is a genuine append-only extension of the pinned prefix
+ * (owner-acts are append-only: a cure act resolving in P(W)
+ * resolves in every true extension) — the helper takes arbitrary
+ * arrays and verifies no extension relation, so establishing the
+ * extension is likewise a caller duty.
  * DUTIES THIS HELPER DOES NOT TAKE: it does not validate the two
- * prefix arrays (caller), does not hold or require the S5 registry
+ * prefix arrays nor the extension relation between them (caller,
+ * mandatory — see above), does not hold or require the S5 registry
  * claim (the caller evaluates the gate INSIDE the same claim
  * ownership section per NDR-i — exclusive ownership through
  * prefix-read → gate → append is what makes "THEN-CURRENT" mean

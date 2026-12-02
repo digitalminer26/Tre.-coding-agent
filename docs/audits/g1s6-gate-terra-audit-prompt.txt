@@ -1,0 +1,139 @@
+# g1s6 STEP-6 increment audit — append-legality gate + landing-shape builders (terra, round 1)
+
+You are an INDEPENDENT AUDITOR with FULLY ADVERSARIAL posture over
+the increment committed as HEAD (`3dbd3fd`). Trust nothing without
+re-execution. READ-ONLY: NEVER edit or create ANY tracked file (a
+tracked-file write is a run violation). You MAY run build, tests,
+both mutation sweeps, the gate, and write scratch Node probes, but
+ONLY under `.terra-audit/` (untracked; create it). Repo:
+/Users/xilcilus/projects/Tre.-coding-agent.
+
+CONTEXT (read in order):
+- docs/11-orchestrator-schema.md — the register. Controlling clauses
+  for this increment: v17 R5-C11-2 (append-legality gate), R5-C11-3
+  (recovery cardinality), R5-C11-4 (outcome record shapes), v18
+  R5-C12-2/-3/-4 (canonical provenance; mandated-code self-rejection;
+  outcome x pinned combination), v19 R5-C13-3/-5 (derived labels,
+  pinned/gate exception), v21 R5-C15-1 (byte-free drift pinned shape).
+- docs/audits/g1-implementation-mapping.md — step-6 row.
+- .tre/delegation/g1-step6.md — the full increment history (rounds
+  1–3 fixes: closed-group context, recovery scan, act-identity
+  obligation) and THIS increment's handoff line.
+- HANDOFF.md 2026-12-02 entry — deliverables + the sweep-residue
+  incident (context for why intake.ts changed).
+
+AUDIT TARGET — the commit's scope:
+- src/findings/adjudicate.ts (NEW module, ~580 lines): your focus is
+  the LAST section — `AppendLegalityGate`, `evaluateAppendLegality`,
+  `gateRefusalFields`, `ReadjudicationOutcomeFields`,
+  `guardedOutcomeFields`, `appliedOutcomeFields`,
+  `pinnedRefusalOutcomeFields`, `gateRefusalOutcomeFields` — plus any
+  regression the commit caused in the earlier exports.
+- src/findings/intake.ts: the MIXED checks (7–8) extracted into the
+  exported pure `mixedIntakeDiagnostic`.
+- test/findings-adjudicate.test.ts: the 5 new tests.
+
+VERIFY EACH, EXECUTING PROBES (import from dist/):
+
+GATE (evaluateAppendLegality):
+1. Leg order: pinned re-derivation FIRST; a pinned diagnostic
+   short-circuits (current prefix never consulted — prove with a
+   current prefix that WOULD collide, pinned refuses, result must be
+   pinned-refusal with the PINNED code).
+2. Collision determinism/authority: the collision diagnostic must
+   equal mixedIntakeDiagnostic over the current prefix for the same
+   header — construct forged history where the stage-internal order
+   and the spec's fixed priority could differ (co-occurring bad-target
+   + ambiguity); show which answer the gate returns and whether the
+   JSDoc's fail-closed claim matches the executed behavior.
+3. Cure monotonicity claim (cure-unknown-act can only fire on the
+   pinned leg because owner-acts are append-only): probe the OPPOSITE
+   — pinned clean, current has the cure ref resolving differently.
+   Is a cure collision representable, and if so is the doc claim
+   false or merely conservative?
+4. `invalid-evidence` on every leg incl. current-leg bad bytes with
+   pinned clean (order-sensitivity of the two re-derivations); empty
+   prefixes; prefix arrays containing records of unknown kinds.
+5. ATTACK: swap the two rederiveMixedStage calls' argument order
+   (pinned<->current) — do the 13 tests catch it? If not, that is a
+   test-adequacy finding (mutate-registry gap).
+
+GATE REFUSAL FIELDS (gateRefusalFields):
+6. Collision-only; null for legal/pinned-refusal/invalid-evidence.
+7. Binding is the APPEND-TIME predecessor, NOT P(W): verify the
+   emitted pair equals prefixBinding(appendTimeLines) and differs
+   from the pinned binding in a real scenario; then ATTACK the
+   contract boundary: what stops a caller passing P(W) lines? (The
+   helper cannot know — is the doc honest that this is caller duty?)
+8. Bytes re-verification: tampered text / wrong digest / non-string
+   lines ⇒ null, never a fourth status; >16KiB draft; lone-surrogate
+   text against its own digest.
+
+BUILDERS (all three):
+9. Guard-validity: every returned object passes all four wire guards;
+   no input can produce a guard-failing return (the guards run on the
+   built value — verify no builder path bypasses guardedOutcomeFields).
+10. pinnedRefusalOutcomeFields: bytesSource DERIVED via
+    refusalBytesSource only — ATTACK: pass a refusal object carrying
+    an extra `bytesSource` property of its own; confirm the builder
+    ignores it. Drift refusal ⇒ "none"; mixed digest-match ⇒
+    "content-addressed"; malformed ⇒ null (pinnedVerdictCode empty
+    string? non-string code? check the `typeof code` guard closes
+    that).
+11. gateRefusalOutcomeFields: constructively content-addressed —
+    probe whether any GATE-reachable refusal could legitimately need
+    a different label (drift classes cannot reach the gate — verify
+    by enumerating the 5 MIXED codes vs checkClassOfRefusalCode).
+    Cross-shape: gate outcome vs pinned outcome vs applied outcome
+    are pairwise distinguishable on the record alone.
+12. ROUND-TRIP: independently rebuild all three legs (do not reuse
+    the test file's fixtures blindly) and close
+    checkReadjudicationRefusalBinding ("gate"/"pinned") and
+    checkReadjudicationAppliedBinding — plus the conflation vectors
+    (gate landing presented as pinned verdict and vice versa).
+
+INTAKE EXTRACTION (mixedIntakeDiagnostic):
+13. Behavioral equivalence to the pre-extraction inline checks:
+    `git show HEAD~1:src/findings/intake.ts` and diff the stage (7–8)
+    semantics order-by-order (cure identity, target+closed,
+    sibling-ambiguity, severity, route). Any ORDER change is a
+    register finding (the fixed priority is load-bearing).
+14. The extraction must be the SINGLE authority: grep that no other
+    site re-implements the stage.
+
+GENERIC:
+15. build clean; node --test dist/test/findings-adjudicate.test.js
+    13/13; findings test-half (the 11 suites in
+    scripts/findings-gate.sh minus mutation) all green; both sweeps
+    (`python3 scripts/findings-mutate.py`, `python3
+    scripts/faults-mutate.py`) exit 0 ALL KILLED; `git status`
+    unchanged by your pass (the sweeps restore from memory only on
+    clean exit — if you kill one, `grep -c mutant
+    src/findings/intake.ts` MUST be 0 before you trust any later run).
+
+BOUNDARIES the increment DOCUMENTS as caller duties (do not report
+their absence as findings; DO report if a doc line claims something
+the code contradicts): S5 claim ownership through gate->append;
+act-identity draftSha256 resolution; append authority; candidate
+re-validation; wiring into recovery.ts/finalization (explicitly
+pending).
+
+OUTPUT — write your full report to
+docs/audits/g1s6-gate-terra-audit.txt IS FORBIDDEN (tracked path):
+write it to `.terra-audit/g1s6-gate-terra-audit.txt` instead, and
+also print it to stdout, verbatim in this format:
+
+FINDINGS:
+- [BLOCKER|MAJOR|MINOR] <one-sentence defect>
+  - file: <path:line>
+  - scenario: <concrete executed sequence producing wrong behavior>
+  - ndrs: <violated register clause ids>
+  - blast_radius: <what a wrong acceptance breaks>
+  - confidence: <high|medium|low>
+  - suggested_fix: <what>
+(if none — say "No findings.")
+
+VERDICT: [APPROVE | APPROVE WITH FINDINGS | CHANGES REQUESTED]
++ 1 paragraph: disposition of each AUDIT TARGET area (gate / fields /
+builders / extraction / tests) with your executed-probe evidence, and
+any NEW regression class you found or ruled out.

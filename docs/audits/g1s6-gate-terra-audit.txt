@@ -1,0 +1,32 @@
+# g1s6 step-6 increment audit — append-legality gate + landing-shape builders
+
+Auditor: `gpt-6.1-terra`, detached one-shot (`tre. run --model
+gpt-6.1-terra --tools read,bash`), read-only, against HEAD `3dbd3fd`.
+Prompt: `docs/audits/g1s6-gate-terra-audit-prompt.txt`. Verdict:
+**0 BLOCKER / 0 MAJOR / 2 MINOR** — both MINORs are JSDoc
+overclaims at documented caller boundaries; all functional probes
+(gate legs, binding, builders, extraction, round-trips, sweeps)
+passed with independently executed vectors. Raw report follows
+verbatim.
+
+---
+
+FINDINGS:
+- [MINOR] The gate documentation claims forged histories fail closed, but the implementation returns an ordinary collision and does not detect the forged history or apply the register's stated ambiguity-first priority.
+  - file: src/findings/adjudicate.ts:405-412
+  - scenario: Executed with pinned prefix [target T, rejected-refuted update] and current prefix [target T, rejected-refuted update, sibling correction of T, later update reopening T], the shared MIXED stage and gate both returned correction-bad-target; both a sibling and bad target exist, while the stated fixed priority names correction-ambiguity first. The function returns collision rather than rejecting the suspect prefix; whether that history is admissible is explicitly a caller validation duty.
+  - ndrs: R5-C12-3 (fixed priority and ordinary-intake re-derivation); NDR-f
+  - blast_radius: A caller relying on the documented fail-closed behavior rather than validating history can land a refusal for suspect history, and the asserted fixed-priority rule is not enforced for that input. This does not establish a defect on a valid, caller-validated history.
+  - confidence: high
+  - suggested_fix: State that forged histories are not detected and prefix validation is mandatory; reconcile the priority rule and ordinary-intake ordering explicitly, or reject such conflicting input if that is intended.
+- [MINOR] The assertion that cure-unknown-act can only fire on the pinned leg omits the necessary condition that the current prefix is an actual append-only extension of the pinned prefix.
+  - file: src/findings/adjudicate.ts:412-414
+  - scenario: Executed a draft referencing cure act C with a pinned prefix containing C as residual-cure and a current prefix omitting C: the gate returned collision/cure-unknown-act. The function validates neither extension nor prefix identity, so both supplied arrays are accepted as inputs.
+  - ndrs: R5-C11-2; NDR-f
+  - blast_radius: A caller interpreting the unconditional documentation as an enforced invariant may mishandle a representable gate decision; on an authenticated append-only extension, the monotonicity reasoning holds.
+  - confidence: high
+  - suggested_fix: Make the append-only extension requirement an explicit caller obligation and qualify the monotonicity claim, or verify extension at the caller boundary.
+
+VERDICT: APPROVE WITH FINDINGS
+
+Gate: independently executed pinned short-circuit against a colliding current prefix, legal empty/unknown-kind prefixes, invalid bytes and invalid current-prefix type, and the competing-diagnostic and non-extension cure probes described above; the gate shares ordinary intake's actual diagnostic, but neither validates prefix authenticity nor rejects forged history. Fields: independently verified predecessor versus P(W) bindings, demonstrated that supplying P(W) is not detectable by the helper, and verified null on tampering, wrong digest, non-string lines, oversize bytes and a lone surrogate; all noncollision statuses are covered by the 13-test suite. Builders: independent applied, pinned MIXED, pinned drift and gate outputs passed all four wire guards, ignored an extra refusal bytesSource, rejected malformed codes, and all five gate codes classified MIXED; independently constructed three-leg round trips returned gate, pinned and true, while both conflations returned null. Extraction: compared the HEAD~1 inline stage to the diff and searched source: cure, target/closure, sibling, severity and route ordering is preserved, with payload/header equality checked earlier and the extracted function the single intake/gate stage authority. Tests: build and findings test-half passed 542/542, focused suite passed 13/13, both full mutation sweeps exited zero (findings ALL KILLED; faults 69/69), and a scratch-only pinned/current call-order swap was killed by three focused tests; the mutation registry itself does not yet contain that target. Tracked files and the pre-existing untracked prompt were unchanged, with no intake mutant residue. The independently executed current-leg invalid-evidence probe used a non-array prefix rather than leg-specific differing bytes: the API uses the same bytes for both legs, so a bad byte string cannot pass pinned verification then independently fail current verification absent side effects. No new valid-history acceptance regression was established; the two findings concern overclaimed behavior at documented caller boundaries.
