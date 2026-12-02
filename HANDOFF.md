@@ -1,3 +1,36 @@
+## 2026-12-02 — G1 STEP 6 follow-up: characterization tests + adjudicate.ts mutation registry (`071274a`)
+
+- Closed the two open items left by the terra round-1 fold:
+  (a) TWO characterization tests pin the newly-documented non-duties
+  (15/15 in the module): FORGED prefix (sibling correction then T
+  reopened — ambiguity+bad-target co-occurrence, impossible under
+  authentic intake) must yield ordinary `collision`/`correction-
+  bad-target` — not a throw, not a fourth status — AND equal
+  `mixedIntakeDiagnostic`'s own answer over the same prefix (single
+  authority); NON-extension cure probe (cure act in pinned, absent
+  from "current") fires `collision`/`cure-unknown-act` exactly as the
+  folded doc now claims, with the genuine-extension control legal.
+  (b) NEW `scripts/adjudicate-mutate.py` (faults-mutate-style,
+  anchor-uniqueness verified, restore-from-memory, BUILD-FAIL is NOT
+  a kill per the g1s5-c1 lesson) wired into findings-gate.sh — 5
+  targets ALL KILLED: leg-order swap (the auditor-proven registry
+  gap), pinned-shortcircuit-off, collision-diagnostic-hardcode (dies
+  ONLY on the new characterization test — proof the fold has teeth),
+  gateRefusalFields bytes-reverify + lines-validate. REGISTER
+  HONESTY recorded in the script header: guardedOutcomeFields
+  guard-removal is PROVABLY EQUIVALENT for the current three builders
+  (every constructed value passes by construction — guards kept as
+  defense-in-depth for future builders, pinned directly in records
+  tests; same disposition as entrymode-supervisor-derived), and the
+  P(W)-binding swap is a caller-boundary property with no helper-side
+  mutant (pinned by the suite's notEqual assertion instead).
+- Evidence: full `sh scripts/findings-gate.sh` exit 0 (tsc, all 11
+  suites, findings ALL KILLED, faults 69/69, adjudicate 5/5);
+  full-repo node --test 3510 pass / 0 fail / 14 skipped; zero mutant
+  residue across all three modules; tree clean after commit.
+
+---
+
 ## 2026-12-02 — G1 STEP 6 gate increment: COMMITTED (`3dbd3fd`) + terra AUDIT ROUND 1 → 2 MINOR, folded (`795553a`)
 
 - Increment committed via the git-commit gate: `3dbd3fd`, 9 files
