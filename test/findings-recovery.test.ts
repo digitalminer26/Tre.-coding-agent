@@ -259,6 +259,23 @@ test("pass outcomes: P-COMPLETE / P-SYNCFAIL (E-2 rows kept) / P-APPENDFAIL prec
     }),
     RecoveryPrefixContractError,
   );
+  // audit c5-F1: provenance answers must be STABLE across the pass —
+  // an origin callback answering "unknown" at demand-validation then
+  // "known-successful" at row-building laundered a failed demanded
+  // sync into P-COMPLETE (E-7 rows instead of E-5/E-8). The pass now
+  // snapshots provenance and rejects a conflicting second answer.
+  assert.throws(
+    () => {
+      let seen = 0;
+      return cureGateRecoveryPass({
+        lines: [act("A"), gate("gA", "A")],
+        origin: () => (++seen <= 1 ? "unknown" : "known-successful") as OriginFsyncOutcome,
+        passSync: "failed", appendOutcome: () => "not-attempted" as const,
+      });
+    },
+    RecoveryPrefixContractError,
+    "unstable provenance answers must throw, never disagree between demand and rows",
+  );
   // legal counterpart: a DEMANDED sync that SUCCEEDED classifies
   // normally (unsynced live-gate resolved by the pass's own sync,
   // V-g13 → E-7, no throw). NOTE the (a)-loop is likewise dead once

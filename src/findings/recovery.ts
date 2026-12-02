@@ -994,7 +994,44 @@ export function cureGateRecoveryPass(input: CureGatePassInput): CureGatePassOutc
   //     classifier inferred failure solely from E-5/E-8 rows and
   //     ACCEPTED an impossible "failed" as normal completion
   //     (P-COMPLETE with all-established rows).
-  const demanded = establishingSyncDemanded(facts, input.origin);
+  // audit c5-F1: the origin callback answers a FACT about history
+  // (which fsync durably recorded a record) — answers MUST be stable
+  // across the pass. An unstable callback lets a driver game the
+  // pass: "unknown" at demand-validation (accepting the failed
+  // sync) then "known-successful" at row-building (E-7 instead of
+  // E-5/E-8) launders the failed demanded sync into P-COMPLETE.
+  // Verify stability over every record the pass consults (gates and
+  // terminals — the only rows origin is asked about), then use a
+  // MEMOIZED view so demand-validation and row-building see one
+  // snapshot by construction.
+  const originCache = new Map<string, OriginFsyncOutcome>();
+  const originOf = (recordId: string): OriginFsyncOutcome => {
+    const hit = originCache.get(recordId);
+    if (hit !== undefined) return hit;
+    const v = input.origin(recordId);
+    originCache.set(recordId, v);
+    return v;
+  };
+  for (const [actId, gate] of facts.gates) {
+    void actId;
+    const first = input.origin(gate.id);
+    const second = input.origin(gate.id);
+    if (first !== second) {
+      throw new RecoveryPrefixContractError(`unstable provenance answer for gate ${JSON.stringify(gate.id)}: "${first}" then "${second}" — originating-fsync provenance is a fact about history; an inconsistent callback cannot be classified (it games demand-validation against row-building, matrix §0)`);
+    }
+    originCache.set(gate.id, first);
+  }
+  for (const list of facts.terminals.values()) {
+    for (const t of list) {
+      const first = input.origin(t.id);
+      const second = input.origin(t.id);
+      if (first !== second) {
+        throw new RecoveryPrefixContractError(`unstable provenance answer for ${t.kind} ${JSON.stringify(t.id)}: "${first}" then "${second}" — originating-fsync provenance is a fact about history; an inconsistent callback cannot be classified (it games demand-validation against row-building, matrix §0)`);
+      }
+      originCache.set(t.id, first);
+    }
+  }
+  const demanded = establishingSyncDemanded(facts, originOf);
   if (demanded && input.passSync === "none") {
     throw new RecoveryPrefixContractError("demanded establishing sync missing: the prefix demands the establishing fsync (an UNKNOWN terminal or a present unsynced gate of an otherwise-live act) yet the pass reports passSync \"none\" — the caller skipped the demanded (c1b) sync; this is a caller-contract fault, never a laundered P-REFUSE (matrix §0/C17-5)");
   }
@@ -1052,7 +1089,7 @@ export function cureGateRecoveryPass(input: CureGatePassInput): CureGatePassOutc
       // pass).
       throw new RecoverySemanticViolationError(`(a)-loop skipped owed act ${JSON.stringify(act)}: it is gate-absent and surviving, yet its append was never attempted while NO earlier act failed and the establishing sync did not fail — E-12 requires the pass to have halted BEFORE this act's attempt; a later act's failure cannot justify skipping an earlier one (matrix E-12, C1-2)`);
     }
-    rows.push(classifyCureGateAct(facts, act, input.origin, input.passSync, append));
+    rows.push(classifyCureGateAct(facts, act, originOf, input.passSync, append));
   }
   // audit c3-F2 (matrix C17-5, normative): E-6/E-9 name combinations
   // the axes leave with NO operative row — they arise ONLY when the
