@@ -1,3 +1,58 @@
+## 2026-12-03 — G1 STEP 9 (`inventory.ts` + emitter seams + gate check 10): LANDED `d293825` + audit fold `50d0242`, FULL MUTATION SWEEP GREEN
+
+- **What landed (mapping steps 8–9, row q; the c4/c5/c6 MAJOR fixes):**
+  - `src/findings/inventory.ts` (NEW, 297 L): the NDR-q totality data
+    table — one row per CANONICAL condition code, IMPORTED from the
+    single shared source (`records.ts` exports `conditions()` +
+    `registerCondition`; c6 fix — inventory.ts is importer, not owner
+    of the list). Rows carry class/emitter/emitterModule/boundary/
+    consumers/closerKind/closerPhase/ndrs across the nine `refused:*`
+    rows, six owner-disposition rows, the quiesce-stall + finding-hold
+    O rows, and the two class-B drain rows.
+  - `fold.ts` `emitHoldCondition()` — the finding-hold EMITTER seam is
+    REAL (c5 MAJOR): register-if-absent against the shared source; the
+    `finding-hold-lift` CLOSER ships G3 (row `closerPhase` pins it; the
+    wire ref resolves today).
+  - `queue.ts` `emitStallCondition()` — the quiesce-stall EMITTER seam
+    (c4 MAJOR-1: the stall condition lives in queue.ts, invisible to a
+    fold-only enumeration).
+  - `test/findings-inventory.test.ts` (NEW, wired into findings-gate):
+    7 subtests — both-direction set equality vs the registry, class
+    cross-check vs records, emitted rows' modules import
+    `registerCondition` AND name their code, both seams deterministic/
+    idempotent, every `closerKind` resolves in `RECORD_KIND_CLOSED_SET`
+    (closer:G3 pinned), row hygiene (unique codes, real consumer
+    modules, non-empty boundary).
+  - `scripts/quality-check.sh` check 10 (Q4 CONFIRMED): every NDR id
+    a..v present in `src/findings/` AND in a test name — HARD-ENFORCED
+    now that `inventory.ts` exists (informational pre-step-9).
+- **Audit fold (`50d0242`, task-8 pass):** the nine `refused:*` rows
+  carried `closerKind: "filing-integrity-disposition"` — NOT a G1
+  record kind; the registry text says terminal-by-refusal conditions
+  are "cleared only by filing-drift-resolution (per NDR-l/NDR-o)" —
+  an owner-act, so the row is now `closerKind: "owner-act"`, pinned by
+  the closer-ref resolution test. No import cycles introduced
+  (`records.ts` remains the leaf: fold→records, queue→{fold,records},
+  inventory→records).
+- **Incident (fixed en route):** the first full-gate run hit a STALE
+  mutation journal from a previously aborted sweep and journal-restored
+  OLD pre-c22 `intake.ts` bytes into the tree (baseline build refused).
+  Resolved by `git checkout -- src/findings/intake.ts` + clearing the
+  stale `scripts/.journal/findings-mutate-*` artifacts; pristine
+  baseline then green.
+- **Evidence:** `tsc` clean; `npm test` 3609 pass / 0 fail / 14
+  skipped; findings gate (no-mutate) 574 pass; **FULL
+  `sh scripts/findings-gate.sh` exit 0 — ALL MUTANTS KILLED** (three
+  per-module sweeps incl. the new adjudicate family; baseline green,
+  every kill attributed); quality-check incl. new check 10 green
+  ("all 22 NDR ids covered"); both commits pushed to origin/main.
+- **G1 status after this entry:** mapping steps 1–9 all landed. The
+  plan's closure §4 item (fresh-audit cycle(s) per §14.15 to CLEAN +
+  the Change Ledger row) is the remaining workstream closure — owner-
+  scheduled.
+
+---
+
 ## 2026-12-02 — G1 STEP 6 follow-up: characterization tests + adjudicate.ts mutation registry (`071274a`)
 
 - Closed the two open items left by the terra round-1 fold:
