@@ -541,6 +541,21 @@ test("audit c10 F2: a CLEAN view paired with a duplicate-bearing prefix refuses 
     "view/prefix contradiction is a caller-contract violation — refuse");
 });
 
+test("confirmation derives its pair view from a supplied prefix, not a stale caller index", () => {
+  const none: Repro = { kind: "none", command: "", preFixObserved: "", postFixExpected: "" };
+  const live = cureAct("A");
+  const payload = live.payload as Parameters<typeof validateCureConfirmation>[0];
+  const prefix = [defFinding("S1", none), live];
+  const opts = { survivorRepro: null, existingCures: buildCureIndex([]), prefix, durableSurvivorId: "S1" };
+  assert.throws(() => validateCureConfirmation(payload, opts),
+    (e: unknown) => e instanceof CureRefusalError && e.code === "cure-forked");
+  // A cancellation in the authoritative prefix restores eligibility.
+  const cancelled = [...prefix, cancelRec("C", "A")];
+  assert.doesNotThrow(() => validateCureConfirmation(payload, { ...opts, prefix: cancelled }));
+  // A caller's stale live view must not block a pair cancelled in the prefix.
+  assert.doesNotThrow(() => validateCureConfirmation(payload, { ...opts, prefix: cancelled, existingCures: buildCureIndex(prefix) }));
+});
+
 /* ===== A2 · prefix binding (fabricated evidence structurally impossible) == */
 
 test("A2 fabricated run: a caller-side run view absent from the prefix can NEVER settle", () => {

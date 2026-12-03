@@ -542,7 +542,9 @@ export function closedPreimage(parsed: unknown): CurePreimage | null {
  * v30 one-operation fold), so a caller can never inject an
  * arbitrary digest as the binding target — clause P1-2.
  * `existingCures` is the live pair view (from `buildCureIndex`) for
- * forked-cure uniqueness, clause P1-3. */
+ * forked-cure uniqueness, clause P1-3, when no prefix is supplied.
+ * When a prefix is supplied, its derived view is authoritative; the
+ * supplied view is still checked for duplicate identities. */
 export function validateCureConfirmation(
   payload: ResidualCurePayload,
   opts: {
@@ -620,24 +622,20 @@ export function validateCureConfirmation(
       throw new CureRefusalError("cure-act-duplicate-identity", `act '${act.cureActId}': the prefix carries more than one owner-act with this id (malformed, fold c6-2) — pair uniqueness is not decidable, no new cure confirms (audit c9 F1/c10 F1)`);
     }
   }
-  // audit c10 F2: the supplied view must not contradict the supplied
-  // prefix — a CLEAN index paired with a duplicate-bearing prefix is
-  // a caller-contract violation (the docstring requires the LIVE
-  // view); refuse rather than trust a stale/clean view over a
-  // malformed prefix the caller can see.
+  // A supplied prefix is authoritative, including for ordinary live
+  // acts: a stale clean caller view must not hide a fork. Derive the
+  // whole view from that prefix and refuse duplicate identities before
+  // answering any pair question, even when a matching act comes first.
+  const pairView = opts.prefix ? buildCureIndex(opts.prefix) : opts.existingCures;
   if (opts.prefix) {
-    const seenCureIds = new Set<string>();
-    for (const r of opts.prefix) {
-      if (r.kind === "owner-act" && r.op === "residual-cure") {
-        if (seenCureIds.has(r.id)) {
-          throw new CureRefusalError("cure-act-duplicate-identity", `prefix carries more than one residual-cure owner-act with id '${r.id}' (malformed, fold c6-2) — the supplied view cannot be trusted over it (audit c10 F2)`);
-        }
-        seenCureIds.add(r.id);
+    for (const act of pairView.values()) {
+      if (act.duplicateIdentity) {
+        throw new CureRefusalError("cure-act-duplicate-identity", `act '${act.cureActId}': the prefix carries more than one residual-cure owner-act with this id — pair uniqueness is not decidable`);
       }
     }
   }
   // clause P1-3: at most ONE unsettled, un-cancelled cure per pair
-  for (const act of opts.existingCures.values()) {
+  for (const act of pairView.values()) {
     if (act.findingId === payload.findingId && act.survivorId === payload.survivorId && !act.cancelled && !act.settled) {
       throw new CureRefusalError("cure-forked", `an unsettled un-cancelled cure already exists for pair (${payload.findingId}, ${payload.survivorId}) — no forked cure`);
     }
