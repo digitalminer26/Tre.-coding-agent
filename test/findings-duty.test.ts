@@ -225,3 +225,59 @@ test("S7-F2: a gate refusal whose APPEND-TIME ladder yields a DIFFERENT code is 
     assert.ok(result.reason.includes("collision"));
   }
 });
+
+/* ============ closed-set fold c17-c (audit c17 F1, recovery leg) ======
+ * dutyTotal gates the P(W) view with the SAME closed-set vocabulary
+ * check BEFORE any kind validator runs. The drift re-derivation
+ * consumes only the recorded observation and would otherwise replay a
+ * byte-free drift refusal minted over a junk-op prefix the live intake
+ * (post-fold) could never have produced. */
+
+test("c17-c dutyTotal: a junk-op record inside P(W) throws the typed contract error BEFORE any validator runs (drift bypass closed)", () => {
+  const h = baseHeader();
+  const text = draftText(h);
+  const junk = line({ id: "JUNK", kind: "owner-act", op: "totally-invalid" });
+  // The typed error ESCAPES dutyTotal (never laundered into a group
+  // fault or retry row) — ANY kind reaches the gate; the drift-shaped
+  // candidate is the one that never consumes P(W) itself, and it is
+  // the audited bypass:
+  assert.throws(
+    () => dutyFixture({
+      pLines: [junk],
+      bind: "pinned",
+      refusal: {
+        diagnosticCode: "owner-filing-draft-drift", checkClass: "filesystem-observation",
+        adjudicatedDraftBytes: null, spoolObserved: "absent", observedSha256: null,
+      },
+      actDraftSha256: sha(text),
+      actPayload: payloadOf(text),
+    }),
+    /OWNER_ACT_OPS_CLOSED_SET/,
+  );
+  // control: identical fixture, junk removed → drift replay works.
+  const ok = dutyFixture({
+    bind: "pinned",
+    refusal: {
+      diagnosticCode: "owner-filing-draft-drift", checkClass: "filesystem-observation",
+      adjudicatedDraftBytes: null, spoolObserved: "absent", observedSha256: null,
+    },
+    actDraftSha256: sha(text),
+    actPayload: payloadOf(text),
+  });
+  assert.equal(ok.result.duty, "replay");
+  if (ok.result.duty === "replay") assert.equal(ok.result.candidateKind, "byte-free-drift-refusal");
+});
+
+test("c17-c dutyTotal: a junk-op record AFTER W (outside P(W)) does not trigger the gate (the gate is scoped to the claimed prefix)", () => {
+  const h = baseHeader({ cureActRef: "CURE" });
+  const text = draftText(h);
+  const junk = line({ id: "JUNK", kind: "owner-act", op: "totally-invalid" });
+  const { result } = dutyFixture({
+    bind: "pinned",
+    postLines: [junk],
+    refusal: { diagnosticCode: "cure-unknown-act", checkClass: "mixed", adjudicatedDraftBytes: text },
+    actDraftSha256: sha(text),
+    actPayload: payloadOf(text, { cureActRef: "CURE" }),
+  });
+  assert.equal(result.duty, "replay");
+});

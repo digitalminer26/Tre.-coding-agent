@@ -91,6 +91,7 @@ import * as path from "node:path";
 
 import {
   filingStageLadder,
+  validateIntakePrefixOpVocabulary,
   SpoolIoError,
   type PrefixRecord,
 } from "./intake.js";
@@ -512,6 +513,14 @@ export function dutyTotal(input: RecoveryDutyInput): RecoveryDutyResult {
       // parsed and bound — they throw nothing transient; only the
       // kind re-validations do (artifact reads, ladder parses).
       const cls = classifyCandidate(input.lines, scan.index, wi, input.actDraftSha256);
+      // c17-c (audit F1 HIGH, recovery leg): the P(W) view is gated
+      // BEFORE ANY validator runs — the drift re-derivation consumes
+      // only the recorded observation and would otherwise replay a
+      // refusal minted over a junk-op prefix that the intake would
+      // have rejected (closed-set fold c17, same typed contract as
+      // the filing side). Thrown OUTSIDE the transient catch: the
+      // contract error never launders into a retry.
+      validateIntakePrefixOpVocabulary(pRecords(input.lines, wi));
       try {
         const prefix = pRecords(input.lines, wi);
         switch (cls.kind) {

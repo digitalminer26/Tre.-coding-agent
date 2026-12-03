@@ -1999,3 +1999,87 @@ test("c17 recovery re-derivation: rederivePinnedFilingVerdict replays the SAME t
   // control: valid prefix re-derives eligible:
   assert.deepEqual(rederivePinnedFilingVerdict([CURE_ACT], bytes, payloadFor(bytes)), { status: "eligible" });
 });
+
+/* ============ closed-set fold c17-c (audit c17 F1/F2) =================
+ * c17-hostile found the drift bypass: `adjudicateFiling` returned the
+ * spool-admission drift REFUSAL at stage (2) — before the ladder — so a
+ * junk-op prefix still minted a prefix-bound refusal record. The fold
+ * hoists the vocabulary gate to fire BEFORE spool admission; the same
+ * P(W) gate sits in recovery's dutyTotal (findings-duty tests). F2: the
+ * error message is TOTAL — a bigint / toString-throwing op still
+ * produces the typed IntakePrefixContractError, never a TypeError. */
+
+test("c17-c adjudicateFiling: junk-op prefix throws typed even when the spool is ABSENT or MISMATCHED (drift bypass closed)", () => {
+  const dir = tmp();
+  try {
+    const bytes = draftBytes(baseHeader());
+    const pfx: PrefixRecord[] = [JUNK_ACT, CURE_ACT];
+    // (a) spool ABSENT: pre-fold this returned a drift REFUSAL.
+    const args = (digestOfAct: AuditFilingPayload) => ({
+      episodeDir: dir, episodeId: "ep-1", prefix: pfx, prefixLines: linesOf(pfx),
+      act: filingAct(digestOfAct), producer: PRODUCER, existingIds: new Set<string>(),
+      now: 12, normGate: PASS_GATE, gateJournalPath: gJournal(dir),
+    });
+    assert.throws(
+      () => adjudicateFiling(args(payloadFor(bytes))),
+      IntakePrefixContractError,
+      "absent spool + junk op must throw the contract error, not refuse drift",
+    );
+    // (b) spool MISMATCHED: the drift refusal carried observedSha256 —
+    // still unreachable with a malformed prefix.
+    mkdirSync(path.dirname(spoolPath(dir, sha(bytes))), { recursive: true });
+    writeFileSync(spoolPath(dir, sha(bytes)), Buffer.from("not-the-draft", "utf8"));
+    assert.throws(
+      () => adjudicateFiling(args(payloadFor(bytes))),
+      IntakePrefixContractError,
+      "mismatched spool + junk op must throw the contract error, not refuse drift",
+    );
+    // control: the identical mismatched spool over a VALID prefix
+    // still yields the ordinary drift refusal (no collateral damage).
+    const res = adjudicateFiling({
+      episodeDir: dir, episodeId: "ep-1", prefix: [CURE_ACT], prefixLines: linesOf([CURE_ACT]),
+      act: filingAct(payloadFor(bytes)), producer: PRODUCER, existingIds: new Set(),
+      now: 12, normGate: PASS_GATE, gateJournalPath: gJournal(dir),
+    });
+    assert.equal(res.status, "refused");
+    if (res.status === "refused") assert.equal(res.refusal.diagnosticCode, "owner-filing-draft-drift");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("c17-c F2 message totality: a bigint op and a toString-throwing op yield the typed error, never a TypeError from the formatter", () => {
+  // bigint: JSON.stringify THROWS — pre-fold the formatter crashed
+  // with a TypeError instead of producing the contract error.
+  assert.throws(
+    () => validateIntakePrefixOpVocabulary([{ kind: "owner-act", id: "01X000000000000000000000", op: 42n as unknown as string }]),
+    IntakePrefixContractError,
+  );
+  assert.throws(
+    () => validateIntakePrefixOpVocabulary([{ kind: "owner-act", id: "01X000000000000000000000", op: 42n as unknown as string }]),
+    /outside OWNER_ACT_OPS_CLOSED_SET/,
+  );
+  // object with a throwing toString (JSON.stringify calls it):
+  const boom = { toString(): string { throw new Error("boom"); } };
+  assert.throws(
+    () => validateIntakePrefixOpVocabulary([{ kind: "owner-act", id: "01X000000000000000000000", op: boom as unknown as string }]),
+    IntakePrefixContractError,
+  );
+  // and the id operand too (same formatter path):
+  assert.throws(
+    () => validateIntakePrefixOpVocabulary([{ kind: "owner-act", id: 10n as unknown as string, op: "junk" }]),
+    IntakePrefixContractError,
+  );
+  // a CIRCULAR op object defeats JSON.stringify itself — the contract
+  // error survives even when the message can only render the operand
+  // unprintably (the formatter must never escape a TypeError):
+  const circ: Record<string, unknown> = {};
+  circ.self = circ;
+  try {
+    validateIntakePrefixOpVocabulary([{ kind: "owner-act", id: "01X000000000000000000000", op: circ as unknown as string }]);
+    assert.fail("must have thrown");
+  } catch (e) {
+    assert.ok(e instanceof IntakePrefixContractError);
+    assert.match(e.message, /unprintable/);
+  }
+});

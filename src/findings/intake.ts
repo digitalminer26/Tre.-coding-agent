@@ -407,12 +407,25 @@ export class IntakePrefixContractError extends Error {
  * so the check outranks every stage, including the byte cap and the
  * transient parse channel. Exported for direct use by any other
  * consumer that answers FROM a claimed-validated prefix. */
+function showOperand(v: unknown): string {
+  // c17-c (audit F2 LOW): message construction is TOTAL — a junk op
+  // that JSON.stringify cannot serialize (bigint, or an object with a
+  // throwing/null-prototype toString) must still produce the typed
+  // IntakePrefixContractError, never a TypeError from the formatter.
+  try {
+    const s = JSON.stringify(v);
+    return s !== undefined ? s : String(v);
+  } catch {
+    return `<unprintable:${typeof v}>`;
+  }
+}
+
 export function validateIntakePrefixOpVocabulary(prefix: readonly unknown[]): void {
   prefix.forEach((rec, position) => {
     const r = rec as { kind?: unknown; id?: unknown; op?: unknown };
     if (r !== null && typeof r === "object" && r.kind === "owner-act" && !isOwnerActOp(r.op)) {
       throw new IntakePrefixContractError(
-        `owner-act at prefix position ${position} (id ${JSON.stringify(r.id)}) carries op ${JSON.stringify(r.op)} outside OWNER_ACT_OPS_CLOSED_SET — the prefix is malformed for filing intake (closed-set fold c17)`,
+        `owner-act at prefix position ${position} (id ${showOperand(r.id)}) carries op ${showOperand(r.op)} outside OWNER_ACT_OPS_CLOSED_SET — the prefix is malformed for filing intake (closed-set fold c17)`,
       );
     }
   });
@@ -1930,6 +1943,13 @@ export function adjudicateFiling(input: FilingAdjudicationInput): FilingAdjudica
     (payload.taskId === null || typeof payload.taskId === "string") &&
     (payload.cureActRef === null || typeof payload.cureActRef === "string");
   if (!okPayload) throw new MalformedOwnerActError("audit-filing payload fails the closed 5+1-field shape");
+
+  // (1.5) closed-set op-vocabulary gate — c17-c (audit F1 HIGH): this
+  // fires BEFORE the spool-admission drift refusals below, so a junk-op
+  // prefix can NEVER mint even a prefix-bound drift refusal: the
+  // typed contract error is the only exit. The ladder keeps the same
+  // check (belt-and-suspenders) for direct callers.
+  validateIntakePrefixOpVocabulary(prefix);
 
   // (2) spool admission — read the content-addressed spool ONLY.
   const spool = readSpool(episodeDir, payload.draftSha256);
