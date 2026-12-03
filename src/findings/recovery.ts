@@ -754,7 +754,15 @@ interface CureGatePrefixFacts {
  * forbidden). Throws `RecoverySemanticViolationError` (= P-REFUSE
  * class); returns the facts only for a clean prefix. */
 export function scanCureGatePrefix(lines: readonly string[]): CureGatePrefixFacts {
-  const facts: CureGatePrefixFacts = { acts: new Map(), gates: new Map(), gateIds: new Map(), terminals: new Map() };
+  // c26 fold (precedence uniformity): the prefix is FULLY parsed and
+  // vocabulary-checked BEFORE any line is semantically consumed —
+  // same order as the cure index and the intake gate (an out-of-set
+  // owner-act op anywhere outranks a semantic violation anywhere;
+  // before the fold the interleaved scan let an EARLIER malformed
+  // cancellation mask a LATER junk op). Contract faults keep their
+  // per-line order within the check pass (the pass consumes nothing,
+  // so a fault cannot be consumed before it is reported).
+  const parsed: Record<string, unknown>[] = [];
   lines.forEach((line, index) => {
     let rec: Record<string, unknown>;
     try {
@@ -778,6 +786,10 @@ export function scanCureGatePrefix(lines: readonly string[]): CureGatePrefixFact
         `owner-act at line ${index} (id ${showOperand(rec.id)}) carries op ${showOperand(rec.op)} outside OWNER_ACT_OPS_CLOSED_SET — the prefix is malformed (closed-set fold c15; shared total formatter fold c22 — operands here are JSON.parse output and cannot throw today, the formatter makes that local fact not needed)`,
       );
     }
+    parsed.push(rec);
+  });
+  const facts: CureGatePrefixFacts = { acts: new Map(), gates: new Map(), gateIds: new Map(), terminals: new Map() };
+  parsed.forEach((rec, index) => {
     if (rec.kind === "owner-act" && rec.op === "residual-cure") {
       facts.acts.set(rec.id as string, index);
       return;
