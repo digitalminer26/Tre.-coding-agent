@@ -857,8 +857,13 @@ function pushTerminal(facts: CureGatePrefixFacts, actId: string, t: TerminalFact
     throw new RecoverySemanticViolationError(`${label} ${t.id} at ${t.index} targets unknown act ${JSON.stringify(actId)}`);
   }
   const list = facts.terminals.get(actId) ?? [];
-  const kinds = new Set([...list.map((x) => x.kind), t.kind]);
-  if (kinds.has("cancel") && kinds.has("settlement")) {
+  // c27 fold (LOW, O(n^2)): the set-rebuild below was quadratic in
+  // repeated same-kind terminals for one act (repeat-cancels are
+  // tolerated facts; only the cancel+settlement MIX throws). Since a
+  // mix throws, a stored list is always single-kind — comparing the
+  // new kind against list[0] is the exact same predicate in O(1).
+  const prior = list[0];
+  if (prior !== undefined && prior.kind !== t.kind) {
     throw new RecoverySemanticViolationError(`terminal-combination: cancellation AND settlement for act ${JSON.stringify(actId)} — forbidden`);
   }
   list.push(t);

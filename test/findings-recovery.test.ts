@@ -518,3 +518,22 @@ test("(c26) scanCureGatePrefix: the vocabulary refusal OUTRANKS an earlier seman
   const ok = scanCureGatePrefix([act("A"), gate("g1", "A")]);
   assert.equal(ok.gates.get("A")?.id, "g1", "valid prefix still scans clean");
 });
+
+test("(c27) scanCureGatePrefix stays linear in repeated same-kind terminals (O(n^2) fold — pushTerminal)", () => {
+  // c27 LOW: pushTerminal rebuilt a kind-set from the whole prior
+  // list per terminal — 10k repeat cancels cost ~310ms (quadratic);
+  // the O(1) list[0]-kind compare costs ~6ms. The bound is set so a
+  // quadratic regression trips it deterministically (quadratic would
+  // be ~25s at this size) while the linear path clears it by orders
+  // of magnitude — no timing flake in either direction.
+  const actRec = JSON.stringify({ kind: "owner-act", id: "A", op: "residual-cure", payload: {} });
+  const lines = [actRec];
+  for (let i = 0; i < 50_000; i++) {
+    lines.push(JSON.stringify({ kind: "owner-act", id: `c${i}`, op: "residual-cure-cancel", payload: { cureActId: "A" } }));
+  }
+  const t0 = Date.now();
+  const facts = scanCureGatePrefix(lines);
+  const dt = Date.now() - t0;
+  assert.equal(facts.terminals.get("A")?.length, 50_000, "all facts collected");
+  assert.ok(dt < 3000, `50k repeat terminals scanned in ${dt}ms — bound 3000ms (quadratic class ~25s)`);
+});
