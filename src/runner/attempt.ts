@@ -122,8 +122,15 @@ const POST_KILL_EXIT_WAIT_MS = 2_000;
  *  settles it: the leader is still UNREAPED (pins the number against
  *  reuse) for every instant of the wait, so re-probing is as safe as
  *  the first. A genuinely foreign/live group just re-probes a pinned
- *  number (read-only, never signals) and still lands on "unknown". */
-const STOP_GROUP_GRACE_MS = 250;
+ *  number (read-only, never signals) and still lands on "unknown".
+ *  2026-12 (audit c5, W2 flake): raised 250 -> 1000. Observed under
+ *  concurrent-compile load the sleep-child of a TERM-ignoring worker
+ *  took longer than 250ms (but well under 1s) to be reaped after the
+ *  group SIGKILL, and the honest post-grace verdict flipped a
+ *  demonstrably-dead group to unknown/stopped:false. The grace is
+ *  signal-free and the number stays pinned, so the longer window
+ *  costs nothing but the (rare) race latency. */
+const STOP_GROUP_GRACE_MS = 1_000;
 
 /** Task identity for one run/resume. `session` is the worker session FILE
  *  path — the resource the ownership fence is drawn on (§14.5 pairs

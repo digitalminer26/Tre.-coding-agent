@@ -748,6 +748,19 @@ export function buildResidualCureSettlement(
     evidenceRef: input.evidenceRef,
   };
 
+  // fold F-c5-2 (audit c5): the deterministic id's ONE-RECORD guarantee
+  // must be enforced against the PREFIX, not just against the act's
+  // settled flag. A semantically-inconsistent prefix may carry a
+  // settlement record AT this act's deterministic id whose
+  // payload.cureActId names a DIFFERENT act (buildCureIndex ignores
+  // it — index 313 — so act.settled stays false and the old check
+  // would happily append a SECOND record at the same id). The id is
+  // the whole guarantee (clause P2-1): occupation by ANY record is a
+  // refusal, whoever it claims to settle.
+  if (prefix.some((r) => r.kind === "residual-cure-settlement" && r.id === settlementBase.id)) {
+    throw new CureRefusalError("cure-settlement-id-occupied", `settlement id '${settlementBase.id}' is already occupied in the prefix by another record (fold F-c5-2: the deterministic id admits one record; occupation is checked before append)`);
+  }
+
   let ancestryWitness: AncestryWitness | null = null;
   if (act.route === "accepted-fix") {
     // ---- evidence resolution (fold A2): run + its finding, from the prefix
@@ -933,6 +946,13 @@ export function validateCancel(
   if (act.gateDuplicate) throw new CureRefusalError("cure-gate-exists", `act '${cureActId}': prefix carries more than one cure-gate (malformed, clause G-3)`);
   if (act.cancelled) throw new CureRefusalError("cure-already-cancelled", `act '${cureActId}' is already cancelled`);
   if (act.settled) throw new CureRefusalError("cure-already-settled", `act '${cureActId}' is already settled — a settlement is never undone`);
+  // fold F-c5-2 (audit c5, symmetric face): a settlement record
+  // squatting THIS act's deterministic id (payload naming another act
+  // — invisible to the index) still occupies the id, so C-1's
+  // "settled is never cancelled" must hold against occupation too.
+  if (prefix.some((r) => r.kind === "residual-cure-settlement" && r.id === cureSettlementId(cureActId))) {
+    throw new CureRefusalError("cure-already-settled", `settlement id '${cureSettlementId(cureActId)}' is already occupied in the prefix (fold F-c5-2): a settlement stands for the id, whoever its payload claims to settle`);
+  }
   // fold A5 (audit c1): the cancellation terminal never outruns the
   // owed gate — O3.
   if (act.gate === null) throw new CureRefusalError("cure-gate-owed", `act '${cureActId}' is in the crash window (gate owed) — recovery completes the pair first; a terminal may not strand an owed pair (O3)`);

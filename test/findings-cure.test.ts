@@ -418,6 +418,25 @@ test("P2-9 act-state refusals: unknown / cancelled (vacated id) / settled / unga
   assert.throws(() => buildResidualCureSettlement(ungated.deps, { cureActId: "A", evidenceRef: "R1" }), (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-settlement-evidence", "ungated act: b3 can never hold (P2-11)");
 });
 
+test("F-c5-2 id-occupation: foreign-target settlement squatting A's deterministic id blocks a NEW settlement AND cancel (audit c5)", () => {
+  // A semantically-inconsistent prefix: a settlement record AT
+  // cureSettlementId('A') whose cureActId names 'B'. buildCureIndex
+  // ignores it (index requires id === cureSettlementId(payload)), so
+  // before the fold act A looked unsettled — the builder appended a
+  // SECOND record at the id and the cancel path let A cancel.
+  const squat = settleRec(cureSettlementId("A"), "B"); // id is A's, payload says B
+  const h = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A"), squat, defFinding("FD"), runRec()] });
+  assert.throws(
+    () => buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "R1" }),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-settlement-id-occupied",
+    "occupation of the deterministic id refuses the append regardless of payload (P2-1)");
+  assert.equal(h.s.appends.length, 0, "nothing appended over an occupied id");
+  assert.throws(
+    () => validateCancel(h.prefix, "A"),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-already-settled",
+    "symmetric face: an occupied id is settled-for-everyone, so cancel refuses (C-1)");
+});
+
 /* ===== A2 · prefix binding (fabricated evidence structurally impossible) == */
 
 test("A2 fabricated run: a caller-side run view absent from the prefix can NEVER settle", () => {
