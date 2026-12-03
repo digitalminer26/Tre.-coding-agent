@@ -899,3 +899,41 @@ test("c15 F1 faces: every prefix-consuming entry point refuses before answering"
   );
   assert.equal(appends.length, 0, "no append into a malformed prefix");
 });
+
+test("c20 F1 (fold c20-c): the vocabulary gate OUTRANKS the c9-F1 duplicate-identity scan at the append entry — a colliding incoming act against a junk-bearing prefix refuses typed, never with the duplicate refusal", () => {
+  // audit c20 reproduced: prefix [junk-op act, real residual-cure A]
+  // + incoming act with id A. The c9-F1 scan reads r.op BEFORE the
+  // gate used to run, so the malformed prefix ANSWERED the scan and
+  // produced `cure-act-duplicate-identity` instead of rejecting the
+  // vocabulary. Posture: an unnameable prefix is malformed for EVERY
+  // decision — the gate runs at the entry point first.
+  const junk = { id: "X1", kind: "owner-act", op: "founding-disposition", ts: 1, episodeId: "ep1", payload: {} } as unknown as CurePrefixRecord;
+  const mk = (id: string) => cureAct(id, { payload: { findingId: "F1", survivorId: "S1", route: "accepted-fix", commitment: commitment(acceptedFixPreimage()) } });
+  const p = [junk, mk("A")] as CurePrefixRecord[];
+  const { api, appends } = sink(p);
+  assert.throws(
+    () => appendCureAct({ prefix: () => p, append: api }, mk("A"), { survivorRepro: null }),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-owner-act-op-out-of-set",
+    "the vocabulary refusal outranks the collision the malformed prefix would have answered",
+  );
+  assert.equal(appends.length, 0, "refusal pre-mutation: log untouched");
+  // control: WITHOUT the junk the collision still refuses as c9-F1
+  // designed (the fold closes precedence, not the duplicate check).
+  const pClean = [mk("A")] as CurePrefixRecord[];
+  const c = sink(pClean);
+  assert.throws(
+    () => appendCureAct({ prefix: () => pClean, append: c.api }, mk("A"), { survivorRepro: null }),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-act-duplicate-identity",
+    "the c9-F1 duplicate-identity refusal survives on a clean prefix",
+  );
+  // symmetric face: appendCureCancelAct against a junk-bearing
+  // prefix refuses typed even when the cancel's own shape is valid.
+  const p2 = [cureAct("A"), gateRec("g1", "A"), junk] as CurePrefixRecord[];
+  const s2 = sink(p2);
+  assert.throws(
+    () => appendCureCancelAct({ prefix: () => p2, append: s2.api }, cancelRec("x1", "A"), "A"),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-owner-act-op-out-of-set",
+    "the cancel entry point is gated before its prefix-derived target validation",
+  );
+  assert.equal(s2.appends.length, 0, "no terminal appended into a malformed prefix");
+});

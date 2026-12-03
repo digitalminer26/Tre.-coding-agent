@@ -712,6 +712,14 @@ export function appendCureAct(
   act: CurePrefixRecord,
   opts: { survivorRepro: Repro | null },
 ): void {
+  // audit c20 F1 (fold c20-c): the c9-F1 duplicate-identity scan
+  // below reads `r.op` over the LIVE prefix BEFORE the vocabulary
+  // gate runs (the gate inside validateCureConfirmation/buildCureIndex
+  // is reached only after it) — a malformed prefix could answer that
+  // scan and produce a refusal instead of the vocabulary rejection.
+  // The gate now runs at the entry point, before ANY prefix-derived
+  // decision, same posture as the c15/c17 folds.
+  validateCurePrefixOpVocabulary(deps.prefix());
   if (act.kind !== "owner-act" || act.op !== "residual-cure") {
     throw new CureRefusalError("cure-not-a-cure-act", `record ${act.id} is not a residual-cure owner-act`);
   }
@@ -751,6 +759,11 @@ export function appendCureCancelAct(
   if (cancel.kind !== "owner-act" || cancel.op !== "residual-cure-cancel") {
     throw new CureRefusalError("cure-not-a-cure-act", `record ${cancel.id} is not a residual-cure-cancel owner-act`);
   }
+  // fold c20-c (symmetry with appendCureAct / audit c20 F1): the
+  // vocabulary gate runs at the entry point, before ANY
+  // prefix-derived decision — validateCancel's index would gate
+  // anyway, but the entry point is where the posture is pinned.
+  validateCurePrefixOpVocabulary(deps.prefix());
   // fold F-4 (audit c2): the validated target must be the RECORD'S
   // OWN target — the derived index takes the cancel's effect from
   // payload.cureActId, so validating some other act would let a
