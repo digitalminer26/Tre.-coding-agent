@@ -283,6 +283,19 @@ test("A1 appendCureCancelAct: terminal validated against the live prefix before 
   assert.equal(s.appends.length, 0);
   appendCureCancelAct(deps, cancelRec("x1", "A"), "A"); // gated act cancels fine
   assert.equal(s.appends.length, 1);
+  // fold F-4: the validated target must be the RECORD'S OWN target —
+  // a cancel naming an owed-gate act may not ride a gated act's check.
+  const owedPrefix: CurePrefixRecord[] = [cureAct("A"), gateRec("g1", "A"), cureAct("B")];
+  const s2 = sink(owedPrefix);
+  assert.throws(
+    () => appendCureCancelAct({ prefix: () => owedPrefix, append: s2.api }, cancelRec("x2", "B"), "A"),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-cancel-target-mismatch");
+  assert.equal(s2.appends.length, 0, "mismatch refuses pre-mutation (O3 stranding blocked, F-4)");
+  const noTarget: CurePrefixRecord = { id: "x3", kind: "owner-act", op: "residual-cure-cancel", ts: 3, episodeId: "ep1", payload: {} };
+  assert.throws(
+    () => appendCureCancelAct({ prefix: () => owedPrefix, append: s2.api }, noTarget, "A"),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-cancel-malformed");
+  assert.equal(s2.appends.length, 0);
 });
 
 /* ================ clause C-1 · cancellation validation =============== */

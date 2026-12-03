@@ -623,6 +623,18 @@ export function appendCureCancelAct(
   if (cancel.kind !== "owner-act" || cancel.op !== "residual-cure-cancel") {
     throw new CureRefusalError("cure-not-a-cure-act", `record ${cancel.id} is not a residual-cure-cancel owner-act`);
   }
+  // fold F-4 (audit c2): the validated target must be the RECORD'S
+  // OWN target — the derived index takes the cancel's effect from
+  // payload.cureActId, so validating some other act would let a
+  // gated-act check license cancelling an owed-gate act (O3 stranding
+  // laundered through the entry point).
+  const target = (cancel.payload as { cureActId?: unknown } | undefined)?.cureActId;
+  if (typeof target !== "string" || target === "") {
+    throw new CureRefusalError("cure-cancel-malformed", `cancel record '${cancel.id}' carries no payload.cureActId`);
+  }
+  if (target !== cureActId) {
+    throw new CureRefusalError("cure-cancel-target-mismatch", `cancel '${cancel.id}' validates target '${cureActId}' but the record names '${target}' — validation must bind the record's own effect (F-4)`);
+  }
   validateCancel(deps.prefix(), cureActId);
   if (!deps.append.appendAct) {
     throw new Error("CureAppendIfc.appendAct missing — the owner-act channel is not wired (implementation fault)");
