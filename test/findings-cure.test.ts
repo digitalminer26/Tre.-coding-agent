@@ -23,6 +23,7 @@ import {
   validateCureConfirmation,
   appendCureAct,
   appendCureCancelAct,
+  validateCurePrefixOpVocabulary,
   buildResidualCureSettlement,
   validateCancel,
   pairReEligible,
@@ -35,6 +36,7 @@ import {
   type SettlementDeps,
 } from "../src/findings/cure.js";
 import { cureSettlementId, OWNER_ACT_OPS_CLOSED_SET, type Repro } from "../src/findings/records.js";
+import { validateIntakePrefixOpVocabulary } from "../src/findings/intake.js";
 import { digestOf, reproDigestOf } from "../src/findings/fold.js";
 
 /* ======================= test scaffolding =========================== */
@@ -931,6 +933,28 @@ test("c22 F1+F2 (fold c22-c): append faces read ONE prefix snapshot; a kind/op r
     () => appendCureAct({ prefix: () => evilPrefix, append: sink(evilPrefix).api }, mk("B"), { survivorRepro: null }),
     (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-owner-act-op-out-of-set",
     "append entry: same fail-closed on the throwing read",
+  );
+  // audit c23 fold: `id` is NOT part of the gate decision — a
+  // record with a VALID op passes even when its id read throws
+  // (the c22-c fold eagerly rendered id and false-refused; c23
+  // moved the id render onto the refusal path only). A junk-op
+  // record whose id read ALSO throws still refuses typed with the
+  // defensive placeholder.
+  const validButEvilId: any = { kind: "owner-act", ts: 1 };
+  Object.defineProperty(validButEvilId, "op", { value: "residual-cure" });
+  Object.defineProperty(validButEvilId, "id", { get() { throw new Error("id boom"); } });
+  validateCurePrefixOpVocabulary([validButEvilId as CurePrefixRecord]); // must NOT throw
+  validateIntakePrefixOpVocabulary([validButEvilId]); // intake face: same
+  const junkAndEvilId: any = { kind: "owner-act" };
+  Object.defineProperty(junkAndEvilId, "op", { value: "founding-disposition" });
+  Object.defineProperty(junkAndEvilId, "id", { get() { throw new Error("id boom"); } });
+  assert.throws(
+    () => validateCurePrefixOpVocabulary([junkAndEvilId as CurePrefixRecord]),
+    (e: unknown) => {
+      const err = e as CureRefusalError;
+      return err instanceof CureRefusalError && err.code === "cure-owner-act-op-out-of-set" && err.message.includes("<unprintable:read-throws>");
+    },
+    "junk op + throwing id: typed refusal with the defensive id placeholder",
   );
 });
 

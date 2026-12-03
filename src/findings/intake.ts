@@ -436,19 +436,28 @@ export function validateIntakePrefixOpVocabulary(prefix: readonly unknown[]): vo
     // object-array callers).
     if (rec === null || typeof rec !== "object") return;
     const r = rec as { kind?: unknown; id?: unknown; op?: unknown };
+    // fold c22-c (audit c22 F1 class; corrected by audit c23): the
+    // kind/op READ is part of the decision — a record whose read
+    // throws fails closed with the typed contract error. `id` is NOT
+    // part of the decision: a valid-op record passes even when its
+    // id read throws; id renders ONLY on the refusal path, defended.
     let kind: unknown;
     let op: unknown;
-    let idPrinted = "";
     try {
       kind = r.kind;
       op = r.op;
-      idPrinted = showOperand(r.id);
     } catch {
       throw new IntakePrefixContractError(
         `prefix record at position ${position} throws on kind/op field access — unnameable, the prefix is malformed for filing intake (closed-set fold c22)`,
       );
     }
     if (kind === "owner-act" && !isOwnerActOp(op)) {
+      let idPrinted: string;
+      try {
+        idPrinted = showOperand(r.id);
+      } catch {
+        idPrinted = "<unprintable:read-throws>";
+      }
       throw new IntakePrefixContractError(
         `owner-act at prefix position ${position} (id ${idPrinted}) carries op ${showOperand(op)} outside OWNER_ACT_OPS_CLOSED_SET — the prefix is malformed for filing intake (closed-set fold c17)`,
       );

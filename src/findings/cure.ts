@@ -367,19 +367,19 @@ export function validateCurePrefixOpVocabulary(
   prefix: readonly CurePrefixRecord[],
 ): void {
   prefix.forEach((r, position) => {
-    // fold c22-c (audit c22 F1, LOW): field access is part of the
-    // decision — an in-memory record whose kind/op READ throws (a
-    // defining getter that raises) is as unnameable as an out-of-set
-    // op and fails closed the same way, never escaping as the
-    // getter's raw error. (JSON.parse output cannot carry accessor
-    // properties; this totals the direct in-memory callers.)
+    // fold c22-c (audit c22 F1, LOW; corrected by audit c23): the
+    // kind/op READ is part of the decision — an in-memory record
+    // whose read throws (a defining getter that raises) is as
+    // unnameable as an out-of-set op and fails closed the same way,
+    // never escaping as the getter's raw error. `id` is NOT part of
+    // the decision: a record with a valid op must pass even when its
+    // id read throws, so the id is rendered ONLY on the refusal
+    // path, defensively there (c23 fold).
     let kind: unknown;
     let op: unknown;
-    let idPrinted = "";
     try {
       kind = r.kind;
       op = r.op;
-      idPrinted = showOperand((r as { id?: unknown }).id);
     } catch {
       throw new CureRefusalError(
         "cure-owner-act-op-out-of-set",
@@ -387,6 +387,12 @@ export function validateCurePrefixOpVocabulary(
       );
     }
     if (kind === "owner-act" && !isOwnerActOp(op)) {
+      let idPrinted: string;
+      try {
+        idPrinted = showOperand((r as { id?: unknown }).id);
+      } catch {
+        idPrinted = "<unprintable:read-throws>";
+      }
       throw new CureRefusalError(
         "cure-owner-act-op-out-of-set",
         `owner-act at prefix position ${position} (id '${idPrinted}') carries op ${showOperand(op)} outside OWNER_ACT_OPS_CLOSED_SET — the prefix is malformed for the cure boundary (closed-set fold c15, message totality fold c22)`,
