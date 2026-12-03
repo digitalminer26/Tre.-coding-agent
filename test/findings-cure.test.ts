@@ -247,7 +247,8 @@ test("P1-3 forked-cure uniqueness on (findingId, survivorId) (ndr-u-forked)", ()
 /* ===== A1 · owner-act-channel entry points (§G-Q4 wiring) =========== */
 
 test("A1 appendCureAct: validation runs BEFORE the append; forked same-pair act refused, log untouched", () => {
-  const prefix: CurePrefixRecord[] = [cureAct("A")];
+  const none: Repro = { kind: "none", command: "", preFixObserved: "", postFixExpected: "" };
+  const prefix: CurePrefixRecord[] = [cureAct("A"), defFinding("S1", none), defFinding("S2", none), defFinding("S9", none)];
   const s = sink(prefix);
   const deps = { prefix: () => prefix, append: s.api };
   // second live cure for the same pair → refused, nothing appended
@@ -256,7 +257,7 @@ test("A1 appendCureAct: validation runs BEFORE the append; forked same-pair act 
     () => appendCureAct(deps, dupe, { survivorRepro: null }),
     (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-forked");
   assert.equal(s.appends.length, 0, "refusal leaves the log untouched (pre-mutation)");
-  assert.equal(prefix.length, 1);
+  assert.equal(prefix.length, 4);
   // a DIFFERENT pair appends fine
   const otherPair: CurePrefixRecord = { ...cureAct("C"), payload: { findingId: "F2", survivorId: "S2", route: "accepted-fix", commitment: cureAct("C").payload as never ? { digest: sha256(acceptedFixPreimage()), preimage: acceptedFixPreimage() } : undefined } as never };
   appendCureAct(deps, otherPair, { survivorRepro: null });
@@ -296,6 +297,26 @@ test("A1 appendCureCancelAct: terminal validated against the live prefix before 
     () => appendCureCancelAct({ prefix: () => owedPrefix, append: s2.api }, noTarget, "A"),
     (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-cancel-malformed");
   assert.equal(s2.appends.length, 0);
+});
+
+test("confirmation: non-falsifiable survivor binds null and absent survivor fails closed", () => {
+  const none: Repro = { kind: "none", command: "", preFixObserved: "", postFixExpected: "" };
+  const preimage = freshCyclePreimage(D3, null);
+  const act: CurePrefixRecord = { id: "N", kind: "owner-act", op: "residual-cure", payload: {
+    findingId: "F", survivorId: "S", route: "fresh-finding-cycle", commitment: commitment(preimage),
+  } };
+  const prefix: CurePrefixRecord[] = [defFinding("S", none)];
+  const s = sink(prefix);
+  appendCureAct({ prefix: () => prefix, append: s.api }, act, { survivorRepro: none });
+  assert.equal(s.appends.length, 1);
+  const missing: CurePrefixRecord[] = [];
+  const sinkMissing = sink(missing);
+  assert.throws(() => appendCureAct({ prefix: () => missing, append: sinkMissing.api }, act, { survivorRepro: null }),
+    (e: unknown) => e instanceof CureRefusalError && e.code === "cure-repro-binding");
+  assert.equal(sinkMissing.appends.length, 0);
+  const badPreimage = freshCyclePreimage(D3, reproDigestOf(none));
+  assert.throws(() => validateCureConfirmation({ findingId: "F", survivorId: "S", route: "fresh-finding-cycle", commitment: commitment(badPreimage) },
+    { survivorRepro: none, existingCures: noCures }), CureRefusalError);
 });
 
 test("F-5 confirmation cross-binds the survivor operand to the DURABLE survivor record (P1-2, no invented null)", () => {

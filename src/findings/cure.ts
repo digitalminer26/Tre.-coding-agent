@@ -524,11 +524,9 @@ export function validateCureConfirmation(
   opts: {
     survivorRepro: Repro | null;
     existingCures: ReadonlyMap<string, CureActState>;
-    /** fold F-5: the validated prefix + the survivor id the act
-     * names. When the survivor's finding record is IN this prefix its
-     * repro is the binding truth — the caller operand is cross-bound
-     * to it (invented-null and forged-operand faces refused). Omit
-     * only when the survivor is demonstrably outside prefix scope. */
+    /** The append entry point supplies the prefix and survivor id;
+     * a missing finding fails closed. Direct callers of this pure
+     * validator must independently establish the operand's provenance. */
     prefix?: readonly CurePrefixRecord[];
     durableSurvivorId?: string;
   },
@@ -557,18 +555,25 @@ export function validateCureConfirmation(
   // clause P1-2: deterministic reproDigestOrNull rule (none may be
   // invented; a machine-checkable one MUST be bound exactly). The
   // binding target is DERIVED here — never supplied (fold F-3).
-  const survivorReproDigest = opts.survivorRepro === null ? null : reproDigestOf(opts.survivorRepro);
+  const survivorReproDigest = opts.survivorRepro === null || opts.survivorRepro.kind === "none"
+    ? null : reproDigestOf(opts.survivorRepro);
   // fold F-5 (audit c2): the caller-supplied operand is cross-bound
   // to the DURABLE survivor when that record is in the validated
   // prefix — `null` against a durable survivor that DOES carry a
   // machine-checkable repro is the invented-null face (P1-2), and a
   // supplied repro that disagrees with the durable record is a
-  // forged operand. Survivors not in this prefix (outside its scope)
-  // keep the caller operand (prefix-scope contract, F-3 fold).
+  // forged operand. An append must resolve the survivor in the same
+  // prefix; absence is not proof that a caller-supplied value is true.
   const survivorRec = opts.prefix ? opts.prefix.find((r) => r.kind === "audit-finding" && r.id === opts.durableSurvivorId) : undefined;
+  if (opts.prefix && survivorRec === undefined) {
+    throw new CureRefusalError("cure-repro-binding", `survivor '${String(opts.durableSurvivorId)}' is not a finding in the validated prefix`);
+  }
   if (survivorRec !== undefined) {
-    const durableRepro = (survivorRec as { repro?: Repro | null }).repro ?? null;
-    const durableDigest = durableRepro ? reproDigestOf(durableRepro) : null;
+    const durableRepro = survivorRec.repro;
+    if (!durableRepro || typeof durableRepro !== "object" || typeof durableRepro.kind !== "string") {
+      throw new CureRefusalError("cure-repro-binding", "survivor finding has no valid repro definition");
+    }
+    const durableDigest = durableRepro.kind === "none" ? null : reproDigestOf(durableRepro);
     if (durableDigest !== survivorReproDigest) {
       throw new CureRefusalError("cure-repro-binding", `the survivor '${String(opts.durableSurvivorId)}' closure in the validated prefix ${durableDigest === null ? "has no machine-checkable repro" : `re-digests to ${durableDigest}`}, but the confirmation operand is ${survivorReproDigest === null ? "null (none may be invented, P1-2/F-5)" : "a different digest (operand must bind the durable survivor, F-5)"} — refused`);
     }
@@ -606,9 +611,10 @@ export interface CureActAppendDeps {
  * (§G-Q4 wiring, audit c1 fold A1): runs the FULL phase-1
  * confirmation validation against the LIVE prefix BEFORE the act
  * becomes durable, then appends. A refusal leaves the log
- * untouched (pre-mutation). This is the only legal route a
- * `residual-cure` act enters the log by — the forked-cure ladder
- * (two same-pair live cure acts) is structurally refused here.
+ * untouched (pre-mutation). The owner-act integration must route
+ * `residual-cure` acts through this validator in the same serialized
+ * prefix-read/append critical section. This module alone cannot
+ * prevent a caller from bypassing it via the generic log transport.
  */
 export function appendCureAct(
   deps: CureActAppendDeps,
