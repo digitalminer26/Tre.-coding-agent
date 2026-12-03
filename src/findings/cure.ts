@@ -367,10 +367,29 @@ export function validateCurePrefixOpVocabulary(
   prefix: readonly CurePrefixRecord[],
 ): void {
   prefix.forEach((r, position) => {
-    if (r.kind === "owner-act" && !isOwnerActOp(r.op)) {
+    // fold c22-c (audit c22 F1, LOW): field access is part of the
+    // decision — an in-memory record whose kind/op READ throws (a
+    // defining getter that raises) is as unnameable as an out-of-set
+    // op and fails closed the same way, never escaping as the
+    // getter's raw error. (JSON.parse output cannot carry accessor
+    // properties; this totals the direct in-memory callers.)
+    let kind: unknown;
+    let op: unknown;
+    let idPrinted = "";
+    try {
+      kind = r.kind;
+      op = r.op;
+      idPrinted = showOperand((r as { id?: unknown }).id);
+    } catch {
       throw new CureRefusalError(
         "cure-owner-act-op-out-of-set",
-        `owner-act at prefix position ${position} (id '${showOperand(r.id)}') carries op ${showOperand(r.op)} outside OWNER_ACT_OPS_CLOSED_SET — the prefix is malformed for the cure boundary (closed-set fold c15, message totality fold c22)`,
+        `prefix record at position ${position} throws on kind/op field access — unnameable, the prefix is malformed for the cure boundary (closed-set fold c22)`,
+      );
+    }
+    if (kind === "owner-act" && !isOwnerActOp(op)) {
+      throw new CureRefusalError(
+        "cure-owner-act-op-out-of-set",
+        `owner-act at prefix position ${position} (id '${idPrinted}') carries op ${showOperand(op)} outside OWNER_ACT_OPS_CLOSED_SET — the prefix is malformed for the cure boundary (closed-set fold c15, message totality fold c22)`,
       );
     }
   });
@@ -712,14 +731,18 @@ export function appendCureAct(
   act: CurePrefixRecord,
   opts: { survivorRepro: Repro | null },
 ): void {
-  // audit c20 F1 (fold c20-c): the c9-F1 duplicate-identity scan
-  // below reads `r.op` over the LIVE prefix BEFORE the vocabulary
-  // gate runs (the gate inside validateCureConfirmation/buildCureIndex
-  // is reached only after it) — a malformed prefix could answer that
-  // scan and produce a refusal instead of the vocabulary rejection.
-  // The gate now runs at the entry point, before ANY prefix-derived
-  // decision, same posture as the c15/c17 folds.
-  validateCurePrefixOpVocabulary(deps.prefix());
+  // audit c20 F1 (fold c20-c) + audit c22 F2 (fold c22-c): the
+  // prefix-read was SIX separate deps.prefix() calls (entry gate,
+  // c9-F1 scan, index, confirmation) — a caller-supplied prefix()
+  // returning DIVERGENT views let the entry gate validate one view
+  // while the scan answered from another (clean-first/junk-second
+  // stub: the junk was skipped and the act APPENDED). The fold:
+  // ONE snapshot per invocation — the gate and every decision that
+  // follows read the same view; per c1/A1 the owner-act integration
+  // serializes this read with the append, so snapshot semantics are
+  // what the critical section provides anyway.
+  const prefix = deps.prefix();
+  validateCurePrefixOpVocabulary(prefix);
   if (act.kind !== "owner-act" || act.op !== "residual-cure") {
     throw new CureRefusalError("cure-not-a-cure-act", `record ${act.id} is not a residual-cure owner-act`);
   }
@@ -731,13 +754,13 @@ export function appendCureAct(
   // durable act is the malformedness this append would itself create
   // — the generic index scan cannot see the incoming payload's pair,
   // so the entry point refuses it directly before any validation.
-  if (deps.prefix().some((r) => r.kind === "owner-act" && r.op === "residual-cure" && r.id === act.id)) {
+  if (prefix.some((r) => r.kind === "owner-act" && r.op === "residual-cure" && r.id === act.id)) {
     throw new CureRefusalError("cure-act-duplicate-identity", `act '${act.id}': a residual-cure owner-act with this id is already durable (ids are identity — the second is malformed, fold c6-2/audit c9 F1)`);
   }
   validateCureConfirmation(payload, {
     survivorRepro: opts.survivorRepro,
-    existingCures: buildCureIndex(deps.prefix()),
-    prefix: deps.prefix(),
+    existingCures: buildCureIndex(prefix),
+    prefix,
     durableSurvivorId: payload.survivorId,
   });
   if (!deps.append.appendAct) {
@@ -759,11 +782,13 @@ export function appendCureCancelAct(
   if (cancel.kind !== "owner-act" || cancel.op !== "residual-cure-cancel") {
     throw new CureRefusalError("cure-not-a-cure-act", `record ${cancel.id} is not a residual-cure-cancel owner-act`);
   }
-  // fold c20-c (symmetry with appendCureAct / audit c20 F1): the
-  // vocabulary gate runs at the entry point, before ANY
-  // prefix-derived decision — validateCancel's index would gate
-  // anyway, but the entry point is where the posture is pinned.
-  validateCurePrefixOpVocabulary(deps.prefix());
+  // fold c20-c (symmetry with appendCureAct / audit c20 F1) +
+  // fold c22-c (audit c22 F2): ONE prefix snapshot — the entry gate
+  // and validateCancel below consume the same view, so a
+  // divergent-view prefix() cannot validate one view and answer the
+  // cancel decision from another.
+  const cancelPrefix = deps.prefix();
+  validateCurePrefixOpVocabulary(cancelPrefix);
   // fold F-4 (audit c2): the validated target must be the RECORD'S
   // OWN target — the derived index takes the cancel's effect from
   // payload.cureActId, so validating some other act would let a
@@ -776,7 +801,7 @@ export function appendCureCancelAct(
   if (target !== cureActId) {
     throw new CureRefusalError("cure-cancel-target-mismatch", `cancel '${cancel.id}' validates target '${cureActId}' but the record names '${target}' — validation must bind the record's own effect (F-4)`);
   }
-  validateCancel(deps.prefix(), cureActId);
+  validateCancel(cancelPrefix, cureActId);
   if (!deps.append.appendAct) {
     throw new Error("CureAppendIfc.appendAct missing — the owner-act channel is not wired (implementation fault)");
   }

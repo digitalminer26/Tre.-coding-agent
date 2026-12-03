@@ -426,10 +426,31 @@ export function showOperand(v: unknown): string {
 
 export function validateIntakePrefixOpVocabulary(prefix: readonly unknown[]): void {
   prefix.forEach((rec, position) => {
+    // fold c22-c (audit c22 F1 class, shared posture): a primitive
+    // element is skipped as before (non-object entries are another
+    // consumer's schema problem), and for an OBJECT element the
+    // kind/op READ is part of the decision — an in-memory record
+    // whose read throws is as unnameable as an out-of-set op and
+    // fails closed with the typed contract error (JSON-parsed views
+    // cannot carry accessor properties; this totals the direct
+    // object-array callers).
+    if (rec === null || typeof rec !== "object") return;
     const r = rec as { kind?: unknown; id?: unknown; op?: unknown };
-    if (r !== null && typeof r === "object" && r.kind === "owner-act" && !isOwnerActOp(r.op)) {
+    let kind: unknown;
+    let op: unknown;
+    let idPrinted = "";
+    try {
+      kind = r.kind;
+      op = r.op;
+      idPrinted = showOperand(r.id);
+    } catch {
       throw new IntakePrefixContractError(
-        `owner-act at prefix position ${position} (id ${showOperand(r.id)}) carries op ${showOperand(r.op)} outside OWNER_ACT_OPS_CLOSED_SET — the prefix is malformed for filing intake (closed-set fold c17)`,
+        `prefix record at position ${position} throws on kind/op field access — unnameable, the prefix is malformed for filing intake (closed-set fold c22)`,
+      );
+    }
+    if (kind === "owner-act" && !isOwnerActOp(op)) {
+      throw new IntakePrefixContractError(
+        `owner-act at prefix position ${position} (id ${idPrinted}) carries op ${showOperand(op)} outside OWNER_ACT_OPS_CLOSED_SET — the prefix is malformed for filing intake (closed-set fold c17)`,
       );
     }
   });

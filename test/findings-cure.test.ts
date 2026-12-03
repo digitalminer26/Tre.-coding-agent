@@ -882,6 +882,58 @@ test("c22 (fold c22): the cure gate's message construction is TOTAL — an unser
   }
 });
 
+test("c22 F1+F2 (fold c22-c): append faces read ONE prefix snapshot; a kind/op read that throws fails closed as the typed refusal", () => {
+  // (F2, Medium conditional) audit c22: appendCureAct called
+  // deps.prefix() six times (gate, c9-F1 scan, index, confirmation)
+  // — a divergent-view supplier let the gate validate one view while
+  // the scan answered from another (clean-first/junk-second: the junk
+  // was skipped and the act APPENDED). Fold: ONE snapshot per
+  // invocation. Pin both the FIRST-view gate (a junk-bearing first
+  // view refuses typed no matter what later views would say) and the
+  // single-read semantics (prefix() consulted exactly once — the
+  // gate and every downstream decision consume the same view).
+  const junk = { id: "X1", kind: "owner-act", op: "founding-disposition", ts: 1, episodeId: "ep1", payload: {} } as unknown as CurePrefixRecord;
+  const mk = (id: string) => cureAct(id, { payload: { findingId: "F1", survivorId: "S1", route: "accepted-fix", commitment: commitment(acceptedFixPreimage()) } });
+  const cleanView = [mk("A")] as CurePrefixRecord[];
+  let calls = 0;
+  const views: CurePrefixRecord[][] = [[junk, mk("A")], cleanView, cleanView, cleanView, cleanView, cleanView];
+  const s = sink(views[0]!);
+  assert.throws(
+    () => appendCureAct({ prefix: () => views[Math.min(calls++, views.length - 1)] ?? cleanView, append: s.api }, mk("B"), { survivorRepro: null }),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-owner-act-op-out-of-set",
+    "the FIRST view is THE view: junk in it refuses typed even though later views are clean",
+  );
+  assert.equal(calls, 1, "exactly one prefix() read — no mixed-view decisions (fold c22)");
+  assert.equal(s.appends.length, 0);
+  // cancel face, same pin
+  let calls2 = 0;
+  const cancel = cancelRec("x1", "A");
+  const views2: CurePrefixRecord[][] = [[junk], [cureAct("A"), gateRec("g1", "A")]];
+  const s2 = sink(views2[0]!);
+  assert.throws(
+    () => appendCureCancelAct({ prefix: () => views2[Math.min(calls2++, views2.length - 1)] ?? ([cureAct("A"), gateRec("g1", "A")] as CurePrefixRecord[]), append: s2.api }, cancel, "A"),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-owner-act-op-out-of-set",
+    "cancel entry: first-view junk refuses typed",
+  );
+  assert.equal(calls2, 1, "one snapshot on the cancel face too");
+  // (F1, Low) a kind/op READ that throws (in-memory accessor record)
+  // fails closed with the typed refusal instead of the getter's raw
+  // error — gate and index face both.
+  const evil: any = { id: "X2", kind: "owner-act", ts: 1 };
+  Object.defineProperty(evil, "op", { get() { throw new Error("boom"); } });
+  assert.throws(
+    () => buildCureIndex([evil as CurePrefixRecord]),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-owner-act-op-out-of-set",
+    "throwing kind/op read must produce the typed CureRefusalError, not Error('boom')",
+  );
+  const evilPrefix = [evil] as CurePrefixRecord[];
+  assert.throws(
+    () => appendCureAct({ prefix: () => evilPrefix, append: sink(evilPrefix).api }, mk("B"), { survivorRepro: null }),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-owner-act-op-out-of-set",
+    "append entry: same fail-closed on the throwing read",
+  );
+});
+
 test("c15 F1 faces: every prefix-consuming entry point refuses before answering", () => {
   const junk = (id: string): CurePrefixRecord => ({
     id, kind: "owner-act", op: "founding-disposition", ts: 1, episodeId: "ep1", payload: {},
