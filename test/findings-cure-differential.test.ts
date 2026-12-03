@@ -39,7 +39,7 @@ interface Scenario {
 const SCENARIOS: Scenario[] = [
   { name: "crash window: act only", prefix: [A("A")], ids: ["A"], owed: { A: true } },
   { name: "pair complete", prefix: [A("A"), G("g1", "A")], ids: ["A"], owed: { A: false } },
-  { name: "cancelled before gate", prefix: [A("A"), X("x1", "A")], ids: ["A"], owed: { A: false } },
+  { name: "cancelled after gate", prefix: [A("A"), G("g1", "A"), X("x1", "A")], ids: ["A"], owed: { A: false } }, // A5: a cancel only validates post-gate (cure-gate-owed before)
   { name: "settled with gate", prefix: [A("A"), G("g1", "A"), S(cureSettlementId("A"), "A")], ids: ["A"], owed: { A: false } },
   { name: "unknown act", prefix: [A("A")], ids: ["Z"], owed: { Z: "throw-unknown" } },
   { name: "mixed batch incl. noise records", prefix: [A("A"), RUN("R1"), A("B"), G("gB", "B")], ids: ["A", "Z", "B"], owed: { A: true, Z: "throw-unknown", B: false } },

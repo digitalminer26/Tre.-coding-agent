@@ -2,6 +2,10 @@
  * Step-8 (`cure.ts`) tests — the clause tables B–E of
  * .tre/implement-audit/g1s8cure/plan.md. Test names carry the clause
  * id; vectors named `ndr-u-*` per the g1-implementation-mapping row u.
+ * Cycle-1 fold: evidence is PREFIX-BOUND (audit A2), the
+ * unverifiable faces are distinct errors (A4), the owed-gate cancel
+ * refusal lands (A5), confirmation validation takes the survivor
+ * repro OBJECT (F-3), `cureGateOk` is the 3-arg consumer predicate.
  */
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
@@ -12,10 +16,13 @@ import {
   CureProtocol,
   CureRefusalError,
   AncestryUnverifiableError,
+  EvidenceUnverifiableError,
   CureAppendIndeterminateError,
   buildCureIndex,
   parseCommitmentPreimage,
   validateCureConfirmation,
+  appendCureAct,
+  appendCureCancelAct,
   buildResidualCureSettlement,
   validateCancel,
   pairReEligible,
@@ -27,7 +34,7 @@ import {
   type AncestryWalkIfc,
   type SettlementDeps,
 } from "../src/findings/cure.js";
-import { cureSettlementId } from "../src/findings/records.js";
+import { cureSettlementId, type Repro } from "../src/findings/records.js";
 import { digestOf, reproDigestOf } from "../src/findings/fold.js";
 
 /* ======================= test scaffolding =========================== */
@@ -36,7 +43,7 @@ const D1 = "a".repeat(64); // reproDigest slot
 const D2 = "b".repeat(64); // expectedFixBaseline slot
 const D3 = "c".repeat(64); // claimDigest slot
 const NONCE = "d".repeat(64);
-const REPRO_DEF = { kind: "probe", command: "true", preFixObserved: "x", postFixExpected: "y" };
+const REPRO_DEF: Repro = { kind: "probe", command: "true", preFixObserved: "x", postFixExpected: "y" };
 const REPRO_DIGEST = reproDigestOf(REPRO_DEF);
 
 const sha256 = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
@@ -61,6 +68,17 @@ const cancelRec = (id: string, cureActId: string): CurePrefixRecord => ({
 const settleRec = (id: string, cureActId: string): CurePrefixRecord => ({
   id, kind: "residual-cure-settlement", ts: 4, episodeId: "ep1", cureActId, route: "accepted-fix", evidenceRef: "R1", ancestryWitness: null,
 });
+/** The durable DEFINITION finding for gated runs (fold A2 binding). */
+const defFinding = (id: string, repro: Repro | null = REPRO_DEF): CurePrefixRecord => ({
+  id, kind: "audit-finding", ts: 1, episodeId: "ep1", repro, claimDigest: sha256("claim"), ownerActRef: null, cureActRef: null,
+});
+/** The durable green gated RUN record (fold A2 binding). */
+const runRec = (over: Partial<CurePrefixRecord> = {}): CurePrefixRecord => ({
+  id: "R1", kind: "repro-run", ts: 5, episodeId: "ep1",
+  findingId: "FD", result: "green", reproDigest: REPRO_DIGEST,
+  executedArtifactDigest: "e".repeat(64), runEvidenceRef: "ev://R1", cureGateId: "g1",
+  ...over,
+});
 
 /** In-memory append sink: durable-on-return = pushed into the shared
  * prefix array BEFORE the call returns (the s5log ack posture). */
@@ -72,21 +90,26 @@ function sink(prefix: CurePrefixRecord[], failWith?: Error) {
       appends.push(record as { kind: string });
       prefix.push(record as unknown as CurePrefixRecord);
     },
+    appendAct(record) {
+      if (failWith) throw failWith;
+      appends.push(record as { kind: string });
+      prefix.push(record as unknown as CurePrefixRecord);
+    },
   };
   return { api, appends };
 }
 
 /* ================= clause B · the real gate protocol ================ */
 
-test("G-1 owesGate: owed only in the crash window (ndr-u-owed-window)", () => {
-  const mk = (prefix: CurePrefixRecord[]) =>
-    new CureProtocol({ prefix: () => prefix, append: sink(prefix).api });
+const mkProtocol = (prefix: CurePrefixRecord[], append?: CureAppendIfc) =>
+  new CureProtocol({ prefix: () => prefix, append: append ?? sink(prefix).api });
 
-  assert.equal(mk([cureAct("A")]).owesGate("A"), true, "confirmed, no gate → owed");
-  assert.equal(mk([cureAct("A"), gateRec("g1", "A")]).owesGate("A"), false, "gate present → not owed");
-  assert.equal(mk([cureAct("A"), cancelRec("x1", "A")]).owesGate("A"), false, "cancelled → not owed");
-  assert.equal(mk([cureAct("A"), settleRec(cureSettlementId("A"), "A"), gateRec("g1", "A")]).owesGate("A"), false, "settled → not owed");
-  assert.throws(() => mk([cureAct("A")]).owesGate("Z"), (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-unknown-act");
+test("G-1 owesGate: owed only in the crash window (ndr-u-owed-window)", () => {
+  assert.equal(mkProtocol([cureAct("A")]).owesGate("A"), true, "confirmed, no gate → owed");
+  assert.equal(mkProtocol([cureAct("A"), gateRec("g1", "A")]).owesGate("A"), false, "gate present → not owed");
+  assert.equal(mkProtocol([cureAct("A"), gateRec("g1", "A"), cancelRec("x1", "A")]).owesGate("A"), false, "cancelled → not owed");
+  assert.equal(mkProtocol([cureAct("A"), gateRec("g1", "A"), settleRec(cureSettlementId("A"), "A")]).owesGate("A"), false, "settled → not owed");
+  assert.throws(() => mkProtocol([cureAct("A")]).owesGate("Z"), (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-unknown-act");
 });
 
 test("G-2 completePair: cancelled/settled/gated refusals; honest shapes (ndr-u-complete-pair)", () => {
@@ -94,7 +117,7 @@ test("G-2 completePair: cancelled/settled/gated refusals; honest shapes (ndr-u-c
     const s = sink(prefix);
     return { p: new CureProtocol({ prefix: () => prefix, append: s.api, mintNonce: () => NONCE }), s };
   };
-  { const { prefix } = { prefix: [cureAct("A"), cancelRec("x1", "A")] as CurePrefixRecord[] };
+  { const prefix = [cureAct("A"), gateRec("g1", "A"), cancelRec("x1", "A")] as CurePrefixRecord[];
     const { p, s } = mk(prefix);
     assert.throws(() => p.completePair("A"), (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-already-cancelled");
     assert.equal(s.appends.length, 0, "refusal appends nothing");
@@ -124,6 +147,8 @@ test("G-3 one gate per act forever: double-gate prefix refuses every op", () => 
   assert.throws(() => p.owesGate("A"), (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-gate-exists");
   assert.throws(() => p.completePair("A"), (e: unknown) => e instanceof CureRefusalError);
   assert.equal(s.appends.length, 0);
+  // F-2: the refusal is at EVERY protocol entry point, cancel included
+  assert.throws(() => validateCancel(prefix, "A"), (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-gate-exists");
 });
 
 test("G-5 append-then-dispatch: gateDurable flips only after the durable append", () => {
@@ -142,15 +167,15 @@ test("G-6 failure faces pass through honestly (indeterminate stays indeterminate
   assert.throws(() => p.completePair("A"), (e: unknown) => e === boom);
 });
 
-test("G-7 cureGateOk: substring over CONTENT, never the reference; lost/unreadable fails closed", () => {
+test("G-7 cureGateOk: substring over CONTENT, never the reference; unreadable fails closed", () => {
   const reader: EvidenceContentIfc = { content: (ref) => (ref === "ev://here" ? `header…${NONCE}…trailer` : null) };
-  assert.equal(cureGateOk({ nonce: NONCE }, null, reader, "ev://here"), true);
-  assert.equal(cureGateOk({ nonce: NONCE }, null, reader, "ev://absent"), false, "unreadable content fails closed");
-  assert.equal(cureGateOk({ nonce: NONCE }, "no nonce here", reader, "ev://ignored"), false);
-  assert.equal(cureGateOk({ nonce: "e".repeat(63) + "f" }, "content without that nonce", reader, "ev://here"), false, "wrong nonce never matches");
-  assert.equal(cureGateOk({ nonce: "short" }, `contains ${NONCE}`, reader, "ev://here"), false, "non-conforming nonce shape fails closed");
+  assert.equal(cureGateOk({ nonce: NONCE }, "ev://here", reader), true);
+  assert.equal(cureGateOk({ nonce: NONCE }, "ev://absent", reader), false, "unreadable content fails closed (consumer default)");
+  assert.equal(cureGateOk({ nonce: NONCE }, "ev://ignored", { content: () => "no nonce here" }), false);
+  assert.equal(cureGateOk({ nonce: "e".repeat(63) + "f" }, "ev://here", reader), false, "wrong nonce never matches");
+  assert.equal(cureGateOk({ nonce: "short" }, "ev://here", { content: () => `contains ${NONCE}` }), false, "non-conforming nonce shape fails closed");
   // the reference string alone NEVER satisfies the predicate
-  assert.equal(cureGateOk({ nonce: NONCE }, "", { content: () => "" }, NONCE), false, "of-refidence: reference is not content");
+  assert.equal(cureGateOk({ nonce: NONCE }, NONCE, { content: () => "" }), false, "of-refidence: reference is not content");
 });
 
 /* ============= clause C · phase-1 confirmation validation ============ */
@@ -173,28 +198,36 @@ test("P1-1 commitment pair: digest + closed shape (ndr-u-commitment-shape)", () 
   assert.equal(parseCommitmentPreimage(sha256(pre).toUpperCase(), pre), null, "uppercase digest refused");
 });
 
-test("P1-2 deterministic reproDigestOrNull rule: bind exactly or bind null (both branches)", () => {
+test("P1-2 deterministic reproDigestOrNull rule: survivor REPRO OBJECT binds, digest derived internally (F-3)", () => {
   const mkPayload = (preimage: string) => ({
     findingId: "F1", survivorId: "S1", route: "fresh-finding-cycle" as const,
     commitment: commitment(preimage),
   });
   const pre = freshCyclePreimage(D3, REPRO_DIGEST);
-  // machine-checkable survivor: must bind it exactly
-  validateCureConfirmation(mkPayload(pre), { survivorReproDigest: REPRO_DIGEST, existingCures: noCures });
+  // machine-checkable survivor: must bind reproDigest(survivorRepro) exactly
+  validateCureConfirmation(mkPayload(pre), { survivorRepro: REPRO_DEF, existingCures: noCures });
   assert.throws(
-    () => validateCureConfirmation(mkPayload(freshCyclePreimage(D3, D1)), { survivorReproDigest: REPRO_DIGEST, existingCures: noCures }),
+    () => validateCureConfirmation(mkPayload(freshCyclePreimage(D3, D1)), { survivorRepro: REPRO_DEF, existingCures: noCures }),
     (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-repro-binding",
     "wrong digest refused");
   assert.throws(
-    () => validateCureConfirmation(mkPayload(freshCyclePreimage(D3, null)), { survivorReproDigest: REPRO_DIGEST, existingCures: noCures }),
+    () => validateCureConfirmation(mkPayload(freshCyclePreimage(D3, null)), { survivorRepro: REPRO_DEF, existingCures: noCures }),
     (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-repro-binding",
     "machine-checkable survivor but null committed — refused");
   // non-falsifiable survivor: null required, none invented
-  validateCureConfirmation(mkPayload(freshCyclePreimage(D3, null)), { survivorReproDigest: null, existingCures: noCures });
+  validateCureConfirmation(mkPayload(freshCyclePreimage(D3, null)), { survivorRepro: null, existingCures: noCures });
   assert.throws(
-    () => validateCureConfirmation(mkPayload(freshCyclePreimage(D3, D1)), { survivorReproDigest: null, existingCures: noCures }),
+    () => validateCureConfirmation(mkPayload(freshCyclePreimage(D3, D1)), { survivorRepro: null, existingCures: noCures }),
     (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-repro-binding",
     "invented digest refused (v27 R5-C19-3)");
+  // F-3 discrimination: a digest injected as the survivor would have
+  // to be the reproDigest of the passed OBJECT — the object drives:
+  const other = { ...REPRO_DEF, command: "false" };
+  assert.notEqual(reproDigestOf(other), REPRO_DIGEST);
+  assert.throws(
+    () => validateCureConfirmation(mkPayload(pre), { survivorRepro: other, existingCures: noCures }),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-repro-binding",
+    "committed digest must match the PASSED survivor object's digest");
 });
 
 test("P1-3 forked-cure uniqueness on (findingId, survivorId) (ndr-u-forked)", () => {
@@ -202,22 +235,77 @@ test("P1-3 forked-cure uniqueness on (findingId, survivorId) (ndr-u-forked)", ()
   const acts = buildCureIndex(prefix);
   const payload = { findingId: "F1", survivorId: "S1", route: "accepted-fix" as const, commitment: commitment(acceptedFixPreimage()) };
   assert.throws(
-    () => validateCureConfirmation(payload, { survivorReproDigest: null, existingCures: acts }),
+    () => validateCureConfirmation(payload, { survivorRepro: null, existingCures: acts }),
     (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-forked");
   // after cancel the pair is re-eligible (clause C-2)
-  const afterCancel = buildCureIndex([cureAct("A"), cancelRec("x1", "A")]);
-  validateCureConfirmation(payload, { survivorReproDigest: null, existingCures: afterCancel });
+  const afterCancel = buildCureIndex([cureAct("A"), gateRec("g1", "A"), cancelRec("x1", "A")]);
+  validateCureConfirmation(payload, { survivorRepro: null, existingCures: afterCancel });
   assert.equal(pairReEligible(afterCancel, "F1", "S1"), true);
   assert.equal(pairReEligible(acts, "F1", "S1"), false);
 });
 
+/* ===== A1 · owner-act-channel entry points (§G-Q4 wiring) =========== */
+
+test("A1 appendCureAct: validation runs BEFORE the append; forked same-pair act refused, log untouched", () => {
+  const prefix: CurePrefixRecord[] = [cureAct("A")];
+  const s = sink(prefix);
+  const deps = { prefix: () => prefix, append: s.api };
+  // second live cure for the same pair → refused, nothing appended
+  const dupe = cureAct("B");
+  assert.throws(
+    () => appendCureAct(deps, dupe, { survivorRepro: null }),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-forked");
+  assert.equal(s.appends.length, 0, "refusal leaves the log untouched (pre-mutation)");
+  assert.equal(prefix.length, 1);
+  // a DIFFERENT pair appends fine
+  const otherPair: CurePrefixRecord = { ...cureAct("C"), payload: { findingId: "F2", survivorId: "S2", route: "accepted-fix", commitment: cureAct("C").payload as never ? { digest: sha256(acceptedFixPreimage()), preimage: acceptedFixPreimage() } : undefined } as never };
+  appendCureAct(deps, otherPair, { survivorRepro: null });
+  assert.equal(s.appends.length, 1);
+  // malformed commitment refused before append
+  const bad: CurePrefixRecord = { id: "D", kind: "owner-act", op: "residual-cure", ts: 1, episodeId: "ep1", payload: { findingId: "F9", survivorId: "S9", route: "accepted-fix", commitment: { digest: "0".repeat(64), preimage: acceptedFixPreimage() } } };
+  assert.throws(
+    () => appendCureAct(deps, bad, { survivorRepro: null }),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-commitment-digest-mismatch");
+  assert.equal(s.appends.length, 1, "still just the one good append");
+  // wrong record shape refused
+  assert.throws(
+    () => appendCureAct(deps, gateRec("gX", "A"), { survivorRepro: null }),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-not-a-cure-act");
+});
+
+test("A1 appendCureCancelAct: terminal validated against the live prefix before durability", () => {
+  const prefix: CurePrefixRecord[] = [cureAct("A"), gateRec("g1", "A")];
+  const s = sink(prefix);
+  const deps = { prefix: () => prefix, append: s.api };
+  assert.throws(
+    () => appendCureCancelAct(deps, cancelRec("x1", "Z"), "Z"),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-unknown-act");
+  assert.equal(s.appends.length, 0);
+  appendCureCancelAct(deps, cancelRec("x1", "A"), "A"); // gated act cancels fine
+  assert.equal(s.appends.length, 1);
+});
+
+/* ================ clause C-1 · cancellation validation =============== */
+
 test("C-1 cancel refusals: unknown / already-cancelled / already-settled", () => {
-  assert.throws(() => validateCancel([cureAct("A")], "Z"), (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-unknown-act");
-  assert.throws(() => validateCancel([cureAct("A"), cancelRec("x1", "A")], "A"), (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-already-cancelled");
+  assert.throws(() => validateCancel([cureAct("A"), gateRec("g1", "A")], "Z"), (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-unknown-act");
+  assert.throws(() => validateCancel([cureAct("A"), gateRec("g1", "A"), cancelRec("x1", "A")], "A"), (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-already-cancelled");
   assert.throws(
     () => validateCancel([cureAct("A"), gateRec("g1", "A"), settleRec(cureSettlementId("A"), "A")], "A"),
     (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-already-settled");
-  validateCancel([cureAct("A")], "A"); // live act cancels fine
+});
+
+test("A5 cancel during the owed-gate window is REFUSED (O3: no terminal may strand an owed pair)", () => {
+  // crash window: act durable, gate not yet appended
+  assert.throws(
+    () => validateCancel([cureAct("A")], "A"),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-gate-owed");
+  // recovery completes the pair first...
+  const prefix: CurePrefixRecord[] = [cureAct("A")];
+  const p = new CureProtocol({ prefix: () => prefix, append: sink(prefix).api, mintNonce: () => NONCE });
+  p.completePair("A");
+  // ...then the cancel validates
+  validateCancel(prefix, "A");
 });
 
 /* ================== clause D · settlement (accepted-fix) ============= */
@@ -227,7 +315,12 @@ function settleHarness(opts: {
   walk?: AncestryWalkIfc;
   content?: string | null;
 } = {}) {
-  const prefix = opts.prefix ?? [cureAct("A"), gateRec("g1", "A")];
+  const prefix = opts.prefix ?? [
+    cureAct("A", {}, acceptedFixPreimage(REPRO_DIGEST, D2)),
+    gateRec("g1", "A"),
+    defFinding("FD"),
+    runRec(),
+  ];
   const s = sink(prefix);
   const deps: SettlementDeps = {
     prefix: () => prefix,
@@ -236,24 +329,19 @@ function settleHarness(opts: {
     append: s.api,
     now: () => 42,
   };
-  const runPos = prefix.length; // strictly after the act by construction
-  const run = {
-    id: "R1", result: "green", reproDigest: REPRO_DIGEST, reproDef: REPRO_DEF,
-    executedArtifactDigest: D2 === D1 ? "f".repeat(64) : "e".repeat(64),
-    runEvidenceRef: "ev://R1", cureGateId: "g1", position: runPos,
-  };
-  return { deps, run, s, prefix };
+  return { deps, s, prefix };
 }
 
 const actPre = (preimage: string): CurePrefixRecord =>
   cureAct("A", {}, preimage);
 
 test("P2 happy path accepted-fix: settlement built, verbatim route, witness set (ndr-u-settle-happy)", () => {
-  const { deps, run, s } = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A")] });
-  const st = buildResidualCureSettlement(deps, { cureActId: "A", evidenceRef: "R1", run });
+  const { deps, s, prefix } = settleHarness();
+  const st = buildResidualCureSettlement(deps, { cureActId: "A", evidenceRef: "R1" });
   assert.equal(st.id, cureSettlementId("A"), "deterministic id (P2-1)");
   assert.equal(st.route, "accepted-fix", "route verbatim (P2-2)");
   assert.equal(st.evidenceRef, "R1");
+  const run = prefix[3] as CurePrefixRecord;
   assert.deepEqual(st.ancestryWitness, { executedArtifactDigest: run.executedArtifactDigest, expectedFixBaseline: D2, result: "ancestor-proper" });
   assert.equal(s.appends.length, 1);
 });
@@ -261,72 +349,150 @@ test("P2 happy path accepted-fix: settlement built, verbatim route, witness set 
 test("P2-9 act-state refusals: unknown / cancelled (vacated id) / settled / ungated", () => {
   const { deps } = settleHarness({ prefix: [] });
   assert.throws(() => buildResidualCureSettlement(deps, { cureActId: "Z", evidenceRef: "R1" }), (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-unknown-act");
-  const cancelled = settleHarness({ prefix: [cureAct("A"), cancelRec("x1", "A")] });
+  const cancelled = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), cancelRec("x1", "A")] });
   assert.throws(() => buildResidualCureSettlement(cancelled.deps, { cureActId: "A", evidenceRef: "R1" }), (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-already-cancelled");
-  const settled = settleHarness({ prefix: [cureAct("A"), gateRec("g1", "A"), settleRec(cureSettlementId("A"), "A")] });
-  assert.throws(() => buildResidualCureSettlement(settled.deps, { cureActId: "A", evidenceRef: "R2", run: { ...settled.run, id: "R2" } }), (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-already-settled");
-  const ungated = settleHarness({ prefix: [cureAct("A")] });
-  assert.throws(() => buildResidualCureSettlement(ungated.deps, { cureActId: "A", evidenceRef: "R1", run: ungated.run }), (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-settlement-evidence", "ungated act: b3 can never hold (P2-11)");
+  const settled = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A"), settleRec(cureSettlementId("A"), "A"), defFinding("FD"), runRec()] });
+  assert.throws(() => buildResidualCureSettlement(settled.deps, { cureActId: "A", evidenceRef: "R1" }), (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-already-settled");
+  const ungated = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), defFinding("FD"), runRec()] });
+  assert.throws(() => buildResidualCureSettlement(ungated.deps, { cureActId: "A", evidenceRef: "R1" }), (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-settlement-evidence", "ungated act: b3 can never hold (P2-11)");
 });
 
-test("P2-3 run repro definition must re-digest to the PREIMAGE reproDigest", () => {
-  // preimage commits a DIFFERENT reproDigest than the run defines
-  const { deps, run } = settleHarness({ prefix: [actPre(acceptedFixPreimage(D1, D2)), gateRec("g1", "A")] });
+/* ===== A2 · prefix binding (fabricated evidence structurally impossible) == */
+
+test("A2 fabricated run: a caller-side run view absent from the prefix can NEVER settle", () => {
+  // audit repro c1: prefix [act A, gate G] and a caller-created green
+  // run at 'position 99' — with prefix binding there is no caller view
+  // to forge: the run id simply does not resolve.
+  const h = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A")] });
   assert.throws(
-    () => buildResidualCureSettlement(deps, { cureActId: "A", evidenceRef: "R1", run }),
+    () => buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "R-forged" }),
+    (e: unknown) => e instanceof CureRefusalError && /validated prefix/.test((e as Error).message));
+  assert.equal(h.s.appends.length, 0, "no settlement from a non-durable run");
+});
+
+test("A2 run→finding definition binding: recorded digest must re-derive from the finding's repro", () => {
+  // finding's repro definition digests elsewhere than the run records
+  const h = settleHarness({
+    prefix: [
+      actPre(acceptedFixPreimage(REPRO_DIGEST, D2)),
+      gateRec("g1", "A"),
+      defFinding("FD", { ...REPRO_DEF, command: "false" }),
+      runRec(),
+    ],
+  });
+  assert.throws(
+    () => buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "R1" }),
     (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-settlement-evidence");
-  // recorded digest diverges from the definition
-  const h2 = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A")] });
+  // run naming no resolvable finding
+  const h2 = settleHarness({
+    prefix: [
+      actPre(acceptedFixPreimage(REPRO_DIGEST, D2)),
+      gateRec("g1", "A"),
+      runRec({ findingId: "MISSING" }),
+    ],
+  });
   assert.throws(
-    () => buildResidualCureSettlement(h2.deps, { cureActId: "A", evidenceRef: "R1", run: { ...h2.run, reproDigest: D1 } }),
+    () => buildResidualCureSettlement(h2.deps, { cureActId: "A", evidenceRef: "R1" }),
+    (e: unknown) => e instanceof CureRefusalError);
+});
+
+test("P2-3 run reproDigest must equal the PREIMAGE reproDigest (definition checked via reproDigestOf)", () => {
+  // preimage commits a DIFFERENT reproDigest than the run records
+  const h = settleHarness({ prefix: [actPre(acceptedFixPreimage(D1, D2)), gateRec("g1", "A"), defFinding("FD"), runRec()] });
+  assert.throws(
+    () => buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "R1" }),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-settlement-evidence");
+  // recorded digest diverges from the finding definition (defFinding default matches REPRO_DIGEST)
+  const h2 = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A"), defFinding("FD"), runRec({ reproDigest: D1 })] });
+  assert.throws(
+    () => buildResidualCureSettlement(h2.deps, { cureActId: "A", evidenceRef: "R1" }),
     (e: unknown) => e instanceof CureRefusalError);
 });
 
 test("P2-4 (b1) ancestry: equal operands refused; unverifiable walk FAILS CLOSED (no settlement, no witness)", () => {
-  const h = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A")] });
-  assert.throws(() => buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "R1", run: { ...h.run, executedArtifactDigest: D2 } }), (e: unknown) => e instanceof CureRefusalError, "a fix is a change");
-  const hf = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A")], walk: { walk: () => "fail" } });
+  const h = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A"), defFinding("FD"), runRec({ executedArtifactDigest: D2 })] });
+  assert.throws(() => buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "R1" }), (e: unknown) => e instanceof CureRefusalError, "a fix is a change");
+  const hf = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A"), defFinding("FD"), runRec()], walk: { walk: () => "fail" } });
   assert.throws(
-    () => buildResidualCureSettlement(hf.deps, { cureActId: "A", evidenceRef: "R1", run: hf.run }),
+    () => buildResidualCureSettlement(hf.deps, { cureActId: "A", evidenceRef: "R1" }),
     (e: unknown) => e instanceof AncestryUnverifiableError, "distinct error face — NOT a refusal (P2-4)");
   assert.equal(hf.s.appends.length, 0, "no settlement, no witness");
+  // A4: a THROWN walk adapter folds into the same unverifiable class
+  const hthrow = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A"), defFinding("FD"), runRec()], walk: { walk: () => { throw new Error("pruned"); } } });
+  assert.throws(
+    () => buildResidualCureSettlement(hthrow.deps, { cureActId: "A", evidenceRef: "R1" }),
+    (e: unknown) => e instanceof AncestryUnverifiableError, "thrown adapter is the fail-closed face (fold A4)");
+  assert.equal(hthrow.s.appends.length, 0);
 });
 
-test("P2-5 (b2) log position: a run at/before the act's position is refused", () => {
-  const h = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A")] });
-  const actPos = 0;
+test("P2-5 (b2) log position: a run at/before the act's position is refused; alone insufficient", () => {
+  // run BEFORE the act in append order (prefix positions are truth)
+  const h = settleHarness({ prefix: [runRec(), actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A"), defFinding("FD")] });
   assert.throws(
-    () => buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "R1", run: { ...h.run, position: actPos } }),
+    () => buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "R1" }),
     (e: unknown) => e instanceof CureRefusalError && /strictly after/.test((e as Error).message));
   // alone insufficient: b2 holds but b3 fails (no gate on the run)
+  const h2 = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A"), defFinding("FD"), runRec({ cureGateId: null })] });
   assert.throws(
-    () => buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "R1", run: { ...h.run, cureGateId: null } }),
+    () => buildResidualCureSettlement(h2.deps, { cureActId: "A", evidenceRef: "R1" }),
     (e: unknown) => e instanceof CureRefusalError && /gate/i.test((e as Error).message), "b3 required (P2-7)");
 });
 
+test("A6 defense-in-depth: a run that precedes its OWN gate never settles (O2 re-check)", () => {
+  // scanner-rejected shape; the builder refuses it too: run between act and gate
+  const h = settleHarness({
+    prefix: [
+      actPre(acceptedFixPreimage(REPRO_DIGEST, D2)),
+      runRec(),
+      gateRec("g1", "A"),
+      defFinding("FD"),
+    ],
+  });
+  assert.throws(
+    () => buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "R1" }),
+    (e: unknown) => e instanceof CureRefusalError && /its cure-gate/.test((e as Error).message));
+});
+
 test("P2-6 (b3): gate must be THIS act's gate AND nonce in durable content; content-vs-reference discrimination", () => {
-  const h = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A")] });
-  assert.throws(() => buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "R1", run: { ...h.run, cureGateId: "other-gate" } }), (e: unknown) => e instanceof CureRefusalError, "naming another gate refused");
-  // nonce missing from content though the gate id is echoed
-  const h2 = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A")], content: "no nonce in this content" });
-  assert.throws(() => buildResidualCureSettlement(h2.deps, { cureActId: "A", evidenceRef: "R1", run: h2.run }), (e: unknown) => e instanceof CureRefusalError, "cureGateOk over content (G-7)");
-  // unreadable content fails closed
-  const h3 = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A")], content: null });
-  assert.throws(() => buildResidualCureSettlement(h3.deps, { cureActId: "A", evidenceRef: "R1", run: h3.run }), (e: unknown) => e instanceof CureRefusalError);
+  const h = settleHarness();
+  const gated = (gateId: string | null): CurePrefixRecord => runRec({ cureGateId: gateId });
+  // NOTE: fresh harness instances per vector (prefix is mutated by appends)
+  const hOther = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A"), defFinding("FD"), gated("other-gate")] });
+  assert.throws(() => buildResidualCureSettlement(hOther.deps, { cureActId: "A", evidenceRef: "R1" }), (e: unknown) => e instanceof CureRefusalError, "naming another gate refused");
+  // nonce missing from (readable) content though the gate id is echoed → REFUSAL
+  const h2 = settleHarness({ content: "no nonce in this content" });
+  assert.throws(() => buildResidualCureSettlement(h2.deps, { cureActId: "A", evidenceRef: "R1" }), (e: unknown) => e instanceof CureRefusalError, "cureGateOk over content (G-7)");
+});
+
+test("A4 unreadable evidence content is the UNVERIFIABLE face — never a refusal", () => {
+  const h3 = settleHarness({ content: null });
+  assert.throws(
+    () => buildResidualCureSettlement(h3.deps, { cureActId: "A", evidenceRef: "R1" }),
+    (e: unknown) => e instanceof EvidenceUnverifiableError, "we-could-not-look ≠ the evidence is wrong");
+  assert.equal(h3.s.appends.length, 0, "fail closed: no settlement");
+  assert.equal(buildCureIndex(h3.prefix).get("A")?.settled, undefined === true ? true : false, "act stays unsettled (owed by evidence)");
+});
+
+test("A3 no content override input: SettlementBuildInput is ids-only (compile-time + behavior)", () => {
+  // The input carries ONLY {cureActId, evidenceRef} — an override is
+  // not a member; the ONLY content path is the injected reader.
+  const h = settleHarness({ content: null });
+  const input: { cureActId: string; evidenceRef: string } = { cureActId: "A", evidenceRef: "R1" };
+  assert.throws(() => buildResidualCureSettlement(h.deps, input), EvidenceUnverifiableError, "reader says unreadable → unverifiable, nothing else can answer for it");
 });
 
 test("P2-7 three conjuncts: ancestry alone and position alone are each NOT sufficient", () => {
   // b1+b2 hold, b3 (gate identity) missing → refused even with a perfect walk
-  const h = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A")] });
-  assert.throws(() => buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "R1", run: { ...h.run, cureGateId: null } }), CureRefusalError);
+  const h = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A"), defFinding("FD"), runRec({ cureGateId: null })] });
+  assert.throws(() => buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "R1" }), CureRefusalError);
   // b2+b3 hold, b1 walk fails → AncestryUnverifiable (fail closed), never a settlement
-  const hf = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A")], walk: { walk: () => "fail" } });
-  assert.throws(() => buildResidualCureSettlement(hf.deps, { cureActId: "A", evidenceRef: "R1", run: hf.run }), AncestryUnverifiableError);
+  const hf = settleHarness({ walk: { walk: () => "fail" } });
+  assert.throws(() => buildResidualCureSettlement(hf.deps, { cureActId: "A", evidenceRef: "R1" }), AncestryUnverifiableError);
 });
 
 test("P2-11 non-green evidence: no settlement, pair stays unsettled", () => {
-  const h = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A")] });
-  assert.throws(() => buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "R1", run: { ...h.run, result: "red" } }), (e: unknown) => e instanceof CureRefusalError);
+  const h = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A"), defFinding("FD"), runRec({ result: "red" })] });
+  assert.throws(() => buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "R1" }), (e: unknown) => e instanceof CureRefusalError);
   assert.equal(h.s.appends.length, 0);
   assert.equal(buildCureIndex(h.prefix).get("A")?.settled, false, "still owed — evidence, never supervisor effort");
 });
@@ -337,9 +503,13 @@ function freshHarness(opts: { reproDigestOrNull?: string | null } = {}) {
   const rdn = opts.reproDigestOrNull === undefined ? null : opts.reproDigestOrNull;
   const claimObject = { claim: "c" };
   const claimD = digestOf(claimObject);
+  // durable filing: the audit-filing ACT + the filed FINDING record
+  // (the finding's ownerActRef binds the act — fold A2)
   const prefix: CurePrefixRecord[] = [
     { ...cureAct("A", {}), payload: { findingId: "F1", survivorId: "S1", route: "fresh-finding-cycle", commitment: commitment(freshCyclePreimage(claimD, rdn)) } },
     gateRec("g1", "A"),
+    { id: "AF1", kind: "owner-act", op: "audit-filing", ts: 2, episodeId: "ep1", payload: {} },
+    { id: "F2", kind: "audit-finding", ts: 3, episodeId: "ep1", claimDigest: claimD, claim: JSON.stringify(claimObject), ownerActRef: "AF1", cureActRef: "A", repro: rdn === null ? null : { ...REPRO_DEF } },
   ];
   const s = sink(prefix);
   const deps: SettlementDeps = {
@@ -348,17 +518,12 @@ function freshHarness(opts: { reproDigestOrNull?: string | null } = {}) {
     evidenceContent: { content: () => null }, // never consulted
     append: s.api,
   };
-  const filing = {
-    filingActId: "AF1", filingApplied: true, cureActRef: "A", filingPosition: prefix.length,
-    findingId: "F2", claimDigest: claimD, claimObject,
-    repro: rdn === null ? null : { ...REPRO_DEF },
-  };
-  return { deps, filing, s, prefix };
+  return { deps, s, prefix, claimObject, claimD };
 }
 
 test("P2-8 fresh-finding-cycle happy path; witness NULL for this route", () => {
   const h = freshHarness();
-  const st = buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "F2", filing: h.filing });
+  const st = buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "F2" });
   assert.equal(st.route, "fresh-finding-cycle");
   assert.equal(st.ancestryWitness, null, "v28 R5-C20-3");
   assert.equal(st.evidenceRef, "F2");
@@ -366,23 +531,49 @@ test("P2-8 fresh-finding-cycle happy path; witness NULL for this route", () => {
 
 test("P2-8 counterexample closed: claim-matching finding with UNRELATED repro refused", () => {
   const h = freshHarness({ reproDigestOrNull: REPRO_DIGEST });
-  // finding repro digests elsewhere — committed digest unbound
+  // filed finding repro digests elsewhere — committed digest unbound
+  const h1 = freshHarness({ reproDigestOrNull: REPRO_DIGEST });
+  const idx = h1.prefix.findIndex((r) => r.id === "F2");
+  h1.prefix[idx] = { ...h1.prefix[idx] as CurePrefixRecord, repro: { ...REPRO_DEF, command: "false" } };
   assert.throws(
-    () => buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "F2", filing: { ...h.filing, repro: { ...REPRO_DEF, command: "false" } } }),
+    () => buildResidualCureSettlement(h1.deps, { cureActId: "A", evidenceRef: "F2" }),
     (e: unknown) => e instanceof CureRefusalError, "non-null reproDigestOrNull requires the finding repro to re-digest to it");
+  const h2 = freshHarness({ reproDigestOrNull: REPRO_DIGEST });
+  const idx2 = h2.prefix.findIndex((r) => r.id === "F2");
+  h2.prefix[idx2] = { ...h2.prefix[idx2] as CurePrefixRecord, repro: null };
   assert.throws(
-    () => buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "F2", filing: { ...h.filing, repro: null } }),
+    () => buildResidualCureSettlement(h2.deps, { cureActId: "A", evidenceRef: "F2" }),
     (e: unknown) => e instanceof CureRefusalError, "null finding repro cannot bind a committed digest");
-  const ok = buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "F2", filing: h.filing });
+  const ok = buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "F2" });
   assert.equal(ok.route, "fresh-finding-cycle");
 });
 
-test("P2-8 filing refusals: unapplied / cureActRef mismatch / claim digest mismatch", () => {
+test("P2-8 filing refusals: no ownerActRef / act mismatch / cureActRef mismatch / claim mismatch", () => {
   const h = freshHarness();
-  assert.throws(() => buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "F2", filing: { ...h.filing, filingApplied: false } }), (e: unknown) => e instanceof CureRefusalError);
-  assert.throws(() => buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "F2", filing: { ...h.filing, cureActRef: null } }), (e: unknown) => e instanceof CureRefusalError);
-  assert.throws(() => buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "F2", filing: { ...h.filing, cureActRef: "OTHER" } }), (e: unknown) => e instanceof CureRefusalError);
-  assert.throws(() => buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "F2", filing: { ...h.filing, claimObject: { claim: "different" } } }), (e: unknown) => e instanceof CureRefusalError);
+  const mut = (patch: Partial<CurePrefixRecord>) => {
+    const h2 = freshHarness();
+    const i = h2.prefix.findIndex((r) => r.id === "F2");
+    h2.prefix[i] = { ...h2.prefix[i] as CurePrefixRecord, ...patch };
+    return h2;
+  };
+  assert.throws(() => buildResidualCureSettlement(mut({ ownerActRef: null }).deps, { cureActId: "A", evidenceRef: "F2" }), (e: unknown) => e instanceof CureRefusalError, "no filing act to bind");
+  assert.throws(() => buildResidualCureSettlement(mut({ ownerActRef: "MISSING" }).deps, { cureActId: "A", evidenceRef: "F2" }), (e: unknown) => e instanceof CureRefusalError, "act does not resolve");
+  assert.throws(() => buildResidualCureSettlement(mut({ cureActRef: null }).deps, { cureActId: "A", evidenceRef: "F2" }), (e: unknown) => e instanceof CureRefusalError, "cureActRef null");
+  assert.throws(() => buildResidualCureSettlement(mut({ cureActRef: "OTHER" }).deps, { cureActId: "A", evidenceRef: "F2" }), (e: unknown) => e instanceof CureRefusalError, "cureActRef names another act");
+  assert.throws(() => buildResidualCureSettlement(mut({ claimDigest: D1 }).deps, { cureActId: "A", evidenceRef: "F2" }), (e: unknown) => e instanceof CureRefusalError, "claim digest mismatch");
+  // A2: the evidence finding must be DURABLE in the prefix
+  assert.throws(() => buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "F-forged" }), (e: unknown) => e instanceof CureRefusalError && /validated prefix/.test((e as Error).message));
+});
+
+test("P2-5 analog fresh route: filing act at/before the cure act refused", () => {
+  // filing act appended BEFORE the cure act
+  const h = freshHarness();
+  const rec = h.prefix.find((r) => r.id === "AF1") as CurePrefixRecord;
+  const clone: CurePrefixRecord[] = [rec, ...h.prefix.filter((r) => r.id !== "AF1")];
+  const h2 = freshHarness();
+  h2.prefix.length = 0;
+  h2.prefix.push(...clone);
+  assert.throws(() => buildResidualCureSettlement(h2.deps, { cureActId: "A", evidenceRef: "F2" }), (e: unknown) => e instanceof CureRefusalError && /strictly after/.test((e as Error).message));
 });
 
 /* ============== X-3 · TA marker enforcement sites ==================== */
