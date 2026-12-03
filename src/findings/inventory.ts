@@ -105,7 +105,7 @@ function refusalRow(code: string): ConditionInventoryRow {
     boundary: REFUSAL_BOUNDARY,
     detectingCheck: null,
     consumers: ["intake.ts", "faults.ts"],
-    closerKind: "filing-integrity-disposition",
+    closerKind: "owner-act",
     closerPhase: null,
     ndrs: REFUSAL_NDRS,
   };
