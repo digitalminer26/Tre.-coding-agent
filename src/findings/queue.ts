@@ -42,6 +42,7 @@
  */
 
 import { effectException, type DeferredEffectClass } from "./fold.js";
+import { conditionByCode, registerCondition } from "./records.js";
 
 /* ────────────────────────────────────────────────────────────────────────
  * Identity & entry shapes (§14.12.2 identity inventory, v9 c7-B3;
@@ -1397,6 +1398,46 @@ export function stallVerdict(anchor: WaitAnchor, nowMs: number, quiesceWaitMaxMs
   const waited = nowMs - anchor.anchorTs;
   if (waited >= quiesceWaitMaxMs) return { state: "convert-to-needs-owner", waitedMs: waited };
   return { state: "waiting", waitedMs: waited };
+}
+
+/* ────────────────────────────────────────────────────────────────────────
+ * NDR-q stall-row emitter seam (G1 mapping row q, c4 MAJOR-1 fix):
+ * the queue owns the `quiesce-stall` condition and registers it
+ * AGAINST the SINGLE SHARED SOURCE in records.ts (register-if-absent
+ * — the seed carries the code; a repeat emission must never throw
+ * through the drain). Enumerating the inventory from fold.ts alone
+ * would miss this condition and the hold — the both-emitter test
+ * pins each emitter module imports `registerCondition`.
+ * ──────────────────────────────────────────────────────────────────────── */
+
+/** The condition code this seam registers (the seed code in
+ * records.ts — named so the emitter and the inventory row agree). */
+export const QUIESCE_STALL_CONDITION_CODE = "quiesce-stall";
+
+export type StallEmissionOutcome =
+  /** The condition was NOT in the registry — this emission
+   * registered it (first emitter wins). */
+  | { state: "registered"; code: string }
+  /** The condition was already registered (the seed path) — the
+   * emission is a no-op against the shared source. */
+  | { state: "already-registered"; code: string };
+
+/** Emit the quiesce-stall condition against the canonical condition
+ * list at a `convert-to-needs-owner` verdict (register-if-absent;
+ * deterministic, no clock, no I/O — the DURABLE record append of the
+ * `quiesce-stall` needs-owner fact is the caller's job; this seam
+ * keeps the CONDITION registry honest). */
+export function emitStallCondition(): StallEmissionOutcome {
+  if (conditionByCode(QUIESCE_STALL_CONDITION_CODE) !== null) {
+    return { state: "already-registered", code: QUIESCE_STALL_CONDITION_CODE };
+  }
+  registerCondition({
+    code: QUIESCE_STALL_CONDITION_CODE,
+    text: "drain stalled past quiesceWaitMaxMs — durable quiesce-stall needs-owner record; closes when the stalled condition drains (no act)",
+    faultClass: "O",
+    ref: "NDR-q / §14.12.2 B row (conversion rule)",
+  });
+  return { state: "registered", code: QUIESCE_STALL_CONDITION_CODE };
 }
 
 /**

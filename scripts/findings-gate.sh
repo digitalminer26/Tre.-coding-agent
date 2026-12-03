@@ -20,6 +20,7 @@ node --test dist/test/findings-records.test.js dist/test/findings-intake.test.js
   dist/test/findings-queue.test.js dist/test/findings-finalization-driver.test.js \
   dist/test/findings-disposition.test.js dist/test/findings-faults.test.js \
   dist/test/findings-adjudicate.test.js dist/test/findings-duty.test.js \
+  dist/test/findings-inventory.test.js \
   dist/test/adjudicate-mutate-isolation.test.js
 if [ "$1" != "--no-mutate" ]; then
   python3 scripts/findings-mutate.py

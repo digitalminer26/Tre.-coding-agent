@@ -42,6 +42,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { conditionByCode, registerCondition } from "./records.js";
 
 /**
  * A finalization obligation (NDR-m — schema §14.12.2): the owed item a
@@ -1582,6 +1583,65 @@ export function settlementObligationOf(
     kind: "settlement",
     description: `settlement-of ${o.key}`,
   };
+}
+
+/* ────────────────────────────────────────────────────────────────────────
+ * NDR-q hold-row emitter seam (G1 mapping row q, c5 MAJOR fix): the
+ * G1 EMITTER for the `finding-hold` canonical condition is REAL. A
+ * conforming `finding-hold` record (§14.12.4 wire kind, shipped step
+ * 1) registers the hold condition against the SINGLE SHARED SOURCE in
+ * records.ts (register-if-absent — the seed already carries it; a
+ * later dynamic registration with a taken code would otherwise THROW,
+ * and an emitter must never crash the fold on a repeat). Only the
+ * sign-off-counting semantics and the `finding-hold-lift` CLOSER
+ * TRANSITION land with G3 (inventory row `closerPhase: "G3"`); the
+ * exit stays expressible over G1's vocabulary (the lift wire type
+ * shipped step 1 so the row's closer ref resolves).
+ * ──────────────────────────────────────────────────────────────────────── */
+
+/** The condition code this seam registers (also the seed code in
+ * records.ts — named here so the emitter and the inventory row agree
+ * on one literal). */
+export const FINDING_HOLD_CONDITION_CODE = "finding-hold";
+
+/** A minimal structural view of a `finding-hold` record (the seam
+ * avoids importing the full Envelope type surface: the emitter only
+ * needs the discriminator + the finding it holds). */
+export interface FindingHoldEmissionInput {
+  readonly kind: string;
+  readonly findingId: string;
+}
+
+export type HoldEmissionOutcome =
+  /** The condition was NOT in the registry — this emission
+   * registered it (first emitter wins; impossible today because the
+   * records.ts seed carries the code, kept for a registry a host
+   * builds without the seed). */
+  | { state: "registered"; code: string }
+  /** The condition was already registered (the seed path) — the
+   * emission is a no-op against the shared source. */
+  | { state: "already-registered"; code: string }
+  /** The record is not a `finding-hold` (kind mismatch) — nothing
+   * was registered; a conforming consumer filters before emitting. */
+  | { state: "not-a-hold" };
+
+/** Emit a `finding-hold` record against the canonical condition list
+ * (register-if-absent; deterministic, no clock, no I/O). */
+export function emitHoldCondition(
+  record: FindingHoldEmissionInput,
+): HoldEmissionOutcome {
+  if (record.kind !== "finding-hold") return { state: "not-a-hold" };
+  if (record.findingId.length === 0) return { state: "not-a-hold" };
+  if (conditionByCode(FINDING_HOLD_CONDITION_CODE) !== null) {
+    return { state: "already-registered", code: FINDING_HOLD_CONDITION_CODE };
+  }
+  registerCondition({
+    code: FINDING_HOLD_CONDITION_CODE,
+    text: "active finding-hold — held finding counts as sign-off holder until the owner finding-hold-lift record (closer: G3)",
+    faultClass: "O",
+    ref: "NDR-q hold row / §14.12.2 O row",
+  });
+  return { state: "registered", code: FINDING_HOLD_CONDITION_CODE };
 }
 
 /* ────────────────────────────────────────────────────────────────────────

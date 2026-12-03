@@ -204,8 +204,38 @@ else
   NDR_STATUS=0
 fi
 
-if [ "$DEPS_STATUS" -ne 0 ] || [ "$SCAN_STATUS" -ne 0 ] || [ "$CC_STATUS" -ne 0 ]; then
-  echo "quality-check: FAILED — dependency freeze, source scan, and/or contract check failed (see messages above)" >&2
+# Check 10 — NDR id coverage (mapping Q4, CONFIRMED with the step-9
+#    refinement): every NDR id (a…v) appears BOTH in src/findings/ (the
+#    rule's implementation home) AND in a test name (test("…") in
+#    test/*.ts, case-insensitive). HARD-ENFORCED once
+#    src/findings/inventory.ts exists (step 9 closes the id set — the
+#    mechanical analogue of NDR-q condition totality); informational
+#    before it (a mid-build hard check would fail by design and pressure
+#    skipping tests).
+NDR10_STATUS=0
+NDR10_FAIL=""
+if [ -d "$ROOT/src/findings" ]; then
+  for l in a b c d e f g h i j k l m n o p q r s t u v; do
+    grep -qiE "ndr-${l}([^[:alpha:]]|$)" "$ROOT"/src/findings/*.ts 2>/dev/null \
+      || NDR10_FAIL="$NDR10_FAIL ndr-$l(src)"
+    grep -h '^test(' "$ROOT"/test/*.ts 2>/dev/null \
+      | grep -qiE "ndr-${l}([^[:alpha:]]|$)" \
+      || NDR10_FAIL="$NDR10_FAIL ndr-$l(test-name)"
+  done
+  if [ -n "$NDR10_FAIL" ]; then
+    if [ -f "$ROOT/src/findings/inventory.ts" ]; then
+      NDR10_STATUS=1
+      echo "quality-check: check 10 FAILED — NDR id coverage gaps (step 9 closed the id set):$NDR10_FAIL" >&2
+    else
+      echo "quality-check: NOTE (informational, pre-step-9) — NDR id coverage gaps:$NDR10_FAIL" >&2
+    fi
+  else
+    echo "quality-check: check 10 OK — all 22 NDR ids covered in src/findings and a test name" >&2
+  fi
+fi
+
+if [ "$DEPS_STATUS" -ne 0 ] || [ "$SCAN_STATUS" -ne 0 ] || [ "$CC_STATUS" -ne 0 ] || [ "$NDR10_STATUS" -ne 0 ]; then
+  echo "quality-check: FAILED — dependency freeze, source scan, contract, and/or NDR-coverage check failed (see messages above)" >&2
   exit 1
 fi
 exit 0
