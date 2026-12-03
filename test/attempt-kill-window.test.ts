@@ -176,9 +176,11 @@ describe("W2: real SIGTERM-ignoring worker — runner stop() escalates to a REAL
     // the SIGKILL group sweep is what actually killed it.
     const stop = await runner.stop(h);
     assert.equal(stop.escalated, true, "TERM-ignoring worker forces the SIGKILL sweep");
-    assert.equal(stop.stopped, true, "child + group confirmed gone (kill(-pgid,0) -> ESRCH)");
-    assert.equal(stop.groupStatus, "reaped");
-    assert.equal(stop.signal, "SIGKILL");
+    // audit c8: the FIRST-stop face flaked under full-suite load with no
+    // captured verdict — same additive full-result diagnostic as stop2.
+    assert.equal(stop.stopped, true, `child + group confirmed gone (kill(-pgid,0) -> ESRCH); stop verdict: ${JSON.stringify(stop)}`);
+    assert.equal(stop.groupStatus, "reaped", `stop verdict: ${JSON.stringify(stop)}`);
+    assert.equal(stop.signal, "SIGKILL", `stop verdict: ${JSON.stringify(stop)}`);
     assert.equal(psAlive(h.pid), false, "ps independently confirms the REAL pid is dead");
     assert.equal(groupAlive(h.pid), false, "kill(-pgid,0) confirms the REAL group is gone");
 
@@ -256,7 +258,7 @@ describe("W3: worker SIGKILLed, supervisor restarts — journal-first reconcile 
     assert.equal(h2.attemptId, "t1-a2");
     assert.notEqual(h2.pid, pid);
     const stop2 = await runner2.stop(h2);
-    assert.equal(stop2.stopped, true);
+    assert.equal(stop2.stopped, true, `stop2 verdict: ${JSON.stringify(stop2)}`);
 
     const recs = await attemptRecords(episodeId);
     assert.ok(recs.some((r) => r.attemptId === "t1-a1" && r.spawnOutcome === "ok" && r.pid === pid),
@@ -326,7 +328,7 @@ describe("W4: REAL group survivor — leader SIGKILLed, grandchild keeps the ses
     const h2 = track(await runner.run(task));
     assert.equal(h2.attemptId, "t1-a2");
     const stop2 = await runner.stop(h2);
-    assert.equal(stop2.stopped, true);
+    assert.equal(stop2.stopped, true, `stop2 verdict: ${JSON.stringify(stop2)}`);
   });
 });
 
@@ -455,7 +457,7 @@ describe("F17: hostile state.json row vs journal + REAL ps truth", () => {
     await waitPid(decoy.pid!, "alive");
 
     const stop = await runner.stop(dead);
-    assert.equal(stop.stopped, true, "cohort proven dead by real group death");
+    assert.equal(stop.stopped, true, `cohort proven dead by real group death; stop verdict: ${JSON.stringify(stop)}`);
 
     // Hostile cache row: claims the LIVE decoy pid belongs to the dead cohort.
     const statePath = join(root, episodeId, "state.json");
@@ -490,7 +492,7 @@ describe("F17: hostile state.json row vs journal + REAL ps truth", () => {
     // Remove the poison the supported way (stop the decoy's own cohort),
     // then the confirmation succeeds against real death.
     const stop2 = await runner.stop(decoy);
-    assert.equal(stop2.stopped, true);
+    assert.equal(stop2.stopped, true, `stop2 verdict: ${JSON.stringify(stop2)}`);
     await waitPid(decoy.pid!, "dead");
     const conf = await runner.confirmStopped(t1, dead.attemptId, `real ps truth: journalled pid ${dead.pid} ESRCH; the decoy hint pid ${decoy.pid} was stopped via its own cohort and now probes dead`);
     assert.equal(conf.confirmation, true);

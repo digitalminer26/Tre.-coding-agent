@@ -122,9 +122,9 @@ const POST_KILL_EXIT_WAIT_MS = 2_000;
  *  settles it: the DIRECT child (leader) is reaped by the exit event,
  *  but the PGID stays pinned against reuse while ANY group member is
  *  still unreaped, so every re-probe addresses the same group we just
- *  swept (read-only, never signals). A group that survives the grace
- *  is genuinely alive/foreign and lands on the honest "unknown"
- *  (fence holds).
+ *  swept (read-only, never signals). A group unsettled at the deadline
+ *  is indistinguishable from a foreign one and lands on the honest
+ *  "unknown" — the fence holds either way (audit c8 §2 precision).
  *  2026-12 (audit c5, W2 flake): raised 250 -> 1000. Observed under
  *  concurrent-compile load the sleep-child of a TERM-ignoring worker
  *  took longer than 250ms (but well under 1s) to be reaped after the
@@ -997,14 +997,25 @@ export class AttemptRunner {
     // just killed. Re-probing is safe HERE because the leader was reaped by
     // OUR sweep and any surviving member pins the number against reuse until
     // the group empties: poll (read-only, never signals) until the verdict
-    // settles or the grace expires. A group that survives the grace is
-    // genuinely alive/foreign and lands on the pre-existing honest verdicts
-    // below (unknown, fence holds) — the grace only costs 25ms-per-tick
-    // latency on the race path.
-    if (verdict === "alive") {
+    // settles or the grace expires. A group still unsettled when the
+    // grace expires keeps the pre-existing honest verdicts below
+    // ("unknown"/alive-under-reaped-leader, stopped:false, fence
+    // holds) — a genuinely foreign group and a slow-dying member are
+    // indistinguishable at a deadline, and BOTH land on the same
+    // conservative answer (audit c8 §2 precision) — the grace only
+    // costs 25ms-per-tick latency on the race path.
+    if (verdict !== "reaped") {
       const graceDeadline = Date.now() + STOP_GROUP_GRACE_MS;
-      while (verdict === "alive" && Date.now() < graceDeadline) {
+      while (verdict !== "reaped" && Date.now() < graceDeadline) {
         await delay(25);
+        // audit c8: retry "unknown" too, not just "alive". A transient
+        // probe anomaly (anything the kill(2)/oracle turn into the
+        // honest "unknown") used to return instantly without re-probing
+        // — the W2 first-stop flake failed in ~200ms, i.e. on such a
+        // fast unknown, not a grace-expired alive. Re-probing unknown
+        // is as safe as re-probing alive: read-only, same pinned
+        // number; a post-grace unknown still lands on the same honest
+        // stopped:false (fence holds).
         verdict = this.probeGroup(entry);
       }
     }
