@@ -1,3 +1,53 @@
+## 2026-12-03 — G1 STEP 9 Terra AUDIT ROUND 2 (over fold `41b7d51`): CHANGES REQUESTED → 2 MAJORs fixed, re-gate green
+
+- **Audit (Terra step-9 round 2, report `docs/audits/g1s9-r2-terra-audit.txt`,
+  prompt `docs/audits/g1s9-r2-terra-audit-prompt.txt`):** independent
+  re-verification of fold `41b7d51` BY EXECUTION (all six round-1 fixes,
+  attack probes on the new seams, full gate + mutation reproduction in an
+  isolated copy). Verdict: CHANGES REQUESTED — both round-1 code fixes
+  and the register-derivation check held under attack (the NDR-w inverse
+  check, both absent-branch no-op mutants, blank-boundary attack, and
+  check-10 removal attack were all killed; 3,615/0/14 and the 69-mutant
+  sweep reproduced), but two MAJORs stood.
+- **MAJOR 1 — false fold-ledger prose (`HANDOFF.md`, round-1 entry):**
+  the entry recorded the `cure-locked-pair` closerKind as
+  `"residual-cure-cancel"` — NOT a member of `RECORD_KIND_CLOSED_SET`
+  (dist probe: `false`). Shipped code was RIGHT (`closerKind:
+  "owner-act"` — the owner-act KIND carrying the `residual-cure-cancel`
+  OP from `OWNER_ACT_OPS_CLOSED_SET`); the LEDGER described code that
+  does not exist. Corrected in place (this is the ledger-is-load-bearing
+  rule: a false ledger claim is itself MAJOR). The entry's hygiene-test
+  claim was also over-scoped ("every row's boundary cites its OWN
+  closerKind") — the shipped test is row-scoped to `residual-inherited`;
+  a blanket assertion would be FALSE (owner-act rows name their closing
+  OP, not the literal kind — 13 of 17 rows). Ledger corrected; the test
+  stays row-scoped (the mis-cited-evidence class guard, not a general
+  guarantee).
+- **MAJOR 2 — SEEDED private registry defeats the LIVE-view pin
+  (`test/findings-inventory.test.ts`):** replacing queue.ts's
+  `LIVE_CONDITION_REGISTRY` with a fresh registry SEEDED from
+  `conditions()` kept the inventory suite 13/13 green (round-1's empty-
+  private-view attack was killed; a seeded one preserved every observable
+  while writes silently diverged from the totality authority). Fix: new
+  behavioral DELEGATION test — for BOTH modules' LIVE views: reads
+  resolve to the SAME frozen entries as the canonical list, a probe
+  registered THROUGH the view is visible in `conditions()` + collides
+  there via the canonical `registerCondition`, and canonical-side
+  registrations are visible through the view (shared state both ways).
+  It runs LAST in the file (mutates the live registry with test-only
+  fixture codes; `node --test` file isolation protects other suites).
+  **Mutant kill VERIFIED in a scratch copy:** seeded-private views in
+  queue.ts AND fold.ts both FAIL the delegation test (13 pass/1 fail).
+- **Re-gate:** build clean; inventory 14/14; full `npm test` 3,630 tests
+  — 3,616 pass / 0 fail / 14 skipped; quality-check OK (check 10: 22
+  register-derived ids); contract-check OK (40 checks, v38);
+  g1-ndr-selfcheck PASS (22); full findings mutation gate ALL KILLED
+  (log `.terra-audit/` retained locally).
+- **Process notes:** the round-2 one-shot died once on a transient
+  `stream ended without a terminal event` (provider hiccup; a fresh
+  session file succeeded). The auditor ran everything under
+  `.terra-audit/r2copy`; live tree untouched by the audit itself.
+
 ## 2026-12-03 — G1 STEP 9 Terra AUDIT + FOLD (`5fdd28b`..): CHANGES REQUESTED → all findings triaged & fixed, full re-gate green
 
 - **Audit (Terra step-9, report `docs/audits/g1s9-terra-audit.txt`, prompt
@@ -8,11 +58,18 @@
   filed alongside the triage below.
 - **MAJOR 1 — `cure-locked-pair` closer refs (`inventory.ts`):** the row's
   `closerKind`/`closerPhase` were `null`, silently exempting it from the
-  closer-ref resolution test. Fixed: `closerKind:
-  "residual-cure-cancel"`, `closerPhase: "2026-11-22"` (the docs/11 §14.12
-  locked-pair row names `residual-cure-cancel {cureActId}` as the exit —
-  the owner op that terminalizes an unsettled cure and re-eligibilizes the
-  pair; the CANCELLATION record itself is the clearing evidence).
+  closer-ref resolution test. Fixed: `closerKind: "owner-act"`,
+  `closerPhase: "2026-11-22"` — the closer is the owner-act KIND carrying
+  the `residual-cure-cancel` op (docs/11 §14.12 locked-pair row: that op
+  `{cureActId}` terminalizes an unsettled cure and re-eligibilizes the
+  pair; the op is in `OWNER_ACT_OPS_CLOSED_SET`, NOT a record kind of its
+  own, so the RESOLVING closerKind is `owner-act` — the act record itself
+  is the clearing evidence), pinned by the closer-ref test asserting the
+  boundary names the `residual-cure-cancel` op + the date-shaped phase.
+  (Round-2 ledger correction: an earlier draft of this entry recorded the
+  OP NAME as the closerKind — `residual-cure-cancel` is not a member of
+  `RECORD_KIND_CLOSED_SET`; shipped code was right, the ledger prose was
+  not.)
 - **MAJOR 2 — escape-hatch closed (`test/findings-inventory.test.ts`):**
   the closer-resolution assertion skipped null-closerKind rows, so a null
   was free. New test: a row with `closerKind: null` MUST document its
@@ -36,8 +93,10 @@
   (the NDR-u two-phase protocol clears via `residual-cure-settlement`;
   "residual-re-resolution" is the superseded v9 route NAME from the
   docs/11 §14.10.3 prose). Boundary rewritten to name the settlement
-  record; new hygiene test asserts every row's boundary cites its OWN
-  closerKind and the fabricated string is gone.
+  record; new test pins THAT row's boundary citing its own closerKind +
+  the fabricated string gone (row-scoped guard for the mis-cited-evidence
+  class — NOT a general every-row guarantee: owner-act rows name their
+  closing OP in the boundary, not the literal kind).
 - **MINOR — HANDOFF `50d0242` ledger correction:** the entry claimed
   `filing-integrity-disposition` was "NOT a G1 record kind" — FALSE: it
   IS in `RECORD_KIND_CLOSED_SET`. The `refused:*` fold was right for the

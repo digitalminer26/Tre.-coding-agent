@@ -24,6 +24,7 @@ import { fileURLToPath } from "node:url";
 import {
   conditions,
   conditionByCode,
+  registerCondition,
   RECORD_KIND_CLOSED_SET,
   makeIsolatedConditionRegistry,
 } from "../src/findings/records.js";
@@ -36,10 +37,12 @@ import {
 import {
   emitHoldCondition,
   FINDING_HOLD_CONDITION_CODE,
+  LIVE_CONDITION_REGISTRY as LIVE_FOLD_CONDITION_REGISTRY,
 } from "../src/findings/fold.js";
 import {
   emitStallCondition,
   QUIESCE_STALL_CONDITION_CODE,
+  LIVE_CONDITION_REGISTRY as LIVE_QUEUE_CONDITION_REGISTRY,
 } from "../src/findings/queue.js";
 
 const SRC_DIR = path.resolve(
@@ -280,6 +283,9 @@ test("step-9 audit fold: a row's boundary names its OWN closer kind as the clear
   // the clearing evidence while its closerKind (and docs/11) name the
   // `residual-cure-settlement` record — a reader of the purported
   // totality authority would hunt for a record that does not exist.
+  // SCOPED to this row (round-2 fold): owner-act rows correctly name
+  // their closing OP (e.g. `residual-cure-cancel`), not the literal
+  // kind, so a blanket every-row assertion would be false.
   const row = conditionInventoryRow("residual-inherited");
   assert.ok(row, "residual-inherited row exists");
   assert.ok(
@@ -290,6 +296,77 @@ test("step-9 audit fold: a row's boundary names its OWN closer kind as the clear
     !row!.boundary.includes("residual-re-resolution"),
     "the fabricated `residual-re-resolution` reference is gone",
   );
+});
+
+/* ── LIVE-view delegation: the seam registers against THE registry ──
+ * Round-2 audit MAJOR: the import-regex check alone does NOT pin the
+ * LIVE views — replacing `LIVE_CONDITION_REGISTRY` in queue.ts with a
+ * fresh private registry SEEDED from `conditions()` kept the whole
+ * suite green (reads answer from the seed; writes land in private
+ * storage and diverge from the totality authority). The assertion
+ * below is behavioral: a probe registered through each module's LIVE
+ * view must be visible in the canonical list (and collide there), and
+ * a canonical registration must be visible through the LIVE view.
+ * This runs LAST in the file: it mutates the live registry with
+ * test-only fixture codes, so no earlier assertion in this file (and
+ * no other test FILE — `node --test` isolates files into processes)
+ * can observe it. */
+
+test("step-9 round-2 fold: both LIVE registry views DELEGATE to the canonical shared source", () => {
+  const viewOf = (mod: string, view: typeof LIVE_QUEUE_CONDITION_REGISTRY) => {
+    // 1. Reads delegate: an existing canonical code is visible.
+    const seededSeed = conditions().find((c) => c.code === "quiesce-stall");
+    assert.ok(seededSeed, "quiesce-stall is canonical");
+    assert.equal(
+      view.byCode("quiesce-stall"),
+      seededSeed,
+      `${mod} LIVE view reads resolve to the SAME frozen entries as the canonical list (not copies)`,
+    );
+    // 2. Writes through the LIVE view land in the canonical list.
+    const probeCode = `test-only-live-view-delegation-${mod}`;
+    const registered = view.register({
+      code: probeCode,
+      text: "round-2 delegation probe — not a schema condition",
+      faultClass: "O",
+      ref: "test/findings-inventory.test.ts",
+    });
+    assert.ok(
+      conditions().some((c) => c.code === probeCode),
+      `${mod} LIVE view registration is visible in the canonical list (a SEEDED private view fails HERE — the round-2 MAJOR)`,
+    );
+    assert.equal(
+      conditionByCode(probeCode),
+      registered,
+      `${mod} LIVE view registration is findable via the canonical lookup (same entry)`,
+    );
+    // 3. Canonical registration is visible through the LIVE view, and
+    //    the LIVE view shares the exactly-once discipline.
+    const probeCode2 = `test-only-canonical-side-${mod}`;
+    const canonicalProbe = registerCondition({
+      code: probeCode2,
+      text: "round-2 delegation probe (canonical side) — not a schema condition",
+      faultClass: "O",
+      ref: "test/findings-inventory.test.ts",
+    });
+    assert.equal(
+      view.byCode(probeCode2),
+      canonicalProbe,
+      `${mod} LIVE view sees canonical registrations (shared state both directions)`,
+    );
+    assert.throws(
+      () =>
+        registerCondition({
+          code: probeCode,
+          text: "collision probe",
+          faultClass: "A",
+          ref: "test",
+        }),
+      /already registered/,
+      `${mod} LIVE-registered code collides in the CANONICAL registry (writes truly reached the shared source)`,
+    );
+  };
+  viewOf("queue", LIVE_QUEUE_CONDITION_REGISTRY);
+  viewOf("fold", LIVE_FOLD_CONDITION_REGISTRY);
 });
 
 /* ── row hygiene: consumers name real modules; codes unique ────────── */

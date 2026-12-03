@@ -1,0 +1,105 @@
+# g1s9 STEP-9 fold audit — round 2 over the audit fold `41b7d51` (terra, detached)
+
+You are an INDEPENDENT AUDITOR with FULLY ADVERSARIAL posture over the
+FOLD commit `41b7d51` (HEAD; parent `5fdd28b`), which claims to fix every
+finding of your round-1 audit of the step-9 increment. Trust nothing
+without re-execution. READ-ONLY: NEVER edit or create ANY tracked file
+(a tracked-file write is a run violation). You MAY run build, tests, the
+full mutation gate, quality-check, and write scratch Node probes, but
+ONLY under `.terra-audit/` (untracked; create it if absent). Repo:
+/Users/xilcilus/projects/Tre.-coding-agent.
+
+ROUND-1 CONTEXT (read in order):
+- docs/audits/g1s9-terra-audit.txt — YOUR round-1 report (the findings
+  under re-verification; judge the CURRENT state, prior history is
+  context only).
+- docs/audits/g1s9-terra-audit-prompt.txt — round-1 instructions (the
+  increment scope and the register clauses still apply).
+- HANDOFF.md 2026-12-03 fold entry (top) — the fold's claims, verbatim.
+- git show 41b7d51 — the fold diff (9 files: inventory.ts, records.ts,
+  queue.ts, fold.ts, test/findings-inventory.test.ts,
+  scripts/quality-check.sh, HANDOFF.md, + the two filed round-1 audit
+  artifacts under docs/audits/).
+
+THE FOLD'S CLAIMS TO VERIFY (each by EXECUTION, not reading):
+
+1. MAJOR 1 — cure-locked-pair closer refs: the row now carries
+   closerKind "residual-cure-cancel" + closerPhase "2026-11-22", and
+   that string RESOLVES in RECORD_KIND_CLOSED_SET (probe from dist).
+   SEMANTIC CHECK vs docs/11 §14.12 locked-pair row: is
+   residual-cure-cancel truly that condition's closing act and the
+   cancellation record its clearing evidence (owner op per NDR-u (4))?
+   Does the boundary text name its own closerKind (the round-2 hygiene
+   test asserts this)?
+
+2. MAJOR 2 — null-closer escape hatch: the new test asserts a row with
+   closerKind null must document its no-act closer in boundary text.
+   ATTACK: in a scratch COPY of the repo, blank a null-closer row's
+   boundary justification (e.g. quiesce-stall) — does the test fail?
+   Also confirm the remaining null rows are legitimately no-act.
+
+3. MAJOR 3 — seed-masked emitter no-op (round 1's NEW REGRESSION
+   CLASS): ConditionRegistryView + makeIsolatedConditionRegistry in
+   records.ts; emitStallCondition/emitHoldCondition take an injectable
+   view defaulting to the LIVE source. VERIFY BY MUTATION:
+   (a) replace the absent-branch register with an unconditional
+   "already-registered" return in a scratch copy — the isolated-registry
+   test MUST fail (round 1 proved it survived pre-fold; the fold claims
+   the kill);
+   (b) same no-op mutant for emitHoldCondition;
+   (c) confirm production default is behavior-unchanged (no test that
+   passes ONLY because of the injection seam's presence);
+   (d) the emitter-seam test pins that queue.ts and fold.ts still
+   import registerCondition directly and their LIVE_* views are built
+   from that import — attack: rewrite the LIVE view in queue.ts to a
+   fresh private registry (breaking the shared-source guarantee) and
+   see whether ANY test notices. If none does, that is a finding.
+   Report which attacks were killed and which survived.
+
+4. MINOR — residual-inherited boundary: the fabricated
+   `residual-re-resolution` reference is gone from inventory.ts and the
+   boundary names residual-cure-settlement (a real kind in
+   RECORD_KIND_CLOSED_SET — probe); docs/11 prose mentions of the v9
+   route NAME (historical context) must remain untouched — they are
+   legitimate.
+
+5. MINOR — HANDOFF ledger correction: the 50d0242 entry now states
+   filing-integrity-disposition IS in RECORD_KIND_CLOSED_SET (probe to
+   confirm) and distinguishes the two concepts per the registry text.
+
+6. MINOR — check 10 register-derivation: the NDR id set is now parsed
+   from docs/11-orchestrator-schema.md definition lines, not hardcoded.
+   ATTACKS: (a) current set passes; (b) in a scratch copy, remove an
+   id's src AND test coverage — check 10 FAILS; (c) in a scratch copy,
+   APPEND a fake "- **NDR-w — TEST**" register line while src/test
+   lack w — check 10 FAILS (this is the inverse-coverage half the
+   round-1 finding named; if it passes vacuously, the fix is partial
+   and that is a finding); (d) confirm the regex can't miss real
+   register lines (count: selfcheck says 22 entries — does check 10
+   derive exactly those 22?).
+
+7. REGRESSION SWEEP over the whole fold diff: run npm test (full),
+   quality-check, contract-check, g1-ndr-selfcheck, and the complete
+   scripts/findings-gate.sh mutation sweep on a scratch copy (NEVER
+   mutate the live tree — copy the repo under .terra-audit/ for any
+   mutation work, per round-1 practice). Confirm the fold's claimed
+   counts (3615 pass / 0 fail / 14 skipped; ALL MUTANTS KILLED) —
+   report your reproduced numbers; a mismatch is a finding. Check for
+   mutant residue, journal corruption, or tracked-file drift after
+   your own probing (git status must end clean of YOUR actions — you
+   may leave files ONLY under .terra-audit/).
+
+8. LEDGER vs REALITY: the HANDOFF fold entry's claims (test counts,
+   mutant kills, file line counts, the "mutant kill VERIFIED by
+   injecting the audit's no-op" claim) — spot-check each; a false
+   ledger claim is a MAJOR (this repo's ledger is load-bearing).
+
+OUTPUT CONTRACT (same as round 1):
+- Begin with `VERDICT: APPROVE` or `VERDICT: CHANGES REQUESTED`.
+- If CHANGES REQUESTED: findings as a list, each with severity
+  (MAJOR/MINOR), file:line, one-paragraph scenario, affected NDRs,
+  blast radius, confidence, suggested_fix. Severest first.
+- Then an `Inventory:` paragraph: what you executed (commands, probe
+  counts, reproduced test numbers, which attacks were killed/survived),
+  and any process incidents (lock files, sandbox denials).
+- No tracked file edited. Scratch ONLY under .terra-audit/.
