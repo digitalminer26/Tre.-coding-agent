@@ -131,8 +131,14 @@ const POST_KILL_EXIT_WAIT_MS = 2_000;
  *  group SIGKILL, and the honest post-grace verdict flipped a
  *  demonstrably-dead group to unknown/stopped:false. The grace is
  *  signal-free and the number stays pinned, so the longer window
- *  costs nothing but the (rare) race latency. */
-const STOP_GROUP_GRACE_MS = 1_000;
+ *  costs nothing but the (rare) race latency.
+ *  2026-12 (audit c7, W2 takeover face): stop2.stopped flipped false
+ *  once under double-tsc load (the FIRST stop passed; 13 reproduction
+ *  iterations with the same pressure pattern did not recur — the race
+ *  is still open, just rarer than 1s). Raised 1000 -> 2000: same
+ *  signal-free, number-pinned posture; the attempt-kill-window test
+ *  now captures the FULL verdict on any future failure. */
+const STOP_GROUP_GRACE_MS = 2_000;
 
 /** Task identity for one run/resume. `session` is the worker session FILE
  *  path — the resource the ownership fence is drawn on (§14.5 pairs

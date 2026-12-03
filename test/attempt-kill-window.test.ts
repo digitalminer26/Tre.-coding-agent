@@ -207,7 +207,10 @@ describe("W2: real SIGTERM-ignoring worker — runner stop() escalates to a REAL
     assert.notEqual(h2.pid, h.pid);
     assert.notEqual(h2.pid, undefined);
     const stop2 = await runner.stop(h2);
-    assert.equal(stop2.stopped, true);
+    // audit c7: capture the FULL verdict on failure (the c5 grace fix
+    // covers the first-stop face; this takeover face flaked once under
+    // double-tsc load with no diagnostics). The assertion is unchanged.
+    assert.equal(stop2.stopped, true, `takeover stop2 verdict: ${JSON.stringify(stop2)}`);
 
     const after = await attemptRecords(episodeId);
     assert.ok(after.filter((r) => r.attemptId === "t1-a2").length >= 2, "the takeover journalled its own intent + resolve");
