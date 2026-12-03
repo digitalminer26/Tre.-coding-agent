@@ -1010,10 +1010,15 @@ export class AttemptRunner {
         await delay(25);
         // audit c8: retry "unknown" too, not just "alive". A transient
         // probe anomaly (anything the kill(2)/oracle turn into the
-        // honest "unknown") used to return instantly without re-probing
-        // — the W2 first-stop flake failed in ~200ms, i.e. on such a
-        // fast unknown, not a grace-expired alive. Re-probing unknown
-        // is as safe as re-probing alive: read-only, same pinned
+        // honest "unknown") used to return instantly without re-probing.
+        // The W2 first-stop flake failed in ~200ms — CONSISTENT with
+        // such a fast unknown (a grace-expired alive cannot occur
+        // that fast), but NOT proof of it: the failing assertion
+        // captured no verdict, so the actual path is unestablished
+        // (audit post-review F2 — hypothesis, not root cause; the
+        // full-result stop() captures added to the W-suite are what
+        // will identify the path on recurrence). Re-probing unknown
+        // is safe regardless: read-only, same pinned
         // number; a post-grace unknown still lands on the same honest
         // stopped:false (fence holds).
         verdict = this.probeGroup(entry);

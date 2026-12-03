@@ -612,6 +612,14 @@ export function validateCureConfirmation(
   }
   // clause P1-3: at most ONE unsettled, un-cancelled cure per pair
   for (const act of opts.existingCures.values()) {
+    // audit c9 (post-review) F1: a duplicate-identity act hides
+    // payloads the index never retained, so pair visibility is NOT
+    // total on such a prefix — the scan refuses ANY new confirmation
+    // rather than reason from an incomplete pair view (fail closed;
+    // same posture as gateDuplicate/G-3).
+    if (act.duplicateIdentity) {
+      throw new CureRefusalError("cure-act-duplicate-identity", `act '${act.cureActId}': the prefix carries more than one owner-act with this id (malformed, fold c6-2) — pair uniqueness is not decidable, no new cure confirms (audit c9 F1)`);
+    }
     if (act.findingId === payload.findingId && act.survivorId === payload.survivorId && !act.cancelled && !act.settled) {
       throw new CureRefusalError("cure-forked", `an unsettled un-cancelled cure already exists for pair (${payload.findingId}, ${payload.survivorId}) — no forked cure`);
     }
@@ -651,6 +659,13 @@ export function appendCureAct(
   const payload = act.payload as ResidualCurePayload | undefined;
   if (!payload || typeof payload !== "object" || !payload.commitment) {
     throw new CureRefusalError("cure-commitment-malformed", "residual-cure act carries no payload/commitment");
+  }
+  // audit c9 F1 (face 3): the INCOMING act's own id colliding with a
+  // durable act is the malformedness this append would itself create
+  // — the generic index scan cannot see the incoming payload's pair,
+  // so the entry point refuses it directly before any validation.
+  if (deps.prefix().some((r) => r.kind === "owner-act" && r.op === "residual-cure" && r.id === act.id)) {
+    throw new CureRefusalError("cure-act-duplicate-identity", `act '${act.id}': a residual-cure owner-act with this id is already durable (ids are identity — the second is malformed, fold c6-2/audit c9 F1)`);
   }
   validateCureConfirmation(payload, {
     survivorRepro: opts.survivorRepro,
@@ -986,13 +1001,23 @@ export function validateCancel(
 
 /** Clause C-2 fold-effect view: after a cancel stands, the derived
  * settlement id is PERMANENTLY VACATED and the pair is re-eligible
- * once no un-cancelled unsettled cure remains for it. */
+ * once no un-cancelled unsettled cure remains for it.
+ * Audit c9 F1 (face 1): a duplicate-identity act in the view means
+ * the prefix is malformed AND the index retained only the first
+ * payload — pair visibility is not total, so eligibility is NOT
+ * decidable; refuse the question (throw) rather than answer true
+ * from an incomplete view (fail closed — the c7 probe's surviving
+ * face: pair (f2,s2) answered eligible while an invisible second
+ * act claimed it). */
 export function pairReEligible(
   acts: ReadonlyMap<string, CureActState>,
   findingId: string,
   survivorId: string,
 ): boolean {
   for (const act of acts.values()) {
+    if (act.duplicateIdentity) {
+      throw new CureRefusalError("cure-act-duplicate-identity", `act '${act.cureActId}': the prefix carries more than one owner-act with this id (malformed, fold c6-2) — pair eligibility is not decidable on such a prefix (audit c9 F1)`);
+    }
     if (act.findingId === findingId && act.survivorId === survivorId && !act.cancelled && !act.settled) return false;
   }
   return true;

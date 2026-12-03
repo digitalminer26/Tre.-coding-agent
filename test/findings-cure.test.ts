@@ -468,6 +468,42 @@ test("c6-2 duplicate owner-act identity: malformed prefix refuses EVERYTHING (no
     (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-act-duplicate-identity");
 });
 
+test("audit c9 F1: duplicate-identity fails CLOSED through the PAIR view — eligibility refuses, new confirmations refuse, the append entry refuses its own id collision", () => {
+  // The c6-2 fold covered the direct-op faces; the invisible face was
+  // the PAIR view: the index retains only the FIRST payload, so a
+  // second act's pair escaped the forked-cure scan and eligibility
+  // answered true from an incomplete view. All three faces now refuse.
+  const mk = (id: string, f: string, s: string) => cureAct(id, { payload: { findingId: f, survivorId: s, route: "accepted-fix", commitment: commitment(acceptedFixPreimage()) } });
+  const dupIndex = buildCureIndex([mk("A", "F1", "S1"), mk("A", "F2", "S2")] as CurePrefixRecord[]);
+  assert.equal(dupIndex.get("A")!.duplicateIdentity, true, "precondition: identity collision flagged");
+  // face 1: eligibility is NOT decidable on such a view — refuse, never true.
+  assert.throws(
+    () => pairReEligible(dupIndex, "F2", "S2"),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-act-duplicate-identity",
+    "the exact reproduced face: (F2,S2) invisible to the index must NOT answer eligible");
+  assert.throws(
+    () => pairReEligible(dupIndex, "F9", "S9"),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-act-duplicate-identity",
+    "even an unrelated pair refuses — pair visibility is not total on a malformed prefix");
+  // face 2: a NEW confirmation against such a live view refuses (P1-3 scan).
+  assert.throws(
+    () => validateCureConfirmation(
+      { findingId: "F9", survivorId: "S9", route: "accepted-fix" as const, commitment: commitment(acceptedFixPreimage()) },
+      { survivorRepro: null, existingCures: dupIndex },
+    ),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-act-duplicate-identity",
+    "no new cure confirms against a prefix whose pair view is incomplete");
+  // face 3: the append entry refuses an INCOMING act whose own id
+  // collides — the malformedness this very append would create.
+  const prefix = [mk("A", "F1", "S1")] as CurePrefixRecord[];
+  const { api, appends } = sink(prefix);
+  assert.throws(
+    () => appendCureAct({ prefix: () => prefix, append: api }, mk("A", "F2", "S2"), { survivorRepro: null }),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-act-duplicate-identity",
+    "the entry point refuses to CREATE a duplicate identity");
+  assert.equal(appends.length, 0, "refusal pre-mutation: log untouched");
+});
+
 /* ===== A2 · prefix binding (fabricated evidence structurally impossible) == */
 
 test("A2 fabricated run: a caller-side run view absent from the prefix can NEVER settle", () => {
