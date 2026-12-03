@@ -57,7 +57,7 @@ import {
   isOwnerActOp,
 } from "./records.js";
 import { digestOf, reproDigestOf } from "./fold.js";
-import { mintUlid } from "./intake.js";
+import { mintUlid, showOperand } from "./intake.js";
 
 /* ========================= refusal errors =========================== */
 
@@ -370,7 +370,7 @@ export function validateCurePrefixOpVocabulary(
     if (r.kind === "owner-act" && !isOwnerActOp(r.op)) {
       throw new CureRefusalError(
         "cure-owner-act-op-out-of-set",
-        `owner-act at prefix position ${position} (id '${String(r.id)}') carries op ${JSON.stringify(r.op)} outside OWNER_ACT_OPS_CLOSED_SET — the prefix is malformed for the cure boundary (closed-set fold c15)`,
+        `owner-act at prefix position ${position} (id '${showOperand(r.id)}') carries op ${showOperand(r.op)} outside OWNER_ACT_OPS_CLOSED_SET — the prefix is malformed for the cure boundary (closed-set fold c15, message totality fold c22)`,
       );
     }
   });

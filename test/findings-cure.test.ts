@@ -859,6 +859,29 @@ test("c15 F1: buildCureIndex refuses a prefix carrying an out-of-set owner-act o
   }
 });
 
+test("c22 (fold c22): the cure gate's message construction is TOTAL — an unserializable operand never swaps the typed refusal for a TypeError (the c17-F2 class at the cure boundary)", () => {
+  // The c17 fold made the INTAKE gate's formatter total (showOperand)
+  // but the cure gate still interpolated JSON.stringify(r.op) /
+  // String(r.id) directly: a live-object view (buildCureIndex takes
+  // typed records, not JSON lines) carrying op: 10n threw
+  // "Do not know how to serialize a BigInt" from the MESSAGE,
+  // replacing the CureRefusalError. Shared-formatter fold; the
+  // recovery scan's line-parse operands cannot produce such values
+  // today (JSON-only) — formatter shared there defensively.
+  const junk = (op: unknown, id?: unknown): CurePrefixRecord => ({
+    id: id ?? "X1", kind: "owner-act", op, ts: 1, episodeId: "ep1", payload: {},
+  } as unknown as CurePrefixRecord);
+  const circ: any = { kind: "owner-act", id: "X2", ts: 1 }; circ.self = circ; circ.op = circ;
+  const evilId = { kind: "owner-act", id: 10n, ts: 1, op: "RESIDUAL-CURE", payload: {} };
+  for (const rec of [junk(10n), junk(Symbol("s") as unknown as undefined), circ, evilId]) {
+    assert.throws(
+      () => buildCureIndex([rec as CurePrefixRecord]),
+      (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-owner-act-op-out-of-set",
+      `operand ${typeof rec} must still produce the TYPED refusal, not a formatter error`,
+    );
+  }
+});
+
 test("c15 F1 faces: every prefix-consuming entry point refuses before answering", () => {
   const junk = (id: string): CurePrefixRecord => ({
     id, kind: "owner-act", op: "founding-disposition", ts: 1, episodeId: "ep1", payload: {},

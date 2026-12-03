@@ -407,11 +407,15 @@ export class IntakePrefixContractError extends Error {
  * so the check outranks every stage, including the byte cap and the
  * transient parse channel. Exported for direct use by any other
  * consumer that answers FROM a claimed-validated prefix. */
-function showOperand(v: unknown): string {
+export function showOperand(v: unknown): string {
   // c17-c (audit F2 LOW): message construction is TOTAL — a junk op
   // that JSON.stringify cannot serialize (bigint, or an object with a
   // throwing/null-prototype toString) must still produce the typed
   // IntakePrefixContractError, never a TypeError from the formatter.
+  // fold c22 (audit c22-prep): exported — the cure-boundary gate
+  // shares the one total formatter (cure.ts:373 used raw
+  // JSON.stringify/String and swapped the typed refusal for a
+  // TypeError on a bigint operand).
   try {
     const s = JSON.stringify(v);
     return s !== undefined ? s : String(v);

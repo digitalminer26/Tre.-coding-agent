@@ -92,6 +92,7 @@ import * as path from "node:path";
 import {
   filingStageLadder,
   validateIntakePrefixOpVocabulary,
+  showOperand,
   SpoolIoError,
   type PrefixRecord,
 } from "./intake.js";
@@ -774,7 +775,7 @@ export function scanCureGatePrefix(lines: readonly string[]): CureGatePrefixFact
       // unnameable op may still carry cure effect or collide with
       // an act id.
       throw new RecoverySemanticViolationError(
-        `owner-act at line ${index} (id ${JSON.stringify(rec.id)}) carries op ${JSON.stringify(rec.op)} outside OWNER_ACT_OPS_CLOSED_SET — the prefix is malformed (closed-set fold c15)`,
+        `owner-act at line ${index} (id ${showOperand(rec.id)}) carries op ${showOperand(rec.op)} outside OWNER_ACT_OPS_CLOSED_SET — the prefix is malformed (closed-set fold c15; shared total formatter fold c22 — operands here are JSON.parse output and cannot throw today, the formatter makes that local fact not needed)`,
       );
     }
     if (rec.kind === "owner-act" && rec.op === "residual-cure") {
