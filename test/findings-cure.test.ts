@@ -504,6 +504,43 @@ test("audit c9 F1: duplicate-identity fails CLOSED through the PAIR view — eli
   assert.equal(appends.length, 0, "refusal pre-mutation: log untouched");
 });
 
+test("audit c10 F1: WHOLE-VIEW refusal precedes any pair answer — a matching live act BEFORE the duplicate in insertion order must not answer false/cure-forked from the incomplete view", () => {
+  const mk = (id: string, f: string, s: string) => cureAct(id, { payload: { findingId: f, survivorId: s, route: "accepted-fix", commitment: commitment(acceptedFixPreimage()) } });
+  // face 1: pairReEligible — a live act matching (N,N) precedes the
+  // duplicate; the OLD loop returned false on it before reaching the
+  // duplicate. The contract forbids answering EITHER polarity.
+  const orderIdx = buildCureIndex([mk("N", "N1", "N2"), mk("A", "F1", "S1"), mk("A", "F2", "S2")] as CurePrefixRecord[]);
+  assert.throws(
+    () => pairReEligible(orderIdx, "N1", "N2"),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-act-duplicate-identity",
+    "matching live act first, duplicate second: refusal, not a false from an incomplete view");
+  // face 2: validateCureConfirmation — same ordering used to yield
+  // cure-forked (a pair answer) instead of the duplicate refusal.
+  assert.throws(
+    () => validateCureConfirmation(
+      { findingId: "N1", survivorId: "N2", route: "accepted-fix" as const, commitment: commitment(acceptedFixPreimage()) },
+      { survivorRepro: null, existingCures: orderIdx },
+    ),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-act-duplicate-identity",
+    "the refusal contract names the malformedness, not the accidental pair hit");
+});
+
+test("audit c10 F2: a CLEAN view paired with a duplicate-bearing prefix refuses — the validator will not trust a view contradicting a prefix it can see", () => {
+  const mk = (id: string, f: string, s: string) => cureAct(id, { payload: { findingId: f, survivorId: s, route: "accepted-fix", commitment: commitment(acceptedFixPreimage()) } });
+  const none: Repro = { kind: "none", command: "", preFixObserved: "", postFixExpected: "" };
+  const dupPrefix = [defFinding("S9", none), mk("A", "F1", "S1"), mk("A", "F2", "S9")] as CurePrefixRecord[];
+  // the caller-supplied index is CLEAN (folded from an empty prefix);
+  // the prefix it hands alongside carries the duplicate. Old posture:
+  // the confirmation for (F2,S9) — the hidden pair — was ACCEPTED.
+  assert.throws(
+    () => validateCureConfirmation(
+      { findingId: "F2", survivorId: "S9", route: "accepted-fix" as const, commitment: commitment(acceptedFixPreimage()) },
+      { survivorRepro: null, existingCures: buildCureIndex([]), prefix: dupPrefix, durableSurvivorId: "S9" },
+    ),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-act-duplicate-identity",
+    "view/prefix contradiction is a caller-contract violation — refuse");
+});
+
 /* ===== A2 · prefix binding (fabricated evidence structurally impossible) == */
 
 test("A2 fabricated run: a caller-side run view absent from the prefix can NEVER settle", () => {

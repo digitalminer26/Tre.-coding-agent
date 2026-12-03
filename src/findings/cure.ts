@@ -610,16 +610,34 @@ export function validateCureConfirmation(
       throw new CureRefusalError("cure-repro-binding", "the survivor closure has no machine-checkable reproDigest — reproDigestOrNull must be null (none may be invented, v27 R5-C19-3)");
     }
   }
+  // audit c10 F1: WHOLE-VIEW refusal must precede any pair answer —
+  // a matching live act BEFORE the duplicate in insertion order used
+  // to return false (or cure-forked) from an incomplete view, which
+  // is exactly the defect class (neither true NOR false may be
+  // answered on a malformed prefix). Pre-scan the whole view first.
+  for (const act of opts.existingCures.values()) {
+    if (act.duplicateIdentity) {
+      throw new CureRefusalError("cure-act-duplicate-identity", `act '${act.cureActId}': the prefix carries more than one owner-act with this id (malformed, fold c6-2) — pair uniqueness is not decidable, no new cure confirms (audit c9 F1/c10 F1)`);
+    }
+  }
+  // audit c10 F2: the supplied view must not contradict the supplied
+  // prefix — a CLEAN index paired with a duplicate-bearing prefix is
+  // a caller-contract violation (the docstring requires the LIVE
+  // view); refuse rather than trust a stale/clean view over a
+  // malformed prefix the caller can see.
+  if (opts.prefix) {
+    const seenCureIds = new Set<string>();
+    for (const r of opts.prefix) {
+      if (r.kind === "owner-act" && r.op === "residual-cure") {
+        if (seenCureIds.has(r.id)) {
+          throw new CureRefusalError("cure-act-duplicate-identity", `prefix carries more than one residual-cure owner-act with id '${r.id}' (malformed, fold c6-2) — the supplied view cannot be trusted over it (audit c10 F2)`);
+        }
+        seenCureIds.add(r.id);
+      }
+    }
+  }
   // clause P1-3: at most ONE unsettled, un-cancelled cure per pair
   for (const act of opts.existingCures.values()) {
-    // audit c9 (post-review) F1: a duplicate-identity act hides
-    // payloads the index never retained, so pair visibility is NOT
-    // total on such a prefix — the scan refuses ANY new confirmation
-    // rather than reason from an incomplete pair view (fail closed;
-    // same posture as gateDuplicate/G-3).
-    if (act.duplicateIdentity) {
-      throw new CureRefusalError("cure-act-duplicate-identity", `act '${act.cureActId}': the prefix carries more than one owner-act with this id (malformed, fold c6-2) — pair uniqueness is not decidable, no new cure confirms (audit c9 F1)`);
-    }
     if (act.findingId === payload.findingId && act.survivorId === payload.survivorId && !act.cancelled && !act.settled) {
       throw new CureRefusalError("cure-forked", `an unsettled un-cancelled cure already exists for pair (${payload.findingId}, ${payload.survivorId}) — no forked cure`);
     }
@@ -1014,10 +1032,16 @@ export function pairReEligible(
   findingId: string,
   survivorId: string,
 ): boolean {
+  // audit c10 F1: WHOLE-VIEW refusal precedes any pair answer — a
+  // matching live act BEFORE the duplicate in insertion order used to
+  // return false from an incomplete view (the defect class forbids
+  // answering EITHER true or false on a malformed prefix).
   for (const act of acts.values()) {
     if (act.duplicateIdentity) {
-      throw new CureRefusalError("cure-act-duplicate-identity", `act '${act.cureActId}': the prefix carries more than one owner-act with this id (malformed, fold c6-2) — pair eligibility is not decidable on such a prefix (audit c9 F1)`);
+      throw new CureRefusalError("cure-act-duplicate-identity", `act '${act.cureActId}': the prefix carries more than one owner-act with this id (malformed, fold c6-2) — pair eligibility is not decidable on such a prefix (audit c9 F1/c10 F1)`);
     }
+  }
+  for (const act of acts.values()) {
     if (act.findingId === findingId && act.survivorId === survivorId && !act.cancelled && !act.settled) return false;
   }
   return true;
