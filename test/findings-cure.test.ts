@@ -437,6 +437,37 @@ test("F-c5-2 id-occupation: foreign-target settlement squatting A's deterministi
     "symmetric face: an occupied id is settled-for-everyone, so cancel refuses (C-1)");
 });
 
+test("F-c5-2/c6-1 kind-agnostic occupation: ANY record at the deterministic id blocks settlement AND cancel (audit c6)", () => {
+  // a DIFFERENT kind squatting the id (audit c6 finding 1): the
+  // kind-filtered check let settlement append over it.
+  const squat = { id: cureSettlementId("A"), kind: "audit-finding", ts: 2, episodeId: "ep1", repro: null, claimDigest: sha256("x"), ownerActRef: null, cureActRef: null } as CurePrefixRecord;
+  const h = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A"), squat, defFinding("FD"), runRec()] });
+  assert.throws(
+    () => buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "R1" }),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-settlement-id-occupied",
+    "occupation by any kind refuses the append (id space is the guarantee)");
+  assert.equal(h.s.appends.length, 0, "nothing appended over an occupied id");
+  assert.throws(
+    () => validateCancel(h.prefix, "A"),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-already-settled",
+    "symmetric: cancel refuses over an occupied id, whoever squats it");
+});
+
+test("c6-2 duplicate owner-act identity: malformed prefix refuses EVERYTHING (no terminal-state resurrection)", () => {
+  // audit c6 finding 2: cancel A, then a SECOND act record with id A
+  // and a fresh gate — last-write-wins used to erase cancelled:true
+  // and the settlement sailed through. Now identity collision =
+  // malformed: every protocol op refuses.
+  const dup = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A"), cancelRec("c1", "A"), actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g2", "A"), defFinding("FD"), runRec()] });
+  assert.throws(
+    () => buildResidualCureSettlement(dup.deps, { cureActId: "A", evidenceRef: "R1" }),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-act-duplicate-identity");
+  assert.equal(dup.s.appends.length, 0, "no settlement resurrected from a duplicate identity");
+  assert.throws(
+    () => validateCancel(dup.prefix, "A"),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-act-duplicate-identity");
+});
+
 /* ===== A2 · prefix binding (fabricated evidence structurally impossible) == */
 
 test("A2 fabricated run: a caller-side run view absent from the prefix can NEVER settle", () => {

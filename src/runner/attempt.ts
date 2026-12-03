@@ -119,10 +119,12 @@ const POST_KILL_EXIT_WAIT_MS = 2_000;
  *  in the process of dying — kill(-pgid,0) then answers "exists" and the
  *  honest first-pass verdict is "unknown" (F1: never claim reaped for an
  *  unproven number). A second pass of the probe after a short grace
- *  settles it: the leader is still UNREAPED (pins the number against
- *  reuse) for every instant of the wait, so re-probing is as safe as
- *  the first. A genuinely foreign/live group just re-probes a pinned
- *  number (read-only, never signals) and still lands on "unknown".
+ *  settles it: the DIRECT child (leader) is reaped by the exit event,
+ *  but the PGID stays pinned against reuse while ANY group member is
+ *  still unreaped, so every re-probe addresses the same group we just
+ *  swept (read-only, never signals). A group that survives the grace
+ *  is genuinely alive/foreign and lands on the honest "unknown"
+ *  (fence holds).
  *  2026-12 (audit c5, W2 flake): raised 250 -> 1000. Observed under
  *  concurrent-compile load the sleep-child of a TERM-ignoring worker
  *  took longer than 250ms (but well under 1s) to be reaped after the
