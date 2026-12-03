@@ -65,8 +65,14 @@ import {
   syncDirEntry,
   validateEntryMode,
   vocabValidate,
+  IntakePrefixContractError,
+  validateIntakePrefixOpVocabulary,
+  filingStageLadder,
   type PrefixRecord,
 } from "../src/findings/intake.js";
+import { rederivePinnedFilingVerdict } from "../src/findings/recovery.js";
+import { evaluateAppendLegality } from "../src/findings/adjudicate.js";
+import { OWNER_ACT_OPS_CLOSED_SET } from "../src/findings/records.js";
 
 /* ================= fixtures ================= */
 
@@ -1847,4 +1853,149 @@ test("g1s4-c6: originRef shape pin — non-intake variant and excess keys refuse
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/* ================= closed-set fold c17 — intake prefix op vocabulary =================
+ * An `owner-act` in a prefix CLAIMED validated upstream whose op falls
+ * outside OWNER_ACT_OPS_CLOSED_SET makes the WHOLE prefix malformed:
+ * `IntakePrefixContractError` is thrown at the TOP of the filing stage
+ * ladder — before any consumption of the prefix, outranking every
+ * refusal code and the transient channel, and never reaching the
+ * MIXED/cure-identity stages. Sibling of the c15 cure/recovery gates. */
+
+const JUNK_ACT: PrefixRecord = { kind: "owner-act", id: "01JUNK0000000000000000JJ", op: "totally-invalid" };
+const CURE_ACT: PrefixRecord = { kind: "owner-act", id: "01CURE0000000000000000CC", op: "residual-cure" };
+
+test("c17 unit: validateIntakePrefixOpVocabulary passes every closed op, refuses junk BEFORE and AFTER a valid act", () => {
+  // every member of the closed set passes (exact match):
+  const allOps = [...OWNER_ACT_OPS_CLOSED_SET];
+  validateIntakePrefixOpVocabulary(
+    allOps.map((op, i) => ({ kind: "owner-act", id: `01OP${String(i).padStart(18, "0")}X`, op })),
+  );
+  // junk op BEFORE a valid act and AFTER it — both throw, position reported:
+  assert.throws(() => validateIntakePrefixOpVocabulary([JUNK_ACT, CURE_ACT]), IntakePrefixContractError);
+  assert.throws(() => validateIntakePrefixOpVocabulary([CURE_ACT, JUNK_ACT]), /position 1/);
+  // non-string ops are OUTSIDE the set (never coerced):
+  for (const bad of [42, null, undefined, true, {}, ["residual-cure"]]) {
+    assert.throws(
+      () => validateIntakePrefixOpVocabulary([{ kind: "owner-act", id: "01X000000000000000000000", op: bad as unknown as string }]),
+      IntakePrefixContractError,
+      `op ${JSON.stringify(bad)} must be outside the closed set`,
+    );
+  }
+  // case / whitespace variants are OUTSIDE (exact match, no normalization):
+  assert.throws(() => validateIntakePrefixOpVocabulary([{ kind: "owner-act", id: "01X000000000000000000000", op: "Residual-Cure" }]), IntakePrefixContractError);
+  assert.throws(() => validateIntakePrefixOpVocabulary([{ kind: "owner-act", id: "01X000000000000000000000", op: " residual-cure" }]), IntakePrefixContractError);
+  // non-owner-act records carry no op duty — junk elsewhere is ignored:
+  validateIntakePrefixOpVocabulary([{ kind: "note", id: "01N000000000000000000000", op: "totally-invalid" }]);
+  // null array members are not owner-acts (shape-tolerant, never throws here):
+  validateIntakePrefixOpVocabulary([null, CURE_ACT] as unknown as PrefixRecord[]);
+});
+
+test("c17 ladder: a junk-op prefix throws at filingStageLadder — never a refusal, outranking the byte cap and parse", () => {
+  const bytes = draftBytes(baseHeader());
+  const payload = payloadFor(bytes);
+  // junk BEFORE the valid act:
+  assert.throws(() => filingStageLadder([JUNK_ACT, CURE_ACT], bytes, payload), IntakePrefixContractError);
+  // junk AFTER the valid act (a later record is consumed by MIXED/cure
+  // resolution — throwing for the whole prefix is what stops it):
+  assert.throws(() => filingStageLadder([CURE_ACT, JUNK_ACT], bytes, payload), /position 1/);
+  // OUTRANKS the oversize byte-cap refusal: bytes past DRAFT_CAP_BYTES
+  // would return {outcome:"refused",code:"malformed-input"} — the
+  // prefix-contract fault is an implementation fault and precedes it:
+  const fat = draftBytes(baseHeader(), "p".repeat(DRAFT_CAP_BYTES + 1));
+  assert.throws(() => filingStageLadder([JUNK_ACT], fat, payloadFor(fat)), IntakePrefixContractError);
+  // OUTRANKS the parse channel: bytes with no magic would refuse
+  // malformed-input — the gate throws instead:
+  assert.throws(() => filingStageLadder([JUNK_ACT], Buffer.from("no magic here"), payload), IntakePrefixContractError);
+  // control: the identical bytes over a VALID prefix still reach the
+  // ordinary ladder outcome (no collateral damage):
+  const r = filingStageLadder([CURE_ACT], bytes, payload);
+  assert.equal(r.outcome, "eligible");
+});
+
+test("c17 adjudicateFiling: junk-op prefix throws IntakePrefixContractError, never a {outcome:refused} record", () => {
+  const dir = tmp();
+  try {
+    const bytes = draftBytes(baseHeader());
+    spoolDraft(dir, bytes);
+    const pfx: PrefixRecord[] = [JUNK_ACT, CURE_ACT];
+    // the divergent-views guard passes (lines agree with claims) — the
+    // junk op survives into the ladder and throws typed, so NOTHING is
+    // recorded and no refusal with the junk prefix is minted:
+    assert.throws(
+      () =>
+        adjudicateFiling({
+          episodeDir: dir, episodeId: "ep-1", prefix: pfx, prefixLines: linesOf(pfx),
+          act: filingAct(payloadFor(bytes)), producer: PRODUCER, existingIds: new Set(),
+          now: 12, normGate: PASS_GATE, gateJournalPath: gJournal(dir),
+        }),
+      IntakePrefixContractError,
+    );
+    // control: the SAME act over the valid-only prefix adjudicates:
+    const res = adjudicateFiling({
+      episodeDir: dir, episodeId: "ep-1", prefix: [CURE_ACT], prefixLines: linesOf([CURE_ACT]),
+      act: filingAct(payloadFor(bytes)), producer: PRODUCER, existingIds: new Set(),
+      now: 12, normGate: PASS_GATE, gateJournalPath: gJournal(dir),
+    });
+    assert.equal(res.status, "applied");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("c17 cureActRef resolution is unreachable for a junk-op prefix: cure-bearing filing throws before the MIXED stage", () => {
+  const dir = tmp();
+  try {
+    // a filing whose cureActRef WOULD resolve over the prefix — but
+    // the same prefix also carries a junk-op act AFTER the cure act.
+    // Pre-fold, the cure identity consumed the prefix normally; the
+    // fold makes the whole prefix malformed first.
+    const bytes = draftBytes(baseHeader({ cureActRef: "01CURE0000000000000000CC" }));
+    spoolDraft(dir, bytes);
+    const pfx: PrefixRecord[] = [CURE_ACT, JUNK_ACT];
+    assert.throws(
+      () =>
+        intakeFiling({
+          episodeDir: dir, episodeId: "ep-1", prefix: pfx, prefixLines: linesOf(pfx),
+          normGate: PASS_GATE, gateJournalPath: gJournal(dir),
+          act: filingAct(payloadFor(bytes, { cureActRef: "01CURE0000000000000000CC" })),
+          producer: PRODUCER, existingIds: new Set(), now: 1,
+        }),
+      IntakePrefixContractError,
+    );
+    // control — cure resolves over the valid prefix (applied):
+    const res = intakeFiling({
+      episodeDir: dir, episodeId: "ep-1", prefix: [CURE_ACT], prefixLines: linesOf([CURE_ACT]),
+      normGate: PASS_GATE, gateJournalPath: gJournal(dir),
+      act: filingAct(payloadFor(bytes, { cureActRef: "01CURE0000000000000000CC" })),
+      producer: PRODUCER, existingIds: new Set(), now: 1,
+    });
+    assert.equal(res.status, "applied");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("c17 append sinks untouched: evaluateAppendLegality answers gate statuses over a junk-op prefix (it takes caller-validated snapshots, never the ladder)", () => {
+  const bytes = draftBytes(baseHeader());
+  const text = bytes.toString("utf8");
+  const shaOf = sha(bytes);
+  // The append-legality gate consumes caller-validated snapshots and is
+  // deliberately OUTSIDE the ladder fold: it must answer with a gate
+  // status (never IntakePrefixContractError). Pin that the fold did not
+  // reach it — a junk-op current-snapshot yields the ordinary MIXED
+  // answer for these bytes (no correction/cure legs to confuse).
+  const r = evaluateAppendLegality([], [JUNK_ACT], text, shaOf);
+  assert.equal(r.status, "legal");
+});
+
+test("c17 recovery re-derivation: rederivePinnedFilingVerdict replays the SAME typed throw (no laundered pinned verdict)", () => {
+  const bytes = draftBytes(baseHeader());
+  assert.throws(
+    () => rederivePinnedFilingVerdict([JUNK_ACT], bytes, payloadFor(bytes)),
+    IntakePrefixContractError,
+  );
+  // control: valid prefix re-derives eligible:
+  assert.deepEqual(rederivePinnedFilingVerdict([CURE_ACT], bytes, payloadFor(bytes)), { status: "eligible" });
 });

@@ -116,6 +116,7 @@ import {
   type AuditFilingPayload,
   type FilingRefusalCode,
   type FindingEntryMode,
+  isOwnerActOp,
   type OwnerAct,
   type RefusalCheckClass,
   type Repro,
@@ -372,6 +373,50 @@ export class SpoolIoError extends Error {}
  * storage integrity territory — thrown loudly, never a refusal
  * carrying lossy bytes. */
 export class IntegrityFaultError extends Error {}
+
+/** CLOSED-OP contract violation at the FILING-INTAKE boundary
+ * (closed-set fold c17 — the intake residual named by audit cycles
+ * c15/c16): an `owner-act` record inside a prefix CLAIMED validated
+ * upstream carries an `op` outside `OWNER_ACT_OPS_CLOSED_SET`
+ * (exact match — a non-string op, case or whitespace variant is
+ * OUTSIDE). Same posture as `RecoveryPrefixContractError` at the
+ * restart boundary: the prefix-contract claim was false, which is
+ * an IMPLEMENTATION fault — thrown loudly, NEVER laundered into an
+ * ordinary filing refusal (the draft under adjudication may be
+ * perfectly valid; the corruption is in the caller's history view)
+ * and never into `invalid-evidence` at the re-derivation sites. */
+export class IntakePrefixContractError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "IntakePrefixContractError";
+  }
+}
+
+/** closed-set fold c17: THE filing-intake choke point for the owner-act
+ * op vocabulary — the intake-side sibling of
+ * `cure.ts#validateCurePrefixOpVocabulary` (c15) and
+ * `recovery.ts#scanCureGatePrefix` (c15). An `owner-act` in a prefix
+ * CLAIMED validated upstream whose `op` falls outside
+ * `OWNER_ACT_OPS_CLOSED_SET` (exact match — non-string, case or
+ * whitespace variants are OUTSIDE, never coerced) makes the WHOLE
+ * prefix malformed: throw, never skip the record (an unnameable op
+ * may still resolve cure identity or collide with an act id), never
+ * launder into a filing refusal. Called at the TOP of
+ * `filingStageLadder` — the single source every filing-consumer
+ * passes through (live intake, recovery pinned/gate re-derivations) —
+ * so the check outranks every stage, including the byte cap and the
+ * transient parse channel. Exported for direct use by any other
+ * consumer that answers FROM a claimed-validated prefix. */
+export function validateIntakePrefixOpVocabulary(prefix: readonly unknown[]): void {
+  prefix.forEach((rec, position) => {
+    const r = rec as { kind?: unknown; id?: unknown; op?: unknown };
+    if (r !== null && typeof r === "object" && r.kind === "owner-act" && !isOwnerActOp(r.op)) {
+      throw new IntakePrefixContractError(
+        `owner-act at prefix position ${position} (id ${JSON.stringify(r.id)}) carries op ${JSON.stringify(r.op)} outside OWNER_ACT_OPS_CLOSED_SET — the prefix is malformed for filing intake (closed-set fold c17)`,
+      );
+    }
+  });
+}
 
 /**
  * g1s2-c1 MAJOR-9 (`spool-a-write-fsync-order`): establish
@@ -1698,6 +1743,12 @@ export type FilingStageLadderResult =
 export function filingStageLadder(
   prefix: readonly PrefixRecord[], bytes: Buffer, payload: AuditFilingPayload,
 ): FilingStageLadderResult {
+  // (0) closed-set fold c17: the prefix-contract gate OUTRANKS every
+  // stage — a junk-op prefix is an implementation fault, never a
+  // refusal (not even `malformed-input` for an oversize byte cap) and
+  // never a transient retry. Runs before any consumption of the
+  // prefix (MIXED, cure identity, correction lineage).
+  validateIntakePrefixOpVocabulary(prefix);
   if (bytes.length > DRAFT_CAP_BYTES) return { outcome: "refused", code: "malformed-input" };
   let h: Record<string, unknown>;
   try {
