@@ -469,3 +469,25 @@ test("withdrawn-only guard: readjudication-group expresses withdrawn ONLY", () =
   assert.ok(other.includes("refiled") && other.includes("withdrawn"));
   assert.equal(TA5_ENFORCEMENT_SITE, "recovery.ts:completeOwedCureGates");
 });
+
+test("(c15) scanCureGatePrefix refuses an owner-act op outside OWNER_ACT_OPS_CLOSED_SET (closed-set fold c15)", () => {
+  // The restart-classification half of the fold: an unnameable op is
+  // malformed on its face and refuses the prefix (same P-REFUSE class
+  // as the other semantic violations) — never skipped, because the
+  // record may still carry cure effect (payload.cureActId) or collide
+  // with an act id.
+  const junk = (op: unknown) => JSON.stringify({ kind: "owner-act", id: "X1", op, payload: {} });
+  for (const op of ["RESIDUAL-CURE", " residual-cure", null, 123, "audit-filing-2"]) {
+    assert.throws(
+      () => scanCureGatePrefix([act("A"), gate("g1", "A"), junk(op)]),
+      RecoverySemanticViolationError,
+      `op ${JSON.stringify(op)} must refuse the prefix at restart scan`,
+    );
+  }
+  // Well-formed ops (including non-cure owner-acts) still scan clean.
+  const facts = scanCureGatePrefix([
+    JSON.stringify({ kind: "owner-act", id: "D1", op: "finding-disposition", payload: {} }),
+    act("A"), gate("g1", "A"),
+  ]);
+  assert.equal(facts.gates.get("A")?.id, "g1", "in-set ops fold normally");
+});

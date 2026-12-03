@@ -51,6 +51,7 @@ import {
   isRouteSurfaceValid,
   isSettlementWitnessValid,
   isSha256Hex,
+  isOwnerActOp,
   isUlid,
   isUpdateShapeValid,
   registerCondition,
@@ -647,5 +648,17 @@ test("every predicate-home NDR id (b/c/g/j/n/r) is referenced at a body site, no
   for (const id of ["b", "c", "g", "j", "n", "r"] as const) {
     const re = new RegExp(`NDR-${id}\\b`);
     assert.ok(re.test(body), `NDR-${id} must be referenced at a wire-operand site in the body (header-only mention fails the gate)`);
+  }
+});
+
+test("isOwnerActOp: runtime membership predicate (closed-set fold c15)", () => {
+  // The predicate behind `cure.ts#validateCurePrefixOpVocabulary` and
+  // `recovery.ts#scanCureGatePrefix`: accepts exactly the closed set,
+  // rejects lookalikes (case, whitespace, wrong type) — no coercion.
+  for (const op of OWNER_ACT_OPS_CLOSED_SET) {
+    assert.equal(isOwnerActOp(op), true, `${op} is a member`);
+  }
+  for (const v of ["RESIDUAL-CURE", " residual-cure", "residual-cure ", "", null, 123, undefined, {}, ["audit-filing"]]) {
+    assert.equal(isOwnerActOp(v), false, `${JSON.stringify(v)} is not a member`);
   }
 });

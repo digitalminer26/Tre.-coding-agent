@@ -98,6 +98,7 @@ import type { AuditFilingPayload } from "./records.js";
 import {
   checkClassOfRefusalCode,
   isSha256Hex,
+  isOwnerActOp,
   WITHDRAWN_ONLY_FAILING_CHECKS,
   type AuditFilingIntakeRefusal,
   type AuditFinding,
@@ -754,6 +755,18 @@ export function scanCureGatePrefix(lines: readonly string[]): CureGatePrefixFact
       // that contract and must propagate as a distinct fault, never
       // laundered into a P-REFUSE outcome.
       throw new RecoveryPrefixContractError(`unparseable line at ${index} in a scan-validated prefix — implementation fault`);
+    }
+    if (rec.kind === "owner-act" && !isOwnerActOp(rec.op)) {
+      // closed-set fold c15 (the integration milestone named by
+      // audit cycles c11–c14): an owner-act whose op falls outside
+      // OWNER_ACT_OPS_CLOSED_SET is malformed on its face — the
+      // restart classification refuses the prefix (same P-REFUSE
+      // class as a semantic violation), never skips the record: an
+      // unnameable op may still carry cure effect or collide with
+      // an act id.
+      throw new RecoverySemanticViolationError(
+        `owner-act at line ${index} (id ${JSON.stringify(rec.id)}) carries op ${JSON.stringify(rec.op)} outside OWNER_ACT_OPS_CLOSED_SET — the prefix is malformed (closed-set fold c15)`,
+      );
     }
     if (rec.kind === "owner-act" && rec.op === "residual-cure") {
       facts.acts.set(rec.id as string, index);

@@ -34,7 +34,7 @@ import {
   type AncestryWalkIfc,
   type SettlementDeps,
 } from "../src/findings/cure.js";
-import { cureSettlementId, type Repro } from "../src/findings/records.js";
+import { cureSettlementId, OWNER_ACT_OPS_CLOSED_SET, type Repro } from "../src/findings/records.js";
 import { digestOf, reproDigestOf } from "../src/findings/fold.js";
 
 /* ======================= test scaffolding =========================== */
@@ -831,4 +831,71 @@ test("X-3 TA markers sit at the cure.ts enforcement sites", () => {
   assert.ok(markerSites("TA-3") >= 1, "TA-3: the once-per-settlement git walk site");
   assert.ok(markerSites("TA-4") >= 1, "TA-4: the commitment re-check site");
   assert.ok(markerSites("TA-5") >= 1, "TA-5: the dispatch-gate / complete-the-pair sites");
+});
+
+/* ============ closed-set fold c15 · owner-act op vocabulary ========== */
+
+test("c15 F1: buildCureIndex refuses a prefix carrying an out-of-set owner-act op — never skipped", () => {
+  // The integration milestone named by audit cycles c11-c14: an
+  // owner-act whose op falls outside OWNER_ACT_OPS_CLOSED_SET makes
+  // the WHOLE prefix malformed at the cure boundary. The fold is
+  // fail-closed: skipping the record would let an unnameable op
+  // launder cure effect (a payload-bearing act indexing as NO act
+  // while its cancel sibling folds against the real one).
+  const bogus = (op: unknown): CurePrefixRecord => ({
+    id: "X1", kind: "owner-act", op, ts: 1, episodeId: "ep1", payload: {},
+  } as unknown as CurePrefixRecord);
+  for (const op of ["RESIDUAL-CURE", " residual-cure", "residual-cure ", null, 123, "", "audit-filing-2"]) {
+    assert.throws(
+      () => buildCureIndex([cureAct("A"), bogus(op)] as CurePrefixRecord[]),
+      (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-owner-act-op-out-of-set",
+      `op ${JSON.stringify(op)} (case/whitespace/typed lookalike) must refuse the whole prefix`,
+    );
+  }
+  // EVERY member of the closed set still folds cleanly (the gate is
+  // the set, not a hand-picked subset of it).
+  for (const op of OWNER_ACT_OPS_CLOSED_SET) {
+    buildCureIndex([bogus(op)] as CurePrefixRecord[]); // must NOT throw
+  }
+});
+
+test("c15 F1 faces: every prefix-consuming entry point refuses before answering", () => {
+  const junk = (id: string): CurePrefixRecord => ({
+    id, kind: "owner-act", op: "founding-disposition", ts: 1, episodeId: "ep1", payload: {},
+  } as unknown as CurePrefixRecord);
+  const isOpRefusal = (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-owner-act-op-out-of-set";
+  // face 1: validateCancel — the junk sits AFTER a live gated act, so
+  // the OLD index answered the cancel from an incomplete view.
+  const p1 = [cureAct("A"), gateRec("g1", "A"), junk("X1")];
+  assert.throws(() => validateCancel(p1, "A"), isOpRefusal, "validateCancel refuses the malformed prefix");
+  // face 2: pairReEligible over an index built from a junk-free
+  // prefix answers normally (live pair → false, free pair → true);
+  // with the junk the INDEX BUILD itself refuses.
+  assert.equal(pairReEligible(buildCureIndex([cureAct("A")]), "F1", "S1"), false, "clean baseline: live pair is not eligible");
+  assert.equal(pairReEligible(buildCureIndex([cureAct("A")]), "F9", "S9"), true, "clean baseline: free pair is eligible");
+  assert.throws(() => buildCureIndex([cureAct("A"), junk("X1")]), isOpRefusal);
+  // face 3: confirmation with a supplied prefix — the view/prefix
+  // pair is checked even when the caller supplies a clean index.
+  assert.throws(
+    () => validateCureConfirmation(
+      { findingId: "F1", survivorId: "S1", route: "accepted-fix" as const, commitment: commitment(acceptedFixPreimage()) },
+      { survivorRepro: null, existingCures: buildCureIndex([]), prefix: [defFinding("S1"), junk("X1")], durableSurvivorId: "S1" },
+    ),
+    isOpRefusal,
+    "a junk-bearing prefix outranks the supplied clean view",
+  );
+  // face 4: the settlement protocol — prefix-derived, refuses.
+  const settle = settleHarness({ prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A"), defFinding("FD"), runRec(), junk("X1")] });
+  assert.throws(() => buildResidualCureSettlement(settle.deps, { cureActId: "A", evidenceRef: "R1" }), isOpRefusal);
+  assert.equal(settle.s.appends.length, 0, "refusal pre-mutation: log untouched");
+  // face 5: the append entry point — appending to a junk-bearing
+  // live prefix refuses (the validation runs buildCureIndex).
+  const p5 = [cureAct("B", { payload: { findingId: "F9", survivorId: "S9", route: "accepted-fix", commitment: commitment(acceptedFixPreimage()) } }), junk("X1")];
+  const { api, appends } = sink(p5);
+  assert.throws(
+    () => appendCureAct({ prefix: () => p5, append: api }, cureAct("C", { payload: { findingId: "F8", survivorId: "S8", route: "accepted-fix", commitment: commitment(acceptedFixPreimage()) } }), { survivorRepro: null }),
+    isOpRefusal,
+    "the append entry refuses to extend a malformed prefix",
+  );
+  assert.equal(appends.length, 0, "no append into a malformed prefix");
 });

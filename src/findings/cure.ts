@@ -54,6 +54,7 @@ import {
   isSettlementWitnessValid,
   isSha256Hex,
   isUlid,
+  isOwnerActOp,
 } from "./records.js";
 import { digestOf, reproDigestOf } from "./fold.js";
 import { mintUlid } from "./intake.js";
@@ -245,6 +246,11 @@ export interface GateState {
 export function buildCureIndex(
   prefix: readonly CurePrefixRecord[],
 ): Map<string, CureActState> {
+  // closed-set fold c15: the ONE choke point through which every
+  // cure-boundary view derives — an owner-act with an op outside
+  // OWNER_ACT_OPS_CLOSED_SET makes the whole prefix malformed (see
+  // `validateCurePrefixOpVocabulary`; never skipped, never coerced).
+  validateCurePrefixOpVocabulary(prefix);
   const acts = new Map<string, CureActState>();
   const draft = new Map<
     string,
@@ -336,6 +342,38 @@ export function buildCureIndex(
     }
   });
   return acts;
+}
+
+/**
+ * CLOSED-OP enforcement at the cure boundary (the standing
+ * integration milestone named by audit cycles c11–c14:
+ * `OWNER_ACT_OPS_CLOSED_SET` had no runtime consumer). A `kind ===
+ * "owner-act"` prefix record whose `op` falls outside the closed set
+ * — including a NON-STRING op: null, a number, a case or whitespace
+ * variant — makes the whole prefix malformed for every cure-boundary
+ * decision. It is NOT skipped: a record the vocabulary cannot name
+ * may nonetheless carry cure effect (`payload.cureActId`,
+ * `cureActRef`) or collide with an act id, and a skip would let an
+ * unnameable op launder cure state past the duplicate/fork/terminal
+ * checks (e.g. `op:"residual-cure "` indexing as NO act while its
+ * cancel sibling folds against the real act; a case-variant act
+ * hiding the pair while its cancel points at the canonical id).
+ * Runs BEFORE any prefix-derived answer (fork refusal, protocol
+ * operation, settlement, eligibility); the refusal is fail-closed
+ * and declarative. Direct callers of the pure validators must run
+ * this gate on their prefix first — every entry point here does.
+ */
+export function validateCurePrefixOpVocabulary(
+  prefix: readonly CurePrefixRecord[],
+): void {
+  prefix.forEach((r, position) => {
+    if (r.kind === "owner-act" && !isOwnerActOp(r.op)) {
+      throw new CureRefusalError(
+        "cure-owner-act-op-out-of-set",
+        `owner-act at prefix position ${position} (id '${String(r.id)}') carries op ${JSON.stringify(r.op)} outside OWNER_ACT_OPS_CLOSED_SET — the prefix is malformed for the cure boundary (closed-set fold c15)`,
+      );
+    }
+  });
 }
 
 function freezeAct(
@@ -557,6 +595,11 @@ export function validateCureConfirmation(
     durableSurvivorId?: string;
   },
 ): CurePreimage {
+  // closed-set fold c15: a supplied prefix is vocabulary-checked
+  // before ANY answer is given from it (see
+  // `validateCurePrefixOpVocabulary` — an unnameable op may carry
+  // cure effect, so it outranks every view-derived check).
+  if (opts.prefix) validateCurePrefixOpVocabulary(opts.prefix);
   if (payload.findingId === "" || payload.survivorId === "") {
     throw new CureRefusalError("cure-commitment-malformed", "findingId/survivorId must be non-empty");
   }

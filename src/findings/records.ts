@@ -473,6 +473,20 @@ export const OWNER_ACT_OPS_CLOSED_SET = Object.freeze([
 ] as const);
 export type OwnerActOp = (typeof OWNER_ACT_OPS_CLOSED_SET)[number];
 
+/**
+ * Runtime op-vocabulary membership for `owner-act` records (g1s8cure
+ * post-c14 fold: the closed-set consumers' enforcement point). The
+ * TYPE is compile-time-only — the wire is JSON, so every consumer of
+ * a validated prefix that branches on `op` MUST gate through this
+ * predicate (exact match: case and whitespace variants are OUTSIDE
+ * the set and refuse, never coerce). Prefix consumers:
+ * `cure.ts#validateCurePrefixOpVocabulary` (the cure boundary) and
+ * `recovery.ts#scanCureGatePrefix` (the restart classification).
+ */
+export function isOwnerActOp(v: unknown): v is OwnerActOp {
+  return typeof v === "string" && (OWNER_ACT_OPS_CLOSED_SET as readonly string[]).includes(v);
+}
+
 /** Channel classification (§14.10.3 R6: a tty path that is not a
  * character device makes the act invalid ⇒ nothing was authorized —
  * the classification predicate is `ttyCharacterDevice` in
