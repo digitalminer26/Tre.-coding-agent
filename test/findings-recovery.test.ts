@@ -491,3 +491,30 @@ test("(c15) scanCureGatePrefix refuses an owner-act op outside OWNER_ACT_OPS_CLO
   ]);
   assert.equal(facts.gates.get("A")?.id, "g1", "in-set ops fold normally");
 });
+
+test("(c26) scanCureGatePrefix: the vocabulary refusal OUTRANKS an earlier semantic violation (precedence uniformity — fold c26)", () => {
+  // c26 LOW: the scan used to interleave the vocabulary check with
+  // the per-line semantic checks, so an EARLIER malformed
+  // cancellation masked a LATER out-of-set op — the opposite order
+  // from the cure index and the intake gate (both scan-then-
+  // consume). The fold makes the scan two-pass: full parse +
+  // vocabulary check before ANY line is consumed.
+  const malformedCancel = JSON.stringify({ kind: "owner-act", id: "cX", op: "residual-cure-cancel", payload: {} });
+  const junkOp = JSON.stringify({ kind: "owner-act", id: "X9", op: "bad", payload: {} });
+  // Pre-fold behavior: cancellation-malformed at line 0 masked the
+  // junk op at line 1. Post-fold: the vocabulary violation is the
+  // reported one, regardless of position.
+  assert.throws(
+    () => scanCureGatePrefix([malformedCancel, junkOp]),
+    (e: unknown) => e instanceof RecoverySemanticViolationError
+      && /outside OWNER_ACT_OPS_CLOSED_SET/.test((e as Error).message)
+      && /line 1/.test((e).message),
+    "the vocabulary violation outranks the earlier semantic one",
+  );
+  // No over-closing: the pre-fold refusal reasons are all still
+  // reachable when they are the only violation.
+  assert.throws(() => scanCureGatePrefix([malformedCancel]),
+    (e: unknown) => /no cureActId/.test((e as Error).message), "malformed cancel still refuses alone");
+  const ok = scanCureGatePrefix([act("A"), gate("g1", "A")]);
+  assert.equal(ok.gates.get("A")?.id, "g1", "valid prefix still scans clean");
+});
