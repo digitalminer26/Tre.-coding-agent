@@ -298,6 +298,33 @@ test("A1 appendCureCancelAct: terminal validated against the live prefix before 
   assert.equal(s2.appends.length, 0);
 });
 
+test("F-5 confirmation cross-binds the survivor operand to the DURABLE survivor record (P1-2, no invented null)", () => {
+  // the survivor finding IS in the validated prefix and carries a
+  // machine-checkable repro — passing survivorRepro:null must refuse
+  const durableSurvivor: CurePrefixRecord = { id: "S1", kind: "audit-finding", ts: 0, episodeId: "ep1", repro: { ...REPRO_DEF } };
+  const prefix: CurePrefixRecord[] = [durableSurvivor];
+  const s = sink(prefix);
+  const freshPayload = {
+    findingId: "F1", survivorId: "S1", route: "fresh-finding-cycle" as const,
+    commitment: commitment(freshCyclePreimage(sha256(JSON.stringify({ claim: "c" })), null)),
+  };
+  const act: CurePrefixRecord = { id: "A", kind: "owner-act", op: "residual-cure", ts: 1, episodeId: "ep1", payload: freshPayload as never };
+  assert.throws(
+    () => appendCureAct({ prefix: () => prefix, append: s.api }, act, { survivorRepro: null }),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-repro-binding",
+    "durable survivor HAS a repro — the committed null is the invented-null face (F-5)");
+  assert.equal(s.appends.length, 0);
+  // the correct operand (the durable repro) confirms fine
+  const actOk: CurePrefixRecord = { ...act, payload: { ...freshPayload, commitment: commitment(freshCyclePreimage(sha256(JSON.stringify({ claim: "c" })), REPRO_DIGEST)) } as never };
+  appendCureAct({ prefix: () => prefix, append: s.api }, actOk, { survivorRepro: { ...REPRO_DEF } });
+  assert.equal(s.appends.length, 1);
+  // forged operand disagreeing with the durable record is refused
+  const actForged: CurePrefixRecord = { ...actOk, id: "A2", payload: { ...freshPayload, commitment: commitment(freshCyclePreimage(sha256(JSON.stringify({ claim: "c" })), REPRO_DIGEST)) } as never };
+  assert.throws(
+    () => appendCureAct({ prefix: () => prefix, append: s.api }, actForged, { survivorRepro: { ...REPRO_DEF, command: "false" } }),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-repro-binding");
+});
+
 /* ================ clause C-1 · cancellation validation =============== */
 
 test("C-1 cancel refusals: unknown / already-cancelled / already-settled", () => {
@@ -492,6 +519,48 @@ test("A3 no content override input: SettlementBuildInput is ids-only (compile-ti
   const h = settleHarness({ content: null });
   const input: { cureActId: string; evidenceRef: string } = { cureActId: "A", evidenceRef: "R1" };
   assert.throws(() => buildResidualCureSettlement(h.deps, input), EvidenceUnverifiableError, "reader says unreadable → unverifiable, nothing else can answer for it");
+});
+
+test("F-6 a THROWN evidence-content reader folds into EvidenceUnverifiableError (never an untyped escape)", () => {
+  const prefix = [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A"), defFinding("FD"), runRec()];
+  const s = sink(prefix);
+  const deps: SettlementDeps = {
+    prefix: () => prefix,
+    ancestry: { walk: () => "ancestor-proper" },
+    evidenceContent: { content: () => { throw new Error("EIO"); } },
+    append: s.api,
+    now: () => 42,
+  };
+  assert.throws(
+    () => buildResidualCureSettlement(deps, { cureActId: "A", evidenceRef: "R1" }),
+    (e: unknown) => e instanceof EvidenceUnverifiableError, "a failed READ is UNKNOWN, not a plain Error escape (F-6)");
+  assert.equal(s.appends.length, 0);
+});
+
+test("F-7 prefix-decidable refusals take PRECEDENCE over fallible external calls (no masking)", () => {
+  // wrong-gate run (b3 identity, prefix-decidable NO) + a walk that
+  // would FAIL: the policy refusal must surface, not the transient.
+  const h = settleHarness({
+    prefix: [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A"), defFinding("FD"), runRec({ cureGateId: "wrong" })],
+    walk: { walk: () => "fail" },
+  });
+  assert.throws(
+    () => buildResidualCureSettlement(h.deps, { cureActId: "A", evidenceRef: "R1" }),
+    (e: unknown) => e instanceof CureRefusalError && (e as CureRefusalError).code === "cure-settlement-evidence",
+    "a decidable NO is never laundered into a transient (F-7)");
+  // and with a THROWING reader too: identity refusal before the read
+  const prefix2 = [actPre(acceptedFixPreimage(REPRO_DIGEST, D2)), gateRec("g1", "A"), defFinding("FD"), runRec({ cureGateId: "wrong" })];
+  const s2 = sink(prefix2);
+  const deps2: SettlementDeps = {
+    prefix: () => prefix2,
+    ancestry: { walk: () => "ancestor-proper" },
+    evidenceContent: { content: () => { throw new Error("EIO"); } },
+    append: s2.api,
+    now: () => 42,
+  };
+  assert.throws(
+    () => buildResidualCureSettlement(deps2, { cureActId: "A", evidenceRef: "R1" }),
+    (e: unknown) => e instanceof CureRefusalError, "wrong gate refuses before the reader is even consulted (F-7)");
 });
 
 test("P2-7 three conjuncts: ancestry alone and position alone are each NOT sufficient", () => {

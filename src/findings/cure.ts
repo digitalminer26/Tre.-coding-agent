@@ -524,6 +524,13 @@ export function validateCureConfirmation(
   opts: {
     survivorRepro: Repro | null;
     existingCures: ReadonlyMap<string, CureActState>;
+    /** fold F-5: the validated prefix + the survivor id the act
+     * names. When the survivor's finding record is IN this prefix its
+     * repro is the binding truth — the caller operand is cross-bound
+     * to it (invented-null and forged-operand faces refused). Omit
+     * only when the survivor is demonstrably outside prefix scope. */
+    prefix?: readonly CurePrefixRecord[];
+    durableSurvivorId?: string;
   },
 ): CurePreimage {
   if (payload.findingId === "" || payload.survivorId === "") {
@@ -551,6 +558,21 @@ export function validateCureConfirmation(
   // invented; a machine-checkable one MUST be bound exactly). The
   // binding target is DERIVED here — never supplied (fold F-3).
   const survivorReproDigest = opts.survivorRepro === null ? null : reproDigestOf(opts.survivorRepro);
+  // fold F-5 (audit c2): the caller-supplied operand is cross-bound
+  // to the DURABLE survivor when that record is in the validated
+  // prefix — `null` against a durable survivor that DOES carry a
+  // machine-checkable repro is the invented-null face (P1-2), and a
+  // supplied repro that disagrees with the durable record is a
+  // forged operand. Survivors not in this prefix (outside its scope)
+  // keep the caller operand (prefix-scope contract, F-3 fold).
+  const survivorRec = opts.prefix ? opts.prefix.find((r) => r.kind === "audit-finding" && r.id === opts.durableSurvivorId) : undefined;
+  if (survivorRec !== undefined) {
+    const durableRepro = (survivorRec as { repro?: Repro | null }).repro ?? null;
+    const durableDigest = durableRepro ? reproDigestOf(durableRepro) : null;
+    if (durableDigest !== survivorReproDigest) {
+      throw new CureRefusalError("cure-repro-binding", `the survivor '${String(opts.durableSurvivorId)}' closure in the validated prefix ${durableDigest === null ? "has no machine-checkable repro" : `re-digests to ${durableDigest}`}, but the confirmation operand is ${survivorReproDigest === null ? "null (none may be invented, P1-2/F-5)" : "a different digest (operand must bind the durable survivor, F-5)"} — refused`);
+    }
+  }
   if (pre.route === "fresh-finding-cycle") {
     if (survivorReproDigest !== null && pre.reproDigestOrNull !== survivorReproDigest) {
       throw new CureRefusalError("cure-repro-binding", "reproDigestOrNull must bind the survivor's machine-checkable reproDigest exactly (or the survivor has none)");
@@ -603,6 +625,8 @@ export function appendCureAct(
   validateCureConfirmation(payload, {
     survivorRepro: opts.survivorRepro,
     existingCures: buildCureIndex(deps.prefix()),
+    prefix: deps.prefix(),
+    durableSurvivorId: payload.survivorId,
   });
   if (!deps.append.appendAct) {
     throw new Error("CureAppendIfc.appendAct missing — the owner-act channel is not wired (implementation fault)");
@@ -751,6 +775,23 @@ export function buildResidualCureSettlement(
     if (reproDigestOf(defFinding.repro) !== run.reproDigest) {
       throw new CureRefusalError("cure-settlement-evidence", "the finding's repro definition does not re-digest to the run's reproDigest (clause P2-3, reproDigestOf only)");
     }
+    // clause P2-5 (b2) + O2 defense-in-depth + clause P2-6 (b3,
+    // identity half) are ALL prefix-decidable and run BEFORE the
+    // fallible external calls (fold F-7, audit c2): a wrong-gate /
+    // wrong-position prefix is a policy REFUSAL and must never be
+    // masked by an ancestry or content failure (refusal-to-transient
+    // laundering — a "we could not look" must not hide a "NO").
+    if (!(runPos > act.position)) {
+      throw new CureRefusalError("cure-settlement-evidence", "the run's log position is not strictly after the cure act (clause P2-5 / b2)");
+    }
+    if (!(runPos > act.gate.position)) {
+      throw new CureRefusalError("cure-settlement-evidence", "the run's log position is not strictly after its cure-gate (O2 defense-in-depth)");
+    }
+    if (run.cureGateId === null || run.cureGateId === undefined || run.cureGateId !== act.gate.gateId) {
+      throw new CureRefusalError("cure-settlement-evidence", "the run names no cureGateId or a different gate (clause P2-6 / b3)");
+    }
+    // clause P2-4 (b1): git ancestry, walked ONCE here (TA-3), a fix
+    // is a change (operands must differ), failure CLOSED.
     // clause P2-4 (b1): git ancestry, walked ONCE here (TA-3), a fix
     // is a change (operands must differ), failure CLOSED.
     if (typeof run.executedArtifactDigest !== "string" || run.executedArtifactDigest === "") {
@@ -777,22 +818,17 @@ export function buildResidualCureSettlement(
       expectedFixBaseline: pre.expectedFixBaseline,
       result: "ancestor-proper",
     };
-    // clause P2-5 (b2): strictly after the cure act (prefix position)
-    if (!(runPos > act.position)) {
-      throw new CureRefusalError("cure-settlement-evidence", "the run's log position is not strictly after the cure act (clause P2-5 / b2)");
+    // clause P2-6 (b3, content half): the gate nonce appears in the
+    // run's durable content. A THROWN reader is the same face as
+    // unreadable content — UNKNOWN, not an unclassified escape and
+    // never a refusal (fold F-6, audit c2: the read failed, that is
+    // not a statement that the nonce is absent).
+    let content: string | null;
+    try {
+      content = deps.evidenceContent.content(run.runEvidenceRef ?? "");
+    } catch (e) {
+      throw new EvidenceUnverifiableError(`the evidence-content reader THREW (${(e as Error)?.message ?? "unknown"}) for runEvidenceRef '${String(run.runEvidenceRef)}' — b3 is unverifiable (F-6), no settlement, act stays owed`);
     }
-    // defense in depth (audit c1 rec): a gated run must also follow
-    // ITS gate — the recovery scanner enforces O2 on validated
-    // prefixes; the builder re-checks so a colliding view never
-    // reaches the witness.
-    if (!(runPos > act.gate.position)) {
-      throw new CureRefusalError("cure-settlement-evidence", "the run's log position is not strictly after its cure-gate (O2 defense-in-depth)");
-    }
-    // clause P2-6 (b3): THIS act's gate + nonce in durable content
-    if (run.cureGateId === null || run.cureGateId === undefined || run.cureGateId !== act.gate.gateId) {
-      throw new CureRefusalError("cure-settlement-evidence", "the run names no cureGateId or a different gate (clause P2-6 / b3)");
-    }
-    const content = deps.evidenceContent.content(run.runEvidenceRef ?? "");
     if (content === null) {
       // fold A4: the predicate could not observe the evidence —
       // UNKNOWN, not false. Fail closed WITHOUT a refusal: the act
