@@ -1,0 +1,40 @@
+FINDINGS:
+- [MAJOR] The locked-cure inventory row records no closer even though NDR-q specifies an owner cancellation act and its clearing record.
+  - file: src/findings/inventory.ts:185-195
+  - scenario: Inspect the `cure-locked-pair` row: `closerKind` is null, which the row interface defines as a drain or derived fact, while docs/11:2268 specifies `residual-cure-cancel` and says the owner-act record itself clears the lock; the closer test skips null and passes.
+  - ndrs: NDR-q, NDR-u
+  - blast_radius: Consumers of the closing inventory cannot discover the required owner action and may treat a locked pair as having no actionable exit; the totality gate certifies the omission.
+  - confidence: high
+  - suggested_fix: Encode the owner-act carrier and operation explicitly, and assert the specific exit against the register, including that cancellation re-eligibilizes the pair rather than itself curing the inherited residual.
+- [MAJOR] The stall seam's registration branch can be deleted entirely without any committed inventory test failing.
+  - file: test/findings-inventory.test.ts:139-147
+  - scenario: In a scratch tree, replace `emitStallCondition` with an unconditional `already-registered` return; compile and run the inventory suite: all seven tests pass. The seeded registry masks the missing absent-code behavior, and the mutation registry has no seam target.
+  - ndrs: NDR-q
+  - blast_radius: The c4 shared-source emitter seam can regress to a no-op while the step-9 gate reports totality and the emitter as working.
+  - confidence: high
+  - suggested_fix: Exercise absent-code and duplicate cases in an isolated module registry and add mutation targets for both seam registration paths, or equivalently demonstrate targeted kill-pinned tests.
+- [MINOR] The residual-inherited boundary names a different clearing record from the actual NDR-q settlement evidence.
+  - file: src/findings/inventory.ts:178
+  - scenario: Read the row: its boundary calls `residual-re-resolution` the clearing evidence, while its own closerKind is `residual-cure-settlement` and docs/11:2267 names that settlement record as clearing evidence.
+  - ndrs: NDR-q, NDR-u
+  - blast_radius: A reader of the purported totality authority can seek the wrong evidence for a boundary and misunderstand the two-phase cure.
+  - confidence: high
+  - suggested_fix: Replace the incorrect boundary reference with the settlement record and add a semantic row assertion.
+- [MINOR] Check 10's hard-coded NDR set is not pinned to the register and silently misses future NDR identifiers.
+  - file: scripts/quality-check.sh:218
+  - scenario: The loop enumerates only a through v independently of docs/11; if the register gains NDR-w while existing checks remain satisfied, this loop never inspects w. In a scratch copy, removal of NDR-q from source and test names did fail check 10, confirming current-id enforcement but not inverse coverage.
+  - ndrs: NDR-q; mapping Q4 coverage-drift
+  - blast_radius: A future registered obligation can have neither source nor named test and still receive an all-covered gate message.
+  - confidence: high
+  - suggested_fix: Derive IDs from the authoritative register or assert equality against a separately parsed authoritative set before checking source and test names.
+- [MINOR] The handoff incorrectly states that `filing-integrity-disposition` is not a G1 record kind.
+  - file: HANDOFF.md:29-31
+  - scenario: The closed record-kind list and record interface include `filing-integrity-disposition` (src/findings/records.ts:1643, 1663, 957-965), contrary to the ledger claim; it is nevertheless the wrong closer for the refused conditions.
+  - ndrs: NDR-h, NDR-m, NDR-q
+  - blast_radius: Future audit or implementation decisions can rely on a false explanation of the fold and misunderstand the fault-disposition vocabulary.
+  - confidence: high
+  - suggested_fix: Correct the ledger to distinguish the real integrity-fault disposition record from the refusal-clearing owner act.
+
+VERDICT: CHANGES REQUESTED
+
+Inventory: independent dist enumeration found 19 registry codes and 19 rows with empty differences in both directions and no class mismatches; injecting an extra registration in the same process caused the actual inventory test to fail. canonicalConditions delegates to records.conditions, and runtime views matched; codes in inventory are row metadata, not a second canonical definition. Refusal conditions are O, not B: docs/11:7816 excludes terminal-by-refusal acts from B and :7817 explicitly puts unresolved refusal conditions and active holds in O; stall is converted B-to-O. Independent import scanning found 16 static rows whose named opening modules do not import registerCondition; the committed assertion intentionally applies only to emitted rows (test:90-95), so the requested literal all-row assertion does not hold, although static seeds belong to records itself and the stated implementation contract explicitly limits the import requirement to emitted rows. Closer references resolve when non-null; docs/11:2263-2271 ties the owner rows respectively to drift resolution, integrity disposition, closed-residual, minor exception/closed-residual, settlement, cancellation, lineage-edge-retire, drain, and hold-lift. The locked-pair null and settlement boundary contradiction are findings above. The hold closer is pinned G3 and its kind exists in G1, but the inventory test only checks the string and phase: it contains no lift-record fixture and does not exercise a lift transition; no claim of such execution is supported. Seam probes on scratch dist with the two seed registrations removed observed registered then already-registered for each, invalid holds caused no change, and pre-registering different hold text preserved it. The guard and synchronous register call have no await or callback between lookup and registration; registerCondition throws on duplicates, so the single-threaded guard prevents that throw. Both orders produced the same code-sorted entries and per-seam outcomes; raw registry insertion order necessarily differs in the unseeded counterfactual. Mutation experiments in the scratch copy killed guard removal and swapped codes, but unconditional stall no-op survived. Check 10 passed normally and failed the removed-q attack; its unpinned inverse set remains coverage drift. Fold 50d0242 is semantically correct on the refusal closer: docs/11:7817 says only filing-drift-resolution clears refusal, while integrity disposition clears the distinct open integrity fault; both are real concepts, not interchangeable closers. Build, quality check, inventory 7/7, and live-tree no-mutate gate 574/574 passed; full three-family mutation gate passed ALL KILLED in an isolated scratch copy, not on the live tree, to honor the tracked-file write prohibition. No mutant residue was found in live or copied sources and tracked git diff was empty. The original journal contained a pre-existing lock file with PID 96788; process inspection was sandbox-denied, so whether it is live could not be verified, and it was left untouched. Scratch gate left its own lock file. Handoff's seven tests and 574 count were reproduced; inventory is 298 lines by wc, not 297, and the reported full npm-test counts were not independently rerun. No tracked files were edited. The new regression class demonstrated is a seed-masked emitter no-op surviving the step-9 suite.

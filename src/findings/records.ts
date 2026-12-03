@@ -1517,6 +1517,52 @@ export function conditionByCode(code: string): CanonicalCondition | null {
   return CANONICAL_CONDITIONS.find((c) => c.code === code) ?? null;
 }
 
+/**
+ * The registry VIEW a condition seam talks through (step-9 audit
+ * MAJOR fold — the SEED-MASKED EMITTER NO-OP). The step-9 audit of
+ * commit 6323b06 proved an emitter's register-if-absent branch could
+ * be deleted outright (unconditional `already-registered` return)
+ * while the whole step-9 suite stayed green: the module-level seed
+ * always carries the seam's code, so a test bound to the LIVE
+ * registry can only ever observe the no-op branch, and the mutation
+ * sweep's source scope never reached the emitter files. A seam that
+ * cannot be exercised against an EMPTY registry cannot pin its own
+ * registering branch. The seam therefore takes this injectable
+ * view: production call sites pass nothing (the default is the live
+ * shared source — zero behavior change), and the suite builds an
+ * ISOLATED registry over its own array, killing the no-op mutant.
+ */
+export interface ConditionRegistryView {
+  byCode(code: string): CanonicalCondition | null;
+  register(c: CanonicalCondition): CanonicalCondition;
+}
+
+/** Build an ISOLATED (empty) condition registry for seam tests: a
+ * private array plus its view, so the absent/register branch of an
+ * emitter is directly observable. Deterministic, no clock, no I/O. */
+export function makeIsolatedConditionRegistry(): {
+  view: ConditionRegistryView;
+  list(): readonly CanonicalCondition[];
+} {
+  const list: CanonicalCondition[] = [];
+  return {
+    view: {
+      byCode: (code) => list.find((c) => c.code === code) ?? null,
+      register: (c) => {
+        if (list.some((x) => x.code === c.code)) {
+          throw new Error(
+            `canonical condition code already registered: ${c.code}`,
+          );
+        }
+        const frozen = Object.freeze({ ...c });
+        list.push(frozen);
+        return frozen;
+      },
+    },
+    list: () => Object.freeze(list.slice()),
+  };
+}
+
 // Seed the canonical list from the documented condition sites —
 // the NDR-q closing inventory (§14.10.0) and the §14.12.2 B/O rows.
 // G1 REVIEW ROUND 5 cycle-1 fold (terra G1-5): the seeds are now

@@ -1,0 +1,154 @@
+# g1s9 STEP-9 increment audit — NDR-q condition totality inventory + emitter seams + gate check 10 (terra, round 1)
+
+You are an INDEPENDENT AUDITOR with FULLY ADVERSARIAL posture over the
+increment committed as HEAD~2..HEAD~1 (`d293825` + audit fold
+`50d0242`; HEAD `5fdd28b` is the HANDOFF ledger entry). Trust nothing
+without re-execution. READ-ONLY: NEVER edit or create ANY tracked file
+(a tracked-file write is a run violation). You MAY run build, tests,
+the full mutation gate, quality-check, and write scratch Node probes,
+but ONLY under `.terra-audit/` (untracked; create it). Repo:
+/Users/xilcilus/projects/Tre.-coding-agent.
+
+CONTEXT (read in order):
+- docs/11-orchestrator-schema.md — the register. Controlling clauses
+  for this increment: NDR-q (condition totality: no orphan holds; the
+  supplied closing inventory is the totality authority; an unlisted
+  reachable hold is a contract defect), NDR-l / NDR-o (terminal-by-
+  refusal semantics — refused:* conditions cleared ONLY by
+  filing-drift-resolution), NDR-h / NDR-m (owner-fault OPEN
+  conditions), and §14.10 / §14.12.2 (condition classes, the O rows
+  incl. quiesce-stall and finding-hold, class-B drain rows).
+- docs/audits/g1-implementation-mapping.md — row q (the step-8/9
+  design including the c4/c5/c6 MAJOR fixes) and Q4 (check-10
+  hard-enforcement ruling).
+- docs/audits/g1-workstream-plan.md — the R3 standing risk (step-9
+  totality flips late) and the §Closure section.
+- HANDOFF.md 2026-12-03 entry — deliverables, the audit fold, and the
+  stale-journal incident (context for why scripts/.journal was
+  touched).
+
+AUDIT TARGET — the increment's scope:
+- src/findings/inventory.ts (NEW, 297 L): the NDR-q totality data
+  table + the re-export of the shared source.
+- src/findings/fold.ts: `emitHoldCondition` (~L1630) + its import of
+  records.ts.
+- src/findings/queue.ts: `emitStallCondition` (~L1430) + its import.
+- test/findings-inventory.test.ts (NEW, wired into findings-gate.sh).
+- scripts/quality-check.sh check 10 (NDR ids a..v, hard-enforced).
+- src/findings/records.ts: ONLY the shared-source surface (the
+  conditions() list, conditionByCode, registerCondition,
+  RECORD_KIND_CLOSED_SET) — the list itself was audited in steps 1–8;
+  your focus is the seam, not re-auditing 1700 lines.
+
+VERIFY EACH, EXECUTING PROBES (import from dist/):
+
+TOTALITY (NDR-q core):
+1. Both-direction set equality: enumerate records.ts conditions()
+   codes vs conditionInventoryCodes() independently (do not reuse the
+   test's own comparison blindly). ATTACK: at runtime, register a
+   NEW condition via registerCondition with a code absent from the
+   inventory, then run the test — does the totality test actually
+   FAIL (a step-3 emission invisible to step 9 would be the R3 risk
+   maturing)? Restore dist via rebuild after.
+2. Row-shape totality: any inventory row whose `emitterModule` is a
+   module that does NOT import registerCondition — the test must fail;
+   probe by constructing the assertion from the .ts text yourself.
+3. Class cross-check: each row's faultClass must equal the registry
+   condition's class for the same code — then JUDGE SEMANTICS: are
+   the nine refused:* rows class-B-correct per §14.12.2? Is
+   quiesce-stall / finding-hold class O per the O-row text?
+4. Single shared source: grep that inventory.ts contains NO inline
+   condition definitions (no re-typed texts/codes outside row
+   metadata); canonicalConditions() is a re-export, not a copy. A
+   divergence between the two views at runtime is a BLOCKER.
+
+EMITTER SEAMS (c4/c5 fixes):
+5. emitHoldCondition: conforming finding-hold record -> "registered";
+   second call -> "already-registered"; kind mismatch / empty
+   findingId -> "not-a-hold" with NO registration side effect.
+   ATTACK: pre-register the SAME code with DIFFERENT text, then emit
+   — confirm register-if-absent truly does not overwrite (read
+   records.registerCondition's duplicate behavior; if it THROWS on
+   duplicate, confirm the seam's guard makes throw unreachable,
+   including a race-free single-threaded argument).
+6. emitStallCondition: same battery; plus the ORDER interaction —
+   hold then stall, stall then hold, double each: determinism of the
+   shared registry state across permutations (no clock, no I/O —
+   verify by running the seams in a fresh process in both orders and
+   diffing serialized outcomes).
+7. TEST ADEQUACY (mutation-style, source edits ONLY under a scratch
+   COPY of the tree at .terra-audit/copy/ — never the live tree):
+   (a) delete the conditionByCode guard in emitHoldCondition (always
+   register) — do the tests catch it? (b) make emitStallCondition a
+   no-op returning "already-registered" — caught? (c) swap the two
+   seams' codes — caught? Report survivors as test-adequacy findings
+   (mutate-registry gap: the step-9 seams have NO entry in
+   findings-mutate.py — judge whether the committed tests substitute
+   adequately or a registry target is owed).
+
+CLOSER REFS (incl. the 50d0242 fold):
+8. Every row's closerKind resolves in RECORD_KIND_CLOSED_SET OR is
+   "owner-act"; then AUDIT THE FOLD ITSELF: the nine refused:* rows
+   were changed from "filing-integrity-disposition" to "owner-act"
+   on the strength of the registry text. Verify against docs/11 that
+   filing-drift-resolution is indeed the clearing act AND that
+   filing-integrity-disposition (a REAL record kind, records.ts L471)
+   is NOT the closer of the refused:* conditions — if the registry
+   actually supports BOTH readings, say so and give the clause text.
+   Check the six owner-disposition rows' closerKinds are genuine
+   record kinds the registry ties to those conditions (cite the
+   registry text per row).
+9. closerPhase: G3-pinned rows (hold lift) must not have any G1
+   record implementing the closer; verify the fixture lift record in
+   the test exercises the row's exit over G1 vocabulary as claimed
+   without weakening the both-direction check.
+
+GATE CHECK 10:
+10. Run sh scripts/quality-check.sh — exit 0, "all 22 NDR ids".
+    ATTACK the hard-enforcement: temporarily (scratch copy) remove
+    one NDR id from src/findings AND from test names — does check 10
+    FAIL (it must, now that inventory.ts exists)? And the INVERSE
+    gap: does check 10's id list (a..v) itself have a pin against
+    the registry — if docs/11 gains an NDR-w tomorrow, check 10
+    silently under-covers. Is that documented/accepted or an
+    un-pinned list (finding class: coverage-drift)?
+
+GENERIC:
+11. build clean; node --test dist/test/findings-inventory.test.js
+    all pass; findings test-half (scripts/findings-gate.sh with
+    --no-mutate) green; the FULL `sh scripts/findings-gate.sh`
+    (mutation sweeps incl. faults + adjudicate) exits 0 ALL KILLED;
+    after ANY killed/interrupted sweep step, `grep -c mutant
+    src/findings/*.ts` MUST be 0 and `git status` unchanged before
+    you trust a later run; scripts/.journal/ empty of live locks at
+    the end (leave the .pre-recover.* artifacts you find there
+    UNTOUCHED — they are incident evidence).
+12. Confirm the HANDOFF 2026-12-03 entry's factual claims (line
+    counts, test counts, gate outcomes) against your own re-execution
+    — a ledger overclaim is a MINOR finding.
+
+BOUNDARIES documented as pending (do NOT report their absence; DO
+report doc/code contradictions): the finding-hold-lift CLOSER
+semantics ship with G3 (row closerPhase; fixture-only in G1); hold
+sign-off-counting semantics are G3; consumer wiring of the seams into
+live emission paths is not in this increment's scope; the plan's
+§14.15 fresh-audit-cycle closure is owner-scheduled.
+
+OUTPUT: write your full report to `.terra-audit/g1s9-terra-audit.txt`
+(tracked paths are FORBIDDEN) and also print it verbatim to stdout in
+this format:
+
+FINDINGS:
+- [BLOCKER|MAJOR|MINOR] <one-sentence defect>
+  - file: <path:line>
+  - scenario: <concrete executed sequence producing wrong behavior>
+  - ndrs: <violated register clause ids>
+  - blast_radius: <what a wrong acceptance breaks>
+  - confidence: <high|medium|low>
+  - suggested_fix: <what>
+(if none — say "No findings.")
+
+VERDICT: [APPROVE | APPROVE WITH FINDINGS | CHANGES REQUESTED]
++ 1 paragraph: disposition of each AUDIT TARGET area (inventory /
+seams / test / check 10 / fold-50d0242) with your executed-probe
+evidence, and any NEW regression class you found or ruled out.

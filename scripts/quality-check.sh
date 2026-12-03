@@ -205,32 +205,48 @@ else
 fi
 
 # Check 10 — NDR id coverage (mapping Q4, CONFIRMED with the step-9
-#    refinement): every NDR id (a…v) appears BOTH in src/findings/ (the
-#    rule's implementation home) AND in a test name (test("…") in
-#    test/*.ts, case-insensitive). HARD-ENFORCED once
-#    src/findings/inventory.ts exists (step 9 closes the id set — the
-#    mechanical analogue of NDR-q condition totality); informational
-#    before it (a mid-build hard check would fail by design and pressure
-#    skipping tests).
+#    refinement; step-9 audit MINOR fold): every NDR id appears BOTH
+#    in src/findings/ (the rule's implementation home) AND in a test
+#    name (test("…") in test/*.ts, case-insensitive). HARD-ENFORCED
+#    once src/findings/inventory.ts exists (step 9 closes the id set
+#    — the mechanical analogue of NDR-q condition totality);
+#    informational before it (a mid-build hard check would fail by
+#    design and pressure skipping tests).
+#    The id set is DERIVED FROM THE AUTHORITATIVE REGISTER (docs/11's
+#    "- **NDR-x — …**" definition lines — the same regex
+#    scripts/g1-ndr-selfcheck.mjs pins) — the audit of commit 6323b06
+#    caught the old hard-coded a…v loop: a future NDR-w would be
+#    silently un-inspected (coverage drift, mapping Q4). If the
+#    register parses empty, the check FAILS (a register that yields
+#    no ids is a register-scrape break, never a free pass).
 NDR10_STATUS=0
 NDR10_FAIL=""
 if [ -d "$ROOT/src/findings" ]; then
-  for l in a b c d e f g h i j k l m n o p q r s t u v; do
-    grep -qiE "ndr-${l}([^[:alpha:]]|$)" "$ROOT"/src/findings/*.ts 2>/dev/null \
-      || NDR10_FAIL="$NDR10_FAIL ndr-$l(src)"
-    grep -h '^test(' "$ROOT"/test/*.ts 2>/dev/null \
-      | grep -qiE "ndr-${l}([^[:alpha:]]|$)" \
-      || NDR10_FAIL="$NDR10_FAIL ndr-$l(test-name)"
-  done
-  if [ -n "$NDR10_FAIL" ]; then
-    if [ -f "$ROOT/src/findings/inventory.ts" ]; then
-      NDR10_STATUS=1
-      echo "quality-check: check 10 FAILED — NDR id coverage gaps (step 9 closed the id set):$NDR10_FAIL" >&2
-    else
-      echo "quality-check: NOTE (informational, pre-step-9) — NDR id coverage gaps:$NDR10_FAIL" >&2
-    fi
+  NDR10_IDS=$(grep -E '^- \*\*NDR-[a-z] — ' "$ROOT/docs/11-orchestrator-schema.md" 2>/dev/null \
+    | sed -E 's/^- \*\*NDR-([a-z]) — .*/\1/' | sort -u | tr '\n' ' ')
+  if [ -z "${NDR10_IDS// /}" ]; then
+    NDR10_STATUS=1
+    echo "quality-check: check 10 FAILED — the authoritative NDR register (docs/11 '- **NDR-x — ' lines) parsed EMPTY (scrape broken; refusing to certify coverage over an empty id set)" >&2
   else
-    echo "quality-check: check 10 OK — all 22 NDR ids covered in src/findings and a test name" >&2
+    for l in $NDR10_IDS; do
+      grep -qiE "ndr-${l}([^[:alpha:]]|$)" "$ROOT"/src/findings/*.ts 2>/dev/null \
+        || NDR10_FAIL="$NDR10_FAIL ndr-$l(src)"
+      grep -h '^test(' "$ROOT"/test/*.ts 2>/dev/null \
+        | grep -qiE "ndr-${l}([^[:alpha:]]|$)" \
+        || NDR10_FAIL="$NDR10_FAIL ndr-$l(test-name)"
+    done
+    if [ -n "$NDR10_FAIL" ]; then
+      if [ -f "$ROOT/src/findings/inventory.ts" ]; then
+        NDR10_STATUS=1
+        echo "quality-check: check 10 FAILED — NDR id coverage gaps (register-derived id set):$NDR10_FAIL" >&2
+      else
+        echo "quality-check: NOTE (informational, pre-step-9) — NDR id coverage gaps:$NDR10_FAIL" >&2
+      fi
+    else
+      # shellcheck disable=SC2086
+      set -- $NDR10_IDS
+      echo "quality-check: check 10 OK — all $# register-derived NDR ids covered in src/findings and a test name" >&2
+    fi
   fi
 fi
 

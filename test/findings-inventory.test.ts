@@ -25,6 +25,7 @@ import {
   conditions,
   conditionByCode,
   RECORD_KIND_CLOSED_SET,
+  makeIsolatedConditionRegistry,
 } from "../src/findings/records.js";
 import {
   allConditionInventoryRows,
@@ -147,6 +148,66 @@ test("ndr-q stall emitter seam: conversion registers quiesce-stall against the s
   assert.equal(conditionByCode(QUIESCE_STALL_CONDITION_CODE)?.faultClass, "O");
 });
 
+/* ── step-9 audit fold (terra c1 MAJOR): the seed-masked emitter
+ * no-op. The audit of commit 6323b06 deleted the register-if-absent
+ * branch of BOTH seam emitters (unconditional `already-registered`
+ * return) and the step-9 suite stayed green: the records.ts seed
+ * always carries the codes, so live-registry tests can ONLY observe
+ * the no-op branch. The seams now take an injectable registry view;
+ * these tests exercise BOTH branches against an ISOLATED (empty)
+ * registry — delete either register and these tests fail. ────────── */
+
+test("step-9 audit fold: stall seam registers against an ISOLATED empty registry (absent branch kill-pinned)", () => {
+  const reg = makeIsolatedConditionRegistry();
+  const first = emitStallCondition(reg.view);
+  assert.deepEqual(first, {
+    state: "registered",
+    code: QUIESCE_STALL_CONDITION_CODE,
+  });
+  assert.equal(reg.list().length, 1, "the isolated registry grew by exactly the stall condition");
+  const entry = reg.list()[0]!;
+  assert.equal(entry.faultClass, "O");
+  assert.equal(entry.code, QUIESCE_STALL_CONDITION_CODE);
+  const again = emitStallCondition(reg.view);
+  assert.deepEqual(again, {
+    state: "already-registered",
+    code: QUIESCE_STALL_CONDITION_CODE,
+  });
+  assert.equal(reg.list().length, 1, "a repeat emission NEVER grows the registry twice");
+});
+
+test("step-9 audit fold: hold seam registers against an ISOLATED empty registry (absent branch kill-pinned)", () => {
+  const reg = makeIsolatedConditionRegistry();
+  const first = emitHoldCondition({ kind: "finding-hold", findingId: "f-1" }, reg.view);
+  assert.deepEqual(first, {
+    state: "registered",
+    code: FINDING_HOLD_CONDITION_CODE,
+  });
+  assert.equal(reg.list().length, 1);
+  const again = emitHoldCondition({ kind: "finding-hold", findingId: "f-2" }, reg.view);
+  assert.deepEqual(again, {
+    state: "already-registered",
+    code: FINDING_HOLD_CONDITION_CODE,
+  });
+  assert.equal(reg.list().length, 1, "emission is idempotent against the isolated registry too");
+  // The kind/findingId guards run BEFORE any registry touch:
+  assert.deepEqual(
+    emitHoldCondition({ kind: "owner-act", findingId: "f-3" }, reg.view),
+    { state: "not-a-hold" },
+  );
+  assert.equal(reg.list().length, 1, "a non-hold record never touched the registry");
+});
+
+test("step-9 audit fold: the isolated registry enforces exactly-once like the shared source (duplicate throws)", () => {
+  const reg = makeIsolatedConditionRegistry();
+  reg.view.register({ code: "x-once", text: "t", faultClass: "O", ref: "r" });
+  assert.throws(
+    () => reg.view.register({ code: "x-once", text: "t", faultClass: "O", ref: "r" }),
+    /already registered/,
+    "the isolated view mirrors the shared source's duplicate throw (the seam's already-registered guard is what prevents it in production)",
+  );
+});
+
 /* ── closer refs resolve over the G1 vocabulary (c5 MAJOR fix) ─────── */
 
 test("ndr-q closers: every row's closerKind resolves in RECORD_KIND_CLOSED_SET; the hold row is pinned closer: G3", () => {
@@ -168,6 +229,67 @@ test("ndr-q closers: every row's closerKind resolves in RECORD_KIND_CLOSED_SET; 
       assert.notEqual(row.closerKind, null, `phase-tagged closer on "${row.code}" must name a kind`);
     }
   }
+});
+
+/* ── step-9 audit fold (terra c1 MAJOR): the cure-locked-pair row ─────
+ * declared NO closer while its closer existed (the `residual-cure-cancel`
+ * owner act required by NDR-q's "held open until exactly one owner act",
+ * pinned by cure.test.ts's owner-cancel case). The resolution test above
+ * SKIPS null-closerKind rows, so the missing ref sailed through the
+ * suite for four commits. Fold: (1) the row now names its closer (pinned
+ * below); (2) a null closerKind is no longer an unexamined state — a row
+ * may declare no closer ONLY when its boundary documents the closing as
+ * no-act (the schema's closer-less rows: the B-row conversion rule, the
+ * obligation-fulfilment row). */
+
+test("step-9 audit fold: cure-locked-pair carries its owner-act closer ref", () => {
+  const row = conditionInventoryRow("cure-locked-pair");
+  assert.ok(row, "cure-locked-pair row exists");
+  assert.equal(
+    row!.closerKind,
+    "owner-act",
+    "NDR-q: the locked pair is held open until exactly one owner act — the closer is the owner-act record kind carrying the `residual-cure-cancel` op (a null here is the F1 class: a missing ref the resolution test skips)",
+  );
+  assert.ok(
+    (RECORD_KIND_CLOSED_SET as readonly string[]).includes(row!.closerKind as string),
+    "the closer ref resolves in the closed record-kind set",
+  );
+  assert.ok(
+    row!.boundary.includes("residual-cure-cancel"),
+    "the boundary names the specific owner op that closes it",
+  );
+  assert.match(
+    row!.closerPhase as string,
+    /^\d{4}-\d{2}-\d{2}$/,
+    "closerPhase is the owner-cancel rule's date (the closer post-dates the row by design, like the hold row's G3 tag)",
+  );
+});
+
+test("step-9 audit fold: a row with no closer ref documents its closing as no-act", () => {
+  for (const row of allConditionInventoryRows()) {
+    if (row.closerKind !== null) continue;
+    assert.ok(
+      /no act/.test(row.boundary),
+      `row "${row.code}" declares closerKind null but its boundary does not document a no-act closing — a row whose closer is a real ledger op must name it (the F1 class: null refs are skipped by the resolution test above, so nothing else catches them)`,
+    );
+  }
+});
+
+test("step-9 audit fold: a row's boundary names its OWN closer kind as the clearing evidence (no strays)", () => {
+  // The residual-inherited row's boundary called `residual-re-resolution`
+  // the clearing evidence while its closerKind (and docs/11) name the
+  // `residual-cure-settlement` record — a reader of the purported
+  // totality authority would hunt for a record that does not exist.
+  const row = conditionInventoryRow("residual-inherited");
+  assert.ok(row, "residual-inherited row exists");
+  assert.ok(
+    row!.boundary.includes(String(row!.closerKind)),
+    "the boundary cites the row's own closer kind as the clearing evidence",
+  );
+  assert.ok(
+    !row!.boundary.includes("residual-re-resolution"),
+    "the fabricated `residual-re-resolution` reference is gone",
+  );
 });
 
 /* ── row hygiene: consumers name real modules; codes unique ────────── */

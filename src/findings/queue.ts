@@ -43,6 +43,7 @@
 
 import { effectException, type DeferredEffectClass } from "./fold.js";
 import { conditionByCode, registerCondition } from "./records.js";
+import type { CanonicalCondition, ConditionRegistryView } from "./records.js";
 
 /* ────────────────────────────────────────────────────────────────────────
  * Identity & entry shapes (§14.12.2 identity inventory, v9 c7-B3;
@@ -1414,6 +1415,27 @@ export function stallVerdict(anchor: WaitAnchor, nowMs: number, quiesceWaitMaxMs
  * records.ts — named so the emitter and the inventory row agree). */
 export const QUIESCE_STALL_CONDITION_CODE = "quiesce-stall";
 
+/* The injectable registry view type + the isolated-registry factory
+ * live in records.ts (the shared source owns the view type); the
+ * LIVE view is built HERE from the module's own `registerCondition`
+ * import (step-9 audit MAJOR fold — the seed-masked emitter no-op):
+ * the audit of commit 6323b06 replaced the register-if-absent body
+ * below with an unconditional `already-registered` return and the
+ * whole step-9 suite stayed green — the seed ALWAYS carries the
+ * code, so a test bound to the live registry can only ever observe
+ * the no-op branch. With the view injected, the suite exercises the
+ * ABSENT branch against an empty registry: delete the register and
+ * the isolated test fails (the audit's kill-pinned-test
+ * requirement). The module keeps importing `registerCondition`
+ * directly — the emitter seam test pins that import. */
+export type { ConditionRegistryView } from "./records.js";
+
+/** The live shared source wrapped as this seam's default view. */
+export const LIVE_CONDITION_REGISTRY: ConditionRegistryView = {
+  byCode: (code) => conditionByCode(code),
+  register: (c) => registerCondition(c),
+};
+
 export type StallEmissionOutcome =
   /** The condition was NOT in the registry — this emission
    * registered it (first emitter wins). */
@@ -1427,11 +1449,13 @@ export type StallEmissionOutcome =
  * deterministic, no clock, no I/O — the DURABLE record append of the
  * `quiesce-stall` needs-owner fact is the caller's job; this seam
  * keeps the CONDITION registry honest). */
-export function emitStallCondition(): StallEmissionOutcome {
-  if (conditionByCode(QUIESCE_STALL_CONDITION_CODE) !== null) {
+export function emitStallCondition(
+  registry: ConditionRegistryView = LIVE_CONDITION_REGISTRY,
+): StallEmissionOutcome {
+  if (registry.byCode(QUIESCE_STALL_CONDITION_CODE) !== null) {
     return { state: "already-registered", code: QUIESCE_STALL_CONDITION_CODE };
   }
-  registerCondition({
+  registry.register({
     code: QUIESCE_STALL_CONDITION_CODE,
     text: "drain stalled past quiesceWaitMaxMs — durable quiesce-stall needs-owner record; closes when the stalled condition drains (no act)",
     faultClass: "O",

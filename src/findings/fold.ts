@@ -43,6 +43,7 @@
 
 import { createHash } from "node:crypto";
 import { conditionByCode, registerCondition } from "./records.js";
+import type { ConditionRegistryView } from "./records.js";
 
 /**
  * A finalization obligation (NDR-m — schema §14.12.2): the owed item a
@@ -1625,17 +1626,29 @@ export type HoldEmissionOutcome =
    * was registered; a conforming consumer filters before emitting. */
   | { state: "not-a-hold" };
 
+/** The live shared source wrapped as this seam's default view
+ * (built from THIS module's `registerCondition` import — the
+ * emitter-seam test pins that the import stays). */
+export const LIVE_CONDITION_REGISTRY: ConditionRegistryView = {
+  byCode: (code) => conditionByCode(code),
+  register: (c) => registerCondition(c),
+};
+
 /** Emit a `finding-hold` record against the canonical condition list
- * (register-if-absent; deterministic, no clock, no I/O). */
+ * (register-if-absent; deterministic, no clock, no I/O). The
+ * registry view is injectable for the step-9 audit fold — the
+ * absent-code branch is only observable against an EMPTY registry
+ * (see the note on LIVE_CONDITION_REGISTRY). */
 export function emitHoldCondition(
   record: FindingHoldEmissionInput,
+  registry: ConditionRegistryView = LIVE_CONDITION_REGISTRY,
 ): HoldEmissionOutcome {
   if (record.kind !== "finding-hold") return { state: "not-a-hold" };
   if (record.findingId.length === 0) return { state: "not-a-hold" };
-  if (conditionByCode(FINDING_HOLD_CONDITION_CODE) !== null) {
+  if (registry.byCode(FINDING_HOLD_CONDITION_CODE) !== null) {
     return { state: "already-registered", code: FINDING_HOLD_CONDITION_CODE };
   }
-  registerCondition({
+  registry.register({
     code: FINDING_HOLD_CONDITION_CODE,
     text: "active finding-hold — held finding counts as sign-off holder until the owner finding-hold-lift record (closer: G3)",
     faultClass: "O",

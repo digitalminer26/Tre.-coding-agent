@@ -175,7 +175,7 @@ export const CONDITION_INVENTORY: readonly ConditionInventoryRow[] = [
     emitter: "static",
     emitterModule: "cure.ts",
     boundary:
-      "the residual-cure round: unclean until the NDR-u two-phase cure settles (forward-only, append-only `residual-re-resolution` clearing evidence)",
+      "the residual-cure round: unclean until the NDR-u two-phase cure settles (forward-only, append-only `residual-cure-settlement` clearing evidence — the settlement record named by closerKind IS the clearing evidence)",
     detectingCheck: null,
     consumers: ["cure.ts"],
     closerKind: "residual-cure-settlement",
@@ -191,8 +191,19 @@ export const CONDITION_INVENTORY: readonly ConditionInventoryRow[] = [
       "the residual-cure pair identity: a confirmed cure whose commitment can never be satisfied locks the pair; owner `residual-cure-cancel` re-eligibilizes it (NDR-u (4)); regression pin for the c19 F5 class",
     detectingCheck: null,
     consumers: ["cure.ts"],
-    closerKind: null,
-    closerPhase: null,
+    // The audit of commit 6323b06 found THIS ROW's closer ref missing:
+    // the closer existed (the `residual-cure-cancel` owner act — the op
+    // NDR-q requires to release the pair and cure.ts's resubmit path
+    // refuses until), but the row declared no closer, and the closer-ref
+    // resolution test SKIPPED null-closerKind rows, so nothing caught it
+    // for four commits. The closer is the owner-act KIND carrying the
+    // `residual-cure-cancel` op (that op is in OWNER_ACT_OPS_CLOSED_SET,
+    // not a record kind of its own); the closerPhase is the op's entry
+    // date into the ledger's NDR log (2026-11-22, the day after the row
+    // was filed — the owner-cancel rule that supplies the closer post-
+    // dates the row by design, exactly like the hold row's G3 tag).
+    closerKind: "owner-act",
+    closerPhase: "2026-11-22",
     ndrs: ["NDR-q", "NDR-u"],
   },
   {
@@ -253,9 +264,12 @@ export const CONDITION_INVENTORY: readonly ConditionInventoryRow[] = [
     emitter: "static",
     emitterModule: "queue.ts",
     boundary:
-      "the drain's effect completion (P3): a drained owner-act with an outstanding effect (effectRecordIds not all present in the log, c8-B1) — drain-progressing until every effect record exists, EXCLUDING the NDR-v/NDR-l exclusion set (terminal-by-refusal / damage / cancellation, unsettled residual-cure)",
+      "the drain's effect completion (P3): a drained owner-act with an outstanding effect (effectRecordIds not all present in the log, c8-B1) — drain-progressing until every effect record exists, EXCLUDING the NDR-v/NDR-l exclusion set (terminal-by-refusal / damage / cancellation, unsettled residual-cure); the closer is the owed effect records themselves (no act — the §14.12.2 effect-owed carve-out: the effect record's arrival is the closer, not an owner record, so no single record kind names it)",
     detectingCheck: null,
     consumers: ["queue.ts"],
+    // Step-9 audit F1 fold: the no-act-closer test demands a null-
+    // closer row DOCUMENT its closer-less closing in the boundary (the
+    // schema's effect-owed carve-out sentence, added above).
     closerKind: null,
     closerPhase: null,
     ndrs: ["NDR-l", "NDR-q", "NDR-v"],

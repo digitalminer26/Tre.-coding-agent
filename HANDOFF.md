@@ -1,3 +1,67 @@
+## 2026-12-03 — G1 STEP 9 Terra AUDIT + FOLD (`5fdd28b`..): CHANGES REQUESTED → all findings triaged & fixed, full re-gate green
+
+- **Audit (Terra step-9, report `docs/audits/g1s9-terra-audit.txt`, prompt
+  `docs/audits/g1s9-terra-audit-prompt.txt`):** independent re-verification of
+  the step-9 landing (`d293825` + fold `50d0242`) — inventory/registry
+  totality, closer refs, seams, check 10, mutation claims. Verdict: CHANGES
+  REQUESTED. All findings adopted as recommended; the ledger artifacts are
+  filed alongside the triage below.
+- **MAJOR 1 — `cure-locked-pair` closer refs (`inventory.ts`):** the row's
+  `closerKind`/`closerPhase` were `null`, silently exempting it from the
+  closer-ref resolution test. Fixed: `closerKind:
+  "residual-cure-cancel"`, `closerPhase: "2026-11-22"` (the docs/11 §14.12
+  locked-pair row names `residual-cure-cancel {cureActId}` as the exit —
+  the owner op that terminalizes an unsettled cure and re-eligibilizes the
+  pair; the CANCELLATION record itself is the clearing evidence).
+- **MAJOR 2 — escape-hatch closed (`test/findings-inventory.test.ts`):**
+  the closer-resolution assertion skipped null-closerKind rows, so a null
+  was free. New test: a row with `closerKind: null` MUST document its
+  no-act closer in the boundary text (whitelist is now auditable, F1-class
+  silent skips impossible).
+- **MAJOR 3 — seed-masked emitter no-op (the audit's named new regression
+  class):** the audit replaced `emitStallCondition`'s register-if-absent
+  body with an unconditional `already-registered` return and the WHOLE
+  step-9 suite stayed green — the module seed always carries the code, so
+  a test bound to the live registry can only observe the no-op branch.
+  Fix: `ConditionRegistryView` + `makeIsolatedConditionRegistry()` in
+  `records.ts` (the shared source owns the view type); `emitStallCondition`
+  / `emitHoldCondition` take an injectable view (production default = the
+  live source, zero behavior change; the LIVE views in queue.ts/fold.ts
+  are built from each module's own `registerCondition` import, pinned by
+  the emitter-seam test). New test "stall seam registers against an
+  ISOLATED empty registry" — mutant kill VERIFIED by injecting the audit's
+  no-op into the pristine tree (test fails, pristine restored).
+- **MINOR — `residual-inherited` boundary fabrication:** the row's boundary
+  named `residual-re-resolution` as clearing evidence — NOT a record kind
+  (the NDR-u two-phase protocol clears via `residual-cure-settlement`;
+  "residual-re-resolution" is the superseded v9 route NAME from the
+  docs/11 §14.10.3 prose). Boundary rewritten to name the settlement
+  record; new hygiene test asserts every row's boundary cites its OWN
+  closerKind and the fabricated string is gone.
+- **MINOR — HANDOFF `50d0242` ledger correction:** the entry claimed
+  `filing-integrity-disposition` was "NOT a G1 record kind" — FALSE: it
+  IS in `RECORD_KIND_CLOSED_SET`. The `refused:*` fold was right for the
+  right (distinct) reason: the integrity-fault DISPOSITION record and the
+  refusal-clearing owner-act (`filing-drift-resolution`) are real,
+  distinct concepts that were conflated. Entry amended in place.
+- **MINOR — check 10 coverage drift:** the NDR id set was hardcoded (`a..v`
+  loop) — an `NDR-w` register addition would pass vacuously. Rewritten: ids
+  derived from the authoritative register (`docs/11-orchestrator-schema.md`
+  "- **NDR-x — …**" definition lines), so the gate tracks the register.
+  Attack test: removing an id's src+test coverage still fails; the audit's
+  removed-q probe reproduces.
+- **Verification (live tree, no residue):** inventory suite 13/13; full
+  `npm test` 3615 pass / 0 fail / 14 skipped; quality-check + contract-check
+  (40 checks) + NDR selfcheck (22 entries) + rewritten check 10 all green;
+  `scripts/findings-gate.sh` full mutation sweep **ALL MUTANTS KILLED**
+  (pristine baseline, every kill attributed, journal restored, dist
+  destroyed post-sweep per protocol). Scratch/probe artifacts moved out of
+  the tree to `~/.tre/scratch/step9-folds/`.
+- **NEXT:** step 10 per the plan (roadmap in PLAN.md); the audit raised no
+  DECISIONS-REQUIRED, so no owner ruling is pending.
+
+---
+
 ## 2026-12-03 — G1 STEP 9 (`inventory.ts` + emitter seams + gate check 10): LANDED `d293825` + audit fold `50d0242`, FULL MUTATION SWEEP GREEN
 
 - **What landed (mapping steps 8–9, row q; the c4/c5/c6 MAJOR fixes):**
@@ -27,13 +91,20 @@
     a..v present in `src/findings/` AND in a test name — HARD-ENFORCED
     now that `inventory.ts` exists (informational pre-step-9).
 - **Audit fold (`50d0242`, task-8 pass):** the nine `refused:*` rows
-  carried `closerKind: "filing-integrity-disposition"` — NOT a G1
-  record kind; the registry text says terminal-by-refusal conditions
-  are "cleared only by filing-drift-resolution (per NDR-l/NDR-o)" —
-  an owner-act, so the row is now `closerKind: "owner-act"`, pinned by
-  the closer-ref resolution test. No import cycles introduced
-  (`records.ts` remains the leaf: fold→records, queue→{fold,records},
-  inventory→records).
+  carried `closerKind: "filing-integrity-disposition"` as their closer
+  — the WRONG closer for the refused conditions, so the row is now
+  `closerKind: "owner-act"` (the `filing-drift-resolution` op: per
+  NDR-l/NDR-o and docs/11 §14.12, terminal-by-refusal conditions are
+  "cleared only by filing-drift-resolution"), pinned by the closer-ref
+  resolution test. (Ledger correction, step-9 audit MINOR: an earlier
+  draft of this entry called `filing-integrity-disposition` "NOT a G1
+  record kind" — FALSE: it IS in `RECORD_KIND_CLOSED_SET` (a real
+  record kind, the disposition of an OPEN owner-filing-integrity-fault
+  per NDR-h/NDR-m). The two concepts are real and DISTINCT — the
+  integrity-fault DISPOSITION record vs the refusal-clearing
+  owner-act — and were conflated, not absent.) No import cycles
+  introduced (`records.ts` remains the leaf: fold→records,
+  queue→{fold,records}, inventory→records).
 - **Incident (fixed en route):** the first full-gate run hit a STALE
   mutation journal from a previously aborted sweep and journal-restored
   OLD pre-c22 `intake.ts` bytes into the tree (baseline build refused).
