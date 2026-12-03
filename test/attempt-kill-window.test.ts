@@ -175,7 +175,7 @@ describe("W2: real SIGTERM-ignoring worker — runner stop() escalates to a REAL
     // The trap-ready worker IGNORES SIGTERM — so `escalated:true` proves
     // the SIGKILL group sweep is what actually killed it.
     const stop = await runner.stop(h);
-    assert.equal(stop.escalated, true, "TERM-ignoring worker forces the SIGKILL sweep");
+    assert.equal(stop.escalated, true, `TERM-ignoring worker forces the SIGKILL sweep; stop verdict: ${JSON.stringify(stop)}`);
     // audit c8: the FIRST-stop face flaked under full-suite load with no
     // captured verdict — same additive full-result diagnostic as stop2.
     assert.equal(stop.stopped, true, `child + group confirmed gone (kill(-pgid,0) -> ESRCH); stop verdict: ${JSON.stringify(stop)}`);
