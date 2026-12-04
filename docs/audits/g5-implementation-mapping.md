@@ -1,6 +1,15 @@
 # G5 implementation mapping — §14.14 rules → code sites → test vectors
 
-**Status: DRAFT v14 (2026-12-05; v14 = CLOSURE-AMENDMENT fold of the
+**Status: FINAL v14 (2026-12-05) — RESTARTED CLOSURE BAR MET: CLEAN×2
+on identical text (cycles 15+16, commit c602f8f, rule content byte-
+identical across both verdicts; only appended ledger lines separate
+them — verified by the confirmation auditor). Bounded loop used 2 of
+its 5-cycle budget (15-19). This supersedes the v13 closure (cycles
+13+14 on 30155f0): v13 was closed and CLEAN, then a post-closure owner
+review raised 3 closure-record findings (F1 8-vs-9-step, F2 Q1-Q6
+mischaracterized, F3 cycle arithmetic), folded into v14. Q1-Q6 remain
+OPEN awaiting owner answers before implementation step 1/3. Prior
+v14 record:** DRAFT v14 (2026-12-05; v14 = CLOSURE-AMENDMENT fold of the
 owner-requested post-closure review (3 findings: F1 HANDOFF said
 "8-step order" — the doc has 9; F2 HANDOFF claimed no open decisions
 while Q1–Q6 of this doc await owner answers — corrected in HANDOFF to
@@ -685,3 +694,11 @@ is met earlier — each cycle's findings are folded into the doc (v2, v3,
   the auditor verified v14's rule content equals v13 outside the
   amended regions). **CLEAN×1 on v14 — cycle 16 (identical text) is
   the confirmation cycle.**
+- **Cycle 16 (gpt-6.1-terra, commit c602f8f (v14 — rule content
+  byte-identical; working tree differed only by the appended cycle-15
+  ledger lines, diff-verified by the auditor), session
+  `g5map-c16-sess.jsonl`):** verdict **CLEAN** — confirmation cycle,
+  instructed not to rubber-stamp cycle 15. **Restarted closure bar
+  CLEAN×2 on identical text MET on cycle 2 of the bounded 5 — doc
+  FINAL v14. Q1–Q6 remain OPEN for the owner (implementation gate,
+  not closure gate).**

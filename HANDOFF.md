@@ -1,18 +1,24 @@
-## 2026-12-05 — G5 MAPPING DOC CLOSED: `docs/audits/g5-implementation-mapping.md` FINAL v13, closure bar CLEAN×2 on identical text (doc baseline `30155f0`)
+## 2026-12-05 — G5 MAPPING DOC CLOSED: `docs/audits/g5-implementation-mapping.md` FINAL v14, closure bar CLEAN×2 on identical text (doc baseline `c602f8f`; v13 closure at `30155f0` superseded by the post-closure review fold)
 
 - **What landed:** the G5 (§14.14 partitioning) implementation mapping —
   §14.14 rules GR-a..GR-o → proposed `src/partition/` code sites → test
   vectors, implementation order, owner Q&A — drafted at v0 and folded
   through mapping-audit cycles 0–14 (gpt-6.1-terra, detached one-shots,
-  `~/.tre/audits/g5map-c{1..14}-{prompt,sess,out}`; kick script
+  `~/.tre/audits/g5map-c{1..16}-{prompt,sess,out}`; kick script
   `~/.tre/audits/g5map-kick.sh`). Cycle 0 was the orchestrator review
   (6 findings → v1); external cycles 1–12 raised 9, 7, 6, 4, (5: stale
   commit, 1 new), 3, 2, 3, 2, 1, 3, 2 findings — every fold verified
-  against docs/11 before landing; v13 = `30155f0`.
-- **Closure:** cycle 13 (on v13 `30155f0`) and cycle 14 (confirmation
-  on the BYTE-IDENTICAL text, instructed not to rubber-stamp) both
-  returned CLEAN — bar CLEAN×2-on-identical-text MET, doc promoted
-  DRAFT v13 → FINAL v13 with zero content change between verdicts.
+  against docs/11 before landing; v13 = `30155f0` closed CLEAN×2
+  (cycles 13+14), then a post-closure owner review raised 3
+  closure-record findings (F1 HANDOFF "8-step" vs the doc's 9 / F2
+  "no open decisions" vs Q1–Q6 actually unanswered — the §14.15
+  O-G5-1…3 ratifications close the CONTRACT decisions, not the mapping
+  Q&A / F3 "14 cycles (0–14)" is 15), folded into v14 = `c602f8f`.
+- **Closure (v14, restarted bar):** cycles 15 and 16 (confirmation,
+  instructed not to rubber-stamp) both CLEAN on byte-identical rule
+  text at `c602f8f` — the confirmation auditor diff-verified that the
+  working tree differed from `c602f8f` only by appended ledger lines.
+  Bounded loop (the owner's 5-cycle bound, cycles 15–19) used 2.
 - **Process lessons (fold into future rounds):** the round ran 15
   cycles (cycle 0 + external 1–14) vs the planned 5 because TWICE a fold itself introduced a defect
   that the next cycle caught (C12-F1 caught the cycle-11 fold of
