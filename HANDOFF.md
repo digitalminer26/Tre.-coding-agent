@@ -1,4 +1,7 @@
-## 2026-12-05 — G5 MAPPING DOC CLOSED: `docs/audits/g5-implementation-mapping.md` FINAL v14, closure bar CLEAN×2 on identical text (doc baseline `c602f8f`; v13 closure at `30155f0` superseded by the post-closure review fold)
+## 2026-12-05 — G5 MAPPING: v14 closure evidence corrected; whole-document CLEAN×2 pending
+
+The mapping remains non-normative. The prior v13 closure applies to baseline
+`30155f0`; the later v14 edits have not met the identical-document closure bar.
 
 - **What landed:** the G5 (§14.14 partitioning) implementation mapping —
   §14.14 rules GR-a..GR-o → proposed `src/partition/` code sites → test
@@ -9,18 +12,19 @@
   (6 findings → v1); external cycles 1–12 raised 9, 7, 6, 4, (5: stale
   commit, 1 new), 3, 2, 3, 2, 1, 3, 2 findings — every fold verified
   against docs/11 before landing; v13 = `30155f0` closed CLEAN×2
-  (cycles 13+14), then a post-closure owner review raised 3
+  (cycles 13+14), then an owner-requested post-closure review raised 3
   closure-record findings (F1 HANDOFF "8-step" vs the doc's 9 / F2
   "no open decisions" vs Q1–Q6 actually unanswered — the §14.15
   O-G5-1…3 ratifications close the CONTRACT decisions, not the mapping
   Q&A / F3 "14 cycles (0–14)" is 15), folded into v14 = `c602f8f`.
-- **Closure (v14, restarted bar):** cycles 15 and 16 (confirmation,
-  instructed not to rubber-stamp) both CLEAN on byte-identical rule
-  text at `c602f8f` — the confirmation auditor diff-verified that the
-  working tree differed from `c602f8f` only by appended ledger lines.
-  Bounded loop (the owner's 5-cycle bound, cycles 15–19) used 2.
-- **Process lessons (fold into future rounds):** the round ran 15
-  cycles (cycle 0 + external 1–14) vs the planned 5 because TWICE a fold itself introduced a defect
+- **Closure evidence (v14):** cycle 15 was CLEAN at `c602f8f`;
+  cycle 16 was CLEAN at checkout `7f2c5ef`, with unchanged rule text
+  but an appended cycle-15 ledger entry. Cycle 16 compared against
+  `c602f8f` and did not fully audit that appended entry. These verdicts
+  do **not** meet CLEAN×2 on identical whole-document text. The prior
+  bounded continuation used 2 of 5 cycles; closure remains pending.
+- **Process lessons (fold into future rounds):** the original round ran
+  15 cycles (cycle 0 + external 1–14) vs the planned 5 because TWICE a fold itself introduced a defect
   that the next cycle caught (C12-F1 caught the cycle-11 fold of
   C11-F3 — a race vector that deadlocked a conforming implementation;
   cycle 10 caught missing failure-mode vectors for the cycle-9 folds).
