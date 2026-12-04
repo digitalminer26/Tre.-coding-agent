@@ -117,6 +117,7 @@ import {
   type FilingRefusalCode,
   type FindingEntryMode,
   isOwnerActOp,
+  validateOriginRefShape,
   type OwnerAct,
   type RefusalCheckClass,
   type Repro,
@@ -127,7 +128,13 @@ import {
   type Origin,
   type OriginRef,
   type AffectedNorm,
+  deferralRefusalClassOf,
+  derivedFindingIdFor,
+  type AuditFilingDeferralRefusal,
+  type DeferredFilingPayload,
 } from "./records.js";
+import { validateScopeRefs } from "../partition/scope.js";
+import { validateActiveTailCitation, resolveChain, type DeferralChainEntry } from "../partition/deferral.js";
 
 /* ================= constants ================= */
 
@@ -1824,8 +1831,15 @@ export function filingStageLadder(
       !(h["evidenceRefs"] as unknown[]).every((x, i, arr) => (arr as unknown[]).indexOf(x) === i)) {
     return { outcome: "refused", code: "owner-filing-mapping" };
   }
-  if (!("scopeRefs" in h) || !Array.isArray(h["scopeRefs"]) ||
-      (h["scopeRefs"] as unknown[]).some((x) => typeof x !== "string")) {
+  // GR-a (§14.14.1, G5 step 1 — the mapping intake-seam flip): the
+  // OPAQUE string[] carry is CLOSED. scopeRefs entries validate
+  // against the closed shape (repo-relative path, optional
+  // `#anchor`; NO absolute paths, NO `..` segments, NO glob chars);
+  // the empty array stays legal-but-conservative (§14.14.3). This
+  // path's refusal semantics are PRESERVED: any violation maps onto
+  // the owner-filing-mapping code, exactly like the shape failure
+  // it replaces.
+  if (!("scopeRefs" in h) || validateScopeRefs(h["scopeRefs"]).ok === false) {
     return { outcome: "refused", code: "owner-filing-mapping" };
   }
   const hClaim = h["claim"];
@@ -2239,32 +2253,26 @@ export function auditorEnvelopeFails(
     const v = candidate[f];
     if (!(v === null || (typeof v === "string" && isUlid(v)))) fails.push(f);
   }
-  // scopeRefs carry is OPAQUE (G5 semantics deferred) — string[]
-  // shape only, parity with the owner header check.
+  // scopeRefs validate against the §14.14.1 closed shape (GR-a, G5
+  // step 1 — parity flip with the owner header path, mapping
+  // intake-seam finding 3: BOTH paths flip or one keeps accepting
+  // absolute paths, `..`, and globs). This path's refusal semantics
+  // are PRESERVED: the variant's `fails.push("scopeRefs")`
+  // aggregation.
   const sr = candidate["scopeRefs"];
-  if (!Array.isArray(sr) || sr.some((x) => typeof x !== "string")) fails.push("scopeRefs");
+  if (validateScopeRefs(sr).ok === false) fails.push("scopeRefs");
   // originRef: closed per-variant shape with EXACT keys (the `producer`
-  // trio carries the same excess-key pin, g1s3-c1): the union member
-  // is `{origin:"intake", receiptId}` — anything else (extra keys,
-  // missing receiptId, wrong origin) is the same smuggling class. The
-  // value binding to the arrival receipt is checked in
-  // `admitAuditorFinding` (MAJOR-6); this is the SHAPE pin.
+  // trio carries the same excess-key pin, g1s3-c1). G5 widening
+  // (intake-seam C2-F1/C7-F2): the intake member is now the closed
+  // alternative — the DIRECT 2-key form XOR the 3-key DEFERRED form
+  // with viaDeferralId REQUIRED non-null (schema:11184 tail rule; the
+  // ACTIVE-TAIL value binding runs after this shape pin, below).
+  // Anything else (extra keys, missing receiptId, wrong origin) is
+  // the same smuggling class. The value binding to the arrival
+  // receipt is checked in `admitAuditorFinding` (MAJOR-6); this is
+  // the SHAPE pin.
   const or = candidate["originRef"];
-  if (!(
-    (
-      typeof or === "object" && or !== null && !Array.isArray(or) &&
-      Object.keys(or).length === 2 &&
-      (or as OriginRef).origin === "intake" &&
-      typeof (or as { receiptId?: unknown }).receiptId === "string" &&
-      (or as { receiptId: string }).receiptId !== ""
-    ) || (
-      typeof or === "object" && or !== null && !Array.isArray(or) &&
-      Object.keys(or).length === 2 &&
-      (or as OriginRef).origin === "supervisor-derived" &&
-      typeof (or as { fromRefusalId?: unknown }).fromRefusalId === "string" &&
-      isUlid((or as { fromRefusalId: string }).fromRefusalId)
-    )
-  )) {
+  if (!validateOriginRefShape(or)) {
     fails.push("originRef");
   }
   // affectedNorm: null or {doc,anchor strings; sha256 absent|null|
@@ -2510,4 +2518,554 @@ export function driftResolutionOperandsValid(
     operands.refusedActId === refusal.refusedActId &&
     operands.refusalRecordId === refusal.id
   );
+}
+
+/* ================= G5 step 1 — the deferral drain producer ==========
+ * (mapping C4-F1/C4-F3: the refusal WIRE, its PRODUCER, and its
+ * admission vectors are step-1 work — the seam is not claimed closed
+ * on the filing shape alone.)
+ *
+ * The drain of a DEFERRED submission that resolves to a refusal
+ * constructs the ninth G5 wire kind (`audit-filing-deferral-refusal`)
+ * with the CHAIN TAIL it drained (the producer passes the deferral
+ * chain view; `validateActiveTailCitation` pins the citation before
+ * the record is built — the refusal's `viaDeferralId` IS the tail,
+ * so an admitted record can never cite stale lineage). Per C6-F1 the
+ * three-class receipt/outcome/filing table (docs/11:8432–8436)
+ * applies UNCHANGED through a deferral:
+ *   transport        ⇒ refused on the RECEIPT itself — this producer
+ *                      REFUSES to build the record (no derived
+ *                      filing, no ninth-kind record);
+ *   parse-or-schema  ⇒ this record (diagnosticCode "malformed-input")
+ *                      + the derived human-review filing;
+ *   policy           ⇒ this record (policy code, COMPLETE validated
+ *                      payload inline + pinned schema version) + the
+ *                      deterministic derived filing;
+ *   valid            ⇒ filed — not this producer's job.
+ * The derived filing itself is the supervisor-derived record (the
+ * shipped `originRef {origin:"supervisor-derived", fromRefusalId}`
+ * union member — NO widening needed, C7-F1); `buildDerivedFilingSeed`
+ * below emits the (id, originRef) pair the filing append binds, so
+ * the deferral→outcome chain is checkable end to end across refusal
+ * + derived filing. */
+
+/** The intake schema versions THIS reader knows (C9-F1: a refusal
+ * pinning a version newer than the reader knows ⇒ FAIL CLOSED —
+ * unknown-newer is never silently accepted; §14.11.4 "the PINNED
+ * schema version, not the then-current one"). */
+export const KNOWN_INTAKE_SCHEMA_VERSIONS: readonly string[] = Object.freeze([
+  "tre-finding/1",
+] as const);
+
+export function knowsIntakeSchemaVersion(v: string): boolean {
+  return (KNOWN_INTAKE_SCHEMA_VERSIONS as readonly string[]).includes(v);
+}
+
+/** SHAPE validation of a deferral-refusal's class-specific
+ * evidence (the wire check the gate/drain runs BEFORE admitting the
+ * record; the exclusive class partition itself is
+ * `deferralRefusalClassOf` in records.ts — a record failing it is
+ * malformed, fail closed). Returns the failure list (empty ⇒
+ * conforms). */
+/** The closed field set of `DeferredFilingPayload` (records.ts) —
+ * the binding loop's domain (C2-5 fix, audit cycle 2). */
+const DEFERRED_PAYLOAD_FIELDS = [
+  "findingRef",
+  "claim",
+  "severity",
+  "route",
+  "surface",
+  "scopeRefs",
+  "affectedNorm",
+  "evidenceRefs",
+] as const;
+
+/** Deterministic deep serialization for the payload↔line binding
+ * (key-sorted so object key ORDER on the wire is irrelevant;
+ * `undefined` and missing converge to one sentinel).
+ * C3-2 fix (audit cycle 3): TOTAL function — never throws and
+ * never collides on non-JSON values: cycles get a sentinel (a
+ * parsed line can never contain one ⇒ the pair can only match if
+ * the payload side is equally cyclic, which still fails the shape
+ * screens), BigInt/function/symbol get sentinels (never equal a
+ * JSON value), and non-finite numbers (NaN/Infinity — NOT valid
+ * JSON, and `JSON.stringify(NaN)` collides with null) get their
+ * own sentinel so they can never bind a `null` line value.
+ * C4-1 fix (audit cycle 4, F1): the three non-finite numbers get
+ * DISTINCT sentinels — `JSON.parse("1e400")` yields Infinity, and
+ * one shared sentinel let an in-memory NaN bind a parsed Infinity
+ * line value (defense in depth: `jsonWireSafe` already rejects
+ * every non-finite PAYLOAD value before binding runs).
+ * C4-2 fix (audit cycle 4, M1): objects are walked through
+ * PROPERTY DESCRIPTORS — an enumerable own GETTER is never
+ * invoked (sentinel), so a throwing accessor fails closed instead
+ * of propagating; symbol own keys and non-enumerable own props get
+ * a sentinel no JSON-parsed tree can ever equal. */
+function canonStable(v: unknown, seen?: Set<object>): string {
+  if (v === undefined) return "\u0000undef";
+  const t = typeof v;
+  if (t === "bigint") return "\u0000bigint:" + (v as bigint).toString();
+  if (t === "function" || t === "symbol") return "\u0000callable";
+  if (t === "number") {
+    if (Number.isFinite(v)) return JSON.stringify(v) as string;
+    return v === Number.NaN ? "\u0000num:NaN" : (v as number) > 0 ? "\u0000num:Infinity" : "\u0000num:-Infinity";
+  }
+  if (t !== "object" || v === null) return JSON.stringify(v) as string;
+  const o = v as object;
+  const s = seen ?? new Set<object>();
+  if (s.has(o)) return "\u0000cycle";
+  s.add(o);
+  try {
+    if (Array.isArray(o)) {
+      // JSON arrays: index data props only; extra own props or
+      // holes (sparse) get the nondata sentinel via length check
+      // (handled BEFORE the descriptor-exactness walk — a plain
+      // array's own `length` is non-enumerable by design).
+      if (Object.keys(o).length !== (o as unknown[]).length) return "\u0000nondata";
+      return "[" + (o as unknown[]).map((x) => canonStable(x, s)).join(",") + "]";
+    }
+    const keys = Reflect.ownKeys(o);
+    if (keys.some((k) => typeof k !== "string")) return "\u0000symbols";
+    const names = (keys as string[]).sort();
+    const descs = Object.getOwnPropertyDescriptors(o);
+    if (names.some((k) => { const d = descs[k]; return d === undefined || !d.enumerable || !("value" in d); })) {
+      return "\u0000nondata";
+    }
+    return "{" + names.map((k) => JSON.stringify(k) + ":" + canonStable(descs[k]!.value, s)).join(",") + "}";
+  } finally {
+    s.delete(o);
+  }
+}
+
+/** C4-1 fix (audit cycle 4): a policy payload must be
+ * JSON-WIRE-SAFE — every value must survive the JSON round trip
+ * the derived filing's persistence performs, unchanged. Rejects
+ * non-finite numbers (NaN/±Infinity persist as `null` — a record
+ * whose persisted bytes disagree with the value it was accepted
+ * on), bigint/function/symbol, cycles, symbol keys, accessors, and
+ * non-enumerable own props (the same exact-data discipline as
+ * validateOriginRefShape). Walked via DESCRIPTORS: getters are
+ * refused, never invoked (C4-2).
+ * C5 fixes (audit cycle 5, the confirming re-audit):
+ * - F1: only PLAIN shapes — every object's prototype must be
+ *   Object.prototype/null and every array's EXACTLY
+ *   Array.prototype. An inherited `toJSON` (or any inherited
+ *   getter) therefore REFUSES the payload — and every read the
+ *   shape/binding code performs afterward can only answer from
+ *   own data (no prototype interception, no serialization
+ *   divergence).
+ * - F2: arrays own EXACTLY their indices + `length`, each index an
+ *   enumerable data descriptor — non-enumerable/symbol/extra own
+ *   props refuse (serialization drops them; holes refuse).
+ * - F3: the screen runs BEFORE any field read of the payload (see
+ *   the policy arm); with plain prototypes + own-data verified
+ *   recursively, no later read can invoke a getter or throw.
+ * - F4: an own value of `undefined` refuses — JSON serialization
+ *   DROPS the property (accepted shape ≠ durable bytes).
+ * - C6-F2 (audit cycle 6): the built-in intrinsics Object.prototype
+ *   and Array.prototype are checked for a `toJSON` own prop — a
+ *   polluted intrinsic makes stringify diverge for ANY plain object
+ *   while the identity check still passes; while pollution is
+ *   present the screen refuses everything (fail closed). */
+function jsonWireSafe(v: unknown, seen: Set<object>): boolean {
+  const t = typeof v;
+  if (t === "bigint" || t === "function" || t === "symbol") return false;
+  if (t === "number") return Number.isFinite(v as number);
+  if (t === "undefined") return false; // C5-F4
+  if (t !== "object" || v === null) return true; // string, boolean, null
+  if (seen.has(v as object)) return false; // cycle
+  seen.add(v as object);
+  try {
+    const o = v as object;
+    const proto = Object.getPrototypeOf(o);
+    // C6-F2 (audit cycle 6): a MUTATED built-in prototype (e.g.
+    // Object.prototype.toJSON = ..., the Firefox-era
+    // Array.prototype.toJSON attack) makes JSON.stringify produce
+    // bytes the own-key walk never predicted — while the prototype
+    // IDENTITY check below still passes (proto === the same, now
+    // polluted, intrinsic). Refuse while the intrinsic carries a
+    // `toJSON` of ANY kind (data or accessor): this is the exact
+    // serialization-divergence class the screen exists to close.
+    if (Object.getOwnPropertyDescriptor(Object.prototype, "toJSON") !== undefined) return false;
+    if (Array.isArray(o)) {
+      if (proto !== Array.prototype) return false; // C5-F1
+      if (Object.getOwnPropertyDescriptor(Array.prototype, "toJSON") !== undefined) return false; // C6-F2
+      // C5-F2: own keys are EXACTLY indices + length.
+      const keys = Reflect.ownKeys(o);
+      if (keys.some((k) => typeof k !== "string")) return false;
+      const names = keys as string[];
+      if (names.length !== (o as unknown[]).length + 1) return false;
+      const descs = Object.getOwnPropertyDescriptors(o);
+      if (!names.includes("length")) return false;
+      for (let i = 0; i < (o as unknown[]).length; i++) {
+        const d = descs[String(i)];
+        if (d === undefined || !d.enumerable || !("value" in d)) return false;
+        if (!jsonWireSafe(d.value, seen)) return false;
+      }
+      return true;
+    }
+    if (proto !== Object.prototype && proto !== null) return false; // C5-F1
+    const keys = Reflect.ownKeys(o);
+    if (keys.some((k) => typeof k !== "string")) return false;
+    const descs = Object.getOwnPropertyDescriptors(o);
+    for (const k of keys as string[]) {
+      const d = descs[k];
+      if (d === undefined || !d.enumerable || !("value" in d)) return false;
+      if (d.value === undefined) return false; // C5-F4
+      // C6-1 (cycle-6 self-audit fold of C5-F1's remaining class):
+      // an OWN enumerable `toJSON` (legal on null-proto / plain-
+      // proto objects) is invoked by JSON.stringify — the accepted
+      // value would persist bytes produced by attacker code, so it
+      // is refused like an accessor.
+      if (k === "toJSON") return false;
+      if (!jsonWireSafe(d.value, seen)) return false;
+    }
+    return true;
+  } finally {
+    seen.delete(v as object);
+  }
+}
+
+/** C6-F3 (audit cycle 6): the screen's ENTRY point — one try/catch
+ * around the recursive walk, so a Proxy whose getPrototypeOf /
+ * getOwnPropertyDescriptor(s) / ownKeys trap THROWS refuses the
+ * value instead of propagating (proxies never survive JSON.parse;
+ * this is belt discipline for in-memory callers). */
+function jsonWireSafeTop(v: unknown): boolean {
+  try {
+    return jsonWireSafe(v, new Set());
+  } catch {
+    return false;
+  }
+}
+
+/** C6-F3 (audit cycle 6): exported entry wrapper — a hostile
+ * IN-MEMORY record (throwing getter on one of the record's own
+ * fields, an exotic Proxy whose trap throws) never propagates out
+ * of the check: any exception escaping the body IS a wire failure
+ * (`record-hostile`). A ledger record arrives from our own
+ * producer (plain own fields) or JSON.parse of the ledger (which
+ * cannot carry accessors or proxies), so this is the exported
+ * boundary's documented fail-closed guarantee — the audit-cycle-3
+ * "never throws on an in-memory input" contract now holds for the
+ * RECORD itself, not just the payload. */
+export function deferralRefusalWireFails(
+  r: Pick<
+    AuditFilingDeferralRefusal,
+    | "id" | "submissionId" | "originRef" | "diagnosticCode"
+    | "derivedFindingId" | "rawBlobRef" | "intakeError"
+    | "sourcePayload" | "intakeSchemaVersion"
+  >,
+  rawLineBytes: Buffer,
+): string[] {
+  try {
+    return deferralRefusalWireFailsInner(r, rawLineBytes);
+  } catch {
+    return ["record-hostile"];
+  }
+}
+
+function deferralRefusalWireFailsInner(
+  r: Pick<
+    AuditFilingDeferralRefusal,
+    | "id"
+    | "submissionId"
+    | "originRef"
+    | "diagnosticCode"
+    | "derivedFindingId"
+    | "rawBlobRef"
+    | "intakeError"
+    | "sourcePayload"
+    | "intakeSchemaVersion"
+  >,
+  rawLineBytes: Buffer,
+): string[] {
+  const fails: string[] = [];
+  if (typeof r.submissionId !== "string" || r.submissionId === "") fails.push("submissionId");
+  // 3-key lineage form ONLY on this kind (the DIRECT 2-key form
+  // never appears; C7-F2 requires viaDeferralId non-null ULID).
+  if (
+    !(
+      validateOriginRefShape(r.originRef) &&
+      r.originRef.origin === "intake" &&
+      Object.hasOwn(r.originRef, "viaDeferralId")
+    )
+  ) {
+    fails.push("originRef");
+  }
+  if (typeof r.diagnosticCode !== "string" || r.diagnosticCode === "") fails.push("diagnosticCode");
+  // C2-4 fix (audit cycle 2): the ONE identity formula is BINDING —
+  // schema:6729 "any record claiming a follow-up id not equal to the
+  // formula output is malformed". Shape alone let a forged
+  // derivedFindingId through.
+  if (
+    typeof r.derivedFindingId !== "string" ||
+    r.derivedFindingId !== derivedFindingIdFor(r.id)
+  ) {
+    fails.push("derivedFindingId-formula");
+  }
+  // rawBlobRef: content-addressed path over the RAW LINE BYTES
+  // (hash domain = the exact received line, §14.11.4 "what bytes").
+  const m = /^submissions\/([0-9a-f]{64})\.json$/.exec(r.rawBlobRef);
+  if (m === null) {
+    fails.push("rawBlobRef");
+  } else if (m[1] !== createHash("sha256").update(rawLineBytes).digest("hex")) {
+    fails.push("rawBlobRef-digest");
+  }
+  // Class partition (C6-F1/C9-F2), checked GRANULARLY so a
+  // violation names the field: "malformed-input" ⇒ intakeError
+  // required, payload+pinned version null; any other code ⇒ payload
+  // + pinned version required, intakeError null. (The exclusive
+  // `deferralRefusalClassOf` discriminator is exactly this
+  // partition; failing it here is failing the shape.)
+  if (r.diagnosticCode === "malformed-input") {
+    // C5-F3 same-class guard (audit cycle 5) + C6-F1 (audit cycle
+    // 6): the error object gets the SAME wire-safety screen as the
+    // policy payload — a custom prototype (inherited toJSON), a
+    // non-enumerable own extra, or an accessor would persist bytes
+    // that differ from the accepted value (the pre-fold descriptor
+    // walk checked message/code but smuggled exactly those). After
+    // the screen, every own key is an enumerable data descriptor
+    // and the prototype is plain, so the reads below answer from
+    // own data only.
+    const e = r.intakeError;
+    if (
+      e === null || typeof e !== "object" || Array.isArray(e) ||
+      !jsonWireSafeTop(e) ||
+      Object.keys(e).length !== 2
+    ) {
+      fails.push("intakeError");
+    } else {
+      const eDescs = Object.getOwnPropertyDescriptors(e);
+      const eField = (k: "message" | "code"): unknown => {
+        const d = eDescs[k];
+        return d !== undefined && d.enumerable && "value" in d ? d.value : undefined;
+      };
+      const eMsg = eField("message");
+      const eCode = eField("code");
+      if (
+        typeof eMsg !== "string" || eMsg === "" ||
+        typeof eCode !== "string" || eCode === ""
+      ) {
+        fails.push("intakeError");
+      }
+    }
+    if (r.sourcePayload !== null) fails.push("sourcePayload");
+    if (r.intakeSchemaVersion !== null) fails.push("intakeSchemaVersion");
+  } else {
+    if (r.intakeError !== null) fails.push("intakeError");
+    const p = r.sourcePayload;
+    // C2-3 (audit cycle 2): `== null` catches BOTH null and
+    // undefined — a key MISSING on a JSON-parsed record must fail
+    // closed, not dereference (mirrors deferralRefusalClassOf's M9
+    // strict-null contract on the required side).
+    if (p == null) {
+      fails.push("sourcePayload");
+    } else if (!jsonWireSafeTop(p)) {
+      // C4-1 (audit cycle 4) / C5-F3 (audit cycle 5): the wire-safe
+      // screen runs BEFORE any field read of the payload — with
+      // plain prototypes + own-data descriptors verified
+      // recursively, every read below answers from own data only
+      // (no accessor can throw, no inherited toJSON can rewrite
+      // what persists). A payload failing the screen is malformed
+      // whole; its fields are not inspected.
+      fails.push("sourcePayload-wire-safe");
+    } else {
+      // The COMPLETE validated payload: every field the derived
+      // filing needs (C8-F2), shape-checked against the finding
+      // floors the drain already applied (claim + ≥1 evidenceRefs +
+      // repro wire shape are payload-independent here; the drain
+      // re-validates the FULL record against the PINNED version).
+      if (typeof p.findingRef !== "string" || p.findingRef === "") fails.push("sourcePayload.findingRef");
+      if (typeof p.claim !== "string" || p.claim === "") fails.push("sourcePayload.claim");
+      if (!Array.isArray(p.scopeRefs) || validateScopeRefs(p.scopeRefs).ok === false) fails.push("sourcePayload.scopeRefs");
+      if (!Array.isArray(p.evidenceRefs) || p.evidenceRefs.length === 0 ||
+          p.evidenceRefs.some((x) => typeof x !== "string")) fails.push("sourcePayload.evidenceRefs");
+      if (!(p.affectedNorm === null || (
+        typeof p.affectedNorm === "object" && p.affectedNorm !== null && !Array.isArray(p.affectedNorm) &&
+        typeof p.affectedNorm.doc === "string" && typeof p.affectedNorm.anchor === "string"
+      ))) fails.push("sourcePayload.affectedNorm");
+      // C3-1 fix (audit cycle 3, F1): MEMBERSHIP is checked
+      // EXPLICITLY — isRouteSurfaceValid alone passes a MISSING
+      // route/surface (`!(undefined===... )` is true), and the
+      // binding loop compares undefined-with-undefined (equal on
+      // both sides), so a record missing BOTH vocab fields on the
+      // payload AND the line used to sail through. Absent is not a
+      // member of a closed set.
+      if (
+        !(typeof p.route === "string" && (ROUTE_CLOSED_SET as readonly string[]).includes(p.route)) ||
+        !(typeof p.surface === "string" && (SURFACE_CLOSED_SET as readonly string[]).includes(p.surface)) ||
+        !isRouteSurfaceValid(p.route, p.surface)
+      ) {
+        fails.push("sourcePayload.vocab");
+      }
+      if (!(typeof p.severity === "string" && (SEVERITY_CLOSED_SET as readonly string[]).includes(p.severity))) {
+        fails.push("sourcePayload.vocab");
+      }
+      // C2-5 fix (audit cycle 2, F5): the payload is BOUND to the
+      // source line — every declared payload field must deep-equal
+      // the same value in the parsed raw line (at its root, or under
+      // its `payload` member for enveloped wires). Pre-fix, an
+      // unrelated shape-valid payload rode a line that never
+      // carried it (policy replay would reconstruct a filing from
+      // bytes that never said it). The wire-safe screen ALREADY ran
+      // above (C5-F3), so `p` reads are plain-own-data by here.
+      let lineRoot: Record<string, unknown> | null = null;
+      try {
+        const parsed: unknown = JSON.parse(rawLineBytes.toString("utf8"));
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const inner = (parsed as { payload?: unknown }).payload;
+          lineRoot =
+            inner !== null && typeof inner === "object" && !Array.isArray(inner)
+              ? (inner as Record<string, unknown>)
+              : (parsed as Record<string, unknown>);
+        }
+      } catch {
+        /* unparseable line ⇒ lineRoot stays null ⇒ binding fails */
+      }
+      if (lineRoot === null) {
+        fails.push("sourcePayload-binding");
+      } else {
+        for (const k of DEFERRED_PAYLOAD_FIELDS) {
+          if (canonStable(lineRoot[k]) !== canonStable((p as unknown as Record<string, unknown>)[k])) {
+            fails.push(`sourcePayload-binding.${k}`);
+          }
+        }
+      }
+    }
+    if (typeof r.intakeSchemaVersion !== "string" || !knowsIntakeSchemaVersion(r.intakeSchemaVersion)) {
+      // C9-F1 fail-closed: unknown/newer pinned versions refuse.
+      fails.push("intakeSchemaVersion");
+    }
+  }
+  return fails;
+}
+
+/** Input to the drain producer: everything the drain holds when it
+ * resolves a deferred submission to a refusal. `tail` is the ACTIVE
+ * chain tail the drain read (the chain view is passed for the
+ * tail-binding check — the producer does NOT trust the caller's
+ * claim; it re-derives via `validateActiveTailCitation`). */
+export interface DeferralRefusalDrainInput {
+  episodeId: string;
+  submissionId: string;
+  /** the ORIGINAL receipt of the deferred submission (the chain's
+   * receiptId — resets retain it, schema v11 c9-M13) */
+  receiptId: string;
+  /** diagnosticCode: "malformed-input" ⇒ parse-or-schema; any other
+   * code ⇒ policy (transport NEVER reaches this producer) */
+  diagnosticCode: string;
+  /** the EXACT received line (raw-blob hash domain) */
+  rawLineBytes: Buffer;
+  /** parse-or-schema ONLY: the structured intake error verbatim */
+  intakeError?: { message: string; code: string } | null;
+  /** policy ONLY: the complete validated payload */
+  sourcePayload?: DeferredFilingPayload | null;
+  /** policy ONLY: the PINNED intake schema version (recorded at
+   * receipt — the reader fails closed on a version it does not know) */
+  intakeSchemaVersion?: string | null;
+  now: number;
+  /** the submission-deferral chain view (append order) for the
+   * active-tail binding */
+  chain: readonly DeferralChainEntry[];
+}
+
+export type DeferralRefusalDrainResult =
+  | { status: "refused-transport" }
+  | { status: "tail-invalid"; reason: string }
+  | {
+      status: "wire-invalid";
+      fails: string[];
+      /** the would-be record (for diagnostics only — NEVER append) */
+      partial: Omit<AuditFilingDeferralRefusal, "id">;
+    }
+  | { status: "produced"; refusal: AuditFilingDeferralRefusal };
+
+/**
+ * The drain producer (mapping step 1: `intake.ts`/drain constructs
+ * `audit-filing-deferral-refusal` with the chain tail it drained).
+ * Order of operations (each failure refuses, nothing durable):
+ *  1. transport guard (C6-F1): "transport" diagnosticCode never
+ *     produces this record — refused on the receipt itself;
+ *  2. ACTIVE-TAIL binding: `validateActiveTailCitation` over the
+ *     chain view — a non-tail/stale/broken/branched chain refuses
+ *     the drain outcome (the caller surfaces needs-owner; no
+ *     record is built on stale lineage);
+ *  3. class-specific evidence + raw-bytes digest wire check;
+ *  4. record construction with `derivedFindingId` = the schema:6729
+ *     formula over the minted refusal id (the derived filing's
+ *     identity is DETERMINISTIC from here — `buildDerivedFilingSeed`
+ *     re-derives it after the refusal's append is durable, the
+ *     crash-atomic protocol's commit point).
+ */
+export function produceDeferralRefusal(
+  input: DeferralRefusalDrainInput,
+  opts: { takenIds: ReadonlySet<string> },
+): DeferralRefusalDrainResult {
+  // (1) transport never drains to this kind.
+  if (input.diagnosticCode === "transport" || input.diagnosticCode === "transportError") {
+    return { status: "refused-transport" };
+  }
+  // (2) active-tail binding — the DRAIN resolves the chain and
+  // cites the tail it derived (validateActiveTailCitation re-checks
+  // the whole view: a broken/branched chain or a receipt mismatch
+  // refuses the drain outcome; no record on stale lineage).
+  const resolved = resolveChain(input.chain, input.submissionId);
+  if (resolved.ok === false) {
+    return { status: "tail-invalid", reason: resolved.reason };
+  }
+  const tailCheck = validateActiveTailCitation(
+    {
+      submissionId: input.submissionId,
+      receiptId: input.receiptId,
+      viaDeferralId: resolved.tail.id,
+    },
+    input.chain,
+  );
+  if (tailCheck.ok === false) {
+    return { status: "tail-invalid", reason: tailCheck.reason };
+  }
+  const id = mintFindingId(opts.takenIds);
+  const rec: AuditFilingDeferralRefusal = {
+    schema: "tre-supervisor/1",
+    id,
+    ts: input.now,
+    episodeId: input.episodeId,
+    kind: "audit-filing-deferral-refusal",
+    submissionId: input.submissionId,
+    originRef: {
+      origin: "intake",
+      receiptId: input.receiptId,
+      viaDeferralId: tailCheck.tail.id,
+    },
+    diagnosticCode: input.diagnosticCode,
+    derivedFindingId: derivedFindingIdFor(id),
+    rawBlobRef: `submissions/${createHash("sha256").update(input.rawLineBytes).digest("hex")}.json`,
+    intakeError: input.intakeError ?? null,
+    sourcePayload: input.sourcePayload ?? null,
+    intakeSchemaVersion: input.intakeSchemaVersion ?? null,
+  };
+  // (3) wire check on the constructed record (self-consistency:
+  // a producer bug fails LOUDLY before anything is durable).
+  const fails = deferralRefusalWireFails(rec, input.rawLineBytes);
+  if (fails.length > 0) {
+    const { id: _omit, ...partial } = rec;
+    return { status: "wire-invalid", fails, partial };
+  }
+  return { status: "produced", refusal: rec };
+}
+
+/** The crash-atomic protocol's second leg (schema:6722–6737): the
+ * derived human-review filing's identity is DETERMINISTIC from the
+ * refusal record id — a restart between the refusal's append and the
+ * filing re-derives the same seed from the durable refusal alone
+ * (append-if-absent by the derived id, at most once). */
+export function buildDerivedFilingSeed(refusal: AuditFilingDeferralRefusal): {
+  id: string;
+  originRef: { origin: "supervisor-derived"; fromRefusalId: string };
+} {
+  return {
+    id: derivedFindingIdFor(refusal.id),
+    originRef: { origin: "supervisor-derived", fromRefusalId: refusal.id },
+  };
 }

@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 /**
  * G1 step 1 — TypeScript wire types for the audit-finding contracts
  * (docs/11-orchestrator-schema.md §14.10.1 / §14.10.2 / §14.10.3 /
@@ -194,10 +196,95 @@ export interface Producer {
   sessionId: string | null;
 }
 
-/** `originRef` binding (§14.12.4 c4-B2; entry-mode table v7 R4-C1-2). */
+/** `originRef` binding (§14.12.4 c4-B2; entry-mode table v7 R4-C1-2).
+ * G5 widening (§14.14.5 receipt-to-filing lineage, schema:11114–11118;
+ * mapping intake-seam C7-F2): the intake member is a CLOSED
+ * alternative — the 2-key DIRECT form (never carries the field) XOR
+ * the 3-key DEFERRED form with `viaDeferralId` REQUIRED non-null (a
+ * ULID naming the ACTIVE chain tail; `null` in the 3-key form is
+ * REFUSED — an implementation admitting it fails the C7-F2 vector).
+ * The supervisor-derived member is UNCHANGED (already shipped,
+ * records.ts round-6; the derived human-review filing needs no
+ * widening — mapping C7-F1). Runtime pins enforce the alternative at
+ * both intake paths and the deferral-refusal wire check; the TYPE
+ * makes the direct/deferred split representable without `undefined`
+ * smuggling (`viaDeferralId?: undefined` blocks a stray key). */
 export type OriginRef =
-  | { origin: "intake"; receiptId: string }
+  | { origin: "intake"; receiptId: string; viaDeferralId?: undefined }
+  | { origin: "intake"; receiptId: string; viaDeferralId: string }
   | { origin: "supervisor-derived"; fromRefusalId: string };
+
+/**
+ * Runtime SHAPE pin for an `originRef` value off the wire (G5
+ * widening, mapping intake-seam C7-F2): the exact-key closed
+ * alternative —
+ *  - `{origin:"intake", receiptId}` DIRECT (exactly 2 keys; the
+ *    field `viaDeferralId` present at all — even null/undefined —
+ *    is refused);
+ *  - `{origin:"intake", receiptId, viaDeferralId}` DEFERRED (exactly
+ *    3 keys, `viaDeferralId` REQUIRED non-null ULID — null in the
+ *    3-key form is REFUSED, schema:11184 "viaDeferralId MUST name
+ *    the chain TAIL");
+ *  - `{origin:"supervisor-derived", fromRefusalId}` (unchanged,
+ *    exactly 2 keys, ULID).
+ * Any other key set (incl. 4+ keys) or non-conforming value fails.
+ * The VALUE binding (receiptId equals the arrival receipt;
+ * viaDeferralId names the ACTIVE tail) is the caller's /
+ * `validateActiveTailCitation`'s job — this is the SHAPE pin only.
+ */
+export function validateOriginRefShape(or: unknown): boolean {
+  if (typeof or !== "object" || or === null || Array.isArray(or)) return false;
+  const o = or as Record<string, unknown>;
+  // m10 fix (audit cycle 1): OWN-property tests only (`Object.hasOwn`)
+  // — `in` walks the PROTOTYPE CHAIN, so a `Object.create`d object
+  // with inherited `{origin:"intake", receiptId}` keys AND zero own
+  // keys used to pass the key-count gate. `Object.keys` is already
+  // own-only, but the membership tests below were the hole.
+  // C2-2 fix (audit cycle 2): key-COUNT plus own-membership of the
+  // payload keys was still smuggeable — an object with an INHERITED
+  // `origin` and own {receiptId, extra} has 2 own keys and passed
+  // the 2-key intake arm. The discriminator must be an OWN key too,
+  // and the own-key set must be EXACTLY the declared shape (no
+  // extra own keys, inherited or otherwise irrelevant).
+  // C3-3 fix (audit cycle 3, M3): `Object.keys` misses SYMBOL and
+  // NON-ENUMERABLE own properties, and `o.origin === "intake"` can
+  // be answered by a GETTER (which may also THROW). The exactness
+  // claim now covers ALL own keys: any symbol key refuses, every
+  // own property must be ENUMERABLE and a DATA descriptor (getters
+  // refuse, never invoked), and the name set must equal the arm.
+  const allKeys = Reflect.ownKeys(o);
+  if (allKeys.some((k) => typeof k !== "string")) return false;
+  const names = allKeys as string[];
+  const descs = Object.getOwnPropertyDescriptors(o);
+  for (const k of names) {
+    const d = descs[k];
+    if (d === undefined || !d.enumerable || !("value" in d)) return false;
+  }
+  const keys = names.slice().sort();
+  const sameSet = (want: readonly string[]): boolean =>
+    keys.length === want.length && want.every((k, i) => keys[i] === k);
+  const origin = descs["origin"]?.value;
+  if (origin === "intake" && Object.hasOwn(descs, "origin") && sameSet(["origin", "receiptId"])) {
+    const receiptId = descs["receiptId"]?.value;
+    return typeof receiptId === "string" && receiptId !== "";
+  }
+  if (
+    origin === "intake" && Object.hasOwn(descs, "origin") &&
+    sameSet(["origin", "receiptId", "viaDeferralId"])
+  ) {
+    const receiptId = descs["receiptId"]?.value;
+    const via = descs["viaDeferralId"]?.value;
+    return typeof receiptId === "string" && receiptId !== "" && typeof via === "string" && isUlid(via);
+  }
+  if (
+    origin === "supervisor-derived" && Object.hasOwn(descs, "origin") &&
+    sameSet(["fromRefusalId", "origin"])
+  ) {
+    const from = descs["fromRefusalId"]?.value;
+    return typeof from === "string" && isUlid(from);
+  }
+  return false;
+}
 
 /** The three entry modes (v7 R4-C1-2 — "exactly three modes; a
  * validator refuses every other field combination"). */
@@ -1663,6 +1750,318 @@ export interface FaultsIfc {
   blocksEdge(code: string, edge: UpdateTo): boolean;
 }
 
+/* ============ §14.14 G5 partitioning — wire kinds (SHAPES ONLY) ==== */
+
+/**
+ * G5 WIRE ADDITIONS (mapping row `findings/records.ts` EDIT; Q3=A:
+ * one registry, provenance rows in the same commit). These nine kinds
+ * are SHAPES ONLY — the behavior lives in `src/partition/` (§14.14.7
+ * non-goals: no dispatch, no worker spawn, no merge, no boundary
+ * append here). Provenance (definition sites, docs/11 §14.14):
+ *   partition                     §14.14.5 snapshot record (docs/11:11367)
+ *   dispatch-authorization        §14.14.5 dispatch record (docs/11:11391)
+ *   submission-deferral           §14.14.5 (docs/11:11079, v7 c5-M7)
+ *   deferral-loop                 §14.14.5 laundering rule (docs/11:11319, v8)
+ *   scope-escape                  §14.14.4 durable escape event (docs/11:11001, v5 c3)
+ *   scope-escape-resolution       §14.14.4 resolution record (docs/11:11017)
+ *   scope-escape-waiver           §14.14.4 waiver act (docs/11:11012, v7 c5-M3)
+ *   task-tip-archived             §14.14.4 retention lane (docs/11:10920, v10 c8-m16)
+ *   audit-filing-deferral-refusal §14.14.5 terminal refusal of a drained
+ *                                 deferred submission (mapping C4-F1;
+ *                                 classes per the §14.12.4 receipt/outcome/
+ *                                 filing table docs/11:8432–8436) —
+ *                                 DISTINCT from audit-filing-intake-refusal
+ *                                 (which refuses an ACT, prefix-bound);
+ *                                 the two refuse different things.
+ */
+
+/** `partition` record (§14.14.5 wave-start snapshot; producer:
+ * supervisor at wave-start, appended BEFORE the cycle's first fix
+ * dispatch — the cycle-event-ordering rule). Membership is computed
+ * over the full log prefix at `computedOverRecordId` inside the SAME
+ * S5 critical section as this append (mapping C1-F1/C2-F2 — enforced
+ * by `snapshot.ts#appendWaveStart`, not by the shape). */
+export interface PartitionRecord extends Envelope {
+  kind: "partition";
+  cycle: number;
+  /** last log line included (identity + membership anchor, v5) */
+  computedOverRecordId: string;
+  /** the cycle's declared base (§14.14.4 baseCommit — verified at
+   * the gate, never assumed) */
+  baseCommit: string;
+  groups: {
+    /** finding ids, intake order (within-group serial order) */
+    members: string[];
+    /** canonical scope; the unscoped group records ["*"] (§14.14.3
+     * v3 — the widened EXPLICIT authorization, never an accidental
+     * empty allowlist) */
+    scope: string[];
+  }[];
+}
+
+/** `dispatch-authorization` record (§14.14.5 v5/c3; one per
+ * dispatch, the latest in the prefix governs). `effectiveScope` is
+ * the RETAINED-SET SCOPE FUNCTION result (§14.14.5 v6 c4-M14):
+ * wildcard if ANY retained member is unscoped, else the canonical
+ * union of retained paths — each ∩ §14.7 episode authority.
+ * `scopeDigest` = `tre-scope-digest/1` over this record's canonical
+ * serialization EXCLUDING the `scopeDigest` field itself (v6 c4-M5),
+ * bound with the record's id; computed by `canon.ts` (step 3+). */
+export interface DispatchAuthorizationRecord extends Envelope {
+  kind: "dispatch-authorization";
+  /** the governing `partition` snapshot id */
+  snapshotId: string;
+  groupIndex: number;
+  retainedFindings: string[];
+  effectiveScope: string[];
+  scopeDigest: string;
+}
+
+/** `submission-deferral` record (§14.14.5 v7 c5-M7 + v9 c7-M10 +
+ * v16/v17 generations; supervisor-authored). NONTERMINAL: it MOVES
+ * the processing obligation to `windowOf.cycle` and resolves
+ * NOTHING (`filed XOR refused` stays the only terminal outcome set).
+ * Chain rules (linearity, reset-head exemption, backwards-window
+ * refusal) are enforced at append by `deferral.ts`, NOT by the shape. */
+export interface SubmissionDeferralRecord extends Envelope {
+  kind: "submission-deferral";
+  receiptId: string;
+  submissionId: string;
+  /** predecessor deferral id; null IFF first-of-chain OR a
+   * reset head (with resetOfLoopId — the v16 reset-head exemption) */
+  deferralOf: string | null;
+  /** non-null ONLY on a reset head granted by a
+   * `deferral-loop-disposition` `grant-new-window`; names the
+   * `deferral-loop` record; at most one reset head per loop record
+   * (v16/v17) */
+  resetOfLoopId: string | null;
+  /** v6: supervisor-authored eligibility fence. `partitionId` is
+   * pinned null at append (a deferral names a CYCLE, never a
+   * snapshot — the next wave's snapshot is chosen later). */
+  windowOf: { cycle: number; partitionId: null };
+  reason: string;
+}
+
+/** `deferral-loop` record (§14.14.5 laundering rule, v8; producer:
+ * supervisor, appended in the SAME critical section as the cap
+ * refusal). The SOLE trigger of the frozen state — replay derives
+ * the freeze from THIS record, never by counting a chain. */
+export interface DeferralLoopRecord extends Envelope {
+  kind: "deferral-loop";
+  submissionId: string;
+  chainTipId: string;
+  /** the laundering bound: maxConfirmingCycles + 1 */
+  limit: number;
+  receiptId: string;
+}
+
+/** `scope-escape` durable event (§14.14.4 v5 c3; the verdict
+ * table's condition reads THIS record — unresolved escapes are
+ * EPISODE-GLOBAL obligations, v6 c4-B3). */
+export interface ScopeEscapeRecord extends Envelope {
+  kind: "scope-escape";
+  cycle: number;
+  taskId: string;
+  /** the governing dispatch-authorization id */
+  authId: string;
+  paths: string[];
+  evidenceRef: string;
+}
+
+/** `scope-escape-resolution` decision closed enum (§14.14.4). */
+export const ESCAPE_DECISION_CLOSED_SET = Object.freeze([
+  "accepted-widen",
+  "reverted",
+  "rescoped",
+] as const);
+export type EscapeDecision = (typeof ESCAPE_DECISION_CLOSED_SET)[number];
+
+/** `scope-escape-resolution` record (§14.14.4): matching validation
+ * (escapeId exists + unresolved; taskId/authId EQUAL the escape
+ * record's; owner authority §14.7) lives in `escapes.ts` — the
+ * shape carries the fields, the validator owns the matching. */
+export interface ScopeEscapeResolutionRecord extends Envelope {
+  kind: "scope-escape-resolution";
+  escapeId: string;
+  taskId: string;
+  decision: EscapeDecision;
+  authId: string;
+  /** the episode owner's authority (e.g. "tty:…") — REQUIRED */
+  authority: string;
+  note: string;
+}
+
+/** `scope-escape-waiver` act record (§14.14.4 v7 c5-M3): DISTINCT
+ * from resolution — NO taskId/authId fields (a taskId-bearing waiver
+ * is malformed, mapping finding 5); the escape stays FACTUALLY
+ * unresolved, the waiver lifts only the blocking effect on FUTURE
+ * boundaries. One-for-one consumed per §14.10.3. */
+export interface ScopeEscapeWaiverRecord extends Envelope {
+  kind: "scope-escape-waiver";
+  escapeId: string;
+  /** REQUIRED — the owner authority */
+  authority: string;
+}
+
+/** `task-tip-archived` record (§14.14.4 retention lane, v10
+ * c8-m16): appended ONLY after closure checks (1)–(5) pass and the
+ * bundle is PUBLISHED (write-temp→fsync→rename-excl→fsync) — every
+ * field is a computed fact, "a record whose fields were never
+ * computed cannot be written". */
+export interface TaskTipArchivedRecord extends Envelope {
+  kind: "task-tip-archived";
+  /** the gate record this archive backs */
+  gateId: string;
+  /** content-addressed bundle path (prerequisite-free v3 bundle) */
+  bundleRef: string;
+  /** sha256 of the stored bundle bytes (re-verified before prune) */
+  sha256: string;
+  /** the verified tip */
+  tipSha: string;
+  /** from enumeration step (4) */
+  objectCount: number;
+  /** ts of the passing closure check */
+  verifiedAt: number;
+}
+
+/** The COMPLETE validated source payload a policy-class deferred
+ * refusal carries INLINE (§14.11.4 v4 crash-atomic protocol as
+ * applied by mapping C8-F2/C9-F1 — every field the derived filing
+ * needs; a content hash or external ref could not reconstruct it). */
+export interface DeferredFilingPayload {
+  findingRef: string;
+  claim: string;
+  severity: Severity;
+  route: Route;
+  surface: Surface;
+  scopeRefs: string[];
+  affectedNorm: AffectedNorm | null;
+  evidenceRefs: string[];
+}
+
+/**
+ * `audit-filing-deferral-refusal` — the terminal REFUSAL of a drained
+ * deferred submission (mapping C4-F1: the ninth G5 wire kind; NO
+ * shipped constructor existed before it). DISTINCT from
+ * `audit-filing-intake-refusal` (that refuses an ACT and carries the
+ * prefix-binding invariant; this refuses a SUBMISSION drained in its
+ * deferral window). Envelope + refused submissionId +
+ * `originRef`-position lineage `{origin:"intake", receiptId,
+ * viaDeferralId}` (the 3-key form, `viaDeferralId` REQUIRED non-null
+ * naming the ACTIVE chain tail — C7-F2) + diagnosticCode + class-
+ * specific evidence + `derivedFindingId` (the schema:6729 formula).
+ * The three-class receipt/outcome/filing table (docs/11:8432–8436)
+ * applies UNCHANGED through a deferral (C6-F1) — `transport` is NOT
+ * this record (refused on the receipt itself, no derived filing):
+ *  - `parse-or-schema` (diagnosticCode "malformed-input"): raw blob
+ *    ref + the structured intake error the gate recorded VERBATIM
+ *    (C12-F2 — replay does no schema replay for this class, so the
+ *    error text must ride this record); sourcePayload/intakeSchemaVersion
+ *    null.
+ *  - `policy`: the COMPLETE validated payload inline + the exact
+ *    received line as a content-addressed blob (`rawBlobRef`, hash
+ *    domain = raw line bytes) + `intakeSchemaVersion` PINNED
+ *    (revalidate against the PINNED version, unknown-newer ⇒ fail
+ *    closed — C9-F1); intakeError null.
+ * The derived human-review filing is the SEPARATE supervisor-derived
+ * record (`originRef {origin:"supervisor-derived", fromRefusalId}` —
+ * already shipped, NO widening needed for it — C7-F1); the refusal +
+ * filing is ONE crash-atomic protocol with the refusal as commit
+ * point. `deferralRefusalClassOf` below is the exclusive class
+ * discriminator (a shape failing the class partition is malformed).
+ */
+export interface AuditFilingDeferralRefusal extends Envelope {
+  kind: "audit-filing-deferral-refusal";
+  /** the refused submission's stable source-assigned id (§14.12.4
+   * c4-B2) */
+  submissionId: string;
+  /** 3-key lineage form ONLY — the DIRECT 2-key form never appears
+   * on this kind (a drained deferred submission always names its
+   * chain tail) */
+  originRef: { origin: "intake"; receiptId: string; viaDeferralId: string };
+  /** diagnosticCode (same closed vocabulary as the intake-refusal;
+   * "malformed-input" selects the parse-or-schema class) */
+  diagnosticCode: string;
+  /** truncateToUlid(sha256(this record's id || "#filing")) —
+   * schema:6729, the ONE identity formula */
+  derivedFindingId: string;
+  /** content-addressed blob of the EXACT received line
+   * (`submissions/<sha256>.json`, like submission receipts; BOTH
+   * classes — the bytes→hash verification is shared, C9-F1) */
+  rawBlobRef: string;
+  /** parse-or-schema ONLY: the structured intake error (message +
+   * code) verbatim (C12-F2); null for policy */
+  intakeError: { message: string; code: string } | null;
+  /** policy ONLY: the complete validated payload (C8-F2); null for
+   * parse-or-schema */
+  sourcePayload: DeferredFilingPayload | null;
+  /** policy ONLY: the PINNED finding-schema version the embedded
+   * payload validates against (C9-F1); null for parse-or-schema */
+  intakeSchemaVersion: string | null;
+}
+
+/** Exclusive class discriminator (C6-F1/C9-F2 class split):
+ * "malformed-input" ⇒ parse-or-schema (intakeError REQUIRED, payload
+ * null); any other diagnosticCode ⇒ policy (payload + pinned
+ * version REQUIRED, intakeError null); a shape violating its class's
+ * field partition returns null (malformed, fail closed). */
+export function deferralRefusalClassOf(
+  r: Pick<
+    AuditFilingDeferralRefusal,
+    "diagnosticCode" | "intakeError" | "sourcePayload" | "intakeSchemaVersion"
+  >,
+): "parse-or-schema" | "policy" | null {
+  // M9 fix (audit cycle 1): STRICT null tests — `!== null` admits
+  // `undefined` (a missing field on a JSON-parsed object is
+  // indistinguishable from the required value being ABSENT, and
+  // fail-closed means an `undefined` where a value is REQUIRED
+  // returns null). Loose `!=`/strict `=== null` pair below rejects
+  // both null and undefined on the required side.
+  if (r.diagnosticCode === "malformed-input") {
+    // required side must be non-null AND non-undefined (`!= null`
+    // is false for both); the null-side is STRICT `=== null` (an
+    // `undefined` there is a missing field, not the declared null).
+    return r.intakeError != null && r.sourcePayload === null && r.intakeSchemaVersion === null
+      ? "parse-or-schema"
+      : null;
+  }
+  return r.intakeError === null && r.sourcePayload != null && r.intakeSchemaVersion != null
+    ? "policy"
+    : null;
+}
+
+/**
+ * `derivedFindingId = truncateToUlid(sha256(refusalId || "#filing"))`
+ * — schema:6729, the ONE identity formula (the v4 raw-concatenation
+ * notation denotes THIS derived id; a record claiming a follow-up id
+ * not equal to this output is malformed). `truncateToUlid` is the
+ * Crockford-base32 truncation of the digest's leading 128 bits
+ * (first character 0–7 by construction, conforming ULID shape).
+ */
+export function truncateToUlid(digestHex: string): string {
+  if (!SHA256_HEX_RE.test(digestHex)) return "";
+  // 128 bits = the first 32 hex chars, re-emitted as 26 Crockford
+  // base32 characters (5 bits each, top-padded to 130 bits; the top
+  // 2 bits are zero ⇒ first char ∈ 0–7).
+  const v = BigInt("0x" + digestHex.slice(0, 32));
+  const digits = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+  let out = "";
+  // 128 bits = 3 + 25*5: the TOP Crockford digit carries the top 3
+  // bits (value 0–7, the conforming-ULID first-char pin); the
+  // remaining 25 digits carry 5 bits each — every digest bit is
+  // bound exactly once.
+  for (let i = 0; i < 26; i++) {
+    out += digits[Number((v >> BigInt(125 - 5 * i)) & 31n)];
+  }
+  return out;
+}
+
+/** The derived filing id for a refusal id (schema:6729):
+ * sha256 over the UTF-8 bytes of `refusalId || "#filing"`. */
+export function derivedFindingIdFor(refusalId: string): string {
+  return truncateToUlid(createHash("sha256").update(refusalId + "#filing", "utf8").digest("hex"));
+}
+
 /* ================= kind table (NDR-q "kind table") ================== */
 
 /**
@@ -1693,6 +2092,19 @@ export interface FaultsIfc {
  *   residual-cure-settlement          shape §14.10.3 (docs/11:4407); §14.12.4b inventory bullet (docs/11:8031)
  *   finding-hold                      §14.12.4 shape (docs/11:7845); payload §14.10.3 (docs/11:3457); rule-5 usage §14.12.2 (docs/11:6786)
  *   finding-hold-lift                 §14.12.4 (docs/11:7847)
+ * --- G5 additions (docs/audits/g5-implementation-mapping.md step 1,
+ *     Q3=A: ONE registry; provenance rows in the same commit):
+ *   partition                         §14.14.5 snapshot record (docs/11:11367)
+ *   dispatch-authorization            §14.14.5 dispatch record (docs/11:11391)
+ *   submission-deferral               §14.14.5 (docs/11:11079)
+ *   deferral-loop                     §14.14.5 laundering rule (docs/11:11319)
+ *   scope-escape                      §14.14.4 durable escape event (docs/11:11001)
+ *   scope-escape-resolution           §14.14.4 resolution record (docs/11:11017)
+ *   scope-escape-waiver               §14.14.4 waiver act (docs/11:11012)
+ *   task-tip-archived                 §14.14.4 retention lane (docs/11:10920)
+ *   audit-filing-deferral-refusal     mapping C4-F1 ninth kind; §14.14.5
+ *                                     lineage (docs/11:11114–11118) + the
+ *                                     §14.12.4 class table (docs/11:8432–8436)
  */
 export const RECORD_KIND_CLOSED_SET = Object.freeze([
   "audit-finding",
@@ -1707,6 +2119,15 @@ export const RECORD_KIND_CLOSED_SET = Object.freeze([
   "residual-cure-settlement",
   "finding-hold",
   "finding-hold-lift",
+  "partition",
+  "dispatch-authorization",
+  "submission-deferral",
+  "deferral-loop",
+  "scope-escape",
+  "scope-escape-resolution",
+  "scope-escape-waiver",
+  "task-tip-archived",
+  "audit-filing-deferral-refusal",
 ] as const);
 export type RecordKind = (typeof RECORD_KIND_CLOSED_SET)[number];
 
@@ -1725,6 +2146,15 @@ export interface KindTable {
   "residual-cure-settlement": ResidualCureSettlement;
   "finding-hold": FindingHoldRecord;
   "finding-hold-lift": FindingHoldLiftRecord;
+  partition: PartitionRecord;
+  "dispatch-authorization": DispatchAuthorizationRecord;
+  "submission-deferral": SubmissionDeferralRecord;
+  "deferral-loop": DeferralLoopRecord;
+  "scope-escape": ScopeEscapeRecord;
+  "scope-escape-resolution": ScopeEscapeResolutionRecord;
+  "scope-escape-waiver": ScopeEscapeWaiverRecord;
+  "task-tip-archived": TaskTipArchivedRecord;
+  "audit-filing-deferral-refusal": AuditFilingDeferralRefusal;
 }
 
 /** Any IN-SCOPE finding record (discriminated union over the kind

@@ -462,7 +462,26 @@ test("kind table: 12 in-scope kinds, runtime membership, closed-set helper", () 
   // set-equality against a parsed closed list lands mechanically
   // with inventory.ts in step 9 (mapping Q4 hard-enforcement point).
   // This test keeps the honest parts.
-  assert.equal(RECORD_KIND_CLOSED_SET.length, 12);
+  // G5 step 1 (mapping Q3=A): the set gains the nine G5 wire kinds —
+  // partition, dispatch-authorization, submission-deferral,
+  // deferral-loop, scope-escape, scope-escape-resolution,
+  // scope-escape-waiver, task-tip-archived, audit-filing-deferral-
+  // refusal — provenance rows in the same commit (see the
+  // PROVENANCE block); the count pin moves 12 -> 21.
+  assert.equal(RECORD_KIND_CLOSED_SET.length, 21);
+  for (const g5 of [
+    "partition",
+    "dispatch-authorization",
+    "submission-deferral",
+    "deferral-loop",
+    "scope-escape",
+    "scope-escape-resolution",
+    "scope-escape-waiver",
+    "task-tip-archived",
+    "audit-filing-deferral-refusal",
+  ]) {
+    assert.equal(isRecordKind(g5), true, `G5 kind ${g5} registered`);
+  }
   // KIND_TABLE completeness over the set: asserts the BUILD maps
   // every member — a broken Object.fromEntries fold would fail this
   // even though the table is built from the set.
