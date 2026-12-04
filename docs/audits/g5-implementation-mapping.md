@@ -1,6 +1,15 @@
 # G5 implementation mapping — §14.14 rules → code sites → test vectors
 
-**Status: DRAFT v7 (2026-12-05; v7 = fold of mapping-audit CYCLE 6
+**Status: DRAFT v8 (2026-12-05; v8 = fold of mapping-audit CYCLE 7
+(gpt-6.1-terra, on v7): 2 major — the ninth kind gains the class-
+specific evidence fields + `derivedFindingId` (formula at
+schema:6729) and the derived human-review filing mapped as the ALREADY
+SHIPPED `supervisor-derived` originRef (records.ts:199 — no union
+widening for it; chain = deferral→refusal→derived filing) (C7-F1,
+schema:8435–8436/8445–8469) / `viaDeferralId` is REQUIRED non-null in
+the 3-key lineage form (schema:11184 MUST-name-the-tail), direct
+outcomes keep the 2-key form; null rejected (C7-F2). v7 = fold of
+mapping-audit CYCLE 6
 (gpt-6.1-terra, audited the v6 commit 8b3bac3 — correctly): 2 major +
 1 minor — the deferred-submission producer must apply the three-class
 outcome table UNCHANGED (schema:8432–8436 + 11098–11101): parse-or-
@@ -160,7 +169,7 @@ closed 2026-12-03 at `a7957e0` (steps 1–9, mapping doc CLOSED CLEAN ×2).
 | `src/partition/retention.ts` | the RETENTION LANE (named component, single-writer through the same S5 append API — v11 c9-B-seam): per-episode ref obligation (`refs/tre/task/<episodeId>/<taskTip>`) with retention domain through the replay horizon; `BundleIfc` (create prerequisite-free v3 bundle, isolated-store verify); the five closure checks (1)–(5) incl. FULL RECURSIVE REACHABILITY in an isolated store (no alternates), gitlink mode `160000` classified BEFORE presence checks ⇒ archival REFUSAL naming the tree path (D3-a), resource bounds `maxArchiveBytes`/`maxArchiveObjects`/`maxArchiveWalkBytes`; publication (§14.12.3 write-temp→fsync→rename-excl→fsync) BEFORE the `task-tip-archived` record, prune only after durability + sha256 re-verify; replay verification path (no ref ⇒ load bundle, re-run (1)–(4)+(5), ANY failure ⇒ `task-tip-lost` fail-closed) | GR-g, GR-h |
 | `src/partition/deferral.ts` | the receipt lifecycle state machine (`open → deferred (nonterminal) → filed XOR refused`), `submission-deferral` builder+validator (chain linearity: `deferralOf` predecessor rules, `deferral-branch` refusal, backwards/same-window refusal), generation machinery (reset heads, `resetOfLoopId`, one reset head per loop record, active-generation derivation, stale-direction invalidation `stale-deferral-lineage`), terminal-outcome binding (`viaDeferralId` names the ACTIVE tail), forward settlement + carried-forward obligation (v15), `deferral-loop` record as the SOLE trigger of the frozen state, laundering cap = `maxConfirmingCycles + 1` records since the last reset head, the two-exit rule via the §14.10.3 op vocabulary (`close-terminal-outcome`/`grant-new-window`/`waive-receipt` — consumption-bound), the three race vectors (reset vs settlement, waiver vs directed drain, second loop after reset) + the C5-F5 successor-deferral-vs-boundary same-lock vector, and the clean-predicate inputs: `owedWorkInWindow`, `blocksClean` (any deferred receipt — one or ten), standing-note derivation. Boundary/quiesce CONSUMPTION vectors are DEFERRED to G3 | GR-l, GR-m, GR-n |
 | `src/partition/inventory.ts` | the G5 condition/kind closure: the NINE G5 record kinds as **PROPOSED ADDITIONS to** `findings/records.ts` **(cycle-1 finding 8: they are NOT shipped today — the shipped closed set lacks them; the step-1 edit adds them AND their `KindTable` entries in the same commit** (seam below), every refusal class named in §14.14 (`scope-escape`, `task-tip-lost`, `candidate-substitution`, `deferral-branch`, `stale-deferral-lineage`, archival-refusal shapes), the escape-obligation + deferred-receipt conditions registered into the SHARED canonical condition list (G1 c5 m1 seam), totality test — every §14.14 normative decision point maps to exactly one site here or in a module above | GR-o + totality |
-| `findings/records.ts` (EDIT, not new) | extend `RECORD_KIND_CLOSED_SET` with `partition`, `dispatch-authorization`, `submission-deferral`, `deferral-loop`, `scope-escape`, `scope-escape-resolution`, `scope-escape-waiver`, `task-tip-archived`, and `audit-filing-deferral-refusal` (C4-F1: the terminal refusal of a drained deferred submission — envelope + refused submissionId + `originRef`-position `{origin,receiptId,viaDeferralId}` + diagnosticCode; DISTINCT from `audit-filing-intake-refusal`, which refuses an ACT and carries the prefix-binding invariant — the two refuse different things and stay separate kinds); wire shapes for each (§14.14.4/4b/5 field lists), provenance rows in the RECORD_KIND_CLOSED_SET PROVENANCE block. SHAPES ONLY — behavior stays in `src/partition/` | GR-j/k/l/i (wire) |
+| `findings/records.ts` (EDIT, not new) | extend `RECORD_KIND_CLOSED_SET` with `partition`, `dispatch-authorization`, `submission-deferral`, `deferral-loop`, `scope-escape`, `scope-escape-resolution`, `scope-escape-waiver`, `task-tip-archived`, and `audit-filing-deferral-refusal` (C4-F1: the terminal refusal of a drained deferred submission — envelope + refused submissionId + `originRef`-position `{origin,receiptId,viaDeferralId}` + diagnosticCode + class-specific evidence + `derivedFindingId` (full shape in the intake-seam section, C7-F1); DISTINCT from `audit-filing-intake-refusal`, which refuses an ACT and carries the prefix-binding invariant — the two refuse different things and stay separate kinds); wire shapes for each (§14.14.4/4b/5 field lists), provenance rows in the RECORD_KIND_CLOSED_SET PROVENANCE block. SHAPES ONLY — behavior stays in `src/partition/` | GR-j/k/l/i (wire) |
 
 **Intake seam (G1-deferred, closed in step 1 — audit-folded, cycle-0
 self-audit finding 3: TWO paths, not one):** `intake.ts` carries
@@ -190,7 +199,20 @@ it). The contract's terminal REFUSAL of a deferred submission
 field position") has NO shipped constructor: G5 adds it as a NINTH
 wire kind (`audit-filing-deferral-refusal`: envelope + refused
 submissionId + `originRef`-position `{origin,receiptId,viaDeferralId}`
-+ diagnosticCode, distinct from the intake-refusal kind — kept distinct
++ diagnosticCode + **C7-F1 class-specific fields (schema:8435–8436,
+8445–8469): `parse-or-schema` ⇒ refusal carries the RAW BLOB REF only
+(replay verifies bytes→digest, no parsed payload, no schema replay for
+this class); `policy` ⇒ refusal names the STORED VALIDATED PAYLOAD
+(v5 rules unchanged, deterministic filing); BOTH classes carry
+`derivedFindingId` = `truncateToUlid(sha256(refusalId || "#filing"))`
+(schema:6729, the one identity formula); the mandated human-review
+filing is the separate supervisor-derived record with
+`originRef {origin:"supervisor-derived", fromRefusalId}` — already in
+the shipped `OriginRef` union (`records.ts:199`), NO union widening
+needed for it; chain checkability = deferral → refusal
+(viaDeferralId) → derived filing (fromRefusalId);
+`transport` ⇒ refused on the receipt itself, no ninth-kind record, no
+derived filing** — distinct from the intake-refusal kind — kept distinct
 because the two refuse different things (a malformed ACT vs a
 drained-but-refused submission) and conflating them would overload the
 prefix-binding invariant;
@@ -220,8 +242,12 @@ window, chain checkable**
 shipped `OriginRef` union (`records.ts:198`) and the exact-2-key
 originRef pin at `intake.ts` ~2247–2262 REFUSE any third field — a
 deferred filing today cannot be admitted at all. Step 1 widens the
-union + the shape pin (still closed: exact 3-key/2-key variants,
-`viaDeferralId` null or ULID) for the FILING and the REFUSAL records
+union + the shape pin (still closed: the 2-key form `{origin,receiptId}`
+for DIRECT outcomes XOR the 3-key form with **`viaDeferralId` REQUIRED
+non-null (a ULID naming the active tail — C7-F2, schema:11184
+"viaDeferralId MUST name the chain TAIL": `null` in the 3-key form is
+REFUSED; direct outcomes keep the 2-key form and NEVER carry the
+field)**) for the FILING and the REFUSAL records
 alike, and lands the MINIMAL ACTIVE-TAIL LINEAGE VALIDATOR
 (`deferral.ts#validateActiveTailCitation` — tail resolution for one
 citation: `viaDeferralId` must name the chain tail at admission time,
@@ -230,7 +256,9 @@ NOT deferred to step 8's full state machine — step 1 cannot claim the
 seam closed with admission vectors that have no validator to test;
 step 8 EXTENDS it with generations/races/caps), and vectors: filing
 with viaDeferralId admitted, refusal with viaDeferralId admitted,
-non-tail citation refused (both shapes), 4-key originRef still
+non-tail citation refused (both shapes), **3-key with
+`viaDeferralId:null` refused (C7-F2), direct outcome with the field
+present refused (2-key form only)**, 4-key originRef still
 refused.** These are the only `src/findings/` behavioral edits
 G5 makes.
 
@@ -282,7 +310,8 @@ S5 writer's guarantee). Documentation-grade traceability table in
    time; step 1 closes the deferred-filing seam WITH its vectors:
    filing-with-viaDeferralId admitted, refusal-with-viaDeferralId
    admitted, non-tail citation refused (both shapes), 4-key originRef
-   refused, + the C6-F1 class vectors (deferred malformed ⇒ refusal +
+   refused, 3-key `viaDeferralId:null` refused (C7-F2),
+   + the C6-F1 class vectors (deferred malformed ⇒ refusal +
    derived human-review filing both drained; deferred policy-refused ⇒
    refusal + deterministic derived filing both drained — the three-class
    table applies unchanged in the deferral's window) — no dependency
@@ -432,3 +461,12 @@ is met earlier — each cycle's findings are folded into the doc (v2, v3,
   window's boundary (11170–11176); C6-F3 confirmed against 11200–11213
   forward-settlement clearing). The v5/v6 folds were NOT reported as
   wrong. **Folded in v7 — cycle 7 audits the v7 text.**
+- **Cycle 7 (gpt-6.1-terra, commit f80fabe (v7), session
+  `g5map-c7-sess.jsonl`):** verdict NOT CLEAN — 2 major (C7-F1..F2;
+  both re-verified before folding — C7-F1 against schema:8435–8436 +
+  8445–8469 + 6729 and records.ts:199 (supervisor-derived ALREADY in
+  the shipped union — the fold states this explicitly so an implementer
+  does not widen twice); C7-F2 against schema:11184 "MUST name the
+  chain TAIL" — the v7 fold's "null or ULID" was MY error (carried
+  from C2-F1's fold text). The v6 folds were NOT reported as wrong.
+  **Folded in v8 — cycle 8 audits the v8 text.**
