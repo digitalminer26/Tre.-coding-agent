@@ -1,3 +1,63 @@
+## 2026-12-04 — G5 IMPLEMENTATION STEPS 1–2 COMPLETE — step 1 `b1bc078` (converged APPROVE, adversarial loop cycles 1–7, pushed); step 2 `groups.ts` (GR-b/c) landed this entry; NEXT = step 3 (`canon.ts` then `snapshot.ts`)
+
+- **What landed (`b1bc078`, 6 files, +2770/−28):** the step 1 seam per the
+  mapping's 9-step order — `src/partition/scope.ts` (GR-a/d primitives:
+  closed scopeRefs shape, canonicalizer, file-granular overlap, canonical
+  union, §14.7 authority intersection), `src/partition/deferral.ts`
+  (C3-F2 minimal active-tail lineage validator: `resolveChain` +
+  `validateActiveTailCitation`, step 8 extends it), the `intake.ts`
+  scopeRefs flip + 3-key originRef pin + the
+  `audit-filing-deferral-refusal` wire check + drain producer
+  (`produceDeferralRefusal`, `buildDerivedFilingSeed`), the widened
+  `OriginRef` union + refusal-kind rows in `records.ts`,
+  `test/partition-step1.test.ts` (43 tests) and the extended
+  `test/findings-records.test.ts` (31 tests).
+- **Adversarial audit loop (detached gpt-6.1-terra, prompts/verdicts
+  `~/.tre/audits/g5part1/`):** cycles 2–6 CHANGES REQUESTED → cycle 7
+  **APPROVE** (15 findings verified / 0 false positives; boundary
+  respected — no edit/write tool called in any cycle). Every fold
+  verified against docs/11 before landing; the loop closed at 0 open
+  findings. Follow-up audit OF the auditor (rounds 1+2,
+  `~/.tre/audits/g5part1/audit-of-terra{,-round2}.md`): verdict A —
+  convergence genuine, boundary clean all 6 cycles, final numbers
+  reproduce; one doc-grade caller-discipline note (literal `"*"` in a
+  hand-built `CanonicalUnion` bypasses deny in `intersectAuthority` —
+  unreachable from the wire, `validateScopeRef` refuses `*`).
+- **Gate at commit:** `npx tsc --noEmit` clean; full `npm test` 3673
+  tests / 3659 pass / 0 fail / 14 skipped (the 14 skips are the known
+  live-LLM/env-gated set); guardrail hook passed; pushed
+  (`52038cf..b1bc078`, remote == HEAD).
+- **STEP 2 (`groups.ts`, GR-b/c) — landed with this entry:** pure
+  interaction graph over one cycle's open `code-fix` findings —
+  `findingsInteract` (file-granular path overlap OR same-`affectedNorm`
+  doc+anchor join; `sha256` never participates; null-norm shares with
+  nothing), `buildGroups` (min-root union-find over pairwise edges;
+  components; group sequence = earliest-member intake order; members =
+  within-group serial intake order; group `scope` = the shipped
+  `canonicalUnion(...).paths` — one canonicalizer per mapping Q6), the
+  §14.14.3 unscoped edges applied in `buildGroups` (collapse to ONE
+  serial group, `scope` = explicit `["*"]` — never the empty-union
+  gate trap), `unscopedCollapse` (the alone-last REPORT keyed on the
+  flag; schedule honoring is step 4's dispatcher contract; fail-closed
+  throw on an inconsistent two-unscoped split), `codeFixOnly` (route
+  half of the caller's filter). Contract-island posture as `scope.ts`:
+  pure, no fs/git/adapters; `maxParallel` deliberately NOT consumed
+  (dispatch scheduling, not grouping). Tests
+  `test/partition-step2-groups.test.ts` — 21 vectors, mapping names
+  (`gr-b-prefix-overlap-serializes`, `gr-b-shared-norm-joins`,
+  `gr-b-transitive-join`, `gr-b-deterministic-order`,
+  `gr-c-unscoped-collapse-one-group`, `gr-c-wildcard-not-empty-allowlist`,
+  `gr-c-alone-last-flag`) plus negative/failure-mode vectors per the
+  fold rule; every fixture cites its §14.14.2/§14.14.3 clause (cycle-1
+  finding 9). Gate at commit: tsc clean; full `npm test` 3694 / 3680
+  pass / 0 fail / 14 skipped.
+- **NEXT:** step 3 per the mapping order — `canon.ts` FIRST (the
+  conforming `tre-canonical-json/1` canonicalizer, C2-F5: pulled
+  ahead of snapshot which digests with it; conformance vectors +
+  1 MiB limit + the `fold.ts#canonicalJson` differential per Q6),
+  THEN `snapshot.ts` (GR-j membership fold over s5log prefixes with
+  fakes).
+
 ## 2026-12-05 — G5 MAPPING: FULLY CLOSED — rule text v16 (`ed923af`, CLEAN×2 cycles 25+26) AND closure record v23 (`558c8cd`, CLEAN×2 review cycles 32+33, back-to-back on byte-identical text); owner budgets 25–29 and 30–33 both spent — STOPPED as instructed; the follow-up review's stop-condition overrun (27–29) stands conceded; **Q1–Q6 ANSWERED 2026-12-05 (all doc-recommended options, walked one at a time) — implementation step 1/3 UNBLOCKED**
 
 The mapping remains non-normative. Closure history: v13 closed at
