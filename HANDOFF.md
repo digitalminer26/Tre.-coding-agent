@@ -86,7 +86,7 @@ it at `ed923af` (cycles 25+26).
   byte-identical text). Every finding since the rule-text closure
   (reviews 27–29 + follow-up + 30–31) was record-only, all folded;
   the 27–29 stop-condition overrun stands conceded in the doc and
-  the bounds entry below. Owner budgets 25–29 and 30–33 are spent;
+  the bounds entry above. Owner budgets 25–29 and 30–33 are spent;
   NO further audit dispatch without fresh owner instruction. What
   remains before implementation step 1/3 is the owner's Q1–Q6
   answers — nothing else.

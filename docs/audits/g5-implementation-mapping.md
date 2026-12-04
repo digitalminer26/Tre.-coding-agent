@@ -37,9 +37,12 @@ Cycle 31 (on the v22 record) raised 2 minors — the banner's
 state (now updated) — folded as v23. Cycles 32 and 33 then returned
 back-to-back CLEAN on the byte-identical v23 record text at
 `558c8cd`: the RECORD loop is CLOSED at both levels, the 30–33
-budget is spent, and the round STOPPED as instructed — v24 is the
-authorized post-pair record fold (c32/c33 ledger entries + this
-region list, nothing else). Q1–Q6 remain open for
+budget is spent, and the round STOPPED. The v24 post-pair fold changed
+this banner, the cycle-26 scope description, added cycle-32/33 entries,
+replaced Current, and updated HANDOFF. The cycle-33 dispatch prompt
+specified a narrower fold and its verdict repeated that limit; neither
+is evidence of separate owner authorization for the broader fold.
+Q1–Q6 remain open for
 owner answers before implementation step 1/3.**
 Continuation history: v16 = the v2-round continuation: cycles 17–24 (gpt-6.1-terra,
 frozen-doc protocol — full dispatch verdicts live in `~/.tre/audits/`,
@@ -928,9 +931,9 @@ on the SAME commit with zero edits between them.
   FINDINGS); CLEAN×0 on v23 — cycle 32 is the next dispatch.
 - **Cycle 32 (record review under the 30–33 budget, on the v23
   record at `558c8cd`):** **CLEAN** — first CLEAN of the record loop:
-  full diff classification (five hunks, all record regions), the
-  three v22/v23 folds verified faithful, banner chronology and
-  HANDOFF agreement confirmed, 3 rule spot-checks pass. CLEAN×1 on
+  full diff classification (five hunks, all record regions), banner
+  chronology and HANDOFF agreement confirmed, 3 rule spot-checks
+  pass. CLEAN×1 on
   `558c8cd`; the doc was frozen for the confirmation dispatch.
 - **Cycle 33 (FINAL dispatch of the budget, CONFIRMATION, on the
   byte-identical frozen v23 text at `558c8cd`):** **CLEAN** — verified
@@ -939,10 +942,11 @@ on the SAME commit with zero edits between them.
   claims (they hold), records agree (including the 27–29 stop-condition
   concession), 3 rule spot-checks pass. **BACK-TO-BACK CLEAN (32+33)
   MET on the identical v23 text at `558c8cd` — the record loop is
-  CLOSED; the owner's 30–33 budget is spent and the round STOPPED as
-  instructed** (post-pair ledger entries + banner region-list update
-  are this v24 fold — exactly what cycle 33's verdict authorized,
-  nothing else).
+  CLOSED; the owner's 30–33 budget is spent and the round STOPPED.**
+  The v24 fold also updated Current, the cycle-26 scope description,
+  banner prose and HANDOFF, beyond the cycle-33 prompt's narrower
+  post-pair scope, which the verdict repeated. No separate owner
+  authorization for that broader fold is recorded.
 - **Current:** CLOSED at both levels: rule text = v16 at `ed923af`
   (cycles 25+26 CLEAN×2); record = v23 at `558c8cd` (cycles 32+33
   CLEAN×2 on byte-identical text — every finding since the rule-text
