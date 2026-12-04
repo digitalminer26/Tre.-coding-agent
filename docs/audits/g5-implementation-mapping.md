@@ -599,8 +599,10 @@ is met earlier — each cycle's findings are folded into the doc (v2, v3,
   "deferral does not immunize"; C6-F2 confirmed: my own C5-F5 fold
   wrote "target window" where the contract says the CURRENT ACTIVE
   window's boundary (11170–11176); C6-F3 confirmed against 11200–11213
-  forward-settlement clearing). The v5/v6 folds were NOT reported as
-  wrong. **Folded in v7 — cycle 7 audits the v7 text.**
+  forward-settlement clearing). The v5 folds were NOT reported as
+  wrong, and the v6 folds were correct except C6-F2's correction of the
+  v6 (C5-F5) fold's window reference, quoted above. **Folded in v7 —
+  cycle 7 audits the v7 text.**
 - **Cycle 7 (gpt-6.1-terra, commit f80fabe (v7), session
   `g5map-c7-sess.jsonl`):** verdict NOT CLEAN — 2 major (C7-F1..F2;
   both re-verified before folding — C7-F1 against schema:8435–8436 +
