@@ -393,4 +393,3 @@ test("step-9 round-2 fold: both LIVE registry views DELEGATE to the canonical sh
   viewOf("queue", LIVE_QUEUE_CONDITION_REGISTRY);
   viewOf("fold", LIVE_FOLD_CONDITION_REGISTRY);
 });
-
