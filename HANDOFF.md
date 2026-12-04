@@ -42,7 +42,8 @@ The mapping remains non-normative. The prior v13 closure applies to baseline
   closed record-kind set; Q4 selfcheck script + quality-check 11 hard
   at step 9; Q5 predicates/records/DEFERRED vectors only; Q6
   option (a) partition-local conforming `canon.ts`). The §14.15
-  O-G5-1…3 contract ratifications (2026-11-22) are separate and
+  O-G5-1…3 contract ratifications (original v35 batch 2026-11-21;
+reaffirmed in the 2026-11-22 post-D session) are separate and
   already closed.
 - **NEXT:** owner answers Q1–Q6 (one line each, or blanket adoption of
   the recommended defaults), then G5 implementation per the doc's

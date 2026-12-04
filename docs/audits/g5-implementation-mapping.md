@@ -151,7 +151,9 @@ material: it is not a canonical expansion site of any §14.14 rule, and it
 mints no P13 exchange; where it and §14.14 disagree, the schema governs
 (doctrine 2). Contract ground truth:
 `docs/11-orchestrator-schema.md` §14.14 (G5 finding partitioning, draft
-v38, 2026-11-29; all three O-G5 decisions RATIFIED 2026-11-22 per
+v38, 2026-11-29; all three O-G5 decisions RATIFIED 2026-11-21 in the
+v35 batch (schema:11484 "ALL RATIFIED 2026-11-21") and REAFFIRMED in
+the 2026-11-22 post-D owner session per
 `docs/audits/o-decisions-ratification-v36.md` — O-G5-1 strict unscoped
 default (standing re-open trigger → loose surface-overlap variant),
 O-G5-2 file granularity (below-file parallelism only via a proven
@@ -487,7 +489,9 @@ S5 writer's guarantee). Documentation-grade traceability table in
 
 Then: G5's own fresh-audit cycle(s) — detached terra, prompt built from
 this mapping + §14.14 + the shipped code (Mode C pattern from the G1
-steps), to CLEAN ×2, Change Ledger row, per §14.15.
+steps), to CLEAN ×2 (THIS ROUND'S closure bar — §14.15 requires per
+workstream a test suite and a Change Ledger row, and prescribes no
+audit-cycle protocol), with the Change Ledger row per §14.15.
 
 ## Open questions for the owner (answer before step 1)
 
