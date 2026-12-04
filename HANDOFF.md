@@ -1,3 +1,36 @@
+## 2026-12-05 — G5 MAPPING DOC CLOSED: `docs/audits/g5-implementation-mapping.md` FINAL v13, closure bar CLEAN×2 on identical text (doc baseline `30155f0`)
+
+- **What landed:** the G5 (§14.14 partitioning) implementation mapping —
+  §14.14 rules GR-a..GR-o → proposed `src/partition/` code sites → test
+  vectors, implementation order, owner Q&A — drafted at v0 and folded
+  through mapping-audit cycles 0–14 (gpt-6.1-terra, detached one-shots,
+  `~/.tre/audits/g5map-c{1..14}-{prompt,sess,out}`; kick script
+  `~/.tre/audits/g5map-kick.sh`). Cycle 0 was the orchestrator review
+  (6 findings → v1); external cycles 1–12 raised 9, 7, 6, 4, (5: stale
+  commit, 1 new), 3, 2, 3, 2, 1, 3, 2 findings — every fold verified
+  against docs/11 before landing; v13 = `30155f0`.
+- **Closure:** cycle 13 (on v13 `30155f0`) and cycle 14 (confirmation
+  on the BYTE-IDENTICAL text, instructed not to rubber-stamp) both
+  returned CLEAN — bar CLEAN×2-on-identical-text MET, doc promoted
+  DRAFT v13 → FINAL v13 with zero content change between verdicts.
+- **Process lessons (fold into future rounds):** the round ran 14 vs
+  the planned 5 cycles because TWICE a fold itself introduced a defect
+  that the next cycle caught (C12-F1 caught the cycle-11 fold of
+  C11-F3 — a race vector that deadlocked a conforming implementation;
+  cycle 10 caught missing failure-mode vectors for the cycle-9 folds).
+  Future mapping rounds: every fold that ADDS a rule/vector must also
+  state the negative/failure-mode vector for it IN THE SAME fold, and
+  vector prose must be dry-run against a conforming implementation
+  before commit. Also: cycle 5 pinned the wrong commit (orchestrator
+  error) — kick scripts should resolve the commit at dispatch, not
+  hardcode.
+- **Non-normative status:** the doc maps; §14.14 governs on any
+  disagreement. No P13 exchange minted (owner ruling from the round's
+  Q&A: none required — no DECISIONS-REQUIRED open).
+- **NEXT:** G5 implementation per the doc's 8-step order (step 1 =
+  lineage validator + intake edits per the v4 fold), or the next §14.15
+  gate — owner's call.
+
 ## 2026-12-04 — G1 STEP 9 CONVERGENCE: Terra round-3 `VERDICT: CLEAN` — fresh-audit loop CLOSED (code baseline `b0052a2`)
 
 - **Round-3 (convergence-confirmation cycle, auditor gpt-6.1-terra, detached

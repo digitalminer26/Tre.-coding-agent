@@ -1,6 +1,14 @@
 # G5 implementation mapping — §14.14 rules → code sites → test vectors
 
-**Status: DRAFT v13 (2026-12-05; v13 = fold of mapping-audit CYCLE 12
+**Status: FINAL v13 (2026-12-05) — CLOSURE BAR MET: CLEAN×2 on
+identical text. Cycle 13 (gpt-6.1-terra, commit 30155f0, session
+`g5map-c13-sess.jsonl`) and cycle 14 (gpt-6.1-terra, SAME commit
+30155f0, byte-identical text, session `g5map-c14-sess.jsonl`) both
+returned CLEAN (zero findings above minor) in independent fresh
+contexts. Round history: 14 cycles (0–14; planned 5, extended because
+cycles 1–12 never reached CLEAN — twice a fold itself introduced a
+defect caught by the next cycle, most notably C12-F1 catching the
+cycle-11 fold). Preceded by DRAFT v13 (2026-12-05; v13 = fold of mapping-audit CYCLE 12
 (gpt-6.1-terra, on v12): 2 major — the C11-F3 overlapping-interleaving
 vector as worded deadlocks a conforming impl (boundary cannot commit
 while the successor HOLDS the shared lock — corrected to block-assert
@@ -635,3 +643,14 @@ is met earlier — each cycle's findings are folded into the doc (v2, v3,
   other findings; the cycle's independent fold audit found the v10/v11
   payload-binding folds faithful.
   **Folded in v13 — cycle 13 audits the v13 text.**
+- **Cycle 13 (gpt-6.1-terra, commit 30155f0 (v13), session
+  `g5map-c13-sess.jsonl`):** verdict **CLEAN** — no findings above
+  minor (first CLEAN of the round). Convergence read performed over the
+  full document; the v13 fold sites (corrected same-lock vector,
+  persisted parse-or-schema intake error) verified faithful.
+- **Cycle 14 (gpt-6.1-terra, commit 30155f0 (v13 — IDENTICAL text),
+  session `g5map-c14-sess.jsonl`):** verdict **CLEAN** — independent
+  fresh-context confirmation on byte-identical text, instructed not to
+  rubber-stamp cycle 13. **Closure bar CLEAN×2 on identical text MET —
+  round CLOSED, doc promoted DRAFT v13 → FINAL v13. No content change
+  between the two CLEAN verdicts.**
