@@ -42,8 +42,9 @@ this banner, the cycle-26 scope description, added cycle-32/33 entries,
 replaced Current, and updated HANDOFF. The cycle-33 dispatch prompt
 specified a narrower fold and its verdict repeated that limit; neither
 is evidence of separate owner authorization for the broader fold.
-Q1–Q6 remain open for
-owner answers before implementation step 1/3.**
+Q1–Q6 were ANSWERED by the owner on 2026-12-05 (all six at the
+doc-recommended options, walked one at a time — see the resolved
+section); implementation step 1/3 is unblocked.**
 Continuation history: v16 = the v2-round continuation: cycles 17–24 (gpt-6.1-terra,
 frozen-doc protocol — full dispatch verdicts live in `~/.tre/audits/`,
 never in this text mid-round; the doc is diff-verified frozen per
@@ -82,8 +83,9 @@ entry blanket claim), 23 (GR-l class-B finalize exceptions + vectors),
 24 (status/ledger correction). Cycles 15 and 16 of the v14 round returned CLEAN for unchanged rule content, but audited different
 whole-document texts: cycle 15 at `c602f8f`, cycle 16 at `7f2c5ef` with
 an appended ledger entry. The identical-text bar was not met for v14.
-The earlier v13 closure applies to baseline `30155f0` only. Q1–Q6 remain
-open for owner answers before implementation step 1/3. Prior
+The earlier v13 closure applies to baseline `30155f0` only. (Q1–Q6
+remained open at that time; ANSWERED by the owner 2026-12-05 — see the
+resolved-questions section.) Prior
 v14 record: DRAFT v14 (2026-12-05; v14 = CLOSURE-AMENDMENT fold of the
 owner-requested post-closure review (3 findings: F1 HANDOFF said
 "8-step order" — the doc has 9; F2 HANDOFF claimed no open decisions
@@ -571,7 +573,28 @@ steps), to CLEAN ×2 (THIS ROUND'S closure bar — §14.15 requires per
 workstream a test suite and a Change Ledger row, and prescribes no
 audit-cycle protocol), with the Change Ledger row per §14.15.
 
-## Open questions for the owner (answer before step 1)
+## Open questions for the owner (answer before step 1) — RESOLVED 2026-12-05
+
+**Owner answers (2026-12-05, walked one at a time with full option
+elaboration; each answer is the doc-recommended option, adopted
+explicitly per question, not by blanket): Q1 = A (new
+`src/partition/`). Q2 = A (injected adapters `TaskDeltaIfc`/`BundleIfc`
+only; real wiring outside audited modules; differential vectors pin
+adapter fidelity). Q3 = A (extend G1's `RECORD_KIND_CLOSED_SET`;
+provenance rows in the same commit). Q4 = A
+(`scripts/g5-gr-selfcheck.mjs` + quality-check check 11; informational
+until `inventory.ts` exists, HARD-ENFORCED from step 9 — check-10
+graduated shape). Q5 = A (G5 ships predicates + records +
+DEFERRED-marker vectors only; consumption sites named here for G3's
+mapping to inherit; NO G5 step may stub a boundary append). Q6 = A
+(`src/partition/canon.ts` is G5's own conforming
+`tre-canonical-json/1` implementation; G1's `fold.ts` stays as shipped
+under its closed mapping; cross-implementation differential vector vs
+`fold.ts#canonicalJson` over the overlap domain — the documented
+duality stands, its risk pinned by the vector; a third consumer would
+reopen B as a future owner decision).**
+
+Original question text (retained for decision context):
 
 - **Q1 module home:** new `src/partition/` (recommended — G5 is a
   separate compartment riding G1's shipped primitives; keeping it out of
@@ -952,5 +975,9 @@ on the SAME commit with zero edits between them.
   CLEAN×2 on byte-identical text — every finding since the rule-text
   closure was record-only, none touched rule content, and the
   27–29 stop-condition overrun stands conceded). v24 is the final
-  record fold of the round. Q1–Q6 remain open for the owner before
-  implementation step 1/3.
+  record fold of the round. Q1–Q6 were answered by the owner on
+  2026-12-05 (all doc-recommended options, adopted one at a time —
+  see the resolved-questions section; post-closure record update, not
+  an audit cycle — no dispatch was made or needed). Implementation
+  step 1/3 (lineage validator + intake edits per the v4 fold) is
+  unblocked.

@@ -1,4 +1,4 @@
-## 2026-12-05 — G5 MAPPING: FULLY CLOSED — rule text v16 (`ed923af`, CLEAN×2 cycles 25+26) AND closure record v23 (`558c8cd`, CLEAN×2 review cycles 32+33, back-to-back on byte-identical text); owner budgets 25–29 and 30–33 both spent — STOPPED as instructed; the follow-up review's stop-condition overrun (27–29) stands conceded; Q1–Q6 remain open for the owner
+## 2026-12-05 — G5 MAPPING: FULLY CLOSED — rule text v16 (`ed923af`, CLEAN×2 cycles 25+26) AND closure record v23 (`558c8cd`, CLEAN×2 review cycles 32+33, back-to-back on byte-identical text); owner budgets 25–29 and 30–33 both spent — STOPPED as instructed; the follow-up review's stop-condition overrun (27–29) stands conceded; **Q1–Q6 ANSWERED 2026-12-05 (all doc-recommended options, walked one at a time) — implementation step 1/3 UNBLOCKED**
 
 The mapping remains non-normative. Closure history: v13 closed at
 `30155f0` (cycles 13+14); the v14 CLEAN×2 claim was correctly withdrawn
@@ -71,29 +71,35 @@ it at `ed923af` (cycles 25+26).
   extending past it requires an explicit fresh owner instruction.
 - **Non-normative status:** the doc maps; §14.14 governs on any
   disagreement. No P13 exchange minted. The round itself raised no
-  DECISIONS-REQUIRED, but the mapping's Q&A section carries **Q1–Q6
-  OPEN — owner answers required before step 1/3** (doc recommendations:
-  Q1 new `src/partition/`; Q2 injected adapters only; Q3 extend G1's
-  closed record-kind set; Q4 selfcheck script + quality-check 11 hard
-  at step 9; Q5 predicates/records/DEFERRED vectors only; Q6
-  option (a) partition-local conforming `canon.ts`). The §14.15
+  DECISIONS-REQUIRED. The mapping's Q&A section carried **Q1–Q6, now
+  ANSWERED (2026-12-05, owner walked all six one at a time with full
+  option elaboration; every answer = the doc recommendation)**:
+  Q1 A new `src/partition/`; Q2 A injected adapters only
+  (`TaskDeltaIfc`/`BundleIfc` + differential vectors); Q3 A extend G1's
+  closed record-kind set (provenance rows same commit); Q4 A selfcheck
+  script + quality-check 11, informational until `inventory.ts`, hard
+  at step 9; Q5 A predicates/records/DEFERRED vectors only, sites
+  named for G3, no stubbed boundary appends; Q6 A partition-local
+  conforming `canon.ts` + overlap differential vector vs
+  `fold.ts#canonicalJson` (documented duality stands; a third consumer
+  reopens option (b) as a future owner decision). Full text in the
+  doc's resolved-questions section. The §14.15
   O-G5-1…3 contract ratifications (original v35 batch 2026-11-21;
   reaffirmed in the 2026-11-22 post-D session) are separate and
   already closed.
-- **STATUS GATE (FINAL, round closed):** BOTH levels CLOSED — rule
-  text v16 at `ed923af` (cycles 25+26 CLEAN×2) and the closure
-  record v23 at `558c8cd` (cycles 32+33 back-to-back CLEAN on
-  byte-identical text). Every finding since the rule-text closure
-  (reviews 27–29 + follow-up + 30–31) was record-only, all folded;
-  the 27–29 stop-condition overrun stands conceded in the doc and
-  the bounds entry above. Owner budgets 25–29 and 30–33 are spent;
-  NO further audit dispatch without fresh owner instruction. What
-  remains before implementation step 1/3 is the owner's Q1–Q6
-  answers — nothing else.
-- **NEXT:** owner answers Q1–Q6 (one line each, or blanket adoption
-  of the recommended defaults); then G5 implementation per the doc's
-  9-step order (step 1 = lineage validator + intake edits per the v4
-  fold), or the next §14.15 gate — owner's call.
+- **STATUS GATE (FINAL, round closed; Q&A also closed):** BOTH audit
+  levels CLOSED — rule text v16 at `ed923af` (cycles 25+26 CLEAN×2)
+  and the closure record v23 at `558c8cd` (cycles 32+33 back-to-back
+  CLEAN on byte-identical text). Every finding since the rule-text
+  closure (reviews 27–29 + follow-up + 30–31) was record-only, all
+  folded; the 27–29 stop-condition overrun stands conceded in the doc
+  and the bounds entry above. Owner budgets 25–29 and 30–33 are
+  spent; NO further audit dispatch without fresh owner instruction.
+  Q1–Q6 were answered by the owner on 2026-12-05 (see above) — the
+  last gate before implementation is cleared.
+- **NEXT:** G5 implementation per the doc's 9-step order (step 1 =
+  lineage validator + intake edits per the v4 fold), or the next
+  §14.15 gate — owner's call.
 
 ## 2026-12-04 — G1 STEP 9 CONVERGENCE: Terra round-3 `VERDICT: CLEAN` — fresh-audit loop CLOSED (code baseline `b0052a2`)
 
