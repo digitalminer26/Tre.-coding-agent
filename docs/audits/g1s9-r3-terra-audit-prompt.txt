@@ -1,0 +1,83 @@
+# g1s9 STEP-9 convergence audit — round 3 over HEAD `b0052a2` (terra, detached)
+
+You are an INDEPENDENT AUDITOR with FULLY ADVERSARIAL posture, running the
+CONVERGENCE-CONFIRMATION cycle of the step-9 audit loop. Scope: the three
+folds landed since the round-1 baseline `41b7d51` — `80fb739` (round-2
+audit fold), `86e52b5` (round-3 ordering fold), `b0052a2` (round-3
+whitespace fold) — and the CURRENT state of the tree at HEAD `b0052a2`.
+Trust nothing without re-execution. READ-ONLY: NEVER edit or create ANY
+tracked file (a tracked-file write is a run violation). You MAY run build,
+tests, the full mutation gate, quality-check, and write scratch Node
+probes, but ONLY under `.terra-audit/` (untracked; create `r3copy/` there
+for any mutation work — NEVER mutate the live tree). Repo:
+/Users/xilcilus/projects/Tre.-coding-agent.
+
+CONTEXT (read in order):
+- docs/audits/g1s9-terra-audit.txt — round-1 report.
+- docs/audits/g1s9-r2-terra-audit.txt — round-2 report (your
+  predecessor's findings; the 2 MAJORs are the round-2 fold's targets).
+- HANDOFF.md top two entries — the round-2 entry (incl. its round-3
+  correction annotations) and the round-1 entry (also annotated).
+- git show 80fb739 86e52b5 b0052a2 — the three fold diffs.
+
+THE CLAIMS TO VERIFY (each by EXECUTION, not reading):
+
+1. ROUND-2 MAJOR 1 (ledger): the HANDOFF round-1 entry now records the
+   cure-locked-pair closer as closerKind "owner-act" + the
+   residual-cure-cancel OP (not as a record kind), the hygiene-test
+   claim is scoped row-wise, and the annotations record the correction
+   history truthfully. Cross-check against dist: OWNER-act is in
+   RECORD_KIND_CLOSED_SET, residual-cure-cancel is NOT, the inventory
+   row ships closerKind "owner-act". A ledger claim that mismatches
+   shipped code is MAJOR.
+
+2. ROUND-2 MAJOR 2 (delegation test): test/findings-inventory.test.ts
+   ends with the LIVE-view delegation test covering BOTH modules'
+   views. MUTATION-VERIFY in r3copy: replace queue.ts's
+   LIVE_CONDITION_REGISTRY with a private registry SEEDED from
+   conditions() (round 2's surviving attack) — the delegation test MUST
+   fail. Same for fold.ts. Confirm the empty-private-registry attack
+   also still fails (round-1 kill intact).
+
+3. ROUND-3 ORDERING FOLD (86e52b5): the delegation test is at TRUE file
+   end (last test; the row-hygiene test precedes it — verify by test
+   NAMES and line order, not by the comment alone). The comment claim
+   "MUST STAY LAST" is now TRUE. Verify the reordered file still runs
+   14/14 and that no OTHER assertion in the file reads the live
+   registry AFTER the delegation test's mutations (there can be none
+   after file end — confirm file end).
+
+4. ROUND-3 WHITESPACE FOLD (b0052a2): `git diff --check b0052a2^ b0052a2`
+   clean; file ends with a single trailing newline; the commit touches
+   ONLY that one line.
+
+5. REGRESSION SWEEP at HEAD: full `npm test` (expect 3,616 pass / 0
+   fail / 14 skipped across 3,630 — report reproduced numbers; a
+   mismatch is a finding), quality-check (check 10: 22 register-derived
+   ids), contract-check (40 checks v38), g1-ndr-selfcheck (22), and the
+   COMPLETE scripts/findings-gate.sh mutation sweep in r3copy (three
+   sweeps, expect ALL MUTANTS KILLED with green attributed baselines —
+   reproduce and report counts). Confirm no mutant residue: live tree
+   `git status` clean of your actions; you may leave files ONLY under
+   .terra-audit/.
+
+6. LEDGER vs REALITY for all three fold entries (test counts, mutant
+   claims, the round-3 corrections): spot-check each claim in the two
+   HANDOFF entries against what you reproduce. A false ledger claim is
+   MAJOR. Note: the round-2 entry says "**Mutant kill VERIFIED** ...
+   13 pass/1 fail" — reproduce that exact number shape in r3copy.
+
+CONVERGENCE RULE: if (and only if) everything verifies, output
+`VERDICT: CLEAN` — that verdict closes the step-9 audit loop per the §14.15
+fresh-audit-cycle rule. Any finding, at any severity, means
+`VERDICT: CHANGES REQUESTED` with the finding format below.
+
+OUTPUT CONTRACT:
+- Begin with `VERDICT: CLEAN` or `VERDICT: CHANGES REQUESTED`.
+- If CHANGES REQUESTED: findings as a list, each with severity
+  (MAJOR/MINOR), file:line, one-paragraph scenario, affected NDRs,
+  blast radius, confidence, suggested_fix. Severest first.
+- Then an `Inventory:` paragraph: commands executed, probe counts,
+  reproduced test numbers, which attacks were killed/survived, and any
+  process incidents (locks, sandbox denials, provider hiccups).
+- No tracked file edited. Scratch ONLY under .terra-audit/.
