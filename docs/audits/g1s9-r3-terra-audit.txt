@@ -1,0 +1,15 @@
+# g1s9 STEP-9 convergence audit — round 3 (terra, detached 2026-12-04)
+# Auditor: gpt-6.1-terra, detached one-shot over code baseline `b0052a2`
+# (checkout at `37f2a00` = prompt-only commit; code+ledger identical to baseline).
+# Prompt: docs/audits/g1s9-r3-terra-audit-prompt.txt. Session:
+# ~/.tre/audits/g1s9-r3-terra-sess.jsonl. Full mutation-sweep log: .terra-audit/r3-gate.log.
+
+VERDICT: CLEAN
+
+**Inventory:** Audited the three fold diffs and current tree, including the two audit reports and HANDOFF entries. The checkout was at `37f2a00`, not `b0052a2`; its only additional commit adds the round-3 audit prompt, so the audited code and ledger match `b0052a2`.
+
+Reproduced `npm test`: **3,630 tests, 3,616 passed, 0 failed, 14 skipped**. The inventory suite passed **14/14**; its hygiene test precedes the delegation test, which is the final test at file end. Quality-check passed with **22 register-derived IDs**; contract-check passed **40 checks, v38**; and g1-ndr-selfcheck passed **22 entries**.
+
+In `.terra-audit/r3copy`, seeded private-registry mutations for **both queue and fold** each failed the delegation test with the ledger’s exact **13 pass / 1 fail** shape. Empty private registries also failed for both modules. The complete findings gate passed its **581-test** test half and killed all mutants in all three sweeps: **64/64, 69/69, and 5/5**, with green attributed baselines. The dist probe confirmed `owner-act` is a record kind and the locked-pair row’s closer; `residual-cure-cancel` is an owner operation, not a record kind. The whitespace commit deletes only the extra trailing blank line; `git diff --check` passed and the file has one trailing newline.
+
+Process incidents: the standing tokenomics check was blocked by the sensitive-path sandbox; Git emitted sandbox warnings about `/etc/gitattributes`. An initial scratch mutation probe used the wrong isolated-registry return shape and failed compilation; after inspecting the API, the corrected probes produced the results above. No tracked file was edited, and live-tree Git status remained clean. Scratch artifacts remain only under `.terra-audit/`.

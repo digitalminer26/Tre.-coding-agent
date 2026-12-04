@@ -1,3 +1,37 @@
+## 2026-12-04 — G1 STEP 9 CONVERGENCE: Terra round-3 `VERDICT: CLEAN` — fresh-audit loop CLOSED (code baseline `b0052a2`)
+
+- **Round-3 (convergence-confirmation cycle, auditor gpt-6.1-terra, detached
+  one-shot `~/.tre/audits/g1s9-r3-terra-sess.jsonl`, prompt
+  `docs/audits/g1s9-r3-terra-audit-prompt.txt`, report
+  `docs/audits/g1s9-r3-terra-audit.txt`):** independent re-execution over the
+  three folds since the round-1 baseline (`80fb739` round-2 fold, `86e52b5`
+  ordering fold, `b0052a2` whitespace fold). **VERDICT: CLEAN** — loop
+  shape CHANGES REQUESTED → CHANGES REQUESTED → CLEAN.
+- **What it reproduced (all in its own `.terra-audit/r3copy`; live tree
+  untouched):** full `npm test` 3,630 / 3,616 pass / 0 fail / 14 skipped;
+  inventory 14/14 with the delegation test at true file end; quality-check
+  (check 10: 22 register-derived ids); contract-check 40/40 v38;
+  g1-ndr-selfcheck 22; findings gate 581-test half green and ALL MUTANTS
+  KILLED in all three sweeps (64/64, 69/69, 5/5, attributed baselines,
+  log `.terra-audit/r3-gate.log`). The round-2 seeded-private-registry
+  attack now FAILS the delegation test for BOTH queue.ts and fold.ts in
+  the ledger's exact 13 pass / 1 fail shape; the round-1 empty-private
+  kill stands. Dist probe: `owner-act` is the record kind,
+  `residual-cure-cancel` is an owner op — ledger and code agree.
+- **Process notes:** checkout was at `37f2a00` (the prompt-only commit)
+  rather than the `b0052a2` named in the prompt header — auditor judged
+  immaterial (code+ledger identical to baseline); future prompts should
+  name the baseline and the checkout separately. Housekeeping folded in:
+  stale round-1 journal lock removed; `.terra-audit/` logs archived to
+  `~/.tre/scratch/step9-folds/terra-audit-logs/` (9.7G pristine repo
+  copy pruned after verifying zero uncommitted tracked changes).
+- **G1 status (supersedes the 2026-12-03 entry's status line below):**
+  mapping steps 1–9 all landed; the §14.15 fresh-audit cycle is CLOSED
+  (round-3 CLEAN above). What remains for formal workstream closure: the
+  Change Ledger row marking step-9 closure — OWNER call, since a ledger
+  row is itself a schema-edit event and rounds 2–3 changed no schema
+  body rule. DECISIONS-REQUIRED: 1 (the closure ledger row).
+
 ## 2026-12-03 — G1 STEP 9 Terra AUDIT ROUND 2 (over fold `41b7d51`): CHANGES REQUESTED → 2 MAJORs fixed, re-gate green
 
 - **Audit (Terra step-9 round 2, report `docs/audits/g1s9-r2-terra-audit.txt`,
