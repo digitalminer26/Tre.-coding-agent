@@ -70,14 +70,18 @@ it at `ed923af` (cycles 25+26).
   O-G5-1…3 contract ratifications (original v35 batch 2026-11-21;
   reaffirmed in the 2026-11-22 post-D session) are separate and
   already closed.
-- **STATUS GATE (restated):** mapping closure (CLEAN×2 on
-  byte-identical v16 text) is pending — closure is a prerequisite for
-  implementation step 1/3, independent of the owner's Q1–Q6 answers.
-- **NEXT:** run the owner-bounded terra cycles 25–29 to CLEAN×2 (or
-  stop and report at 29); owner answers Q1–Q6 (one line each, or
-  blanket adoption of the recommended defaults); then G5 implementation
-  per the doc's 9-step order (step 1 = lineage validator + intake edits
-  per the v4 fold), or the next §14.15 gate — owner's call.
+- **STATUS GATE (updated post-closure):** mapping closure is DONE —
+  v16 rule text CLOSED at `ed923af` (cycles 25+26 CLEAN×2; record
+  confirmations 27–28 raised record-only findings, all folded; no
+  rule-content finding since closure). The owner's 25–29 budget ends
+  with the final record review at cycle 29. What remains before
+  implementation step 1/3 is the owner's Q1–Q6 answers — not closure.
+- **NEXT:** owner answers Q1–Q6 (one line each, or blanket adoption of
+  the recommended defaults); then G5 implementation per the doc's
+  9-step order (step 1 = lineage validator + intake edits per the v4
+  fold), or the next §14.15 gate — owner's call. (Cycle 29, the final
+  budgeted record review, is dispatched on the v19 record; the round
+  stops after it.)
 
 ## 2026-12-04 — G1 STEP 9 CONVERGENCE: Terra round-3 `VERDICT: CLEAN` — fresh-audit loop CLOSED (code baseline `b0052a2`)
 

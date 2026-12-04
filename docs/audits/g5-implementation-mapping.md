@@ -1,22 +1,27 @@
 # G5 implementation mapping — §14.14 rules → code sites → test vectors
 
-**Status: DRAFT v18 (2026-12-05) — v16 CLOSED: cycles 25+26 returned
+**Status: DRAFT v19 (2026-12-05) — v16 CLOSED: cycles 25+26 returned
 back-to-back CLEAN verdicts on the whole-document text of `ed923af`
 (fresh gpt-6.1-terra sessions; each verified at its verdict that the
 working tree matched the `ed923af` blob; the orchestrator issued no
 edits between the two dispatches — process evidence under the
-frozen-doc protocol, not continuous monitoring; owner budget 25–29,
-verdict cycles used 25–26+27). v18 = RECORD-ONLY edits of v16: this
-banner plus the cycle-25/26/27/current ledger entries — `git diff
-ed923af -- docs/audits/g5-implementation-mapping.md` shows exactly
-those regions and no rule content. Cycle 27 (confirmation of the v17
-record) verified the record-only diff, both verdicts, and three rule
-spot-checks, and raised 1 minor — the absolute "zero edits between
-verdicts" claim exceeds point-check evidence — folded here (this
-wording is itself record, not rule content). v18 is submitted to the
-budget's remaining cycles 28–29 on this text (any finding folds and,
-within budget, re-runs the bar; STOP AND REPORT at the end of 29).
-Q1–Q6 remain open for owner answers before implementation step 1/3.
+frozen-doc protocol, not continuous monitoring; owner budget 25–29).
+v19 = RECORD-ONLY edits of v16: this banner plus the v2-round
+ledger's cycle-25/26/27/28/current entries — `git diff ed923af --
+docs/audits/g5-implementation-mapping.md` shows exactly those regions
+and no rule content. Cycle 27 (confirmation #1 of the v17 record)
+verified the record-only diff, both verdicts, and three rule
+spot-checks, and raised 1 minor (the absolute "zero edits between
+verdicts" claim exceeds point-check evidence) — folded in v18.
+Cycle 28 (confirmation #2 of the v18 record) verified the frozen doc
+and the v14 withdrawal, and raised 2 (1 major: HANDOFF said both
+closed and pending; 1 minor: the v18 banner described a cycle-27
+ledger entry that had not been written) — both folded here (v19: the
+missing 27/28 entries now exist; HANDOFF STATUS GATE/NEXT corrected).
+v19 is submitted to the budget's final cycle 29 (STOP AND REPORT
+after 29: CLEAN closes the record; any further finding stops with a
+report to the owner). Q1–Q6 remain open for owner answers before
+implementation step 1/3.
 Continuation history: v16 = the v2-round continuation: cycles 17–24 (gpt-6.1-terra,
 frozen-doc protocol — full dispatch verdicts live in `~/.tre/audits/`,
 never in this text mid-round; the doc is diff-verified frozen per
@@ -815,5 +820,23 @@ on the SAME commit with zero edits between them.
   them (the record edits are exactly the banner paragraph and these
   ledger lines; anything else in the diff from `ed923af` would
   invalidate the claim below).
-- **Current:** CLOSED (FINAL v16 at `ed923af`). Q1–Q6 remain open for
-  the owner before implementation step 1/3.
+- **Cycle 27 (confirmation #1, on the v17 record):** FINDINGS-1 minor —
+  the v17 banner's absolute "zero edits between the verdicts" claim
+  exceeds point-check evidence (the two sessions' empty diff checks +
+  orchestrator process evidence cannot exclude a transient reverted
+  edit between them). Record-only diff verified end-to-end; c25/c26
+  outputs confirmed CLEAN on `ed923af`; 3 unchanged rule spots
+  re-verified. Folded in v18 (process-evidence wording).
+- **Cycle 28 (confirmation #2, on the v18 record):** FINDINGS-2 —
+  1 major: HANDOFF simultaneously claimed the closure complete (header)
+  and pending (STATUS GATE/NEXT). 1 minor: the v18 banner described
+  cycle-25/26/**27**/current ledger entries but no cycle-27 entry had
+  been written. Frozen-doc check passed; v14 withdrawal re-verified
+  consistent. Both folded in v19 (this entry plus 27/28 entries now
+  exist; HANDOFF gate/NEXT corrected to the post-closure state).
+- **Current:** CLOSED — v16 rule text at `ed923af` (cycles 25+26
+  CLEAN×2; cycle 28 raised no rule-content finding). v19 is
+  record-only. Under the owner budget this is the final dispatch:
+  cycle 29 reviews the v19 record and the round STOPS (STOP AND
+  REPORT — no cycle 30 without fresh owner instruction). Q1–Q6 remain
+  open for the owner before implementation step 1/3.
