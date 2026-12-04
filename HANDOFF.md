@@ -1,4 +1,4 @@
-## 2026-12-05 — G5 MAPPING: CLOSED — FINAL v16, CLEAN×2 on identical text at `ed923af` (owner budget 25–29, used 2 of 5); Q1–Q6 remain open for the owner
+## 2026-12-05 — G5 MAPPING: CLOSED — v16 rule text, CLEAN×2 on identical text at `ed923af` (closure verdicts cycles 25+26; owner budget 25–29 spent: closure 2, record reviews 27–29); record now v20; Q1–Q6 remain open for the owner
 
 The mapping remains non-normative. Closure history: v13 closed at
 `30155f0` (cycles 13+14); the v14 CLEAN×2 claim was correctly withdrawn
@@ -26,7 +26,8 @@ it at `ed923af` (cycles 25+26).
   `c602f8f` and did not fully audit that appended entry. These verdicts
   do **not** meet CLEAN×2 on identical whole-document text; the FINAL
   v14 claim was withdrawn (`ea40f94`).
-- **v2-round continuation (current text = v16):** owner-approved
+- **v2-round continuation (audited rule text = v16 at `ed923af`;
+  record now v20):** owner-approved
   2026-12-05, SAME bar (CLEAN×2 on byte-identical whole-document text)
   under a frozen-doc protocol — full dispatch verdicts stay in
   `~/.tre/audits/` (never in the doc mid-round), the doc is
@@ -72,16 +73,14 @@ it at `ed923af` (cycles 25+26).
   already closed.
 - **STATUS GATE (updated post-closure):** mapping closure is DONE —
   v16 rule text CLOSED at `ed923af` (cycles 25+26 CLEAN×2; record
-  confirmations 27–28 raised record-only findings, all folded; no
-  rule-content finding since closure). The owner's 25–29 budget ends
-  with the final record review at cycle 29. What remains before
-  implementation step 1/3 is the owner's Q1–Q6 answers — not closure.
+  reviews 27–29 raised record-only findings, all folded; no
+  rule-content finding since closure). Owner budget 25–29 is SPENT;
+  the round is closed. What remains before implementation step 1/3 is
+  the owner's Q1–Q6 answers — not closure.
 - **NEXT:** owner answers Q1–Q6 (one line each, or blanket adoption of
   the recommended defaults); then G5 implementation per the doc's
   9-step order (step 1 = lineage validator + intake edits per the v4
-  fold), or the next §14.15 gate — owner's call. (Cycle 29, the final
-  budgeted record review, is dispatched on the v19 record; the round
-  stops after it.)
+  fold), or the next §14.15 gate — owner's call.
 
 ## 2026-12-04 — G1 STEP 9 CONVERGENCE: Terra round-3 `VERDICT: CLEAN` — fresh-audit loop CLOSED (code baseline `b0052a2`)
 
