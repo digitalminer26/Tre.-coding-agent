@@ -1,6 +1,12 @@
 # G5 implementation mapping — §14.14 rules → code sites → test vectors
 
-**Status: DRAFT v10 (2026-12-05; v10 = fold of mapping-audit CYCLE 9
+**Status: DRAFT v11 (2026-12-05; v11 = fold of mapping-audit CYCLE 10
+(gpt-6.1-terra, on v10): 1 major — the C9-F1 checks now have their
+FAILURE-MODE VECTORS: corrupt-raw-blob ⇒ bytes→hash fails closed;
+schema-evolved-but-known-pinned ⇒ refusal stays re-filable against the
+pinned version; unknown-newer pinned ⇒ fail closed `needs-owner`
+(C10-F1). v10 = fold of
+mapping-audit CYCLE 9
 (gpt-6.1-terra, on v9): 2 major — policy-refusal shape gains the
 EXACT-RECEIVED-LINE content-addressed blob + PINNED
 `intakeSchemaVersion` (hash domain = raw line bytes; re-validate
@@ -376,7 +382,18 @@ S5 writer's guarantee). Documentation-grade traceability table in
    blob bytes→hash; PARSE-OR-SCHEMA: replay verifies bytes→digest with
    NO finding-schema validation (the payload is malformed by
    definition) and reconstructs the raw-byte/schema-error filing**;
-   an implementation missing any of these links fails the vector) — no dependency
+   plus the C9-F1 FAILURE-MODE vectors: (a) corrupt the stored raw
+   blob (flip one byte, leave the stored hash untouched) ⇒ replay's
+   bytes→hash verification FAILS ⇒ fail closed, the filing is not
+   re-derived from corrupt bytes; (b) schema evolution: a policy
+   refusal with a pinned `intakeSchemaVersion` the current reader
+   KNOWS but that differs from the then-current schema ⇒ replay
+   validates against the PINNED version and the refusal stays
+   re-filable (a refusal is never invalidated by later schema
+   change); (c) a refusal pinning a schema version NEWER than the
+   reader knows ⇒ fail closed `needs-owner`, never silently validated
+   against a guessed schema**;
+   an implementation missing any of these links or failure modes fails the vector) — no dependency
    on step 8's full state machine, which
    EXTENDS this validator with generations/races/caps) —
    G1's deferred validation closes here; intake regression suite stays
@@ -553,3 +570,10 @@ is met earlier — each cycle's findings are folded into the doc (v2, v3,
   the v9 fold's generic "against the schema + digest" mixed the two
   classes). The v8→v9 folds were NOT otherwise reported as wrong.
   **Folded in v10 — cycle 10 audits the v10 text.**
+- **Cycle 10 (gpt-6.1-terra, commit bca527f (v10), session
+  `g5map-c10-sess.jsonl`):** verdict NOT CLEAN — 1 major (C10-F1: the
+  C9-F1 checks lacked their failure-mode vectors; verified before
+  folding against schema:6743–6750 — added the corrupt-blob /
+  known-pinned-evolved / unknown-newer vector triple). The v9→v10
+  folds were NOT otherwise reported as wrong; no MINOR on tangle.
+  **Folded in v11 — cycle 11 audits the v11 text.**
