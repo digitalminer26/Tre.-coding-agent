@@ -11,7 +11,7 @@
   (`produceDeferralRefusal`, `buildDerivedFilingSeed`), the widened
   `OriginRef` union + refusal-kind rows in `records.ts`,
   `test/partition-step1.test.ts` (43 tests) and the extended
-  `test/findings-records.test.ts` (31 tests).
+  `test/findings-records.test.ts` (28 tests).
 - **Adversarial audit loop (detached gpt-6.1-terra, prompts/verdicts
   `~/.tre/audits/g5part1/`):** cycles 2–6 CHANGES REQUESTED → cycle 7
   **APPROVE** (15 findings verified / 0 false positives; boundary
@@ -44,13 +44,33 @@
   pure, no fs/git/adapters; `maxParallel` deliberately NOT consumed
   (dispatch scheduling, not grouping). Tests
   `test/partition-step2-groups.test.ts` — 21 vectors, mapping names
-  (`gr-b-prefix-overlap-serializes`, `gr-b-shared-norm-joins`,
+  (`gr-b-prefix-overlap-serializes`,
+  `gr-b-same-file-diff-anchors-serialize`, `gr-b-shared-norm-joins`,
   `gr-b-transitive-join`, `gr-b-deterministic-order`,
   `gr-c-unscoped-collapse-one-group`, `gr-c-wildcard-not-empty-allowlist`,
   `gr-c-alone-last-flag`) plus negative/failure-mode vectors per the
   fold rule; every fixture cites its §14.14.2/§14.14.3 clause (cycle-1
   finding 9). Gate at commit: tsc clean; full `npm test` 3694 / 3680
   pass / 0 fail / 14 skipped.
+- **STEP 2 AUDIT (detached gpt-6.1-terra, fresh-context one-shots,
+  `~/.tre/audits/g5step2/`, read+bash only):** cycle 1 **APPROVE WITH
+  NITS** — all 8 mapping-named vectors independently reproduced from
+  the contract text (own probe, not the shipped suite); adversarial
+  probes survived: min-root union-find invariant under adverse edge
+  order (naive `parent[rb]=ra` breaks component sequence — shipped
+  fix survives; compression cannot return a stale non-min root),
+  determinism (clones deep-equal; no Date/random/Map-order leakage),
+  the rule-vs-path-fact predicate split (only caller is buildGroups),
+  duplicate-id / empty-canonical / wildcard-union attacks all shown
+  outside the documented validated-unique-id input contract, throw
+  carrier + freeze discipline consistent with the step-1 modules.
+  Gates reproduced (tsc clean; 21/43/28 target files; full 3694 /
+  3680 / 0 / 14). 3 MINOR nits — (1) test name said "all five
+  serial" for a four-member fixture; (2) HANDOFF mapping-name list
+  omitted `gr-b-same-file-diff-anchors-serialize`; (3) HANDOFF step-1
+  entry said findings-records 31 tests, actual 28 (my count error,
+  caught by the auditor) — ALL FOLDED (nits-only, zero behavior
+  change); confirming cycle 2 follows on the folded text.
 - **NEXT:** step 3 per the mapping order — `canon.ts` FIRST (the
   conforming `tre-canonical-json/1` canonicalizer, C2-F5: pulled
   ahead of snapshot which digests with it; conformance vectors +

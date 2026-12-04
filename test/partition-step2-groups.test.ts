@@ -155,7 +155,7 @@ test("gr-b-group-scope-is-canonical-union: anchors stripped, deduped, sorted", (
 // Clause §14.14.3: "A finding with scopeRefs: [] interacts with
 // every other open finding. All unscoped findings therefore collapse
 // into one serial group."
-test("gr-c-unscoped-collapse-one-group: 2 unscoped + 2 disjoint scoped → ONE group, all five serial", () => {
+test("gr-c-unscoped-collapse-one-group: 2 unscoped + 2 disjoint scoped → ONE group, all four serial", () => {
   const groups = buildGroups([
     F("u1", []),
     F("s1", ["src/a.ts"]),
