@@ -1,7 +1,25 @@
 # G5 implementation mapping — §14.14 rules → code sites → test vectors
 
-**Status: DRAFT v14 — whole-document CLEAN×2 closure pending.** Cycles
-15 and 16 returned CLEAN for unchanged rule content, but audited different
+**Status: DRAFT v15 (2026-12-05) — whole-document CLEAN×2 closure
+pending.** v15 = the v2-round continuation: cycles 17–24 (gpt-6.1-terra,
+frozen-doc protocol — verdicts in the separate `g5map2` ledger, the doc
+diff-verified frozen per dispatch) took baselines `ea40f94` (the v14a
+closure-withdrawal), `a32284e`, `4fb24ba`, `df2c5ba`, `7515a40`,
+`ad62334`, and `bdc9072`; cycle 21 returned CLEAN at `7515a40` but the
+confirmation cycle 22 caught a defect that 21 missed (cycle-6-entry
+blanket claim), and cycles 23–24 raised further rule/status folds — so
+NO CLEAN×2 exists for any text at or after `7f2c5ef`, and every CLEAN
+since `ea40f94` has been on a DIFFERENT text than its predecessor. The
+v14-era bounded loop (cycles 15–19) ended with the v14a withdrawal;
+this continuation (owner-approved 2026-12-05) re-runs the SAME bar
+(CLEAN×2 on byte-identical whole-document text) under the frozen-doc
+protocol — the CLEAN count resets on every fold, and no separate cycle
+bound was set for it. v15 text = v14 + folds of
+v2-cycle 17 (cycle-3 severity count 4M+1m), 18 (O-G5 ratification date),
+19 (§14.15 attribution for the CLEAN×2 bar; two-event ratification),
+20 (GR-i open-unwaived blocking predicate + vector pair), 22 (cycle-6
+entry blanket claim), 23 (GR-l class-B finalize exceptions + vectors),
+24 (this status/ledger correction). Cycles 15 and 16 of the v14 round returned CLEAN for unchanged rule content, but audited different
 whole-document texts: cycle 15 at `c602f8f`, cycle 16 at `7f2c5ef` with
 an appended ledger entry. The identical-text bar was not met for v14.
 The earlier v13 closure applies to baseline `30155f0` only. Q1–Q6 remain
@@ -704,3 +722,39 @@ is met earlier — each cycle's findings are folded into the doc (v2, v3,
   Consequently the two cycles do **not** satisfy CLEAN×2 on identical
   whole-document text. The previous claim of closure and FINAL v14 is
   withdrawn; Q1–Q6 remain open for the owner.
+
+## v2-round continuation ledger (frozen-doc protocol)
+
+Protocol fix from the v14 farce: verdicts live in `~/.tre/audits/g5map2-c{n}-out.txt`
+NEVER in this doc; before EVERY dispatch the working tree is diff-verified
+against the named commit (`DOC-FROZEN-OK`). CLEAN×2 = two consecutive
+CLEAN verdicts on the SAME commit with zero edits between them.
+
+- **Cycle 17 (audit, `ea40f94`):** FINDINGS-1 minor — cycle 3 raised
+  4 major + 1 minor per `g5map-c3` evidence, recorded as 5+1. Folded (A32284e).
+- **Cycle 18 (audit, `a32284e`):** FINDINGS-1 minor — HANDOFF O-G5
+  ratification date 11-21 vs the v36 session log's 11-22. Folded (4fb24ba).
+- **Cycle 19 (audit, `4fb24ba`):** FINDINGS-2 (1 major, 1 minor) —
+  CLEAN×2 misattributed to §14.15 (11475–83: test suite + ledger row only);
+  ratification conflated the v35 11-21 original with the 11-22 post-D
+  reaffirmation. Folded (df2c5ba).
+- **Cycle 20 (audit, `df2c5ba`):** FINDINGS-1 major — GR-i blocking
+  predicate omitted the waiver exit (schema:11009–11016). Folded with
+  same-fold vector pair (7515a40).
+- **Cycle 21 (audit, `7515a40`):** **CLEAN** — first CLEAN of the v2
+  round; whole-document audit, 3 independent re-verifications. CLEAN×1.
+- **Cycle 22 (confirmation, SAME `7515a40`):** FINDINGS-1 minor — the
+  cycle-6 entry's blanket "v5/v6 folds NOT reported as wrong"
+  contradicts C6-F2 quoted in the same entry. CLEAN×1 RESET — proves
+  the confirmation cycle is not a rubber stamp and 21's CLEAN stands
+  only as evidence on the rule content, not closure. Folded (ad62334).
+- **Cycle 23 (audit, `ad62334`):** FINDINGS-1 major — GR-l "no-outcome
+  blocks finalize" stated absolutely; omits the B→O-conversion and
+  frozen-chain finalization exceptions (schema:11155–11166 (iii) with
+  11199–11213). Folded with same-fold vectors (bdc9072).
+- **Cycle 24 (audit, `bdc9072`):** FINDINGS-1 major — status banner
+  still v14/15–19 while the target carried v2-round folds; footer
+  stopped at cycle 16. Folded: banner bumped to v15, this ledger added (next commit).
+- **Current:** CLEAN×0 on the v15 text. Next: two consecutive CLEANs on
+  the v15 commit with the doc frozen (cycles 25–26; any finding folds
+  and resets the count).
