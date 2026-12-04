@@ -679,3 +679,9 @@ is met earlier — each cycle's findings are folded into the doc (v2, v3,
   **bounded 5-cycle terra loop (cycles 15–19) on the v14 text, same
   bar CLEAN×2 on identical text; if no CLEAN by cycle 19, STOP and
   report to the owner.**
+- **Cycle 15 (gpt-6.1-terra, commit c602f8f (v14), session
+  `g5map-c15-sess.jsonl`):** verdict **CLEAN** — first CLEAN on the
+  v14 text (rule content + amended closure record + HANDOFF entry;
+  the auditor verified v14's rule content equals v13 outside the
+  amended regions). **CLEAN×1 on v14 — cycle 16 (identical text) is
+  the confirmation cycle.**
