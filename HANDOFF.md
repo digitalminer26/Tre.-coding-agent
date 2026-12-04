@@ -13,8 +13,8 @@
   on the BYTE-IDENTICAL text, instructed not to rubber-stamp) both
   returned CLEAN — bar CLEAN×2-on-identical-text MET, doc promoted
   DRAFT v13 → FINAL v13 with zero content change between verdicts.
-- **Process lessons (fold into future rounds):** the round ran 14 vs
-  the planned 5 cycles because TWICE a fold itself introduced a defect
+- **Process lessons (fold into future rounds):** the round ran 15
+  cycles (cycle 0 + external 1–14) vs the planned 5 because TWICE a fold itself introduced a defect
   that the next cycle caught (C12-F1 caught the cycle-11 fold of
   C11-F3 — a race vector that deadlocked a conforming implementation;
   cycle 10 caught missing failure-mode vectors for the cycle-9 folds).
@@ -25,9 +25,18 @@
   error) — kick scripts should resolve the commit at dispatch, not
   hardcode.
 - **Non-normative status:** the doc maps; §14.14 governs on any
-  disagreement. No P13 exchange minted (owner ruling from the round's
-  Q&A: none required — no DECISIONS-REQUIRED open).
-- **NEXT:** G5 implementation per the doc's 8-step order (step 1 =
+  disagreement. No P13 exchange minted. The round itself raised no
+  DECISIONS-REQUIRED, but the mapping's Q&A section carries **Q1–Q6
+  OPEN — owner answers required before step 1/3** (doc recommendations:
+  Q1 new `src/partition/`; Q2 injected adapters only; Q3 extend G1's
+  closed record-kind set; Q4 selfcheck script + quality-check 11 hard
+  at step 9; Q5 predicates/records/DEFERRED vectors only; Q6
+  option (a) partition-local conforming `canon.ts`). The §14.15
+  O-G5-1…3 contract ratifications (2026-11-21) are separate and
+  already closed.
+- **NEXT:** owner answers Q1–Q6 (one line each, or blanket adoption of
+  the recommended defaults), then G5 implementation per the doc's
+  9-step order (step 1 =
   lineage validator + intake edits per the v4 fold), or the next §14.15
   gate — owner's call.
 

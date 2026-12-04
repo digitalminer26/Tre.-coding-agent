@@ -1,11 +1,20 @@
 # G5 implementation mapping — §14.14 rules → code sites → test vectors
 
-**Status: FINAL v13 (2026-12-05) — CLOSURE BAR MET: CLEAN×2 on
-identical text. Cycle 13 (gpt-6.1-terra, commit 30155f0, session
+**Status: DRAFT v14 (2026-12-05; v14 = CLOSURE-AMENDMENT fold of the
+owner-requested post-closure review (3 findings: F1 HANDOFF said
+"8-step order" — the doc has 9; F2 HANDOFF claimed no open decisions
+while Q1–Q6 of this doc await owner answers — corrected in HANDOFF to
+"Q1–Q6 OPEN, answers required before step 1/3"; F3 cycle arithmetic —
+15 cycles, cycle 0 + external 1–14, not "14"). The CLEAN×2 closure bar
+applied to v13 (cycles 13+14, commit 30155f0, byte-identical); v14
+text changed, so closure RESTARTS on v14: bounded terra loop, 5 cycles
+(15–19), same bar CLEAN×2 on identical text. Prior: FINAL v13 —
+CLEAN×2 on identical text. Cycle 13 (gpt-6.1-terra, commit 30155f0, session
 `g5map-c13-sess.jsonl`) and cycle 14 (gpt-6.1-terra, SAME commit
 30155f0, byte-identical text, session `g5map-c14-sess.jsonl`) both
 returned CLEAN (zero findings above minor) in independent fresh
-contexts. Round history: 14 cycles (0–14; planned 5, extended because
+contexts. Round history: 15 cycles (cycle 0 + external 1–14; planned
+5, extended because
 cycles 1–12 never reached CLEAN — twice a fold itself introduced a
 defect caught by the next cycle, most notably C12-F1 catching the
 cycle-11 fold). Preceded by DRAFT v13 (2026-12-05; v13 = fold of mapping-audit CYCLE 12
@@ -654,3 +663,19 @@ is met earlier — each cycle's findings are folded into the doc (v2, v3,
   rubber-stamp cycle 13. **Closure bar CLEAN×2 on identical text MET —
   round CLOSED, doc promoted DRAFT v13 → FINAL v13. No content change
   between the two CLEAN verdicts.**
+- **Post-closure owner review (2026-12-05, orchestrator reviewer pass
+  over the closure diff `b8388eb..7d3a8b3` + closure claims vs saved
+  cycle outputs): 3 findings — 2 major, 1 minor — all in the CLOSURE
+  RECORD, none in the v13 rule content both CLEAN cycles audited.**
+  F1 (major): HANDOFF said "8-step order"; the mapping's implementation
+  order has 9 steps (inventory+selfcheck was step 9). F2 (major):
+  HANDOFF claimed "no DECISIONS-REQUIRED open" while this doc's Q1–Q6
+  (answer before step 1/3) were unanswered — the §14.15 O-G5-1…3
+  ratifications close the CONTRACT decisions, not the mapping Q&A;
+  corrected in HANDOFF to Q1–Q6 OPEN. F3 (minor): "14 cycles (0–14)"
+  is 15 cycles. v13 rule text was already clean; the fold touches only
+  the status block + HANDOFF, so the cycle-13/14 CLEAN evidence on the
+  RULE CONTENT carries forward, but closure formally restarts:
+  **bounded 5-cycle terra loop (cycles 15–19) on the v14 text, same
+  bar CLEAN×2 on identical text; if no CLEAN by cycle 19, STOP and
+  report to the owner.**
