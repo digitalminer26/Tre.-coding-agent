@@ -36,6 +36,10 @@
   registrations are visible through the view (shared state both ways).
   It runs LAST in the file (mutates the live registry with test-only
   fixture codes; `node --test` file isolation protects other suites).
+  (Round-3 audit correction: when this landed the hygiene test still
+  FOLLOWED it — the claim was false as written; the delegation test was
+  moved to true file-end so the mutation is visible to no later
+  assertion.)
   **Mutant kill VERIFIED in a scratch copy:** seeded-private views in
   queue.ts AND fold.ts both FAIL the delegation test (13 pass/1 fail).
 - **Re-gate:** build clean; inventory 14/14; full `npm test` 3,630 tests

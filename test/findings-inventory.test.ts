@@ -298,6 +298,29 @@ test("step-9 audit fold: a row's boundary names its OWN closer kind as the clear
   );
 });
 
+/* ── row hygiene: consumers name real modules; codes unique ────────── */
+
+test("ndr-q row hygiene: unique codes, real consumer modules, non-empty boundary", () => {
+  const seen = new Set<string>();
+  for (const row of allConditionInventoryRows()) {
+    assert.ok(!seen.has(row.code), `duplicate inventory row "${row.code}"`);
+    seen.add(row.code);
+    assert.ok(row.boundary.length > 0, `row "${row.code}" carries a boundary statement`);
+    assert.ok(row.consumers.length > 0, `row "${row.code}" names its consumers`);
+    for (const c of row.consumers) {
+      assert.ok(
+        existsSync(path.join(SRC_DIR, c)),
+        `row "${row.code}" consumer "${c}" is a real src/findings module`,
+      );
+    }
+    // The emitter module is a consumer of its own condition:
+    assert.ok(
+      row.consumers.includes(row.emitterModule) || row.emitter === "static",
+      `emitted row "${row.code}" lists its emitter among consumers`,
+    );
+  }
+});
+
 /* ── LIVE-view delegation: the seam registers against THE registry ──
  * Round-2 audit MAJOR: the import-regex check alone does NOT pin the
  * LIVE views — replacing `LIVE_CONDITION_REGISTRY` in queue.ts with a
@@ -307,10 +330,12 @@ test("step-9 audit fold: a row's boundary names its OWN closer kind as the clear
  * below is behavioral: a probe registered through each module's LIVE
  * view must be visible in the canonical list (and collide there), and
  * a canonical registration must be visible through the LIVE view.
- * This runs LAST in the file: it mutates the live registry with
- * test-only fixture codes, so no earlier assertion in this file (and
- * no other test FILE — `node --test` isolates files into processes)
- * can observe it. */
+ * This test MUST STAY LAST IN THE FILE (round-3 audit fold — the
+ * claim was false when it was written: the row-hygiene test followed
+ * it): it mutates the live registry with test-only fixture codes, so
+ * no later assertion in this file may read the registry (earlier
+ * assertions and every other test FILE — `node --test` isolates files
+ * into processes — cannot observe it). */
 
 test("step-9 round-2 fold: both LIVE registry views DELEGATE to the canonical shared source", () => {
   const viewOf = (mod: string, view: typeof LIVE_QUEUE_CONDITION_REGISTRY) => {
@@ -369,25 +394,3 @@ test("step-9 round-2 fold: both LIVE registry views DELEGATE to the canonical sh
   viewOf("fold", LIVE_FOLD_CONDITION_REGISTRY);
 });
 
-/* ── row hygiene: consumers name real modules; codes unique ────────── */
-
-test("ndr-q row hygiene: unique codes, real consumer modules, non-empty boundary", () => {
-  const seen = new Set<string>();
-  for (const row of allConditionInventoryRows()) {
-    assert.ok(!seen.has(row.code), `duplicate inventory row "${row.code}"`);
-    seen.add(row.code);
-    assert.ok(row.boundary.length > 0, `row "${row.code}" carries a boundary statement`);
-    assert.ok(row.consumers.length > 0, `row "${row.code}" names its consumers`);
-    for (const c of row.consumers) {
-      assert.ok(
-        existsSync(path.join(SRC_DIR, c)),
-        `row "${row.code}" consumer "${c}" is a real src/findings module`,
-      );
-    }
-    // The emitter module is a consumer of its own condition:
-    assert.ok(
-      row.consumers.includes(row.emitterModule) || row.emitter === "static",
-      `emitted row "${row.code}" lists its emitter among consumers`,
-    );
-  }
-});
