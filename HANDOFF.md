@@ -1,4 +1,4 @@
-## 2026-12-05 — G5 MAPPING: CLOSED — v16 rule text, CLEAN×2 on identical text at `ed923af` (closure verdicts cycles 25+26; owner budget 25–29 spent: closure 2, record reviews 27–29); record now v20; Q1–Q6 remain open for the owner
+## 2026-12-05 — G5 MAPPING: rule text CLOSED — v16, CLEAN×2 on identical text at `ed923af` (cycles 25+26); record at v21 under a NEW owner budget (review cycles 30–33); Q1–Q6 remain open for the owner
 
 The mapping remains non-normative. Closure history: v13 closed at
 `30155f0` (cycles 13+14); the v14 CLEAN×2 claim was correctly withdrawn
@@ -27,7 +27,7 @@ it at `ed923af` (cycles 25+26).
   do **not** meet CLEAN×2 on identical whole-document text; the FINAL
   v14 claim was withdrawn (`ea40f94`).
 - **v2-round continuation (audited rule text = v16 at `ed923af`;
-  record now v20):** owner-approved
+  record now v21):** owner-approved
   2026-12-05, SAME bar (CLEAN×2 on byte-identical whole-document text)
   under a frozen-doc protocol — full dispatch verdicts stay in
   `~/.tre/audits/` (never in the doc mid-round), the doc is
@@ -42,10 +42,15 @@ it at `ed923af` (cycles 25+26).
 - **Cycle bounds (honest record):** the continuation was declared at
   five cycles (17–21); cycle 20's major finding was its stop condition,
   yet 21–24 ran with no revised bound — an overrun conceded in the doc.
-  The owner has re-bound the continuation at five cycles, **25–29**:
-  stop and report at the end of cycle 29; extension needs fresh owner
-  instruction. The v14-era loop (15–19) ended with the v14a withdrawal
-  (2 of 5 used).
+  The owner re-bound at five cycles, **25–29**: stop and report at the
+  end of 29 **or sooner on CLEAN×2**. CLEAN×2 landed at 25–26; cycles
+  27–29 were then dispatched under a broader reading (budget covers
+  closure + record confirmation) that a follow-up review flagged as a
+  **stop-condition overrun (major)** — conceded: 3 unauthorized
+  record-review cycles, rule content untouched. Fresh owner instruction
+  (2026-12-05): four review cycles **30–33**, stop and report at the
+  end of 33 (or sooner on back-to-back CLEAN of the record). The v14-era
+  loop (15–19) ended with the v14a withdrawal.
 - **Process lessons (fold into future rounds):** the original round ran
   15 cycles (cycle 0 + external 1–14) vs the planned 5 because TWICE a
   fold itself introduced a defect that the next cycle caught (C12-F1
@@ -71,16 +76,22 @@ it at `ed923af` (cycles 25+26).
   O-G5-1…3 contract ratifications (original v35 batch 2026-11-21;
   reaffirmed in the 2026-11-22 post-D session) are separate and
   already closed.
-- **STATUS GATE (updated post-closure):** mapping closure is DONE —
-  v16 rule text CLOSED at `ed923af` (cycles 25+26 CLEAN×2; record
-  reviews 27–29 raised record-only findings, all folded; no
-  rule-content finding since closure). Owner budget 25–29 is SPENT;
-  the round is closed. What remains before implementation step 1/3 is
-  the owner's Q1–Q6 answers — not closure.
-- **NEXT:** owner answers Q1–Q6 (one line each, or blanket adoption of
-  the recommended defaults); then G5 implementation per the doc's
-  9-step order (step 1 = lineage validator + intake edits per the v4
-  fold), or the next §14.15 gate — owner's call.
+- **STATUS GATE (updated post-closure):** rule-text closure is DONE —
+  v16 CLOSED at `ed923af` (cycles 25+26 CLEAN×2). The closure RECORD
+  is under fresh owner review: cycles 27–29 and a follow-up review
+  raised record-only findings (all folded through v21, including the
+  stop-condition overrun concession); no rule-content finding since
+  closure. Owner budget 25–29 is spent; a NEW budget (cycles 30–33)
+  reviews the v21 record. What remains before implementation step 1/3
+  is the owner's Q1–Q6 answers — not closure.
+- **NEXT:** run review cycles 30–33 on the record (gpt-6.1-terra;
+  STOP AND REPORT at the end of 33, or sooner on back-to-back CLEAN
+  of the record; folds are record-only and stay record-only — any
+  rule-content finding goes to the owner, it is NOT folded without
+  instruction); owner answers Q1–Q6 (one line each, or blanket
+  adoption of the recommended defaults); then G5 implementation per
+  the doc's 9-step order (step 1 = lineage validator + intake edits
+  per the v4 fold), or the next §14.15 gate — owner's call.
 
 ## 2026-12-04 — G1 STEP 9 CONVERGENCE: Terra round-3 `VERDICT: CLEAN` — fresh-audit loop CLOSED (code baseline `b0052a2`)
 

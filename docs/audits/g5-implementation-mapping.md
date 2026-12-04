@@ -1,27 +1,31 @@
 # G5 implementation mapping — §14.14 rules → code sites → test vectors
 
-**Status: DRAFT v20 (2026-12-05, final record of the round) — v16
+**Status: DRAFT v21 (2026-12-05, final record of the round) — v16
 CLOSED: cycles 25+26 returned back-to-back CLEAN verdicts on the
 whole-document text of `ed923af` (fresh gpt-6.1-terra sessions; each
 verified at its verdict that the working tree matched the `ed923af`
 blob; the orchestrator issued no edits between the two dispatches —
 process evidence under the frozen-doc protocol, not continuous
-monitoring; owner budget 25–29: closure verdicts 25–26, record
-reviews 27–29, budget now spent). v20 = RECORD-ONLY edits of v16
-through v19: banner + continuation history + the v2-round ledger's
-cycle-25/26/27/28/29/current entries; `git diff ed923af --
-docs/audits/g5-implementation-mapping.md` shows exactly those regions
-and NO rule content. Record-review history: cycle 27 folded the
-absolute "zero edits" wording (1 minor); cycle 28 folded a
+monitoring). Closure stands; the dispatch budget around it did not
+(see the stop-condition concession below). v21 = RECORD-ONLY edits of
+v16 through v21: banner + continuation history + the v2-round
+ledger's cycle-25/26/27/28/29/follow-up/current entries; `git diff
+ed923af -- docs/audits/g5-implementation-mapping.md` shows exactly
+those regions and NO rule content. Record-review history: cycle 27
+folded the absolute "zero edits" wording (1 minor); cycle 28 folded a
 contradictory HANDOFF gate (1 major) + a missing cycle-27 entry (1
-minor); cycle 29 (FINAL, budget spent) verified the record-only diff,
-all verdict files, the HANDOFF consistency fix, and three rule
-spot-checks — no rule-content finding has been raised since closure —
-and raised 2 minors (the cycle-26 entry's stale "exactly the banner
-and these ledger lines" claim; the "budget closed unused" wording
-vs the 27–29 reviews), folded here as v20. NO further dispatch
-without fresh owner instruction. Q1–Q6 remain open for owner answers
-before implementation step 1/3.
+minor); cycle 29 folded two stale record claims (2 minors). A
+post-round follow-up review of the v20 record (owner-requested,
+2026-12-05) raised 3 findings — 1 major: the record's own stop
+condition ("STOP AND REPORT at the end of cycle 29, **or sooner on
+CLEAN×2**") required stopping at 26, and 27–29 were dispatched on an
+unauthorized reading (conceded below); 1 minor: the cycle-26 entry's
+edit-scope description still omitted the continuation history; 1
+minor: the banner's bold never closed — all three folded here as v21.
+The owner then issued fresh instruction: FOUR review cycles (30–33)
+on this record, gpt-6.1-terra auditor, stop and report at the end of
+cycle 33 (or sooner on back-to-back CLEAN of the record). Q1–Q6
+remain open for owner answers before implementation step 1/3.**
 Continuation history: v16 = the v2-round continuation: cycles 17–24 (gpt-6.1-terra,
 frozen-doc protocol — full dispatch verdicts live in `~/.tre/audits/`,
 never in this text mid-round; the doc is diff-verified frozen per
@@ -39,8 +43,15 @@ budget's own stop condition — and cycles 21–24 were dispatched beyond
 it with no revised owner bound recorded (an overrun flagged in a
 post-review and conceded here). On 2026-12-05 the owner re-bound the
 continuation at FIVE cycles — cycles 25–29: STOP AND REPORT at the end
-of cycle 29 (or sooner on CLEAN×2) — CLEAN×2 landed at verdicts
-25–26; the remaining budget went to record reviews 27–29. v16 text = v15 + folds of the 2026-12-05
+of cycle 29 (or sooner on CLEAN×2). CLEAN×2 landed at verdicts
+25–26 — and the record concedes, per the follow-up review's major
+finding, that the stop condition's plain reading ("or sooner on
+CLEAN×2") required stopping at 26, while cycles 27–29 were dispatched
+under a broader reading (spend the full 5-cycle budget on closure +
+record confirmation) that was never separately authorized; the
+overrun is 3 record-review cycles, no rule content was touched, and
+fresh owner instruction (4 review cycles, 30–33) now covers the
+remaining confirmation. v16 text = v15 + folds of the 2026-12-05
 post-review corrections: the bound record above (R-F1), the ledger's
 frozen-protocol scope-wording correction (R-F4, see the v2-round
 ledger foot), a ledger typo fix (cycle-17 fold commit "A32284e" ->
@@ -814,12 +825,12 @@ on the SAME commit with zero edits between them.
   dispatches — process evidence under the frozen-doc protocol, not
   continuous monitoring: the cycle-27 minor on the v17 record, folded
   into v18). **CLEAN×2 MET — v16 CLOSED at
-  `ed923af`** (closure verdicts were 2 of the owner's 25–29 budget;
-  record reviews 27–29 later spent the remainder — see the entries
-  below). The post-closure record edits (banner + ledger entries,
-  accumulating across v17–v20) leave the audited rule content
-  byte-identical to the `ed923af` blob; the authoritative region list
-  for the whole record set is the v20 banner, and the diff from
+  `ed923af`** (closure verdicts were 2 of the owner's 25–29 budget).
+  The post-closure record edits (v17–v21: the banner, the
+  continuation history, and the v2-round ledger's
+  cycle-25/26/27/28/29/follow-up/current entries) leave the audited
+  rule content byte-identical to the `ed923af` blob; the
+  authoritative region list is the v21 banner, and the diff from
   `ed923af` matches it.
 - **Cycle 27 (confirmation #1, on the v17 record):** FINDINGS-1 minor —
   the v17 banner's absolute "zero edits between the verdicts" claim
@@ -843,9 +854,31 @@ on the SAME commit with zero edits between them.
   diff (no rule content), all four verdict files match the ledger's
   characterizations, HANDOFF internally consistent, 3 rule spot-checks
   pass — NO rule-content finding since closure. Both minors folded
-  here (v20). Budget 25–29 now SPENT — the round is closed; no cycle 30
-  without fresh owner instruction.
-- **Current:** CLOSED — audited rule text = v16 at `ed923af` (cycles
-  25+26 CLEAN×2; reviews 27–29 raised record-only findings, none on
-  rule content). v20 is the final record of the round. Q1–Q6 remain
-  open for the owner before implementation step 1/3.
+  here (v20). Budget 25–29 then consumed; per this entry's own stop
+  condition the round reported and stopped.
+- **Follow-up review (post-round, owner-requested, on the v20 record):**
+  FINDINGS-3 — 1 major: the continuation history's stop condition
+  reads "STOP AND REPORT at the end of cycle 29 (or sooner on
+  CLEAN×2)", and CLEAN×2 landed at 26 — the plain reading required
+  stopping there, so dispatching 27–29 used a broader reading (the
+  five-cycle budget covers closure + record confirmation) that was
+  never separately authorized; conceded here (the earlier entries'
+  "budget 25–29 spent" framing papers over the gap). 1 minor: the
+  cycle-26 entry's edit-scope description ("banner + ledger entries")
+  still omitted the continuation-history region. 1 minor: the v20
+  banner opened `**Status:` without closing the bold. All three
+  folded here (v21): the concession above, the corrected cycle-26
+  scope, the closed banner. The reviewer verified again: the
+  `ed923af..HEAD` diff is record-only, the c25/c26 outputs both say
+  CLEAN on `ed923af`, HANDOFF's gate keeps Q1–Q6 open. **v16 rule-text
+  closure UNAFFECTED — every finding since closure has been about the
+  record, none about the rules.** Fresh owner instruction received
+  (2026-12-05): FOUR review cycles, 30–33, gpt-6.1-terra, stop and
+  report at the end of 33 (or sooner on back-to-back CLEAN of the
+  record).
+- **Current:** rule text CLOSED = v16 at `ed923af` (cycles 25+26
+  CLEAN×2). Record at v21 under a NEW owner budget (cycles 30–33):
+  reviews 27–29 raised record-only findings (all folded, plus the
+  stop-condition concession); none touched rule content. v21 is the
+  text submitted to cycle 30. Q1–Q6 remain open for the owner before
+  implementation step 1/3.
