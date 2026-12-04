@@ -1,16 +1,22 @@
 # G5 implementation mapping — §14.14 rules → code sites → test vectors
 
-**Status: DRAFT v17 (2026-12-05) — v16 CLOSED: cycles 25+26 returned
+**Status: DRAFT v18 (2026-12-05) — v16 CLOSED: cycles 25+26 returned
 back-to-back CLEAN verdicts on the whole-document text of `ed923af`
-(fresh gpt-6.1-terra sessions, each recording the working-tree-vs-commit
-diff check, zero edits between the verdicts; owner budget 25–29, 2
-used). v17 = RECORD-ONLY edits of v16: this banner plus the
-cycle-25/26/current entries in the v2-round ledger — `git diff
+(fresh gpt-6.1-terra sessions; each verified at its verdict that the
+working tree matched the `ed923af` blob; the orchestrator issued no
+edits between the two dispatches — process evidence under the
+frozen-doc protocol, not continuous monitoring; owner budget 25–29,
+verdict cycles used 25–26+27). v18 = RECORD-ONLY edits of v16: this
+banner plus the cycle-25/26/27/current ledger entries — `git diff
 ed923af -- docs/audits/g5-implementation-mapping.md` shows exactly
-those regions and no rule content. v17 is submitted to the budget's
-confirmation cycles 27–28 on this text (any finding folds and re-runs
-the bar within budget). Q1–Q6 remain open for owner answers before
-implementation step 1/3.
+those regions and no rule content. Cycle 27 (confirmation of the v17
+record) verified the record-only diff, both verdicts, and three rule
+spot-checks, and raised 1 minor — the absolute "zero edits between
+verdicts" claim exceeds point-check evidence — folded here (this
+wording is itself record, not rule content). v18 is submitted to the
+budget's remaining cycles 28–29 on this text (any finding folds and,
+within budget, re-runs the bar; STOP AND REPORT at the end of 29).
+Q1–Q6 remain open for owner answers before implementation step 1/3.
 Continuation history: v16 = the v2-round continuation: cycles 17–24 (gpt-6.1-terra,
 frozen-doc protocol — full dispatch verdicts live in `~/.tre/audits/`,
 never in this text mid-round; the doc is diff-verified frozen per
@@ -798,8 +804,11 @@ on the SAME commit with zero edits between them.
   CLEAN×1.
 - **Cycle 26 (confirmation, SAME `ed923af`):** **CLEAN** — second
   consecutive CLEAN on the byte-identical frozen whole-document text
-  (zero edits between verdicts; both sessions recorded the
-  working-tree-vs-commit diff check). **CLEAN×2 MET — v16 CLOSED at
+  (both sessions verified at verdict that the working tree matched the
+  `ed923af` blob; the orchestrator issued no edits between the two
+  dispatches — process evidence under the frozen-doc protocol, not
+  continuous monitoring: the cycle-27 minor on the v17 record, folded
+  into v18). **CLEAN×2 MET — v16 CLOSED at
   `ed923af`** (owner budget 25–29: used 2 of 5). These two ledger
   lines plus the banner rewrite are post-closure RECORD edits: the
   audited rule content is the `ed923af` blob and is byte-unchanged by
