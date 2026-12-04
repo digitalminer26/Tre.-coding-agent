@@ -1,6 +1,15 @@
 # G5 implementation mapping — §14.14 rules → code sites → test vectors
 
-**Status: DRAFT v9 (2026-12-05; v9 = fold of mapping-audit CYCLE 8
+**Status: DRAFT v10 (2026-12-05; v10 = fold of mapping-audit CYCLE 9
+(gpt-6.1-terra, on v9): 2 major — policy-refusal shape gains the
+EXACT-RECEIVED-LINE content-addressed blob + PINNED
+`intakeSchemaVersion` (hash domain = raw line bytes; re-validate
+against the PINNED version, unknown-newer ⇒ fail closed) (C9-F1,
+schema:6743–6750) / the crash-recovery vectors SPLIT BY CLASS: policy
+validates payload vs the pinned schema; parse-or-schema verifies
+bytes→digest with NO schema validation and reconstructs the raw-byte
+filing (C9-F2, schema:6739–6742). v9 = fold of
+mapping-audit CYCLE 8
 (gpt-6.1-terra, on v8): 3 major — replay rule refined: the ref-
 EXISTENCE probe (ref-preferred/archive-fallback, schema:10946–10957)
 is store availability, NOT a re-run historical observation; my "never
@@ -222,13 +231,23 @@ submissionId + `originRef`-position `{origin,receiptId,viaDeferralId}`
 this class); `policy` ⇒ refusal carries the **COMPLETE validated source payload
 INLINE (the full submitted finding record: findingRef, claim,
 severity, route, surface, scopeRefs, affectedNorm, evidence refs —
-every field the derived filing needs), not a reference: the refusal +
+every field the derived filing needs) PLUS, per the "what bytes" rule
+(schema:6743–6750), the source as a content-addressed blob of the
+EXACT RECEIVED LINE (like submission receipts, §14.12.4
+`submissions/<sha256>.json`) and the PARSED PAYLOAD with
+`intakeSchemaVersion` PINNED: the hash domain is the RAW LINE BYTES
+(replay verifies bytes→hash, no re-serialization ambiguity) and
+re-validates against the PINNED schema version, not the then-current
+one (schema evolution cannot invalidate an accepted refusal; a version
+newer than the reader knows ⇒ FAIL CLOSED) — C9-F1;
+the refusal +
 filing is ONE crash-atomic protocol with the refusal as commit point
 (schema:6722–6737) — a restart between the refusal's append and the
 derived filing MUST re-derive the filing from the refusal record
-alone; a content hash or external ref could not reconstruct it, and
-replay verifies the embedded payload validates against the finding
-schema + its digest**; BOTH classes carry
+alone; a content hash or external ref could not reconstruct it (the
+payload + raw blob ride the refusal record), and
+replay verifies the embedded payload validates against the PINNED
+finding-schema version + the raw bytes hash to the stored hash**; BOTH classes carry
 `derivedFindingId` = `truncateToUlid(sha256(refusalId || "#filing"))`
 (schema:6729, the one identity formula); the mandated human-review
 filing is the separate supervisor-derived record with
@@ -348,9 +367,15 @@ S5 writer's guarantee). Documentation-grade traceability table in
    derived filing's originRef is
    `{origin:"supervisor-derived", fromRefusalId}` back-pointing to the
    refusal, and the derived filing's CONTENTS match the contract's
-   class description — plus the C8-F2 crash vector: append refusal,
-   crash before the filing, restart, re-derive the filing from the
-   refusal record alone and verify it against the schema + digest**;
+   class description — plus the C8-F2 crash vectors, SPLIT BY CLASS
+   (C9-F2, schema:6739–6742): append refusal, crash before the filing,
+   restart, re-derive the filing from the refusal record alone —
+   POLICY: replay validates the embedded payload against the PINNED
+   `intakeSchemaVersion` (a refusal naming a schema version newer than
+   the reader knows ⇒ fail closed, `needs-owner`) and verifies the raw
+   blob bytes→hash; PARSE-OR-SCHEMA: replay verifies bytes→digest with
+   NO finding-schema validation (the payload is malformed by
+   definition) and reconstructs the raw-byte/schema-error filing**;
    an implementation missing any of these links fails the vector) — no dependency
    on step 8's full state machine, which
    EXTENDS this validator with generations/races/caps) —
@@ -517,3 +542,14 @@ is met earlier — each cycle's findings are folded into the doc (v2, v3,
   C8-F3 is the vector-strengthening consequence of the same contract
   text). The v7 folds were NOT reported as wrong.
   **Folded in v9 — cycle 9 audits the v9 text.**
+- **Cycle 9 (gpt-6.1-terra, commit cfc567f (v9), session
+  `g5map-c9-sess.jsonl`):** verdict NOT CLEAN — 2 major (C9-F1..F2;
+  both re-verified before folding against schema:6743–6750 ("what
+  bytes": the exact received line as a content-addressed blob + the
+  parsed payload with intakeSchemaVersion pinned, hash domain = raw
+  line bytes) and 6739–6742 (the pinned-version/class split:
+  payload-schema validation applies to POLICY-class refusals only;
+  parse-or-schema replays bytes→digest with no schema validation) —
+  the v9 fold's generic "against the schema + digest" mixed the two
+  classes). The v8→v9 folds were NOT otherwise reported as wrong.
+  **Folded in v10 — cycle 10 audits the v10 text.**
