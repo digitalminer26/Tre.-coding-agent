@@ -1,7 +1,7 @@
-## 2026-12-05 — G5 MAPPING: v14 closure evidence corrected; whole-document CLEAN×2 pending
+## 2026-12-05 — G5 MAPPING: v14 closure evidence corrected; v2-round continuation running (now v16); whole-document CLEAN×2 still pending
 
 The mapping remains non-normative. The prior v13 closure applies to baseline
-`30155f0`; the later v14 edits have not met the identical-document closure bar.
+`30155f0`; the later v14+ edits have not met the identical-document closure bar.
 
 - **What landed:** the G5 (§14.14 partitioning) implementation mapping —
   §14.14 rules GR-a..GR-o → proposed `src/partition/` code sites → test
@@ -21,19 +21,41 @@ The mapping remains non-normative. The prior v13 closure applies to baseline
   cycle 16 was CLEAN at checkout `7f2c5ef`, with unchanged rule text
   but an appended cycle-15 ledger entry. Cycle 16 compared against
   `c602f8f` and did not fully audit that appended entry. These verdicts
-  do **not** meet CLEAN×2 on identical whole-document text. The prior
-  bounded continuation used 2 of 5 cycles; closure remains pending.
+  do **not** meet CLEAN×2 on identical whole-document text; the FINAL
+  v14 claim was withdrawn (`ea40f94`).
+- **v2-round continuation (current text = v16):** owner-approved
+  2026-12-05, SAME bar (CLEAN×2 on byte-identical whole-document text)
+  under a frozen-doc protocol — full dispatch verdicts stay in
+  `~/.tre/audits/` (never in the doc mid-round), the doc is
+  diff-verified frozen before every dispatch, and any fold resets the
+  CLEAN count. Cycles 17–24 took `ea40f94`..`bdc9072`: every CLEAN kept
+  landing on a DIFFERENT text than its predecessor (the audit kept
+  finding real defects — cycle 22 caught one cycle 21 missed); cycle 24
+  bumped the banner to v15 and added the v2 ledger. A further
+  owner-requested post-review (4 findings: budget overrun conceded,
+  failed-429 retry guard, HANDOFF staleness, protocol wording)
+  produced **v16** (this baseline).
+- **Cycle bounds (honest record):** the continuation was declared at
+  five cycles (17–21); cycle 20's major finding was its stop condition,
+  yet 21–24 ran with no revised bound — an overrun conceded in the doc.
+  The owner has re-bound the continuation at five cycles, **25–29**:
+  stop and report at the end of cycle 29; extension needs fresh owner
+  instruction. The v14-era loop (15–19) ended with the v14a withdrawal
+  (2 of 5 used).
 - **Process lessons (fold into future rounds):** the original round ran
-  15 cycles (cycle 0 + external 1–14) vs the planned 5 because TWICE a fold itself introduced a defect
-  that the next cycle caught (C12-F1 caught the cycle-11 fold of
-  C11-F3 — a race vector that deadlocked a conforming implementation;
-  cycle 10 caught missing failure-mode vectors for the cycle-9 folds).
-  Future mapping rounds: every fold that ADDS a rule/vector must also
-  state the negative/failure-mode vector for it IN THE SAME fold, and
-  vector prose must be dry-run against a conforming implementation
-  before commit. Also: cycle 5 pinned the wrong commit (orchestrator
-  error) — kick scripts should resolve the commit at dispatch, not
-  hardcode.
+  15 cycles (cycle 0 + external 1–14) vs the planned 5 because TWICE a
+  fold itself introduced a defect that the next cycle caught (C12-F1
+  caught the cycle-11 fold of C11-F3 — a race vector that deadlocked a
+  conforming implementation; cycle 10 caught missing failure-mode
+  vectors for the cycle-9 folds). Future mapping rounds: every fold
+  that ADDS a rule/vector must also state the negative/failure-mode
+  vector for it IN THE SAME fold, and vector prose must be dry-run
+  against a conforming implementation before commit. Also: cycle 5
+  pinned the wrong commit (orchestrator error) — kick scripts should
+  resolve the commit at dispatch, not hardcode. And (from this
+  continuation): verdict files must never be appended into the audited
+  document mid-round, and a budget stop condition is binding —
+  extending past it requires an explicit fresh owner instruction.
 - **Non-normative status:** the doc maps; §14.14 governs on any
   disagreement. No P13 exchange minted. The round itself raised no
   DECISIONS-REQUIRED, but the mapping's Q&A section carries **Q1–Q6
@@ -43,13 +65,16 @@ The mapping remains non-normative. The prior v13 closure applies to baseline
   at step 9; Q5 predicates/records/DEFERRED vectors only; Q6
   option (a) partition-local conforming `canon.ts`). The §14.15
   O-G5-1…3 contract ratifications (original v35 batch 2026-11-21;
-reaffirmed in the 2026-11-22 post-D session) are separate and
+  reaffirmed in the 2026-11-22 post-D session) are separate and
   already closed.
-- **NEXT:** owner answers Q1–Q6 (one line each, or blanket adoption of
-  the recommended defaults), then G5 implementation per the doc's
-  9-step order (step 1 =
-  lineage validator + intake edits per the v4 fold), or the next §14.15
-  gate — owner's call.
+- **STATUS GATE (restated):** mapping closure (CLEAN×2 on
+  byte-identical v16 text) is pending — closure is a prerequisite for
+  implementation step 1/3, independent of the owner's Q1–Q6 answers.
+- **NEXT:** run the owner-bounded terra cycles 25–29 to CLEAN×2 (or
+  stop and report at 29); owner answers Q1–Q6 (one line each, or
+  blanket adoption of the recommended defaults); then G5 implementation
+  per the doc's 9-step order (step 1 = lineage validator + intake edits
+  per the v4 fold), or the next §14.15 gate — owner's call.
 
 ## 2026-12-04 — G1 STEP 9 CONVERGENCE: Terra round-3 `VERDICT: CLEAN` — fresh-audit loop CLOSED (code baseline `b0052a2`)
 
