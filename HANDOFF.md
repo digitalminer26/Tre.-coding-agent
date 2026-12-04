@@ -156,7 +156,12 @@
   (pristine baseline, every kill attributed, journal restored, dist
   destroyed post-sweep per protocol). Scratch/probe artifacts moved out of
   the tree to `~/.tre/scratch/step9-folds/`.
-- **NEXT:** step 10 per the plan (roadmap in PLAN.md); the audit raised no
+- **NEXT:** G5 (§14.14 partitioning) per the §14.15 implementation order
+  (G1 → G5 → G2 → G3 → G4). Ledger correction (2026-12-04): this line
+  originally read "step 10 per the plan (roadmap in PLAN.md)" — that
+  pointer was wrong twice over: the G1 mapping doc ends at step 9 (there
+  is no step 10) and PLAN.md carries no G-series roadmap; the roadmap is
+  `docs/11-orchestrator-schema.md` §14.15. The audit raised no
   DECISIONS-REQUIRED, so no owner ruling is pending.
 
 ---
