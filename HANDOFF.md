@@ -9,7 +9,7 @@ The mapping remains non-normative. The prior v13 closure applies to baseline
   through mapping-audit cycles 0–14 (gpt-6.1-terra, detached one-shots,
   `~/.tre/audits/g5map-c{1..16}-{prompt,sess,out}`; kick script
   `~/.tre/audits/g5map-kick.sh`). Cycle 0 was the orchestrator review
-  (6 findings → v1); external cycles 1–12 raised 9, 7, 6, 4, (5: stale
+  (6 findings → v1); external cycles 1–12 raised 9, 7, 5, 4, (5: stale
   commit, 1 new), 3, 2, 3, 2, 1, 3, 2 findings — every fold verified
   against docs/11 before landing; v13 = `30155f0` closed CLEAN×2
   (cycles 13+14), then an owner-requested post-closure review raised 3

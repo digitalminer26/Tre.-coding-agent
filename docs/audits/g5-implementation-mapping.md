@@ -103,7 +103,7 @@ all-C1 rule would have changed canonical bytes (C4-F2; contract text
 distinguishes the mandatory pre-integration task-delta gate from the
 separate post-merge union-scope predicate (C4-F4, schema:10979–10982).
 v4 = fold of mapping-audit CYCLE 3
-(gpt-6.1-terra): 5 major + 1 minor — refusal records carry
+(gpt-6.1-terra): 4 major + 1 minor — refusal records carry
 `viaDeferralId` too (schema:11114–11118) and get their intake path +
 drain producer mapped (C3-F1) / the minimal active-tail lineage
 validator moved INTO step 1 so the seam closes with its vectors, step 8
@@ -558,7 +558,7 @@ is met earlier — each cycle's findings are folded into the doc (v2, v3,
   against `S5Log.appendUnit`, s5log.ts:1745). **Folded in v3 — cycle 3
   audits the v3 text.**
 - **Cycle 3 (gpt-6.1-terra, v3, session `g5map-c3-sess.jsonl`):**
-  verdict NOT CLEAN — 5 major + 1 minor (C3-F1..F5; the v2→v3 folds
+  verdict NOT CLEAN — 4 major + 1 minor (C3-F1..F5; the v2→v3 folds
   were NOT reported as wrong; all five re-verified against schema/code
   before folding — C3-F5 confirmed: wave-start ordering is list item 6
   at schema:8572, the "rule 5" refs (incl. §14.14.5's own internal one
