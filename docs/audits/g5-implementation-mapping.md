@@ -1,16 +1,26 @@
 # G5 implementation mapping — §14.14 rules → code sites → test vectors
 
-**Status: DRAFT v16 (2026-12-05) — whole-document CLEAN×2 closure
-pending.** v16 = the v2-round continuation: cycles 17–24 (gpt-6.1-terra,
+**Status: DRAFT v17 (2026-12-05) — v16 CLOSED: cycles 25+26 returned
+back-to-back CLEAN verdicts on the whole-document text of `ed923af`
+(fresh gpt-6.1-terra sessions, each recording the working-tree-vs-commit
+diff check, zero edits between the verdicts; owner budget 25–29, 2
+used). v17 = RECORD-ONLY edits of v16: this banner plus the
+cycle-25/26/current entries in the v2-round ledger — `git diff
+ed923af -- docs/audits/g5-implementation-mapping.md` shows exactly
+those regions and no rule content. v17 is submitted to the budget's
+confirmation cycles 27–28 on this text (any finding folds and re-runs
+the bar within budget). Q1–Q6 remain open for owner answers before
+implementation step 1/3.
+Continuation history: v16 = the v2-round continuation: cycles 17–24 (gpt-6.1-terra,
 frozen-doc protocol — full dispatch verdicts live in `~/.tre/audits/`,
 never in this text mid-round; the doc is diff-verified frozen per
 dispatch) took baselines `ea40f94` (the v14a closure-withdrawal),
 `a32284e`, `4fb24ba`, `df2c5ba`, `7515a40`, `ad62334`, and `bdc9072`;
 cycle 21 returned CLEAN at `7515a40` but the confirmation cycle 22
 caught a defect that 21 missed (cycle-6-entry blanket claim), and
-cycles 23–24 raised further rule/status folds — so NO CLEAN×2 exists
-for any text at or after `7f2c5ef`, and every CLEAN since `ea40f94`
-has been on a DIFFERENT text than its predecessor. Cycle bounds,
+cycles 23–24 raised further rule/status folds — so NO CLEAN×2 existed
+for any text at or after `7f2c5ef` until `ed923af`, and every CLEAN
+since `ea40f94` had been on a DIFFERENT text than its predecessor. Cycle bounds,
 honestly recorded: the v14-era bounded loop (cycles 15–19) ended with
 the v14a withdrawal; this continuation was declared at a FIVE-cycle
 budget (cycles 17–21), but cycle 20 raised a major finding — the
@@ -18,13 +28,13 @@ budget's own stop condition — and cycles 21–24 were dispatched beyond
 it with no revised owner bound recorded (an overrun flagged in a
 post-review and conceded here). On 2026-12-05 the owner re-bound the
 continuation at FIVE cycles — cycles 25–29: STOP AND REPORT at the end
-of cycle 29 (or sooner on CLEAN×2); any extension requires a fresh
-owner instruction. v16 text = v15 + folds of the 2026-12-05
+of cycle 29 (or sooner on CLEAN×2) — CLEAN×2 landed at 25–26, budget
+closed unused. v16 text = v15 + folds of the 2026-12-05
 post-review corrections: the bound record above (R-F1), the ledger's
 frozen-protocol scope-wording correction (R-F4, see the v2-round
 ledger foot), a ledger typo fix (cycle-17 fold commit "A32284e" ->
 lowercase `a32284e`), and the no-verdict 429 attempt record; HANDOFF
-corrections (R-F3) land in the same commit. v15 text = v14 + folds of
+corrections (R-F3) landed in the same commit `ed923af`. v15 text = v14 + folds of
 v2-cycle 17 (cycle-3 severity count 4M+1m), 18 (O-G5 ratification date),
 19 (§14.15 attribution for the CLEAN×2 bar; two-event ratification),
 20 (GR-i open-unwaived blocking predicate + vector pair), 22 (cycle-6
@@ -781,7 +791,20 @@ on the SAME commit with zero edits between them.
   omitted v15/continuation status (fixed in HANDOFF); R-F4 the protocol
   line's "verdicts NEVER in this doc" was contradicted by the ledger
   itself (qualified above). Folded into v16 (this text).
-- **Current:** CLEAN×0 on the v16 text. Under the owner's 5-cycle
-  budget: cycles 25–29, two consecutive CLEANs on the SAME v16 commit
-  with the doc frozen close it; any finding folds and resets the count;
-  STOP AND REPORT at the end of cycle 29.
+- **Cycle 25 (audit, `ed923af`, v16 text):** **CLEAN** — whole-document
+  audit on the frozen v16; verified the v14a withdrawal, the nine
+  implementation steps, Q1–Q6 open; three re-verifications (GR-i
+  waiver exit, GR-l finalization exceptions, GR-j snapshot atomicity).
+  CLEAN×1.
+- **Cycle 26 (confirmation, SAME `ed923af`):** **CLEAN** — second
+  consecutive CLEAN on the byte-identical frozen whole-document text
+  (zero edits between verdicts; both sessions recorded the
+  working-tree-vs-commit diff check). **CLEAN×2 MET — v16 CLOSED at
+  `ed923af`** (owner budget 25–29: used 2 of 5). These two ledger
+  lines plus the banner rewrite are post-closure RECORD edits: the
+  audited rule content is the `ed923af` blob and is byte-unchanged by
+  them (the record edits are exactly the banner paragraph and these
+  ledger lines; anything else in the diff from `ed923af` would
+  invalidate the claim below).
+- **Current:** CLOSED (FINAL v16 at `ed923af`). Q1–Q6 remain open for
+  the owner before implementation step 1/3.

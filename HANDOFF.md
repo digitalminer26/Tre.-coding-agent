@@ -1,7 +1,10 @@
-## 2026-12-05 — G5 MAPPING: v14 closure evidence corrected; v2-round continuation running (now v16); whole-document CLEAN×2 still pending
+## 2026-12-05 — G5 MAPPING: CLOSED — FINAL v16, CLEAN×2 on identical text at `ed923af` (owner budget 25–29, used 2 of 5); Q1–Q6 remain open for the owner
 
-The mapping remains non-normative. The prior v13 closure applies to baseline
-`30155f0`; the later v14+ edits have not met the identical-document closure bar.
+The mapping remains non-normative. Closure history: v13 closed at
+`30155f0` (cycles 13+14); the v14 CLEAN×2 claim was correctly withdrawn
+(cycles 15/16 audited different whole-document texts); the v2-round
+continuation re-ran the SAME bar under a frozen-doc protocol and closed
+it at `ed923af` (cycles 25+26).
 
 - **What landed:** the G5 (§14.14 partitioning) implementation mapping —
   §14.14 rules GR-a..GR-o → proposed `src/partition/` code sites → test
