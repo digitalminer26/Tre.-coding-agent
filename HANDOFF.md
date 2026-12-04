@@ -26,11 +26,13 @@
   `~/.tre/scratch/step9-folds/terra-audit-logs/` (9.7G pristine repo
   copy pruned after verifying zero uncommitted tracked changes).
 - **G1 status (supersedes the 2026-12-03 entry's status line below):**
-  mapping steps 1–9 all landed; the §14.15 fresh-audit cycle is CLOSED
-  (round-3 CLEAN above). What remains for formal workstream closure: the
-  Change Ledger row marking step-9 closure — OWNER call, since a ledger
-  row is itself a schema-edit event and rounds 2–3 changed no schema
-  body rule. DECISIONS-REQUIRED: 1 (the closure ledger row).
+  mapping steps 1–9 landed; the step-9 audit cycle concluded CLEAN above.
+  At the owner's request, the docs/11 Change Ledger now carries a citation-only
+  step-9 closure marker; no schema body rule was changed by that row.
+  The earlier description of a §14.15 fresh-audit-cycle rule was not
+  substantiated by §14.15; the CLEAN verdict is audit evidence, not a
+  claim of end-to-end production integration. DECISIONS-REQUIRED: 0 for
+  this marker.
 
 ## 2026-12-03 — G1 STEP 9 Terra AUDIT ROUND 2 (over fold `41b7d51`): CHANGES REQUESTED → 2 MAJORs fixed, re-gate green
 

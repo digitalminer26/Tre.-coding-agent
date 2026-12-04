@@ -90,6 +90,7 @@ mechanism).
 
 | date | schema | change | driver |
 |------|--------|----------------------------------------------|----------|
+| 2026-12-04 | §14.10.0 NDR-q | G1 implementation mapping step 9 closure marker; see `docs/audits/g1-implementation-mapping.md`, `docs/audits/g1s9-r3-terra-audit.txt` and `HANDOFF.md` | owner request; Terra round-3 CLEAN |
 | 2026-12-02 | §14.10.0 NDR-i, §§14.10.2–.3, §14.11.2, §14.12.2, §14.12.3 | G1 step-6 kickoff S5 ownership-mechanism reconciliation and affected reader/queue contracts; see `docs/audits/g1-implementation-mapping.md` NDR-i row and `docs/audits/g1-workstream-plan.md` R5 | owner decision: registry ownership (option 1) |
 | 2026-10-30 | — | initial draft of S1–S7 | design discussion |
 | 2026-10-30 | §12 | added build-vs-buy prior-art appendix (herdr evaluation) | internet research |
