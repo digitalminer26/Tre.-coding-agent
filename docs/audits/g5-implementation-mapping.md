@@ -1,7 +1,19 @@
 # G5 implementation mapping — §14.14 rules → code sites → test vectors
 
-**Status: DRAFT v3 (2026-12-05; v3 = fold of mapping-audit CYCLE 2
-(gpt-6.1-terra): 5 major + 2 minor — deferred-filing lineage: intake's
+**Status: DRAFT v4 (2026-12-05; v4 = fold of mapping-audit CYCLE 3
+(gpt-6.1-terra): 5 major + 1 minor — refusal records carry
+`viaDeferralId` too (schema:11114–11118) and get their intake path +
+drain producer mapped (C3-F1) / the minimal active-tail lineage
+validator moved INTO step 1 so the seam closes with its vectors, step 8
+only extends it (C3-F2) / canonicalizer escapes short-form-less control
+chars \uXXXX + U+0001 byte vector (C3-F3; note: the contract's "else
+raw UTF-8" phrasing is itself ambiguous — flagged as contract-text note
+below) / GR-n note obligation BOUNDED to the window range from the
+receipt's own window through the tail (C3-F4) / the stale "rule 5" ref
+replaced by the CYCLE-EVENT-ORDERING rule cited by name with its
+schema line, incl. a note that §14.14.5 carries the same stale ref
+(C3-F5). v3 = fold of mapping-audit CYCLE 2 (gpt-6.1-terra):
+5 major + 2 minor — deferred-filing lineage: intake's
 exact-key originRef pin REFUSES the contract-required
 `{origin,receiptId,viaDeferralId}` (C2-F1, third intake edit mapped) /
 C1-F1 atomicity vector hardened to kill read-then-append via
@@ -51,7 +63,7 @@ field, G1-shipped opaque carry), §14.10.3 (owner-act op enum —
 `disproven-authority`), §14.12.4/4b (boundary record's
 `partitionSnapshotId` field, schema:8506 + verdict record's
 `partitionDigest` field, schema:8530 — two records, two fields, not
-interchangeable; cycle event ordering rule, §14.12.4b rule 5). This is the same Mode B pattern
+interchangeable; §14.12.4b's CYCLE-EVENT-ORDERING rule (list item 6, schema:8572; note §14.14.5's own internal cross-ref says "rule 5" — a stale ref in the contract; the mapping cites the rule by name). This is the same Mode B pattern
 the owner approved for G1 on 2026-11-22: every canonical rule gets a
 named code site and a named test vector BEFORE code lands, because the
 G1/G2–G5 contract audits repeatedly found text-vs-intent divergence.
@@ -111,10 +123,10 @@ closed 2026-12-03 at `a7957e0` (steps 1–9, mapping doc CLOSED CLEAN ×2).
 
 | file | contents | GR coverage |
 |---|---|---|
-| `src/partition/canon.ts` | the contract-conforming `tre-canonical-json/1` canonicalizer + digest helpers (self-contained; the SHAPE of `fold.ts#canonicalJson` — sorted keys, core scalars — but WITH the FULL §14.12.3 value domain + byte-level output rules (cycle-1 finding 6): NFC before duplicate-key detection (NFC-colliding keys REFUSED); the closed fixed-point decimal source form + ±(2^53−1) scaled bound; trailing-zero stripping on output (`20.0`→`20`, `-0.0`→`0`); RFC-8259 inter-token whitespace accepted on parse, NONE emitted; key sort = byte order of the NFC'd UTF-8 keys (memcmp order of the NFC form — the total normative ordering, schema:8090); string escaping = minimal valid JSON: quotation mark + reverse solidus escaped, control chars via \b \f \n \r \t else raw UTF-8 (raw permitted chars live INSIDE string content; non-strings have no escaping at all) (C2-F6 wording fix); **the 1 MiB max-canonical-bytes limit enforced (larger refused at canonicalization, policyRef blobs count against it)**; conformance = the contract's OWN shipped vectors (§14.12.3 vectors 1–7+, schema:8097ff) run IN CI as a hard gate, PLUS differential vectors against an independent reference implementation; Q6) | GR-f (digest substrate) |
+| `src/partition/canon.ts` | the contract-conforming `tre-canonical-json/1` canonicalizer + digest helpers (self-contained; the SHAPE of `fold.ts#canonicalJson` — sorted keys, core scalars — but WITH the FULL §14.12.3 value domain + byte-level output rules (cycle-1 finding 6): NFC before duplicate-key detection (NFC-colliding keys REFUSED); the closed fixed-point decimal source form + ±(2^53−1) scaled bound; trailing-zero stripping on output (`20.0`→`20`, `-0.0`→`0`); RFC-8259 inter-token whitespace accepted on parse, NONE emitted; key sort = byte order of the NFC'd UTF-8 keys (memcmp order of the NFC form — the total normative ordering, schema:8090); string escaping = minimal valid JSON: quotation mark + reverse solidus escaped, control chars via \b \f \n \r \t short forms, **control chars WITHOUT a short form (e.g. U+0001) escaped \uXXXX (the contract's "else raw UTF-8" (schema:8093) reads against "minimal valid JSON" — all C0/C1 controls stay escaped, else the output is not valid JSON; byte-level vector U+0001 → `\u0001`) (C3-F3)**, permitted non-control chars live raw INSIDE string content; non-strings have no escaping at all (C2-F6 wording fix); **the 1 MiB max-canonical-bytes limit enforced (larger refused at canonicalization, policyRef blobs count against it)**; conformance = the contract's OWN shipped vectors (§14.12.3 vectors 1–7+, schema:8097ff) run IN CI as a hard gate, PLUS differential vectors against an independent reference implementation; Q6) | GR-f (digest substrate) |
 | `src/partition/scope.ts` | pure path layer: `validateScopeRefs` (repo-relative, no absolute, no `..` segments, no glob chars, optional `#anchor` suffix — §14.14.1) consumed by BOTH intake paths (see the intake seam below); canonicalization (repo-relative, `.`-normalized, case-sensitive, anchor-stripped); `pathOverlap` (file granularity, dir-prefix containment both directions); `canonicalUnion` + wildcard `["*"]` handling; `intersectAuthority` (§14.7 episode scope — partition NEVER grants authority, absence ≠ permission) | GR-a, GR-d |
 | `src/partition/groups.ts` | interaction graph over open `code-fix` findings: edge iff path overlap OR same `affectedNorm` (identical `doc` AND `anchor`); connected components (union-find, deterministic member/group ordering); within-group serial order = intake order; unscoped (`scopeRefs:[]`) edges to every other finding → the one serial group (§14.14.3) | GR-b, GR-c |
-| `src/partition/snapshot.ts` | the `partition` record builder+validator: wave-start position obligation (appended before the cycle's first fix dispatch — §14.12.4b rule 5, ORDERING is the caller's contract here); **membership MUST be computed over the full log prefix INSIDE THE SAME S5 CRITICAL SECTION as the snapshot append (§14.14.5 membership rule, v5) — exposed as `appendWaveStart(s5: S5LogLike)`: the compute-and-append is ONE atomic operation through the S5 writer's lock, NOT read-then-append across a lock window (cycle-1 finding 1)**; membership over the durable log prefix at `computedOverRecordId` from FILED `audit-finding` records (filing, not receipt); `windowOf` eligibility fence; groups[] with canonical scopes; `partitionDigest` = digest via `canon.ts` over canonical serialization | GR-j |
+| `src/partition/snapshot.ts` | the `partition` record builder+validator: wave-start position obligation (appended before the cycle's first fix dispatch — §14.12.4b's CYCLE-EVENT-ORDERING rule, ORDERING is the caller's contract here); **membership MUST be computed over the full log prefix INSIDE THE SAME S5 CRITICAL SECTION as the snapshot append (§14.14.5 membership rule, v5) — exposed as `appendWaveStart(s5: S5LogLike)`: the compute-and-append is ONE atomic operation through the S5 writer's lock, NOT read-then-append across a lock window (cycle-1 finding 1)**; membership over the durable log prefix at `computedOverRecordId` from FILED `audit-finding` records (filing, not receipt); `windowOf` eligibility fence; groups[] with canonical scopes; `partitionDigest` = digest via `canon.ts` over canonical serialization | GR-j |
 | `src/partition/authorize.ts` | dispatch-time revalidation (drop closed/rejected/held members, skip events), the RETAINED-SET SCOPE FUNCTION (any unscoped retained member ⇒ `["*"]` ∩ authority, else canonical union ∩ authority — empty-union trap unreachable by construction), `dispatch-authorization` record builder+validator (one per dispatch, latest governs, re-dispatch revalidates, `dispatch-authorization-drop` op consumption), `partitionDigest`/`authId` binding helpers — digest COMPUTATION delegates to `canon.ts` (v6 c4-M5: digest over the authorization record's canonical serialization with the `scopeDigest` field EXCLUDED, version `tre-scope-digest/1`, bound with the record's id) | GR-d, GR-k |
 | `src/partition/escapes.ts` | `scope-escape` durable event; **two DISTINCT shapes with two DISTINCT validators (audit-folded, cycle-0 self-audit finding 5):** `scope-escape-resolution` record `{escapeId, taskId, decision (closed enum accepted-widen|reverted|rescoped), authId, authority, note}` — matching validation: escapeId names an existing UNRESOLVED escape + taskId/authId EQUAL the escape record's + owner authority (§14.7); vs. the `scope-escape-waiver` OWNER ACT `{kind, id, ts, episodeId, escapeId, authority}` — NO `taskId`/`authId` fields (validating a waiver against taskId/authId would make every valid waiver malformed); the waiver validator checks escapeId-exists-and-unresolved + authority ONLY; **plus the §14.10.3 OWNER-ACT side of both operations (cycle-1 finding 3, act payloads at schema:3719–3728, one-for-one consumption at schema:11021–11023): the resolution ACT payload is `{escapeId, taskId, decision, authId, noteDigest|null}` (field-for-field with the §14.14.4 resolution record — `noteDigest` is the canonical sha256 of the record's `note`, binding the note's bytes) and the waiver ACT payload is `{escapeId}` (record fields `{escapeId, authority}`); both acts are consumed ONE-FOR-ONE per §14.10.3 (one act, one record — the fold flags any resolution/waiver record with no consuming act and any act with no record; a waiver never leaves an unconsumed authorization dangling)**. Shared: three-state fold per escape (`open`/`resolved`/`waived`) replay-derived; episode-global obligation predicate (`boundaryNeedsOwner(escapeLogPrefix)`); own-round-forever-unclean is the CALLER's recorded fact — this module reports it, never rewrites; disproven-authority detection hook (invalid privileged record in prefix ⇒ report `disproven-authority` for G3's §14.12.3 machinery to open the fault) | GR-i |
 | `src/partition/escape-gate.ts` | the MANDATORY pre-integration gate: consumes a `TaskDeltaIfc` classification of `git diff --find-renames <taskBase> <taskTip>` (rename/add/delete/mode/type/gitlink entries; unresolvable/ambiguous renames classified OUT-of-scope, conservative) and the governing authorization; verdict `pass {taskId, taskTip objectId, taskTipTree, taskTipParents[] (complete ordered list, log-durable IN the gate record — §14.14.4 v8/v9 full identity payload), taskBase, scopeDigest}` or `refuse scope-escape {paths, evidenceRef}`; base-equality check (taskBase MUST equal the cycle's declared base — verified, not assumed); identity re-verification helper for integration (presented commit's object id/tree/recorded parents vs the gate record; a NEW commit whose parent is T is refused — merge-tree consumes T itself; `candidate-substitution` predicate); **the separate POST-MERGE scope predicate `checkMergeResultScope(mergeResultDelta, integratedTasks[])` (cycle-1 finding 2, §14.14.4: merge-result changes vs current head are additionally confined to the UNION of the integrated tasks' authorized scopes — an integration writing outside every participant's scope is its own `scope-escape`; G5 supplies the predicate over an adapter-classified merge-result diff, the P12 caller invokes it — G5 performs no merge, §14.14.7 stands); the P12 handoff note: after merge-tree it is the RESULTING CANDIDATE SHA the gate result, the acceptance and the CAS bind to (§14.14.4, schema:10967) — distinct from the gated task-tip identity, both bindings named, both substitution-tested** | GR-e, GR-f |
@@ -138,16 +150,28 @@ shape-only vectors become real-validation vectors: absolute path /
 `..` / glob / non-string each refused at intake, on both paths).
 **PLUS a THIRD intake-site change (cycle-2 finding 1): the deferred
 filing's lineage — §14.14.5 (schema:11118) requires the filing's
-`originRef` to be `{origin:"intake", receiptId, viaDeferralId}` (a
-refusal carries `viaDeferralId` in the same field position), but the
+`originRef` to be `{origin:"intake", receiptId, viaDeferralId}` and a
+**refusal carries `viaDeferralId` in the same field position
+(`audit-filing-intake-refusal`, schema:11114–11118) — C3-F1: BOTH
+terminal record shapes, not just the filing; the producer of either is
+the drain processing the deferred submission in its active window, and
+the drain passes the deferral chain it drained (active-tail binding
+lives in `deferral.ts`)**, but the
 shipped `OriginRef` union (`records.ts:198`) and the exact-2-key
 originRef pin at `intake.ts` ~2247–2262 REFUSE any third field — a
 deferred filing today cannot be admitted at all. Step 1 widens the
 union + the shape pin (still closed: exact 3-key/2-key variants,
-`viaDeferralId` null or ULID), binds `viaDeferralId` to an active
-chain tail in `deferral.ts` (GR-l), and vectors: filing with
-viaDeferralId admitted, non-tail citation refused, 4-key originRef
-still refused.** These are the only `src/findings/` behavioral edits
+`viaDeferralId` null or ULID) for the FILING and the REFUSAL records
+alike, and lands the MINIMAL ACTIVE-TAIL LINEAGE VALIDATOR
+(`deferral.ts#validateActiveTailCitation` — tail resolution for one
+citation: `viaDeferralId` must name the chain tail at admission time,
+stale-tail citation refused; C3-F2: this validator is part of STEP 1,
+NOT deferred to step 8's full state machine — step 1 cannot claim the
+seam closed with admission vectors that have no validator to test;
+step 8 EXTENDS it with generations/races/caps), and vectors: filing
+with viaDeferralId admitted, refusal with viaDeferralId admitted,
+non-tail citation refused (both shapes), 4-key originRef still
+refused.** These are the only `src/findings/` behavioral edits
 G5 makes.
 
 ## Per-rule mapping (GR-a … GR-o)
@@ -167,7 +191,7 @@ G5 makes.
 | k | dispatch-authorization record per dispatch: revalidation drops closed/rejected/held members (skip events, snapshot never rewritten); RETAINED-SET scope function re-run from the retained set (late wildcard drop NARROWS, retained wildcard WIDENS to `["*"]`∩authority, either re-appends — the stale one authorizes nothing); dropped members' paths NOT authorized (touching one is a scope-escape); group dispatches only if every retained member is open `code-fix` and the intersection covers retained scopes — else refused + needs-owner, never silently widened; empty-after-drops ⇒ skipped whole; `dispatch-authorization-drop` owner op consumed one-for-one | `authorize.ts#revalidateAndAuthorize` | `gr-k-drop-narrows-scope`; `gr-k-retained-wildcard-widens`; `gr-k-stale-auth-authorizes-nothing`; `gr-k-dropped-path-touch-is-escape`; `gr-k-empty-group-skipped`; `gr-k-narrowed-needs-owner-not-widened` |
 | l | receipt lifecycle `open → deferred (NONTERMINAL) → filed XOR refused`; `submission-deferral` shapes + chain rules (first `deferralOf:null`, successors name predecessor, linear acyclic path, `deferral-branch`/backwards-window refusals, chain position not per-submission singleton); ACTIVE window = chain tail (replay-derived); obligation visibility in EVERY window of the ACTIVE GENERATION from origin through tail (standing notes, uncleanness; generation-qualified per §14.14.5/v18 cycle-11 finding 8 — a `grant-new-window` reset SUPERSEDES prior generations' unfinalized facts: prior-generation standing notes live only in the historical boundaries that reported them, the reset head's boundary reports the ACTIVE generation's notes only (cycle-1 finding 5)), elapsed/spend stays charged where consumed; one lifecycle (i)–(iv): drain outcome = terminal OR successor, deadline binds the tail's window, no-outcome blocks finalize, terminal receipts never gain successors; terminal binding to the ACTIVE tail + forward settlement with the one named exception (after tail finalization); generations + reset heads + `stale-deferral-lineage`; serialization of the three transitions in the S5 critical section, first-admitted wins; race vectors (i)–(iii); receipt-to-filing lineage `viaDeferralId` end-to-end checkable; deferral never immunizes from refusal classes | `deferral.ts#ReceiptStateMachine/validateDeferral/settleForward/races` | `gr-l-deferral-nonterminal-filed-xor-refused`; `gr-l-branch-refused`; `gr-l-cycle-backwards-refused`; `gr-l-early-terminal-discharges-chain`; `gr-l-forward-settlement-boundary-unchanged` (v15 conformance vector); `gr-l-reset-supersedes-stale-citation` (the v17 counterexample); `gr-l-reset-notes-historical-only` (cycle-1 finding 5: after `grant-new-window`, prior-generation standing notes appear ONLY in the historical boundaries that reported them — the active generation's boundaries never re-report them); `gr-l-one-reset-head-per-loop`; `gr-l-race-reset-vs-settlement-both-orders`; `gr-l-race-waiver-vs-drain-both-orders`; `gr-l-terminal-never-gains-successor`; `gr-l-lineage-end-to-end` |
 | m | laundering bound: ONE representation (a successor whose append would make chain length > `maxConfirmingCycles + 1` REFUSED at append, counter = `deferralRecordsSince(resetOfLoopId)` — records since the last reset head); `deferral-loop` record in the same critical section as the refusal is the SOLE trigger — replay derives the frozen state from the record, never by counting; while undispositioned: needs-owner, later boundaries unclean (standing note), chain frozen; exactly two exits (terminal outcome discharges; owner disposition via §14.10.3 op vocabulary — `close-terminal-outcome` DIRECTS the next drain (files nothing itself), `waive-receipt` is the ONLY owner route to refuse after freeze (receipt `refused`,`waived:true`+ownerActRef), `grant-new-window` resets on a new head retaining the ORIGINAL receipt, counter restarts only there); retired vocabulary (force-file/force-refuse/reset-chain-with-new-window) rejected at validation | `deferral.ts#capAndLoop/disposeLoop` | `gr-m-cap-is-records-since-reset-head`; `gr-m-frozen-until-disposition`; `gr-m-two-exits-only`; `gr-m-loop-record-sole-trigger` (a chain without a record is NOT frozen — replay must not invent state); `gr-m-retired-vocabulary-refused`; `gr-m-counter-per-generation` |
-| n | clean-predicate inputs consume the DERIVED receipt state, never deferral-record counts; any `deferred` receipt ⇒ owed work in `windowOf.cycle` ⇒ that cycle cannot finalize clean; current cycle discharged by the deferral record as evidence; NEVER a CLEAN boundary (least a converged final one) with any receipt deferred; standing note reported by every boundary of the ACTIVE GENERATION while nonterminal (C2-F3: same generation qualification as GR-l — after a `grant-new-window` reset only the active generation's notes are reported; prior-generation notes persist only in the historical boundaries that reported them, schema:11347ff), cleared at the first boundary after the terminal outcome lands; re-receipting a deferred submission is forbidden (re-admission reuses the original receipt+chain) | `deferral.ts#owedWorkInWindow/blocksClean/admissionReuse` | `gr-n-one-or-ten-block-clean`; `gr-n-standing-note-clears-after-outcome` (MINOR 6: GR- prefix convention); `gr-n-reset-drops-prior-gen-note` (C2-F3: post-reset boundaries carry ONLY active-generation notes — the counterexample where both generations' notes appear at once is refused); `gr-n-rereceipt-rejected-reuses-original`; `gr-n-boundary-appendable-never-clean` (G3-consumption half DEFERRED) |
+| n | clean-predicate inputs consume the DERIVED receipt state, never deferral-record counts; any `deferred` receipt ⇒ owed work in `windowOf.cycle` ⇒ that cycle cannot finalize clean; current cycle discharged by the deferral record as evidence; NEVER a CLEAN boundary (least a converged final one) with any receipt deferred; standing note reported by every boundary of the applicable window range while nonterminal — the boundaries whose window lies from the RECEIPT's original window through the (active-generation) tail's window (C3-F4: the obligation STARTS at the receipt's window; a boundary BEFORE the receipt exists never carries the note, schema:11142–11146 "from the receipt's original window"; forward-settlement carry-forward extends the range's tail, never its head), generation-qualified per GR-l — after a `grant-new-window` reset only the active generation's notes are reported; prior-generation notes persist only in the historical boundaries that reported them, schema:11347ff), cleared at the first boundary after the terminal outcome lands; re-receipting a deferred submission is forbidden (re-admission reuses the original receipt+chain) | `deferral.ts#owedWorkInWindow/blocksClean/admissionReuse` | `gr-n-one-or-ten-block-clean`; `gr-n-note-range-ends-at-receipt-window` (C3-F4: a boundary whose window precedes the receipt carries NO note; the first window-of-obligation boundary onward does); `gr-n-standing-note-clears-after-outcome` (MINOR 6: GR- prefix convention); `gr-n-reset-drops-prior-gen-note` (C2-F3: post-reset boundaries carry ONLY active-generation notes — the counterexample where both generations' notes appear at once is refused); `gr-n-rereceipt-rejected-reuses-original`; `gr-n-boundary-appendable-never-clean` (G3-consumption half DEFERRED) |
 | o | §14.14.7 non-goals enforced as test walls: no worker-spawn, no merge, no boundary verdict in any G5 module; integration refusal SHAPE only (the caller enforces); G5 mints no P13 exchange | `inventory.ts` non-goal assertions + `test/partition-scope-boundary.test.ts` | `gr-o-no-child-process-import` (source-scan: `src/partition/` imports only injected adapters); `gr-o-no-boundary-append` (source-scan: no boundary kind constructed); `gr-o-refusals-are-verdicts-not-effects` |
 
 **Trust-basis traceability:** G5 inherits G1's TA-1…TA-5; §14.14 adds
@@ -182,8 +206,14 @@ S5 writer's guarantee). Documentation-grade traceability table in
 
 ## Implementation order inside G5 (each step = own commit + tests green)
 
-1. `records.ts` (findings edit: eight G5 wire kinds + provenance rows) +
-   `scope.ts` (GR-a/d primitives) + the `intake.ts` scopeRefs flip —
+1. `records.ts` (findings edit: eight G5 wire kinds + provenance rows +
+   the widened `OriginRef` union) + `scope.ts` (GR-a/d primitives) +
+   the `intake.ts` scopeRefs flip + the originRef 3-key pin AND
+   `deferral.ts#validateActiveTailCitation` (the C3-F2 minimal
+   lineage validator — tail resolution for one citation at admission
+   time; step 1 closes the deferred-filing seam WITH its admission +
+   stale-tail vectors, no dependency on step 8's full state machine,
+   which EXTENDS this validator with generations/races/caps) —
    G1's deferred validation closes here; intake regression suite stays
    green (the opaque-carry vectors get updated in place, marked).
 2. `groups.ts` — GR-b/c; pure graph work, no adapters; fixtures named
@@ -211,7 +241,9 @@ S5 writer's guarantee). Documentation-grade traceability table in
    differential test (skips cleanly where git is unavailable, precedent:
    the 14 existing skips).
 8. `deferral.ts` — GR-l/m/n (last pure-state step; depends on snapshot's
-   windowOf and the records shapes; the race vectors are the hard ones).
+   windowOf and the records shapes; the race vectors are the hard ones;
+   EXTENDS step 1's `validateActiveTailCitation` with generations,
+   races, and the one-active-window chain linearity cap — C3-F2).
 9. `inventory.ts` — GR-o + totality + selfcheck hard-enable (Q4).
 
 Then: G5's own fresh-audit cycle(s) — detached terra, prompt built from
@@ -285,3 +317,11 @@ is met earlier — each cycle's findings are folded into the doc (v2, v3,
   against `records.ts:198` + the 2-key originRef pin, C2-F2 confirmed
   against `S5Log.appendUnit`, s5log.ts:1745). **Folded in v3 — cycle 3
   audits the v3 text.**
+- **Cycle 3 (gpt-6.1-terra, v3, session `g5map-c3-sess.jsonl`):**
+  verdict NOT CLEAN — 5 major + 1 minor (C3-F1..F5; the v2→v3 folds
+  were NOT reported as wrong; all five re-verified against schema/code
+  before folding — C3-F5 confirmed: wave-start ordering is list item 6
+  at schema:8572, the "rule 5" refs (incl. §14.14.5's own internal one
+  at ~11045) are stale, mapping now cites the rule by name; C3-F1
+  confirmed against schema:11114–11118 refusal-carries-viaDeferralId).
+  **Folded in v4 — cycle 4 audits the v4 text.**
