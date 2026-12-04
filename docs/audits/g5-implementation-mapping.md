@@ -1,6 +1,17 @@
 # G5 implementation mapping — §14.14 rules → code sites → test vectors
 
-**Status: DRAFT v8 (2026-12-05; v8 = fold of mapping-audit CYCLE 7
+**Status: DRAFT v9 (2026-12-05; v9 = fold of mapping-audit CYCLE 8
+(gpt-6.1-terra, on v8): 3 major — replay rule refined: the ref-
+EXISTENCE probe (ref-preferred/archive-fallback, schema:10946–10957)
+is store availability, NOT a re-run historical observation; my "never
+a git-ref read" overstated (C8-F1) / the policy-refusal shape requires
+the COMPLETE validated payload INLINE — one crash-atomic
+refusal+filing protocol, restart re-derives the filing from the
+refusal alone (C8-F2, schema:6722–6737) / class vectors now assert the
+evidence kind, the derivedFindingId formula output, the
+supervisor-derived/fromRefusalId backlink, filing contents, and a
+crash-recovery re-derivation vector (C8-F3). v8 = fold of
+mapping-audit CYCLE 7
 (gpt-6.1-terra, on v7): 2 major — the ninth kind gains the class-
 specific evidence fields + `derivedFindingId` (formula at
 schema:6729) and the derived human-review filing mapped as the ALREADY
@@ -128,11 +139,17 @@ closed 2026-12-03 at `a7957e0` (steps 1–9, mapping doc CLOSED CLEAN ×2).
   below); the pure modules never import `child_process`. Every adapter
   answer that cannot be verified is fail-closed.
 - **Replay rule, stated precisely (audit-folded, cycle-0 self-audit
-  finding 2):** replay NEVER re-runs an EXTERNAL OBSERVATION — a
-  git-ref read, a live `git diff`, a clock: those results exist only as
-  durable records (the G1 witness rule, applied to the delta gate).
-  Replay DOES re-verify RETAINED ARTIFACTS: a replay with no ref loads
-  the named bundle and RE-RUNS closure checks (1)–(4) AND the (5)
+  finding 2; C8-F1 refinement):** replay NEVER re-runs a HISTORICAL
+  EXTERNAL OBSERVATION — a live `git diff` of a worktree, a clock
+  read, a remote call: those results exist only as durable records
+  (the G1 witness rule, applied to the delta gate). Replay DOES do
+  STORE AVAILABILITY + OBJECT VERIFICATION: it checks whether the
+  retained per-episode ref EXISTS (an existence/availability probe of
+  the object store is NOT re-running a historical observation — the
+  contract's replay PREFERS the ref and falls back to the archive,
+  which requires exactly this probe, schema:10946–10957), and a
+  replay with no ref loads the named bundle and RE-RUNS closure
+  checks (1)–(4) AND the (5)
   bounds against the gate's recorded ids — ANY failure ⇒ `task-tip-lost`
   fail-closed (§14.14.4, v11 c9-M12). The two rules are complementary:
   observations are consumed, objects on disk are re-proven.
@@ -202,8 +219,16 @@ submissionId + `originRef`-position `{origin,receiptId,viaDeferralId}`
 + diagnosticCode + **C7-F1 class-specific fields (schema:8435–8436,
 8445–8469): `parse-or-schema` ⇒ refusal carries the RAW BLOB REF only
 (replay verifies bytes→digest, no parsed payload, no schema replay for
-this class); `policy` ⇒ refusal names the STORED VALIDATED PAYLOAD
-(v5 rules unchanged, deterministic filing); BOTH classes carry
+this class); `policy` ⇒ refusal carries the **COMPLETE validated source payload
+INLINE (the full submitted finding record: findingRef, claim,
+severity, route, surface, scopeRefs, affectedNorm, evidence refs —
+every field the derived filing needs), not a reference: the refusal +
+filing is ONE crash-atomic protocol with the refusal as commit point
+(schema:6722–6737) — a restart between the refusal's append and the
+derived filing MUST re-derive the filing from the refusal record
+alone; a content hash or external ref could not reconstruct it, and
+replay verifies the embedded payload validates against the finding
+schema + its digest**; BOTH classes carry
 `derivedFindingId` = `truncateToUlid(sha256(refusalId || "#filing"))`
 (schema:6729, the one identity formula); the mandated human-review
 filing is the separate supervisor-derived record with
@@ -273,7 +298,7 @@ G5 makes.
 | e | MANDATORY escape gate on the BASE-TO-TASK-TIP delta pre-integration — the GATE's base is never the merge result (both wrong bases are named in v4); **C4-F4: distinct from (not in conflict with) the contract's ADDITIONAL post-merge predicate (schema:10979–10982) that merge-result changes vs current head are confined to the union of the integrated tasks' authorized scopes — the pre-integration gate binds each task's delta to ITS authorization; the post-merge union check is a separate required predicate over the integrated result (`checkMergeResultScope`); both exist, neither replaces the other**; delta includes rename endpoints/additions/deletions/mode/type/**gitlink** (audit-folded, cycle-0 self-audit finding 4: a gitlink delta entry is a CLASSIFIED member of the delta, NOT an automatic refusal — an in-scope gitlink passes the gate, an out-of-scope gitlink is a scope-escape; the REFUSAL site for gitlinks is the separate ARCHIVAL reachability walk, GR-g, §14.14.4 D3-a), ambiguous renames OUT-of-scope (conservative); must be ⊆ effective authorization; unreadable tree / ambiguous classification ⇒ refuse `scope-escape` fail-closed; the gated tip identity payload (taskId/taskTip/taskTipTree/taskTipParents[]/taskBase, + scopeDigest) rides the P12 tested-candidate REQUEST, and — C2-F4, schema:10967 — after merge-tree it is the RESULTING CANDIDATE SHA that the gate result, the acceptance and the CAS bind to (the tip identity that passed the gate is the tip that integrates; a tip that moved between gate and integration RE-RUNS the gate, never inherits a pass; tip-binding and candidate-binding are two distinct bindings, both named, both substitution-tested) | `escape-gate.ts#gateTaskDelta` | `gr-e-clean-second-task-not-flagged` (the c2 false-refusal counterexample); `gr-e-escape-hidden-by-other-landing` (the c2 concealment counterexample — checked against the TASK delta, not head); `gr-e-ambiguous-rename-out-of-scope`; `gr-e-tip-moved-reruns-gate`; `gr-e-base-mismatch-refused`; `gr-e-gitlink-in-scope-passes`; `gr-e-gitlink-out-of-scope-is-escape`; `gr-e-merge-result-outside-union-escape` (cycle-1 finding 2: `checkMergeResultScope` on a merge diff touching a path no participant was authorized for); `gr-e-candidate-sha-vs-tip-sha-substitution` (finding 4: the post-merge candidate SHA, not the task-tip sha, is what acceptance/CAS bind — substituting either is refused) |
 | f | no silent rewriting: integration verifies the GATED COMMIT ITSELF (object id = recorded sha, tree = recorded taskTipTree, recorded parents unchanged; merge-tree consumes T; a NEW commit whose parent is T is an unchecked object, refused); `candidate-substitution` on rebased/amended/re-created task commit; `scopeDigest` over canonical serialization EXCLUDING the `scopeDigest` field computed by `canon.ts` (`tre-canonical-json/1` — NOT `fold.ts#canonicalJson`, finding 1), `tre-scope-digest/1`, bound with record id; history rewriting between gate and integration re-runs the delta gate | `escape-gate.ts#verifyGatedCommitIdentity` + `canon.ts#digestExcluding` | `gr-f-child-of-T-refused`; `gr-f-tree-mismatch-refused`; `gr-f-substitution-refused`; `gr-f-digest-excludes-self-field` (computable + stable); `gr-f-rewritten-tip-regates`; `gr-f-digest-nfc-equivalence` (decomposed vs precomposed Unicode in a scope path ⇒ identical digest bytes); `gr-f-digest-nfc-key-dup-refused` (two keys distinct pre-NFC, equal post-NFC ⇒ REFUSED per §14.12.3) |
 | g | object retention: per-episode ref from gate until integration/abandon, domain EXTENDS through the last replay depending on the gate; migration requires the ONE accepted archive form — prerequisite-free v3 git bundle; closure checks (1)–(5): header/tip match, recorded-identity presence, parent-list resolution (root vacuous only if `parents:[]` declared; merge extra parents), FULL RECURSIVE REACHABILITY in a store built from the bundle ALONE (padding tolerated, missing never), bounds; gitlink edge ⇒ archival REFUSAL with the tree path named (ref KEPT, gate stays ref-backed); publication-before-prune with sha256 re-verify; crash windows: orphan blob GC-eligible / ref-present harmless | `retention.ts#verifyBundleClosure/archiveAndPrune` | `gr-g-bundle-prerequisite-refused`; `gr-g-nested-blob-missing-refused` (the c9-M12 vector: passes (1)–(3), fails (4)); `gr-g-root-parents-empty-vacuous`; `gr-g-merge-second-parent-missing-refused`; `gr-g-gitlink-refusal-names-path` (classified BEFORE presence, c13); `gr-g-padding-tolerated`; `gr-g-publish-before-prune` (both crash windows); `gr-g-bounds-exceeded-keeps-ref` |
-| h | replay verification: no ref ⇒ load named bundle, re-run (1)–(4) AND (5) against the recorded ids, ANY failure (digest, missing object, header, prerequisite) ⇒ T unreadable ⇒ `task-tip-lost` fail-closed; no ref AND no valid archive ⇒ same | `retention.ts#replayVerify` | `gr-h-replay-reruns-bounds` (the v10 fix: over-bounds blob never sits loadable); `gr-h-no-ref-no-archive-task-tip-lost`; `gr-h-ref-preferred-archive-fallback` |
+| h | replay verification: no ref ⇒ load named bundle, re-run (1)–(4) AND (5) against the recorded ids, ANY failure (digest, missing object, header, prerequisite) ⇒ T unreadable ⇒ `task-tip-lost` fail-closed; no ref AND no valid archive ⇒ same | `retention.ts#replayVerify` | `gr-h-replay-reruns-bounds` (the v10 fix: over-bounds blob never sits loadable); `gr-h-no-ref-no-archive-task-tip-lost`; `gr-h-ref-preferred-archive-fallback` (C8-F1: the ref-EXISTENCE probe runs at replay — ref present ⇒ replay uses the ref's objects; ref absent ⇒ archive path — probe is store availability, not a re-run historical observation); |
 | i | durable escape event + resolution/waiver with SHAPE-SPECIFIC validation (audit-folded, cycle-0 finding 5): RESOLUTION record matching (escapeId existing+unresolved, taskId/authId equality with the escape record, owner authority) vs. WAIVER owner act (escapeId existing+unresolved + owner authority ONLY — the waiver act has no taskId/authId fields); mismatches refused at intake; states `open`/`resolved`/`waived` replay-derived; unresolved escapes are EPISODE-GLOBAL: every later boundary needs-owner until a valid resolution; own round stays unclean forever under resolution AND waiver; waiver ≠ resolution (factually unresolved stays); disproven authority ⇒ state recomputes to `open` for later boundaries + `disproven-authority` fault reported to the shared §14.12.3 machinery; blocks CLEAN closure, not boundary existence | `escapes.ts#foldEscapeStates/validateResolution/validateWaiver/authorityRecompute` | `gr-i-global-until-resolved` (cycle 1 escape still blocks cycle 3 — the v5 counterexample); `gr-i-own-round-forever-unclean`; `gr-i-waiver-distinct-from-resolution`; `gr-i-waiver-validates-without-taskid` (the finding-5 vector: the well-formed waiver act per §14.14.4 validates clean; a taskId-bearing waiver is malformed); `gr-i-resolution-mismatch-refused-at-intake`; `gr-i-act-consumption-one-for-one` (C1-F3: a resolution/waiver record with NO consuming §14.10.3 act, an act reused for two records, and a noteDigest-mismatched act are each refused/reported; the well-formed act↔record pair consumes clean); `gr-i-forged-act-recomputes-open` (fault handoff DEFERRED to G3); `gr-i-boundary-still-appendable` (no deadlock) |
 | j | `partition` record: wave-start event appended BEFORE the cycle's first fix dispatch; membership = open `code-fix` set over the full log prefix at `computedOverRecordId`, from FILED records (receipt alone never grants membership); late filings join the next wave via `windowOf`; safety precedence (a filed holder is a holder at every later boundary regardless of deferral); later closures never re-partition an admitted wave; the snapshot is cached-for-speed only, the cache is never an input; restart re-reads, a dispatch with no matching snapshot is refused (log-then-act) | `snapshot.ts#build/validate/recomputeForReplay` | `gr-j-membership-is-filing-not-receipt`; `gr-j-late-filing-next-wave`; `gr-j-two-cycle-budget-dispatches-filed` (the c3 counterexample); `gr-j-recompute-over-computedOverRecordId-only`; `gr-j-membership-append-atomic` (C1-F1; hardened C2-F2: implemented THROUGH `S5Log.appendUnit(make)` — the make-callback receives the LOCKED prefix, so the contract's atomicity is a real capability of the shipped API, s5log.ts:1745; the vector injects a filing BETWEEN an unlocked read and the append (the prohibited pattern) and shows the naive read-then-append admits a snapshot whose membership excludes a filing the log already ordered before its line — the test FAILS for read-then-append, PASSES for appendUnit; a before/after-only assertion is vacuous and is NOT this vector); `gr-j-closures-dont-repartition`; `gr-j-no-snapshot-dispatch-refused`; `gr-j-safety-precedence-deferral-keeps-holder` |
 | k | dispatch-authorization record per dispatch: revalidation drops closed/rejected/held members (skip events, snapshot never rewritten); RETAINED-SET scope function re-run from the retained set (late wildcard drop NARROWS, retained wildcard WIDENS to `["*"]`∩authority, either re-appends — the stale one authorizes nothing); dropped members' paths NOT authorized (touching one is a scope-escape); group dispatches only if every retained member is open `code-fix` and the intersection covers retained scopes — else refused + needs-owner, never silently widened; empty-after-drops ⇒ skipped whole; `dispatch-authorization-drop` owner op consumed one-for-one | `authorize.ts#revalidateAndAuthorize` | `gr-k-drop-narrows-scope`; `gr-k-retained-wildcard-widens`; `gr-k-stale-auth-authorizes-nothing`; `gr-k-dropped-path-touch-is-escape`; `gr-k-empty-group-skipped`; `gr-k-narrowed-needs-owner-not-widened` |
@@ -314,7 +339,19 @@ S5 writer's guarantee). Documentation-grade traceability table in
    + the C6-F1 class vectors (deferred malformed ⇒ refusal +
    derived human-review filing both drained; deferred policy-refused ⇒
    refusal + deterministic derived filing both drained — the three-class
-   table applies unchanged in the deferral's window) — no dependency
+   table applies unchanged in the deferral's window; **C8-F3: each
+   class vector ALSO asserts — malformed: the refusal carries the raw
+   BLOB ref and the derived filing QUOTES the raw bytes + schema error;
+   policy: the refusal carries the full validated payload inline and
+   the derived filing equals the deterministic pure function of it;
+   both: derivedFindingId equals the schema:6729 formula output, the
+   derived filing's originRef is
+   `{origin:"supervisor-derived", fromRefusalId}` back-pointing to the
+   refusal, and the derived filing's CONTENTS match the contract's
+   class description — plus the C8-F2 crash vector: append refusal,
+   crash before the filing, restart, re-derive the filing from the
+   refusal record alone and verify it against the schema + digest**;
+   an implementation missing any of these links fails the vector) — no dependency
    on step 8's full state machine, which
    EXTENDS this validator with generations/races/caps) —
    G1's deferred validation closes here; intake regression suite stays
@@ -470,3 +507,13 @@ is met earlier — each cycle's findings are folded into the doc (v2, v3,
   chain TAIL" — the v7 fold's "null or ULID" was MY error (carried
   from C2-F1's fold text). The v6 folds were NOT reported as wrong.
   **Folded in v8 — cycle 8 audits the v8 text.**
+- **Cycle 8 (gpt-6.1-terra, commit aaf52e3 (v8), session
+  `g5map-c8-sess.jsonl`):** verdict NOT CLEAN — 3 major (C8-F1..F3;
+  all re-verified before folding — C8-F1 against schema:10946–10957
+  (replay prefers ref / falls back to archive ⇒ the existence probe is
+  required); C8-F2 against schema:6722–6737 (the crash-atomic
+  refusal+filing protocol carries the complete validated payload — my
+  v8 fold's "names the stored validated payload" understated it);
+  C8-F3 is the vector-strengthening consequence of the same contract
+  text). The v7 folds were NOT reported as wrong.
+  **Folded in v9 — cycle 9 audits the v9 text.**
