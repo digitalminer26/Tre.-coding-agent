@@ -118,6 +118,37 @@ test("gr-a-canonical: anchors stripped, '.' removed, duplicate slashes collapsed
   assert.equal(canonicalPath("Src/x.ts"), "Src/x.ts");
 });
 
+// G5P-R9-2 fix (audit round-9 F2): §14.12.3 mandates NFC before any
+// comparison ("run on BOTH operands" — intake.ts:156), but
+// canonicalPath shipped without it (probe9: an NFD scope entry
+// intersected ok:true against an NFC deny — the fail-closed deny was
+// bypassed by spelling — and pathOverlap(NFD, NFC) = false split one
+// file's work into two groups). macOS checkouts are NFD, git trees
+// usually NFC. This pins the fold at the comparison basis.
+test("G5P-R9-2: canonicalPath/pathOverlap/intersectAuthority fold NFD and NFC spellings — a deny is never bypassed by spelling", () => {
+  const nfd = "docs/secré.ts".normalize("NFD"); // decomposed form
+  const nfc = "docs/secré.ts"; // composed form
+  assert.notEqual(nfd, nfc, "fixture: the two spellings are distinct code sequences");
+  assert.equal(canonicalPath(nfd), canonicalPath(nfc), "canonicalizer NFC-normalizes both spellings to one canonical path");
+  assert.equal(canonicalPath(nfd), nfc, "the canonical form is the NFC spelling");
+  assert.equal(pathOverlap(nfd, nfc), true, "NFD and NFC spellings of the SAME file overlap (was false ⇒ duplicate work groups)");
+  // the probe9 vector: NFD scope entry, NFC deny prefix — fail closed.
+  const res = intersectAuthority(
+    { wildcard: false, paths: [canonicalPath(nfd)] },
+    { allow: ["docs"], deny: ["docs/secré.ts"] },
+  );
+  assert.deepEqual(res, { ok: false, unauthorized: ["docs/secré.ts"] }, "the denied file is refused regardless of the entry's spelling");
+  // the inverse direction: an NFD-spelled deny catches the NFC scope entry.
+  const res2 = intersectAuthority(
+    { wildcard: false, paths: [canonicalPath(nfc)] },
+    { allow: ["docs"], deny: [nfd] },
+  );
+  assert.equal(res2.ok === false, true, "an NFD deny denies the NFC scope entry too (both operands normalize)");
+  // mixed spellings of one entry fold to ONE union member (duplicate-key folding).
+  const u = canonicalUnion([[nfd, nfc]]);
+  assert.deepEqual([...u.paths], [nfc], "NFD and NFC entries of one path are ONE union member, not two");
+});
+
 test("gr-a-overlap: file-granular prefix containment both directions; sibling names never overlap", () => {
   assert.equal(pathOverlap("src", "src/x.ts"), true, "directory covers the file");
   assert.equal(pathOverlap("src/x.ts", "src"), true, "containment is symmetric");
@@ -1256,4 +1287,116 @@ test("c6-f3-record-hostile (audit cycle 6, F3): the EXPORTED checker never throw
   let f3: string[] = [];
   assert.doesNotThrow(() => { f3 = deferralRefusalWireFails(hostile2, m.line); });
   assert.ok(f3.includes("intakeError") || f3.includes("record-hostile"), "intakeError proxy fails closed: " + f3.join(","));
+});
+
+// G5P-R8-1 fix (audit round-8 F1): canonicalUnion's documented order is
+// UTF-8 BYTE order, but the sort was the default (UTF-16 code-unit)
+// comparator. A supplementary-plane path (emoji, U+1F600 → surrogate
+// pair D83D DE00, leading unit 0xD83D) sorts BELOW a BMP private-use
+// path (U+E000 → 0xE000) in UTF-16 order, but ABOVE it in UTF-8 byte
+// order (F0-prefixed 4-byte sequence vs ED-prefixed 3-byte). This pins
+// the byte-order form explicitly; the old comparator failed it.
+test("G5P-R8-1: canonicalUnion sorts supplementary-plane paths in UTF-8 byte order, not UTF-16", () => {
+  const u = canonicalUnion([["Afile", "\uE000file", "😀file", "zfile", "a"]]);
+  assert.equal(u.wildcard, false);
+  // UTF-8 byte order: "Afile" < "a" < "zfile" < "\uE000file"(ED…) < "😀file"(F0…)
+  assert.deepEqual(
+    [...u.paths],
+    ["Afile", "a", "zfile", "\uE000file", "😀file"],
+    "byte order (not the default UTF-16 order, which would hoist 😀file below \\uE000file)",
+  );
+  // the default comparator demonstrably disagreed (mutation sentinel):
+  const naive = ["Afile", "a", "zfile", "\uE000file", "😀file"].slice().sort();
+  assert.notDeepEqual(naive, [...u.paths], "the pinned order must differ from UTF-16 default sort");
+});
+
+// G5P-R10-1 fix (flash audit round-10 F1): authority prefixes were
+// NFC-normalized but NOT segment-canonicalized, while scope paths
+// arrive fully canonical — an equivalent deny spelling (`src/./secret`,
+// `src//secret`) matched nothing and the deny was bypassed by PATH
+// SPELLING (probe: intersectAuthority over scope ["src/secret/file"]
+// with deny ["src/./secret"] returned ok:true). Authority entries now
+// ride the same canonicalPath; a root-canonicalizing deny (".") is
+// deny-ALL fail-closed, a root-canonicalizing allow grants nothing.
+test("G5P-R10-1: authority prefixes are segment-canonicalized — a deny is never bypassed by spelling", () => {
+  const scope = canonicalUnion([["src/secret/file"]]);
+  for (const denyForm of ["src/./secret", "src//secret", "./src/secret"]) {
+    const res = intersectAuthority(scope, { allow: ["src"], deny: [denyForm] });
+    assert.equal(res.ok, false, `deny "${denyForm}" must refuse the path beneath it (was a spelling bypass)`);
+  }
+  // A nested deny under a canonicalized spelling drops the allow whole
+  // in the wildcard case too (the F1/F2 cycle-1/2 drop rule).
+  const wild = intersectAuthority({ wildcard: true, paths: ["*"] }, { allow: ["src"], deny: ["src/./secret"] });
+  assert.equal(wild.ok, true);
+  if (!wild.ok) throw new Error("unreachable: drop rule keeps the wildcard case ok");
+  assert.deepEqual(wild.effective, [], "allow src is dropped whole: deny src/./secret is nested in it");
+  assert.deepEqual(wild.excluded, ["src"]);
+  // A root-canonicalizing DENY ("." = the repo root) denies everything,
+  // fail-closed — in both scope modes.
+  const wildAll = intersectAuthority({ wildcard: true, paths: ["*"] }, { allow: ["src", "docs"], deny: ["."] });
+  if (!wildAll.ok) throw new Error("unreachable");
+  assert.deepEqual(wildAll.effective, [], "a root deny drops every allow prefix");
+  const concreteAll = intersectAuthority(canonicalUnion([["a.ts"]]), { allow: ["*"], deny: ["./"] });
+  assert.equal(concreteAll.ok, false, "a root deny makes every concrete path unauthorized");
+  // A root-canonicalizing ALLOW grants NOTHING (fail-closed in the
+  // authorization direction — the empty-prefix allow is never a "*"
+  // by accident of normalization).
+  const rootAllow = intersectAuthority(canonicalUnion([["a.ts"]]), { allow: ["."], deny: [] });
+  assert.equal(rootAllow.ok, false, "a root allow does NOT authorize a concrete path");
+  // Equivalence check: canonical spellings keep working unchanged.
+  const okCase = intersectAuthority(scope, { allow: ["src"], deny: ["src/other"] });
+  assert.equal(okCase.ok, true);
+  assert.deepEqual(okCase.effective, ["src/secret/file"]);
+});
+
+// G5P-R11-1 fix (terra audit round-6 F1): the round-10 canonicalization
+// removed `.` segments but RETAINED `..` (canonicalPath's validated-
+// input domain never carries it), so a deny spelled `src/tmp/../secret`
+// was prefix-distinct from canonical `src/secret` — the deny bypass
+// reopened one spelling over. `..` in an authority entry now fails
+// closed on its side: deny => deny-ALL, allow => grants nothing and
+// is reported in excluded.
+test("G5P-R11-1: a '..'-bearing authority entry fails closed — never silently ignored", () => {
+  const scope = canonicalUnion([["src/secret/file"]]);
+  for (const denyForm of ["src/tmp/../secret", "x/..", "../src"]) {
+    const res = intersectAuthority(scope, { allow: ["src"], deny: [denyForm] });
+    assert.equal(res.ok, false, `deny "${denyForm}" must refuse (uninterpretable denial = deny-all)`);
+  }
+  const wild = intersectAuthority({ wildcard: true, paths: ["*"] }, { allow: ["src", "docs"], deny: ["a/../a"] });
+  assert.equal(wild.ok, true);
+  assert.deepEqual(wild.effective, [], "an uninterpretable deny drops every allow");
+  // A malformed ALLOW grants nothing and is REPORTED (never vanishes).
+  const badAllow = intersectAuthority({ wildcard: true, paths: ["*"] }, { allow: ["x/..", "docs"], deny: [] });
+  assert.equal(badAllow.ok, true);
+  assert.deepEqual(badAllow.effective, ["docs"], "the '..'-allow contributes nothing to effective");
+  assert.deepEqual(badAllow.excluded, ["x/.."], "the malformed grant is reported for escalation");
+  // Concrete-scope mode: a malformed allow leaves the path unauthorized
+  // (no grant exists that covers it) — fail-closed.
+  const concrete = intersectAuthority(scope, { allow: ["src/./../src"], deny: [] });
+  assert.equal(concrete.ok, false, "a '..'-bearing allow never authorizes a concrete path");
+});
+
+// G5P-R12-1 fix (terra audit round-7 F1): an allow entry that
+// CANONICALIZES to "" (".", "./x/..") is root — it grants nothing —
+// but the wildcard branch returned it in `effective` as the empty-
+// string prefix. It is now excluded (reported, never effective),
+// matching the R10-1 promise for root-canonicalizing allows.
+test("G5P-R12-1: a root-canonicalizing allow is excluded from effective, never an empty prefix", () => {
+  const wild = intersectAuthority({ wildcard: true, paths: ["*"] }, { allow: [".", "src"], deny: [] });
+  assert.equal(wild.ok, true);
+  assert.deepEqual(wild.effective, ["src"], "the root-grant never appears as an empty effective prefix");
+  assert.deepEqual(wild.excluded, ["."], "the root-grant is reported (original spelling) for escalation");
+  // Root-grant alone: effective is empty, refusal is NOT the posture (nothing was granted).
+  const alone = intersectAuthority({ wildcard: true, paths: ["*"] }, { allow: ["./x/.."], deny: [] });
+  assert.equal(alone.ok, true);
+  assert.deepEqual(alone.effective, []);
+  assert.deepEqual(alone.excluded, ["./x/.."]);
+  // Concrete scope was already fail-closed here — regression pin.
+  const concrete = intersectAuthority(canonicalUnion([["src/x.ts", "a/y.ts"]]), { allow: ["."], deny: [] });
+  assert.equal(concrete.ok, false, "a root-grant covers no concrete path");
+  // NFD/NFC insensitive: "。<fullwidth?>" stays simple — use composed/decomposed '.' variants via NFC no-op plus deny interplay: a deny-all still wins over mixed allows.
+  const mixed = intersectAuthority({ wildcard: true, paths: ["*"] }, { allow: [".", "docs"], deny: ["docs/secret"] });
+  assert.equal(mixed.ok, true);
+  assert.deepEqual(mixed.effective, [], "nested-deny drops docs; root-grant is excluded, not effective");
+  assert.deepEqual(mixed.excluded, [".", "docs"]);
 });

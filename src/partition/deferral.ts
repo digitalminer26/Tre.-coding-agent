@@ -136,12 +136,11 @@ export function resolveChain(
   }
   // Linear + acyclic (each node one parent, parents strictly
   // earlier): the tail is the unique node no member names.
+  // G5P-R9-4 fix (audit round-9 F4, dead code): the loop below is
+  // the operative leaf computation; the old O(n²) tail-walk here was
+  // fully overwritten by it and never decided anything — removed.
   const roots = members.filter((e) => e.deferralOf === null);
   if (roots.length !== 1) return { ok: false, reason: "chain-broken" };
-  let tail = roots[0]!;
-  for (const e of members) {
-    if (e.deferralOf === tail.id) tail = e;
-  }
   // Linear + acyclic (each node one parent, parents strictly
   // earlier): the tail is the unique member no other member
   // extends (exactly one leaf in a linear chain).

@@ -133,8 +133,17 @@ export function splitAnchor(entry: string): { path: string; anchor: string | nul
  * "`validateScopeRef` admits it" described the pre-M6 behavior and
  * was FALSE of the shipped code (audit cycle 2 minor).
  */
+// G5P-R9-2 fix (audit round-9 F2): §14.12.3 mandates NFC before ANY
+// comparison and intake.ts applies it to BOTH operands; this
+// canonicalizer shipped without it. macOS checkouts are NFD, git
+// trees usually NFC, so an NFD scope entry did not intersect against
+// an NFC deny prefix — the fail-closed deny was bypassed by SPELLING,
+// and pathOverlap(NFD, NFC) = false split one file's work into two
+// groups. NFC-normalize the entry up front: mixed spellings fold to
+// ONE canonical path (the same duplicate-folding canonicalUnion
+// already performs), never into two comparison operands.
 export function canonicalPath(entry: string): string {
-  const { path } = splitAnchor(entry);
+  const { path } = splitAnchor(entry.normalize("NFC"));
   const segs: string[] = [];
   for (const seg of path.split("/")) {
     if (seg === "" || seg === ".") continue;
@@ -185,6 +194,21 @@ export interface CanonicalUnion {
  * (byte order — the same total ordering the canonicalizer uses for
  * keys).
  */
+// G5P-R8-1 fix (audit round-8 F1): the canonical union's documented
+// order is BYTE order (docs/11 §14.14 — "byte order (not locale
+// collation)", the same total ordering canon.ts uses for object keys
+// via its `utf8Less`). The default `Array.prototype.sort()` compares
+// UTF-16 code units: for a path set mixing a supplementary-plane
+// character (emoji, CJK ext, private-use above U+FFFF) with BMP
+// characters the two orders DIVERGE (U+1F600 leads with surrogate
+// D83D < U+E000 in UTF-16, but F0-prefixed UTF-8 sorts AFTER the
+// ED-prefixed U+E000 bytes), so the scope digests derived from this
+// set were not the byte-order digests the contract guarantees.
+// Explicit UTF-8 byte comparison, duplicated here (island posture:
+// canon.ts's comparator is private and this module imports nothing).
+const utf8Less = (a: string, b: string): number =>
+  Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+
 export function canonicalUnion(memberScopeRefs: readonly (readonly string[])[]): CanonicalUnion {
   if (memberScopeRefs.some((refs) => refs.length === 0)) {
     return { wildcard: true, paths: ["*"] };
@@ -196,7 +220,7 @@ export function canonicalUnion(memberScopeRefs: readonly (readonly string[])[]):
       if (c !== "") set.add(c);
     }
   }
-  return { wildcard: false, paths: [...set].sort() };
+  return { wildcard: false, paths: [...set].sort(utf8Less) };
 }
 
 /* ================= authority intersection (GR-d) ==================== */
@@ -259,6 +283,59 @@ export function intersectAuthority(
   scope: CanonicalUnion,
   authority: EpisodeAuthority,
 ): IntersectResult {
+  // G5P-R9-2 fix (audit round-9 F2): authority entries are normalized
+  // here too (both-operand NFC). Producers may hand us NFD spellings
+  // (a policy file written on macOS), and every comparison below runs
+  // over NFC canonical scope paths — comparing an NFC scope against
+  // an un-normalized deny is the exact bypass the probe exploited.
+  // G5P-R10-1 fix (flash audit round-10 F1): NFC alone was NOT the
+  // whole comparison basis. Scope paths arrive fully canonicalized
+  // (`canonicalPath`: `.` segments removed, duplicate slashes
+  // collapsed), so an authority prefix spelled `src/./secret` or
+  // `src//secret` was prefix-DISTINCT from canonical `src/secret`
+  // and the deny was bypassed by PATH SPELLING (probe:
+  // intersectAuthority(canonicalUnion([["src/secret/file"]]),
+  // {allow:["src"],deny:["src/./secret"]}) returned ok:true).
+  // Authority entries now go through the SAME canonicalization as
+  // scope paths (NFC + segment normalization), with one carve-out:
+  // the wildcard `"*"` is a marker, not a path, and survives
+  // verbatim. An entry that canonicalizes to EMPTY (e.g. ".",
+  // "./x/..") denotes the repo root: as a DENY it covers EVERY
+  // path (fail-closed — dropping it silently would turn a
+  // malformed deny-all into no-deny); as an ALLOW it covers
+  // NOTHING (the empty-prefix allow grants nothing, fail-closed in
+  // the authorization direction).
+  // G5P-R11-1 fix (terra audit round-6 F1): canonicalPath REMOVES `.`
+  // segments but RETAINS `..` (its validated-input contract never has
+  // `..`; validateScopeRef refuses it at finding intake). Authority
+  // entries never pass validateScopeRef, so a deny spelled
+  // `src/tmp/../secret` stayed prefix-DISTINCT from canonical
+  // `src/secret` and the deny was bypassed AGAIN — one round after
+  // the F1 fix (probe: intersectAuthority over scope
+  // ["src/secret/file"], allow ["src"], deny ["src/tmp/../secret"]
+  // returned ok:true; deny "x/.." failed to deny the root).
+  // Resolution is deliberately NOT attempted (an unresolvable mix of
+  // `..` is exactly what must not be interpreted); instead the
+  // malformed entry fails closed on its side of the ledger: a
+  // `..`-containing DENY is treated as deny-ALL (an uninterpretable
+  // never-authorize clause may never authorize anything by being
+  // ignored), a `..`-containing ALLOW grants NOTHING and is dropped
+  // into `excluded` (an uninterpretable grant is no grant).
+  const hasDotDot = (entry: string): boolean =>
+    (entry.normalize("NFC").split("#")[0] ?? "").split("/").some((s) => s === "..");
+  const canonAuth = (entry: string): string =>
+    entry === "*" ? "*" : canonicalPath(entry.normalize("NFC"));
+  const allowMalformed = authority.allow.filter((a) => a !== "*" && hasDotDot(a));
+  const allow = authority.allow.filter((a) => !(a !== "*" && hasDotDot(a))).map(canonAuth);
+  const denyRaw = authority.deny.map(canonAuth);
+  // A deny that canonicalizes to "" OR carries a `..` segment denies
+  // the repo (root-denial or uninterpretable denial): fail-closed as
+  // deny-all — wildcard branch drops every allow, concrete branch
+  // makes every path unauthorized.
+  const denyAll =
+    denyRaw.some((d) => d === "") ||
+    authority.deny.some((d) => d !== "*" && hasDotDot(d));
+  const deny = denyAll ? ["*"] : denyRaw;
   if (scope.wildcard) {
     // F1 fix (audit cycle 1, CRITICAL): a nested deny (deny INSIDE an
     // allow prefix) CANNOT be represented as subtraction over
@@ -278,21 +355,47 @@ export function intersectAuthority(
     // dropped whole and reported.
     const drops = (a: string): boolean =>
       a === "*"
-        ? authority.deny.length > 0
-        : authority.deny.some((d) => covered(a, d) || covered(d, a));
-    const excluded = authority.allow.filter(drops).sort();
-    const effective = authority.allow.filter((a) => !drops(a)).sort();
+        ? deny.length > 0
+        : deny.some((d) => covered(a, d) || covered(d, a));
+    // G5P-R8-1 fix: byte-order sort (see `utf8Less` above) — these
+    // lists feed the effective-scope digests just like `canonicalUnion`.
+    // G5P-R11-1: a malformed (`..`-bearing) allow grants nothing and
+    // is REPORTED in excluded, so the caller escalates — silently
+    // vanishing an authority clause is the same failure the F5
+    // malformed-filing policy refuses.
+    // G5P-R12-1 fix (terra audit round-7 F1): an allow entry that
+    // CANONICALIZES to "" (".", "./x/..") is the root-grant case the
+    // R10-1 comment promises grants NOTHING — but it was returned in
+    // `effective` as the empty-string prefix (probe: allow [".","src"]
+    // over the wildcard scope returned effective ["","src"]), letting
+    // a downstream digest read "" as an ordinary scope entry. It is
+    // now excluded exactly like a `..`-malformed grant (reported,
+    // never effective). The concrete-scope branch was already
+    // fail-closed here (an empty prefix covers no path).
+    // `excluded` reports the ORIGINAL spelling (a caller escalating
+    // a clause must see what the policy file said — not the empty
+    // string it collapsed to), so the raw entries are paired here.
+    const rootRaw = authority.allow
+      .filter((a) => a !== "*" && !hasDotDot(a) && canonAuth(a) === "")
+      .map((a) => a.normalize("NFC"));
+    const excluded = [
+      ...allow.filter((a) => a !== "" && drops(a)),
+      ...rootRaw,
+      ...allowMalformed.map((a) => a.normalize("NFC")),
+    ].sort(utf8Less);
+    const effective = allow.filter((a) => a !== "" && !drops(a)).sort(utf8Less);
     return { ok: true, effective, excluded };
   }
   const unauthorized: string[] = [];
   for (const p of scope.paths) {
-    const allowed = authority.allow.some((a) => covered(a, p));
+    const allowed = allow.some((a) => covered(a, p));
     // deny touching: a deny that covers p (or IS covered by p —
     // p's subtree contains a denied region) makes p unauthorized
     // fail-closed.
-    const denied = authority.deny.some((d) => covered(d, p) || (p !== "*" && covered(p, d)));
+    const denied = deny.some((d) => covered(d, p) || (p !== "*" && covered(p, d)));
     if (!allowed || denied) unauthorized.push(p);
   }
-  if (unauthorized.length > 0) return { ok: false, unauthorized: unauthorized.sort() };
-  return { ok: true, effective: [...scope.paths].sort(), excluded: [] };
+  // G5P-R8-1 fix: byte-order sort on every scope list this function returns.
+  if (unauthorized.length > 0) return { ok: false, unauthorized: unauthorized.sort(utf8Less) };
+  return { ok: true, effective: [...scope.paths].sort(utf8Less), excluded: [] };
 }

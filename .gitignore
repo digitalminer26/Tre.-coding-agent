@@ -165,3 +165,4 @@ tmp/
 
 # Isolated adjudication mutation workspaces (may survive SIGKILL).
 .tre/adjudicate-mutation-scratch/
+.staging/

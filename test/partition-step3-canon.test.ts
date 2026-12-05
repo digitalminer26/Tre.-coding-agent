@@ -458,3 +458,26 @@ test("G5P-R2-4: documents deeper than 256 refuse with too-deep at both doors; 25
   for (let i = 0; i < 256; i++) boundary = [boundary];
   assert.equal(canonicalValue(boundary), "[".repeat(256) + "1" + "]".repeat(256));
 });
+
+// G5P-R9-3 fix (audit round-9 F3): the §14.12.3 "closed without
+// excluding money" sentence is amended (docs/11, same section) to
+// DECLARE the boundary exclusion: doubles whose shortest-roundtrip
+// spelling is exponential (0<|x|<1e-6 — finer than micro-scale, the
+// provider-ingest conversion rounds such amounts to whole
+// micro-USD BEFORE canonicalization — and |x|≥1e21 past the scaled
+// 2^53−1 bound) are OUT OF DOMAIN, refused fail-closed at intake
+// (the wave-start `ts` screen calls canonicalValueToken, which
+// refuses exactly these) rather than silently re-spelled into a
+// lossy fixed-point form. This test pins the declared domain edges.
+test("G5P-R9-3: the declared out-of-domain set is refused fail-closed; the closed form includes every in-domain micro-scaled value", () => {
+  // Boundary just INSIDE the domain: still represents, and exactly.
+  assert.equal(canonicalValue(0.000001), "0.000001", "smallest in-domain positive micro-unit");
+  assert.equal(canonicalValue(-0.000001), "-0.000001");
+  assert.equal(canonicalValue(Number.MAX_SAFE_INTEGER), String(Number.MAX_SAFE_INTEGER), "2^53−1 integer bound");
+  // Out of domain, both directions of the declared exclusion:
+  assert.throws(() => canonicalValue(0.0000005), (e: unknown) => e instanceof CanonError, "sub-micro double is declared out-of-domain (provider amounts convert to micro-USD before canonicalization)");
+  assert.throws(() => canonicalValue(1e21), (e: unknown) => e instanceof CanonError, "≥1e21 is past the scaled bound");
+  // refusal is a NAMED CanonError at intake-screen time — never a raw
+  // throw class that could escape a caller's malformed-args funnel.
+  assert.throws(() => canonicalValue(0.0000005), CanonError);
+});

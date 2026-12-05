@@ -8083,7 +8083,18 @@ fraction; if the fraction becomes empty, write the integer form (so
 `-0.0…` normalize to `0`; no exponent ever. This is a bijection on
 values: two source forms canonicalize equal iff their scaled integers
 are equal, so the shortest-roundtrip-decimal ambiguity is closed
-without excluding money. Equality, comparison and folding in §14.13
+without excluding money. G5P-R9-3 amend (audit round-9 F3): "without
+excluding money" means no currency-valued amount INSIDE the closed
+domain (fixed-point, ≤6 fractional digits, scaled magnitude
+≤2^53−1) is excluded; the domain's boundaries ARE a declared
+exclusion — doubles whose shortest-roundtrip spelling is exponential
+(0<|x|<1e-6 finer than micro-scale, |x|≥1e21 past the scaled bound)
+are OUT OF DOMAIN for precision/range reasons independent of their
+spelling, refused fail-closed (provider amounts that fine convert to
+the nearest micro-USD integer by the provider-ingest rule BEFORE
+canonicalization, so real spend is never stranded), and the arg
+screens (e.g. wave-start `ts`) refuse such values at intake, not at
+digest time. Equality, comparison and folding in §14.13
 operate on the scaled integer;
 booleans; null; arrays (order SIGNIFICANT,
 serialized as-is); objects (duplicate keys — raw OR post-NFC —

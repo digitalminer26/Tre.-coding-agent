@@ -83,9 +83,11 @@ import { buildGroups, type GroupableFinding } from "./groups.js";
 import { validateScopeRef, validateScopeRefs } from "./scope.js";
 import {
   ENVELOPE_SCHEMA,
+  ROUTE_CLOSED_SET,
   UPDATE_TO_CLOSED_SET,
   type AffectedNorm,
   type PartitionRecord,
+  type Route,
 } from "../findings/records.js";
 import type { UnitResult } from "../findings/s5log.js";
 
@@ -208,7 +210,7 @@ export interface Membership {
    *  durable log is an INTEGRITY failure — silently dropping it would
    *  delete an obligation from the wave. Consumers (buildPartitionRecord,
    *  recomputeForReplay) refuse the whole snapshot on a non-empty list. */
-  readonly malformed: readonly { id: string; reason: "invalid-scope-refs" | "invalid-affected-norm" | "unknown-update-to" | "ghost-finding-id" }[];
+  readonly malformed: readonly { id: string; reason: "invalid-scope-refs" | "invalid-affected-norm" | "unknown-update-to" | "ghost-finding-id" | "invalid-route" | "invalid-finding-id" }[];
 }
 
 /** R6 shape check: null (pure-code) or {doc:string, anchor:string,…}. */
@@ -246,16 +248,24 @@ export function computeMembership(prefix: readonly PrefixRecord[]): Membership {
   // are untouched: first-occurrence only, so transport redeliveries
   // stay inert exactly like duplicate filings.
   const closed = new Set<string>();
-  // filed (first-occurrence) finding ids, built before the update
-  // pass so the ghost screen reads the same first-wins set as
-  // membership itself.
+  // G5P-R7-1 fix (audit round-4 F1): filings and updates are walked
+  // in ONE log-order pass. The old two-pass form built the entire
+  // filedIds set first, so an update PRECEDING its target filing
+  // ([update(f -> accepted-fix), filing(f)]) passed the ghost screen
+  // and silently removed the later filing from the wave — an effect
+  // ordering the schema forbids: an update must reference an
+  // EXISTING finding (docs/11:2815-2817), i.e. filed EARLIER in the
+  // log. Now a target is only "filed" once its filing line has been
+  // passed; an update naming a target not yet filed is malformed
+  // (ghost-finding-id) and never applied as a closure.
   const filedIds = new Set<string>();
-  for (const r of prefix) {
-    if (r.kind === "audit-finding" && typeof r.id === "string") filedIds.add(r.id);
-  }
   const updateMalformed: { id: string; reason: "unknown-update-to" | "ghost-finding-id" }[] = [];
   const updateBadSeen = new Set<string>();
   for (const r of prefix) {
+    if (r.kind === "audit-finding") {
+      if (typeof r.id === "string" && r.id !== "") filedIds.add(r.id); // G5P-R11-2: an empty id is no identity
+      continue;
+    }
     if (r.kind !== "audit-finding-update") continue;
     const ghost = !(typeof r.findingId === "string" && filedIds.has(r.findingId));
     const badTo = !isClosedUpdateTo(r.to);
@@ -275,14 +285,39 @@ export function computeMembership(prefix: readonly PrefixRecord[]): Membership {
 
   const memberIds: string[] = [];
   const excluded: { id: string; reason: "route-not-code-fix" | "closed" }[] = [];
-  const malformed: { id: string; reason: "invalid-scope-refs" | "invalid-affected-norm" | "unknown-update-to" | "ghost-finding-id" }[] = [];
+  const malformed: { id: string; reason: "invalid-scope-refs" | "invalid-affected-norm" | "unknown-update-to" | "ghost-finding-id" | "invalid-route" | "invalid-finding-id" }[] = [];
   const seen = new Set<string>();
   for (const r of prefix) {
-    if (r.kind !== "audit-finding" || typeof r.id !== "string") continue;
+    if (r.kind !== "audit-finding") continue;
+    // G5P-R11-2 fix (terra audit round-6 F2): a filing whose `id` is
+    // missing, empty, or non-string used to `continue` PAST both
+    // walks — a purported obligation silently evaporated from the
+    // wave and from the closure ledger (an update could never target
+    // it either). A durable filing without a usable id is a wire
+    // fault: malformed (refuse the snapshot), never an exclusion.
+    // Reported under the closest printable identity the record has.
+    if (typeof r.id !== "string" || r.id === "") {
+      malformed.push({
+        id: typeof r.id === "string" ? r.id : String(r.id),
+        reason: "invalid-finding-id",
+      });
+      continue;
+    }
     if (seen.has(r.id)) continue; // redelivery: first filing position wins
     seen.add(r.id);
+    // G5P-R8-1 fix (audit round-5 terra F1): the route is a CLOSED
+    // wire set (code-fix | human-review, records.ts:118, schema 2633).
+    // A route OUTSIDE that set is a wire fault on a durable filing —
+    // the old posture classified it as a routine `route-not-code-fix`
+    // exclusion, so a typo'd ("codef-ix") or missing route silently
+    // dropped a potential obligation out of the wave with no
+    // integrity refusal. Closed-set violation => malformed.
     if (r.route !== "code-fix") {
-      excluded.push({ id: r.id, reason: "route-not-code-fix" });
+      if (ROUTE_CLOSED_SET.includes(r.route as Route)) {
+        excluded.push({ id: r.id, reason: "route-not-code-fix" });
+        continue;
+      }
+      malformed.push({ id: r.id, reason: "invalid-route" });
       continue;
     }
     if (closed.has(r.id)) {
@@ -411,6 +446,16 @@ export function buildPartitionRecord(
   computedOverRecordId: string,
 ): { record: PartitionRecord; membership: Membership } {
   checkArgs(args);
+  // G5P-R3-F2 fix (audit round-3 F2): a partition id that collides
+  // with ANY id in the anchored prefix (not just another partition)
+  // used to build cleanly, then poison every downstream dup screen
+  // (findDuplicateRecordId refuses on ANY duplicate id), permanently
+  // bricking the episode's wave path. Refuse at construction — the
+  // retry path below matches kind==="partition" only, so the guard
+  // belongs here, before any derivation.
+  if (log.some((r) => r.id === args.id)) {
+    throw new WaveStartArgsError(`integrity: record id "${args.id}" already stands in the log — a partition id is never reused (not even across kinds)`);
+  }
   // G5P-R1-2 fix (audit round-2 F2): duplicate ids are an integrity
   // fault screened BEFORE any id-indexed derivation (see
   // findDuplicateRecordId); construction refuses, nothing appended.
@@ -645,6 +690,15 @@ const PARTITION_GROUP_FIELDS: readonly string[] = ["members", "scope"];
 
 export function closedWireShapeErrors(rec: PartitionRecord): string[] {
   const errors: string[] = [];
+  // G5P-R10-2 fix (flash audit round-10 F2): replay's door must never
+  // throw on a malformed record — `Object.keys(null)` threw a TypeError
+  // out of recomputeForReplay instead of returning the advertised
+  // integrity failure (probe: recomputeForReplay(null, []) threw
+  // "Cannot convert undefined or null to object"). A non-object is a
+  // wire fault, reported as one.
+  if (rec === null || typeof rec !== "object" || Array.isArray(rec)) {
+    return ["wire shape: the supplied partition record is not a plain object"];
+  }
   for (const key of Object.keys(rec)) {
     if (!PARTITION_WIRE_FIELDS.includes(key)) {
       errors.push(`wire shape: unknown top-level field "${key}" on partition "${String((rec as { id?: unknown }).id)}"`);
@@ -870,6 +924,15 @@ export function recomputeForReplay(
  */
 export function validatePartitionRecord(rec: PartitionRecord): { ok: boolean; errors: string[] } {
   const errors: string[] = [];
+  // G5P-R10-2 fix (flash audit round-10 F2): the documented contract is
+  // "never throws on a malformed record — returns {ok:false, errors}"
+  // (the F6 fix pinned it for group shapes), but the field screens
+  // below dereference the top level, so validatePartitionRecord(null)
+  // threw "Cannot read properties of null (reading 'kind')" (probe).
+  // A non-object is a wire fault like any other: report, don't throw.
+  if (rec === null || typeof rec !== "object" || Array.isArray(rec)) {
+    return { ok: false, errors: ["the supplied partition record is not a plain object"] };
+  }
   if (rec.kind !== "partition") errors.push(`kind is "${String(rec.kind)}", expected "partition"`);
   if (rec.schema !== ENVELOPE_SCHEMA) errors.push(`schema is "${String(rec.schema)}", expected "${ENVELOPE_SCHEMA}"`);
   if (typeof rec.id !== "string" || rec.id === "") errors.push("id must be a non-empty string");
@@ -946,7 +1009,12 @@ export function validatePartitionRecord(rec: PartitionRecord): { ok: boolean; er
 
 export type DispatchBinding =
   | { ok: true; snapshot: PartitionRecord }
-  | { ok: false; reason: "no-snapshot" | "digest-mismatch"; snapshot?: PartitionRecord };
+  // G5P-R9-4 fix (audit round-9 F4): a standing record that fails
+  // canonicalization gets its OWN reason — "the log is malformed
+  // (needs-owner on the log)" is a different owner disposition from
+  // "the dispatch claim is wrong" (digest-mismatch), and consumers
+  // must be able to tell them apart.
+  | { ok: false; reason: "no-snapshot" | "digest-mismatch" | "un-canonicalizable"; snapshot?: PartitionRecord };
 
 /**
  * §14.14.5 "Restart re-reads the snapshot; a dispatch with no matching
@@ -983,11 +1051,13 @@ export function checkDispatchSnapshotBinding(
   // canonicalization (e.g. externally-written `ts:1e21`) must route into
   // history-integrity handling as {ok:false}, never throw a CanonError
   // out of the binding call — same policy as the replay digest funnel.
+  // G5P-R9-4 fix (audit round-9 F4): distinct reason — the log is
+  // malformed (owner disposition on the LOG), not a wrong dispatch claim.
   let digest: string;
   try {
     digest = partitionDigestOf(snapshot);
   } catch {
-    return { ok: false, reason: "digest-mismatch", snapshot };
+    return { ok: false, reason: "un-canonicalizable", snapshot };
   }
   // G5P-R4-1 fix (audit round-5 F1, screens b+c): the dispatch door binds only a
   // VALID snapshot, mirroring replay's standing-record screen.

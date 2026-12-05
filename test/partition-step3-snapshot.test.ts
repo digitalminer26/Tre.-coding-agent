@@ -15,6 +15,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import type { PartitionRecord } from "../src/findings/records.js";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -484,7 +485,11 @@ test("G5P-R4-1: checkDispatchSnapshotBinding screens canonicalization failure, d
     );
   }, "a canonicalization failure must never throw out of the binding call");
   assert.equal(bound!.ok, false, "a non-canonicalizable standing record never binds");
-  assert.equal((bound as { reason: string }).reason, "digest-mismatch");
+  // G5P-R9-4 fix (audit round-9 F4): distinct reason — "the log is
+  // malformed (needs-owner on the log)" must be distinguishable from
+  // "the dispatch claim is wrong" (digest-mismatch). This is a
+  // strengthening of the old digest-mismatch pin, not a loosening.
+  assert.equal((bound as { reason: string }).reason, "un-canonicalizable");
 
   // (b) two divergent same-id partition records: integrity fault, not
   // a first-copy lookup — the honest digest must NOT bind the log.
@@ -941,4 +946,142 @@ test("G5P-R3-F3: consumers refuse snapshots over prefixes with wire-fault update
   const replay = recomputeForReplay(p2, faulted);
   assert.equal(replay.ok, false, "replay refuses the ghost-target prefix its own anchor covers");
   assert.match(replay.errors.join(" "), /ghost-finding-id/);
+});
+
+// G5P-R3-F2 fix (audit round-3 F2): a partition id colliding with an
+// existing NON-partition id used to build cleanly (the dup check only
+// saw the id once) and then poison every later screen that runs
+// findDuplicateRecordId — the episode's wave path bricked forever.
+test("G5P-R3-F2: a partition id colliding with a finding id is refused at construction", async () => {
+  const log = new S5Log<PrefixRecord>({ path: await freshLogPath("idcollide") });
+  log.append(filed("f1"));
+  assert.throws(
+    () => appendWaveStart(log, waveArgs({ id: "f1" })),
+    WaveStartArgsError,
+    "the collision refuses BEFORE any derivation",
+  );
+  assert.equal(log.replay().records.filter((r) => r.kind === "partition").length, 0, "nothing appended on the refused collision");
+  // Honest ids still work alongside the finding:
+  const ok = appendWaveStart(log, waveArgs({ id: "part-9" }));
+  assert.equal(ok.unit.status, "acked");
+});
+
+// G5P-R7-1 fix (audit round-4 F1): an update PRECEDING its target
+// filing is a wire-order fault (an update must reference an EXISTING
+// finding, docs/11:2815), never a closure over a future filing.
+test("G5P-R7-1: an update before its filing is malformed, not a silent closure", () => {
+  const log: PrefixRecord[] = [closedUpd("u1", "f1"), filed("f1")];
+  const m = computeMembership(log);
+  assert.deepEqual(m.memberIds, ["f1"], "the obligation is NEVER dropped — the filing stays a member");
+  assert.deepEqual(m.excluded, [], "the filing is NOT excluded 'closed' by a pre-filing update");
+  assert.deepEqual(m.malformed, [{ id: "u1", reason: "ghost-finding-id" }]);
+  assert.throws(() => buildPartitionRecord(waveArgs(), log, "u1"), WaveStartArgsError);
+  // The lawful order (filing first) still closes:
+  const okLog: PrefixRecord[] = [filed("f1"), closedUpd("u1", "f1")];
+  const m2 = computeMembership(okLog);
+  assert.deepEqual(m2.memberIds, []);
+  assert.deepEqual(m2.excluded, [{ id: "f1", reason: "closed" }]);
+  assert.deepEqual(m2.malformed, []);
+});
+
+// G5P-R8-1 fix (audit round-5 terra F1): a route OUTSIDE the closed
+// wire set (code-fix | human-review) is a malformed durable filing,
+// never a silent `route-not-code-fix` exclusion.
+test("G5P-R8-1: an invalid route is malformed, a closed-set non-code-fix route stays a routine exclusion", () => {
+  const typoRoute = (id: string, route: string): PrefixRecord => ({ ...filed(id), route } as unknown as PrefixRecord);
+  const m = computeMembership([typoRoute("f-bad", "codef-ix")]);
+  assert.deepEqual(m.excluded, [], "the typo'd route is NOT a routine exclusion");
+  assert.deepEqual(m.malformed, [{ id: "f-bad", reason: "invalid-route" }]);
+  assert.throws(() => buildPartitionRecord(waveArgs(), [typoRoute("f-bad", "codef-ix")], "f-bad"), WaveStartArgsError);
+  // human-review stays a ROUTINE exclusion (closed set, not code-fix):
+  const m2 = computeMembership([typoRoute("f-hr", "human-review")]);
+  assert.deepEqual(m2.excluded, [{ id: "f-hr", reason: "route-not-code-fix" }]);
+  assert.deepEqual(m2.malformed, []);
+});
+
+// G5P-R10-2 fix (flash audit round-10 F2): the two doors advertised
+// "a malformed record returns {ok:false, errors}, never throws" (the
+// F6 fix), but the top-level screens dereferenced the record itself:
+// validatePartitionRecord(null) threw on `.kind` and recomputeForReplay
+// threw from Object.keys inside closedWireShapeErrors. A non-object
+// (null/undefined/number/string/array) is a wire fault: reported,
+// never an exception.
+test("G5P-R10-2: validatePartitionRecord/recomputeForReplay return wire faults on a non-object record, never throw", () => {
+  for (const bad of [null, undefined, 4, "rec", [], true]) {
+    const v = validatePartitionRecord(bad as unknown as PartitionRecord);
+    assert.equal(v.ok, false, `validatePartitionRecord(${String(bad)}) must refuse`);
+    assert.ok(v.errors.length > 0, "a wire fault is reported");
+    const r = recomputeForReplay(bad as unknown as PartitionRecord, []);
+    assert.equal(r.ok, false, `recomputeForReplay(${String(bad)}) must refuse`);
+    assert.equal(r.derivedGroups, null);
+    assert.equal(r.digestMatches, false);
+    assert.ok(r.errors.some((e) => /not a plain object/.test(e)), `wire fault named for ${String(bad)}`);
+  }
+  // checkDispatchSnapshotBinding reads records OUT of a log (typed),
+  // but a hand-built hostile log must not throw there either.
+  const hostile = [{ kind: "partition", id: "p0" }] as unknown as PrefixRecord[];
+  let b: { ok: boolean } | undefined = { ok: true };
+  assert.doesNotThrow(() => {
+    b = checkDispatchSnapshotBinding(hostile, "p0", "0".repeat(64));
+  });
+  assert.equal(b.ok, false, "a field-starved standing record never binds");
+});
+
+// G5P-R11-2 fix (terra audit round-6 F2): computeMembership SKIPPED a
+// filing whose id was missing/empty/non-string — a purported open
+// obligation evaporated from the wave AND from the closure ledger with
+// zero malformed signal (probe: [no-id filing, {id:"tail"}] yielded
+// malformed:[] and a clean empty-group partition). A durable filing
+// without a usable id is a wire fault: malformed, refused by every
+// consumer that refuses on malformed.
+test("G5P-R11-2: a filing with a missing/empty/non-string id is malformed, never silently skipped", () => {
+  const tail = { kind: "audit-finding", id: "tail", ts: 0, episodeId: "e", route: "code-fix", scopeRefs: ["b"] } as unknown as PrefixRecord;
+  const cases: [unknown, string][] = [
+    [undefined, "undefined"], [42, "42"], [true, "true"], ["", ""],
+  ];
+  for (const [badId, printed] of cases) {
+    const bad = { ...(tail as object), id: badId } as unknown as PrefixRecord;
+    const m = computeMembership([bad, tail]);
+    assert.deepEqual(m.memberIds, ["tail"], "the well-formed filing still joins the wave");
+    assert.deepEqual(m.malformed, [{ id: printed, reason: "invalid-finding-id" }], `id=${String(badId)} is malformed`);
+    // Construction refuses the whole snapshot (F5 policy), never waves
+    // over a log the intake gate would not admit.
+    const args = { schema: "tre-supervisor/1", id: "p-r62", ts: 1, episodeId: "e", cycle: 1, baseCommit: "abc" };
+    assert.throws(() => buildPartitionRecord(args, [bad, tail], "tail"), WaveStartArgsError, `build refuses id=${String(badId)}`);
+  }
+  // An empty-id filing is also UNTARGETABLE: an update closing it is
+  // ghost-finding-id malformed, never a silent closure.
+  const emptyFiling = { ...(tail as object), id: "" } as unknown as PrefixRecord;
+  const upd = { kind: "audit-finding-update", id: "u-r62", ts: 1, episodeId: "e", findingId: "", to: "fixed-verified" } as unknown as PrefixRecord;
+  const m2 = computeMembership([emptyFiling, upd]);
+  assert.ok(m2.malformed.some((x) => x.reason === "invalid-finding-id"), "the empty-id filing is malformed");
+  assert.ok(m2.malformed.some((x) => x.reason === "ghost-finding-id"), "an update targeting the empty id is ghost-malformed, never a closure");
+});
+
+// G5P-R12-T1 (terra audit round-7, tests-missing): disposition updates
+// carry an `episodeId`, but membership derives over THE EPISODE LOG's
+// prefix (S5 is per-episode; docs/11 §14.14.5 "this episode prefix")
+// — the field is envelope data, never a membership gate. Pinned: an
+// update whose episodeId differs from its target's still closes the
+// target (a second-episode auditor/owner closure in the same log is
+// the same fold), and an episodeId-mismatched update whose target was
+// never filed stays ghost-malformed exactly like an episode-matched
+// one — the episode field NEVER changes the closure law.
+test("G5P-R12-T1: disposition updates are episode-agnostic over the log prefix (envelope field, not a gate)", () => {
+  const crossEp = (id: string, findingId: string, ep: string): PrefixRecord => ({
+    kind: "audit-finding-update", id, ts: 1, episodeId: ep, findingId, to: "accepted-fix",
+  });
+  // filed in ep-1, closed by an update stamped ep-2: the closure applies.
+  const m1 = computeMembership([filed("f-x"), crossEp("u-x", "f-x", "ep-2")]);
+  assert.deepEqual(m1.memberIds, [], "the episodeId mismatch never resurrects a closed finding");
+  assert.deepEqual(m1.excluded, [{ id: "f-x", reason: "closed" }]);
+  assert.deepEqual(m1.malformed, []);
+  // ghost-ness is episode-agnostic too: no filed target in the prefix,
+  // whichever episode the update claims.
+  const m2 = computeMembership([crossEp("u-ghost", "never-filed", "ep-2")]);
+  assert.deepEqual(m2.malformed, [{ id: "u-ghost", reason: "ghost-finding-id" }]);
+  // and a pre-filing update stays ghost regardless of episode (R7-1 law).
+  const m3 = computeMembership([crossEp("u-pre", "f-late", "ep-9"), filed("f-late")]);
+  assert.deepEqual(m3.memberIds, ["f-late"], "a pre-filing update never closes");
+  assert.deepEqual(m3.malformed, [{ id: "u-pre", reason: "ghost-finding-id" }]);
 });
