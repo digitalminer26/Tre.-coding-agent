@@ -1,0 +1,712 @@
+/**
+ * `src/partition/canon.ts` — the contract-conforming
+ * `tre-canonical-json/1` canonicalizer + digest helpers
+ * (docs/11 §14.12.3 "Canonical serialization (v9)" + the shipped
+ * conformance vectors, schema:8095ff; mapping row
+ * `src/partition/canon.ts`, Q6 answer (a): partition-local,
+ * conforming; `fold.ts#canonicalJson` stays as shipped for G1 and is
+ * NOT this implementation — it validates only finiteness and skips
+ * NFC + the numeric domain, so reusing it for scope/partition digests
+ * is non-conforming (mapping cycle-0 MAJOR 1). Step 3 lands this
+ * module BEFORE any snapshot digest (C2-F5).
+ *
+ * GR-f (digest substrate). Full §14.12.3 value domain + byte rules:
+ *  - RFC 8259 inter-token whitespace PARSES and is NEVER emitted
+ *    (vector 7, corrected v10 c8-M9); whitespace INSIDE a numeric
+ *    literal is malformed (refused); inside a string it is untouched
+ *    content.
+ *  - numbers: the closed fixed-point source form
+ *    `^-?(0|[1-9][0-9]*)(\.[0-9]{1,6})?$` — exponent REFUSED
+ *    (vector 3), >6 fractional digits REFUSED (vector 4), and the
+ *    bound |value| ≤ 2^53−1 EXACT (vector 5: 2^53 refused; vector 6:
+ *    2^53−1 accepted). Comparison runs on the scaled decimal
+ *    integer (exact bigint arithmetic — never a binary-float
+ *    intermediate; v11 c9-M10 parse mechanics). Trailing zeros
+ *    stripped, empty fraction written in integer form (`20.0`→`20`,
+ *    `1.50`→`1.5`), `-0`/`-0.0…` normalize to `0`; no exponent ever.
+ *    This is the CANONICAL-record domain — the provider-ingest
+ *    conversion domain (§14.13.4a) is a different rule and lives in
+ *    the billing fold, not here (v11 c9-M10, two domains).
+ *  - strings: NFC on output (all strings — the GR-f
+ *    `gr-f-digest-nfc-equivalence` vector requires decomposed vs
+ *    precomposed scope paths to digest EQUAL); escaping = minimal
+ *    valid JSON: quotation mark + reverse solidus escaped; control
+ *    chars via \b \f \n \r \t short forms; the remaining C0
+ *    (0x00–0x1F, U+0007 included — contract vector 10, schema:8117)
+ *    escape \u00xx (lowercase hex); C1 (0x80–0x9F) is PERMITTED raw
+ *    and MUST NOT be escaped — escaping it would change canonical
+ *    bytes and digests (C4-F2: the contract's "else raw UTF-8",
+ *    schema:8095, is correct as written for C1); DEL and every other
+ *    non-control char live raw inside string content.
+ *  - objects: duplicate keys — raw OR post-NFC — REFUSED (vector 8);
+ *    keys serialized after NFC, members sorted by UTF-8 BYTE
+ *    sequence of the NFC form (memcmp order — the total, normative
+ *    ordering, schema:8095; NOT JS default UTF-16 order, which
+ *    diverges for supplementary planes);
+ *  - arrays: order SIGNIFICANT, serialized as-is;
+ *  - max canonical bytes 1 MiB — larger REFUSED at canonicalization
+ *    (policyRef blobs count against the same limit; blob content is
+ *    canonicalized through this same entry point).
+ *
+ * Replay rule (§14.12.3 v8): intake stores CANONICAL bytes; every
+ * later consumer verifies sha256(stored) == recorded digest and
+ * re-derives values FROM THE STORED BYTES — nothing is
+ * re-canonicalized from a display form. `verifyCanonical` is that
+ * door; a mismatch is refused into history-integrity handling, never
+ * "repaired". A canonicalizer that cannot reproduce EVERY contract
+ * vector is a version bump (`tre-canonical-json/2`), never a silent
+ * change — the vectors are pinned in
+ * `test/partition-step3-canon.test.ts` (the CI hard gate, C1-F6).
+ */
+
+import { createHash } from "node:crypto";
+
+/* ============================ version & limits ======================= */
+
+/** The canonicalizer version id (contract-wide, §14.12.3). */
+export const CANON_VERSION = "tre-canonical-json/1";
+
+/** Max canonical bytes: 1 MiB (schema:8100 — larger refused at
+ * canonicalization; policyRef blobs count against it). */
+export const CANON_MAX_BYTES = 1024 * 1024;
+
+/** The money-domain scale (micro-USD): six fractional digits. */
+const FRAC_SCALE = 1_000_000n;
+
+/** The closed integer bound: 2^53 − 1 (vector 6 accepts it, vector 5
+ * refuses 2^53). */
+const MAX_INT = (1n << 53n) - 1n;
+
+/** The bound is on the SCALED integer (schema v10 c8-M9: "CLOSED at
+ * ±(2^53 − 1) on the scaled integer — value × 10^6 for decimals, the
+ * value ITSELF for integers"). Audit cycle-1 F3 fix: v1 checked the
+ * decimal scaled value against MAX_INT × 10^6, which admitted
+ * `9007199254.740992` (scaled 2^53, one past the closed bound). The
+ * scaled check below is against MAX_INT directly; integers bypass the
+ * ×10^6 scaling per the schema's parenthetical (vector 6). */
+const MAX_SCALED = MAX_INT;
+
+/** Recursion bound (fail-closed screen; the contract's records nest
+ * far shallower — a deeper document is malformed, never recursed
+ * into a stack overflow). */
+const MAX_DEPTH = 256;
+
+/* ============================== errors =============================== */
+
+export type CanonErrorCode =
+  | "empty-input"
+  | "trailing-content"
+  | "malformed"
+  | "too-deep"
+  | "number-exponent"
+  | "number-precision"
+  | "number-range"
+  | "duplicate-key"
+  | "invalid-escape"
+  | "lone-surrogate"
+  | "over-cap"
+  | "non-finite"
+  | "unsupported-type"
+  | "sparse-array";
+
+export class CanonError extends Error {
+  readonly code: CanonErrorCode;
+  /** 0-based character offset into the SOURCE document (parse errors
+   * only; value-domain errors on in-memory values carry -1). */
+  readonly offset: number;
+  constructor(code: CanonErrorCode, message: string, offset = -1) {
+    super(`${CANON_VERSION}: ${message}`);
+    this.name = "CanonError";
+    this.code = code;
+    this.offset = offset;
+  }
+}
+
+/* ========================= output escaping =========================== */
+
+/**
+ * Minimal valid JSON escaping of an ALREADY-NFC'd string
+ * (§14.12.3 schema:8095/8098 + vector 10 + C4-F2):
+ * `"` and `\` escaped; \b \f \n \r \t short forms; remaining C0
+ * \u00xx lowercase hex; everything else (C1, DEL, non-BMP,
+ * printable) RAW.
+ */
+function escapeString(nfc: string): string {
+  let out = '"';
+  for (let i = 0; i < nfc.length; i++) {
+    const c = nfc.charCodeAt(i);
+    switch (c) {
+      case 0x22: out += '\\"'; break;
+      case 0x5c: out += "\\\\"; break;
+      case 0x08: out += "\\b"; break;
+      case 0x0c: out += "\\f"; break;
+      case 0x0a: out += "\\n"; break;
+      case 0x0d: out += "\\r"; break;
+      case 0x09: out += "\\t"; break;
+      default:
+        if (c < 0x20) {
+          out += `\\u${c.toString(16).padStart(4, "0")}`;
+        } else {
+          out += nfc[i];
+        }
+    }
+  }
+  return out + '"';
+}
+
+/** Key ordering: byte order (memcmp) of the NFC form's UTF-8
+ * encoding (schema:8095 — the total, normative ordering). UTF-8
+ * byte order equals code-point order, but the Buffer comparison is
+ * the spelled-out normative rule (and stays correct under any
+ * future non-UTF-8 change of the domain). */
+function utf8Less(a: string, b: string): number {
+  return Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+}
+
+/* ====================== number source-form ========================== */
+
+/** The closed fixed-point decimal source form (§14.12.3, v11
+ * c9-M10 canonical domain). */
+const NUMBER_FORM = /^-?(0|[1-9][0-9]*)(\.[0-9]{1,6})?$/;
+
+const FRACTION_TOO_FINE = /^\-?(?:0|[1-9][0-9]*)\.[0-9]{7,}$/;
+
+/**
+ * Canonicalize a numeric TOKEN that already matched NUMBER_FORM
+ * (grammar checks happen in the caller): trailing zeros stripped;
+ * empty fraction → integer form; -0 → 0; no exponent. The range
+ * check is exact on the scaled decimal (bigint, never a double).
+ */
+function canonicalNumberToken(token: string): string {
+  let sign = "";
+  let body = token;
+  if (body.startsWith("-")) {
+    sign = "-";
+    body = body.slice(1);
+  }
+  const dot = body.indexOf(".");
+  const intPart = dot < 0 ? body : body.slice(0, dot);
+  const fracRaw = dot < 0 ? "" : body.slice(dot + 1);
+  // Exact scaled magnitude (bigint — no binary-float intermediate).
+  // Integers are checked on the value ITSELF (schema v10 c8-M9:
+  // "value × 10^6 for decimals, the value itself for integers");
+  // decimals are checked on value × 10^6. Both against the same
+  // closed bound 2^53 − 1 (F3 fix).
+  const scaled =
+    dot < 0 ? BigInt(intPart) : BigInt(intPart) * FRAC_SCALE + BigInt(fracRaw.padEnd(6, "0"));
+  if (scaled > MAX_SCALED) {
+    throw new CanonError("number-range", `number out of the closed ±(2^53−1) domain: ${token}`);
+  }
+  if (scaled === 0n) return "0"; // -0 and -0.0… normalize to 0
+  const frac = fracRaw.replace(/0+$/, "");
+  return sign + (frac.length > 0 ? `${intPart}.${frac}` : intPart);
+}
+
+/**
+ * Shared classifier for a numeric token that violates the closed
+ * form. Refusal reasons are distinguished (exponent vs precision vs
+ * plain malformation) because contract vectors 3/4 name them.
+ * RFC 8259 exponents (`1e3`, `1E+3`, `1.5e-2`) and >6-digit
+ * fractions never parse here — whitespace inside a numeric literal
+ * makes the token scan stop at the space, and the follow-up check
+ * in parseNumber turns `{a:1 0}` into a structural refusal.
+ */
+/**
+ * G5P-R3-F1 fix (audit round-3 F1): canonical screen for a standalone
+ * numeric VALUE (a timestamp, an in-memory field) that never went
+ * through the document parser. Forbids the non-finite doubles that
+ * have no canonical form (NaN, ±Infinity) and delegates everything
+ * else to `canonicalNumberToken` — the ONE function enforcing the
+ * contract's closed form (no exponent, ≤6 fractional digits) AND the
+ * scaled ±(2^53−1) domain. Consumers screening args before an append
+ * can reproduce the canonicalizer exactly: any `CanonError` here means
+ * the value cannot be digested canonically at all, so it is refused
+ * as malformed args rather than escaping later as a raw CanonError at
+ * the digest. NaN/±Infinity fail canonicalNumberToken too.
+ */
+export function canonicalValueToken(value: number): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new CanonError("malformed", `value has no canonical form: ${String(value)}`);
+  }
+  const token = String(value);
+  // Grammar first (canonicalNumberToken assumes a token that already
+  // matched NUMBER_FORM; the parser's caller does this too), so
+  // exponent spellings like 1e21 get the named CanonError instead of
+  // a BigInt SyntaxError.
+  if (!NUMBER_FORM.test(token)) refuseNumber(token, -1);
+  return canonicalNumberToken(token);
+}
+
+function refuseNumber(token: string, offset: number): never {
+  if (/[eE]/.test(token)) {
+    throw new CanonError("number-exponent", `exponent notation is refused: ${token}`, offset);
+  }
+  if (FRACTION_TOO_FINE.test(token)) {
+    throw new CanonError(
+      "number-precision",
+      `more than six fractional digits (the canonical domain is micro-scaled): ${token}`,
+      offset,
+    );
+  }
+  throw new CanonError(
+    "malformed",
+    `number does not match the closed fixed-point form: ${token}`,
+    offset,
+  );
+}
+
+/* ========================= parse (document) ========================== */
+
+/**
+ * Canonicalize a SOURCE DOCUMENT (a string of decoded document
+ * characters — pass the UTF-8 decode of the source bytes; RFC 8259
+ * inter-token whitespace permitted) to canonical bytes, returned as
+ * a string whose UTF-8 encoding IS the canonical byte stream.
+ * Every §14.12.3 value-domain rule applies; refusals are
+ * `CanonError`. The output is a fixed point: canonicalizing
+ * canonical bytes returns them unchanged (`isCanonical`).
+ */
+export function canonicalize(source: string): string {
+  if (source.length === 0) {
+    throw new CanonError("empty-input", "empty document");
+  }
+  let pos = 0;
+
+  const skipWs = (): void => {
+    while (pos < source.length) {
+      const c = source.charCodeAt(pos);
+      if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) pos++;
+      else break;
+    }
+  };
+
+  /**
+   * Decode one string literal into its decoded characters (escape
+   * resolution per RFC 8259; unescaped C0 is malformed input — the
+   * OUTPUT escaping rule is `escapeString`, separate). `forKey`
+   * only labels errors.
+   */
+  const decodeString = (forKey: boolean): string => {
+    const start = pos;
+    if (source.charCodeAt(pos) !== 0x22) {
+      throw new CanonError("malformed", `expected ${forKey ? "object key " : ""}string`, pos);
+    }
+    pos++;
+    let raw = "";
+    for (;;) {
+      if (pos >= source.length) {
+        throw new CanonError("malformed", "unterminated string", start);
+      }
+      const c = source.charCodeAt(pos);
+      if (c === 0x22) {
+        pos++;
+        break;
+      }
+      if (c === 0x5c) {
+        pos++;
+        if (pos >= source.length) {
+          throw new CanonError("malformed", "truncated escape", pos);
+        }
+        const e = source[pos]!;
+        pos++;
+        switch (e) {
+          case '"': raw += '"'; break;
+          case "\\": raw += "\\"; break;
+          case "/": raw += "/"; break;
+          case "b": raw += "\b"; break;
+          case "f": raw += "\f"; break;
+          case "n": raw += "\n"; break;
+          case "r": raw += "\r"; break;
+          case "t": raw += "\t"; break;
+          case "u": {
+            const hex = source.slice(pos, pos + 4);
+            if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+              throw new CanonError("invalid-escape", `bad \\u escape: \\u${hex}`, pos);
+            }
+            pos += 4;
+            raw += String.fromCharCode(parseInt(hex, 16));
+            break;
+          }
+          default:
+            throw new CanonError("invalid-escape", `invalid escape \\${e}`, pos);
+        }
+        continue;
+      }
+      if (c < 0x20) {
+        // Contract vector 10's parenthetical (schema:8117-8119): a
+        // RAW control char in a string literal is accepted input and
+        // canonicalizes to its escape (BEL → `\u0007`); the mapping
+        // row pins "control chars WITHOUT a short form escape
+        // \uXXXX for the JSON-REQUIRED set — all of C0 \x00–\x1F".
+        // It rides through as content; `escapeString` emits the
+        // escape on output.
+        raw += source[pos];
+        pos++;
+        continue;
+      }
+      raw += source[pos];
+      pos++;
+    }
+    // The contract's domain is Unicode TEXT serialized NFC: a lone
+    // surrogate cannot round-trip (normalize would corrupt it), so
+    // refuse it at the door.
+    if (/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(raw)) {
+      throw new CanonError("lone-surrogate", "unpaired surrogate", start);
+    }
+    return raw;
+  };
+
+  const parseNumber = (): void => {
+    const start = pos;
+    while (pos < source.length && /[0-9+\-.eE]/.test(source[pos]!)) pos++;
+    const token = source.slice(start, pos);
+    if (!NUMBER_FORM.test(token)) refuseNumber(token, start);
+    parts.push(canonicalNumberToken(token!));
+  };
+
+  const parseValue = (depth: number): void => {
+    if (depth > MAX_DEPTH) {
+      throw new CanonError("too-deep", `document deeper than ${MAX_DEPTH}`, pos);
+    }
+    if (pos >= source.length) {
+      throw new CanonError("malformed", "unexpected end of input", pos);
+    }
+    const c = source.charCodeAt(pos);
+    if (c === 0x7b) return parseObject(depth); // {
+    if (c === 0x5b) return parseArray(depth); // [
+    if (c === 0x22) {
+      // value string: NFC + escape on output
+      const raw = decodeString(false);
+      parts.push(escapeString(raw.normalize("NFC")));
+      return;
+    }
+    if (source.startsWith("true", pos)) {
+      pos += 4;
+      parts.push("true");
+      return;
+    }
+    if (source.startsWith("false", pos)) {
+      pos += 5;
+      parts.push("false");
+      return;
+    }
+    if (source.startsWith("null", pos)) {
+      pos += 4;
+      parts.push("null");
+      return;
+    }
+    if (c === 0x2d || (c >= 0x30 && c <= 0x39)) return parseNumber(); // - or digit
+    throw new CanonError(
+      "malformed",
+      `unexpected character ${JSON.stringify(source[pos])}`,
+      pos,
+    );
+  };
+
+  const parseArray = (depth: number): void => {
+    parts.push("[");
+    pos++; // [
+    skipWs();
+    if (source.charCodeAt(pos) === 0x5d) {
+      pos++;
+      parts.push("]");
+      return;
+    }
+    let firstEl = true;
+    for (;;) {
+      skipWs();
+      if (!firstEl) parts.push(",");
+      firstEl = false;
+      parseValue(depth + 1);
+      skipWs();
+      const c = source.charCodeAt(pos);
+      if (c === 0x2c) {
+        pos++;
+        continue;
+      }
+      if (c === 0x5d) {
+        pos++;
+        parts.push("]");
+        return;
+      }
+      throw new CanonError("malformed", "expected ',' or ']'", pos);
+    }
+  };
+
+  const parseObject = (depth: number): void => {
+    pos++; // {
+    skipWs();
+    if (source.charCodeAt(pos) === 0x7d) {
+      pos++;
+      parts.push("{}");
+      return;
+    }
+    const members: { nfc: string; value: string }[] = [];
+    const rawKeys = new Set<string>();
+    const nfcSeen = new Map<string, string>(); // NFC key -> raw (diagnostics)
+    for (;;) {
+      skipWs();
+      const keyStart = pos;
+      const raw = decodeString(true);
+      if (rawKeys.has(raw)) {
+        throw new CanonError(
+          "duplicate-key",
+          `duplicate object key (raw): ${JSON.stringify(raw)}`,
+          keyStart,
+        );
+      }
+      rawKeys.add(raw);
+      const nfc = raw.normalize("NFC");
+      const prior = nfcSeen.get(nfc);
+      if (prior !== undefined) {
+        throw new CanonError(
+          "duplicate-key",
+          `duplicate object key after NFC: ${JSON.stringify(nfc)} (collides with ${JSON.stringify(prior)})`,
+          keyStart,
+        );
+      }
+      nfcSeen.set(nfc, raw);
+      skipWs();
+      if (source.charCodeAt(pos) !== 0x3a) {
+        throw new CanonError("malformed", "expected ':'", pos);
+      }
+      pos++;
+      skipWs();
+      const valueStart = parts.length;
+      parseValue(depth + 1);
+      // A nested value pushed one or more fragments; join them —
+      // they are exactly this member's value.
+      const value = parts.splice(valueStart).join("");
+      members.push({ nfc, value });
+      skipWs();
+      const c = source.charCodeAt(pos);
+      if (c === 0x2c) {
+        pos++;
+        continue;
+      }
+      if (c === 0x7d) {
+        pos++;
+        break;
+      }
+      throw new CanonError("malformed", "expected ',' or '}'", pos);
+    }
+    // Members sorted by UTF-8 byte order of the NFC key.
+    members.sort((a, b) => utf8Less(a.nfc, b.nfc));
+    parts.push("{");
+    members.forEach((m, i) => {
+      if (i > 0) parts.push(",");
+      parts.push(escapeString(m.nfc));
+      parts.push(":");
+      parts.push(m.value);
+    });
+    parts.push("}");
+  };
+
+  const parts: string[] = [];
+  skipWs();
+  parseValue(0);
+  skipWs();
+  if (pos !== source.length) {
+    throw new CanonError("trailing-content", "trailing content after top-level value", pos);
+  }
+  const canonical = parts.join("");
+  const bytes = Buffer.byteLength(canonical, "utf8");
+  if (bytes > CANON_MAX_BYTES) {
+    throw new CanonError("over-cap", `canonical bytes ${bytes} exceed the 1 MiB limit`);
+  }
+  return canonical;
+}
+
+/* ======================= canonicalize (JS value) ===================== */
+
+/**
+ * Canonicalize an IN-MEMORY JS value to canonical bytes. Same value
+ * domain as {@link canonicalize}: numbers within ±(2^53−1) whose
+ * shortest round-trip decimal satisfies the closed fixed-point form
+ * (a binary-float artifact like 0.30000000000000004 is REFUSED,
+ * never rounded — exact decimal amounts pass); bigints are accepted
+ * within the integer bound (the money fold works on scaled
+ * integers); sparse arrays, non-finite numbers, and non-JSON types
+ * are refused. Object keys are NFC'd with duplicate detection
+ * (a JS object CAN hold both NFC-distinct spellings of one key —
+ * they collide here exactly like vector 8).
+ */
+export function canonicalValue(value: unknown): string {
+  const parts: string[] = [];
+  const walk = (v: unknown, depth: number): void => {
+    if (depth > MAX_DEPTH) throw new CanonError("too-deep", `value deeper than ${MAX_DEPTH}`);
+    if (v === null) {
+      parts.push("null");
+      return;
+    }
+    if (typeof v === "boolean") {
+      parts.push(v ? "true" : "false");
+      return;
+    }
+    if (typeof v === "string") {
+      if (/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(v)) {
+        throw new CanonError("lone-surrogate", "unpaired surrogate in string");
+      }
+      parts.push(escapeString(v.normalize("NFC")));
+      return;
+    }
+    if (typeof v === "bigint") {
+      const mag = v < 0n ? -v : v;
+      if (mag > MAX_INT) {
+        throw new CanonError("number-range", `bigint out of the closed ±(2^53−1) domain: ${v}`);
+      }
+      parts.push(v === 0n ? "0" : v.toString());
+      return;
+    }
+    if (typeof v === "number") {
+      if (!Number.isFinite(v)) throw new CanonError("non-finite", `non-finite number: ${String(v)}`);
+      if (v === 0) {
+        parts.push("0"); // -0 normalizes to 0
+        return;
+      }
+      const token = String(v); // shortest round-trip form
+      if (!NUMBER_FORM.test(token)) refuseNumber(token, -1);
+      parts.push(canonicalNumberToken(token));
+      return;
+    }
+    if (Array.isArray(v)) {
+      for (let i = 0; i < v.length; i++) {
+        if (!Object.hasOwn(v, i)) {
+          throw new CanonError("sparse-array", `sparse array (missing index ${i})`);
+        }
+      }
+      parts.push("[");
+      v.forEach((el, i) => {
+        if (i > 0) parts.push(",");
+        walk(el, depth + 1);
+      });
+      parts.push("]");
+      return;
+    }
+    if (typeof v === "object") {
+      const proto = Object.getPrototypeOf(v);
+      if (proto !== Object.prototype && proto !== null) {
+        throw new CanonError(
+          "unsupported-type",
+          `non-plain object (${proto?.constructor?.name ?? "?"})`,
+        );
+      }
+      const obj = v as Record<string, unknown>;
+      const keys = Object.keys(obj);
+      const seen = new Map<string, string>(); // NFC key -> raw key
+      for (const k of keys) {
+        // G5P-R0 (pre-cycle audit F4) fix: keys are checked for lone surrogates BEFORE NFC
+        // normalization, exactly like string VALUES (canonValue's own
+        // output must round-trip through canonicalize — a surrogate
+        // key escaped that check and produced bytes its own parser
+        // refused with `lone-surrogate`).
+        if (/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(k)) {
+          throw new CanonError("lone-surrogate", "unpaired surrogate in object key");
+        }
+        const nfc = k.normalize("NFC");
+        const other = seen.get(nfc);
+        if (other !== undefined) {
+          throw new CanonError(
+            "duplicate-key",
+            `duplicate object key after NFC: ${JSON.stringify(nfc)} (collides with ${JSON.stringify(other)})`,
+          );
+        }
+        seen.set(nfc, k);
+      }
+      const sorted = [...seen.keys()].sort(utf8Less);
+      parts.push("{");
+      sorted.forEach((nfc, i) => {
+        if (i > 0) parts.push(",");
+        parts.push(escapeString(nfc));
+        parts.push(":");
+        walk(obj[seen.get(nfc)!], depth + 1);
+      });
+      parts.push("}");
+      return;
+    }
+    throw new CanonError("unsupported-type", `unsupported value type: ${typeof v}`);
+  };
+  walk(value, 0);
+  const canonical = parts.join("");
+  const bytes = Buffer.byteLength(canonical, "utf8");
+  if (bytes > CANON_MAX_BYTES) {
+    throw new CanonError("over-cap", `canonical bytes ${bytes} exceed the 1 MiB limit`);
+  }
+  return canonical;
+}
+
+/* ========================== verify (bytes) =========================== */
+
+/**
+ * Replay verification (§14.12.3 v8): the consumer checks
+ * sha256(STORED bytes) == the recorded digest — the stored bytes are
+ * authoritative; nothing is re-canonicalized from a display form.
+ * This is the door; a false result routes to history-integrity
+ * handling, never a "repair".
+ */
+export function verifyCanonical(storedBytes: string, digest: string): boolean {
+  return sha256Hex(storedBytes) === digest;
+}
+
+/** The stored bytes ARE canonical iff re-canonicalizing them is the
+ * identity (the fixed-point check; a non-canonical stored blob is
+ * refused, never rewritten). */
+export function isCanonical(bytes: string): boolean {
+  try {
+    return canonicalize(bytes) === bytes;
+  } catch {
+    return false;
+  }
+}
+
+/* ============================ digests ================================ */
+
+/** sha256 of the UTF-8 bytes, lowercase hex. */
+export function sha256Hex(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+/**
+ * `digestOf` — sha256 over the `tre-canonical-json/1` bytes of an
+ * in-memory value (the bare substrate for G5 digests; step 3's
+ * snapshot digest consumes it). NOT `fold.ts#digestOf` — G1's stays
+ * G1's (Q6 answer (a)).
+ */
+export function digestOf(value: unknown): string {
+  return sha256Hex(canonicalValue(value));
+}
+
+/**
+ * `digestExcluding` — the GR-f scope digest (`tre-scope-digest/1`,
+ * v6 c4-M5): sha256 over the record's canonical serialization with
+ * ONE named top-level field (its own `scopeDigest`) EXCLUDED,
+ * domain-separated by the version line; the record `id` STAYS in
+ * the serialization, which is what "bound with the record's id"
+ * means — a different record id ⇒ a different digest, while the
+ * excluded field's own value never affects it (that is the
+ * `gr-f-digest-excludes-self-field` vector). The field must exist:
+ * digesting a record without its own claim field is a caller bug,
+ * refused rather than silently digesting everything.
+ */
+export const SCOPE_DIGEST_VERSION = "tre-scope-digest/1";
+
+export function digestExcluding(record: Record<string, unknown>, field: string): string {
+  if (!Object.hasOwn(record, field)) {
+    throw new CanonError("malformed", `digestExcluding: record has no '${field}' field to exclude`);
+  }
+  // G5P-R1-6 fix: the clone is a NULL-PROTOTYPE object. A plain `{}`
+  // clone lost an own `__proto__` field: `clone["__proto__"] = value`
+  // invokes the inherited Object.prototype setter instead of creating
+  // an own property, so `digestExcluding({__proto__:null, scopeDigest})`
+  // digested identically to `{scopeDigest}` (two distinct records, one
+  // scope digest) and an object-valued `__proto__` tripped
+  // `unsupported-type` downstream. On a null-prototype object plain
+  // assignment defines an own data property named `__proto__`
+  // (`Object.keys` includes it, canonicalValue walks it), so every
+  // own enumerable key — special names included — survives the copy.
+  const clone: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const k of Object.keys(record)) {
+    if (k !== field) clone[k] = record[k];
+  }
+  return sha256Hex(`${SCOPE_DIGEST_VERSION}\n${canonicalValue(clone)}`);
+}

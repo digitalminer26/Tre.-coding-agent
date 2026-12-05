@@ -1,0 +1,460 @@
+/**
+ * G5 step 3 — `tre-canonical-json/1` conformance. THE CI HARD GATE
+ * (mapping C1-F6): the contract's OWN shipped vectors (§14.12.3,
+ * docs/11 schema:8105ff, vectors 1–10) run here verbatim — "the
+ * vectors live in the contract, so 'the module will ship them
+ * later' cannot be the answer to a defect" — plus the mapping's
+ * named ADDITIONAL (non-contract-listed) vectors, labeled as such
+ * (C3-F3: the CI hard gate is the contract's own vector set, not
+ * extra invented vectors), the differential vectors against
+ * `fold.ts#canonicalJson` over the overlap domain (Q6 answer (a)),
+ * the 1 MiB cap (C1-F6), and the GR-f digest-substrate vectors that
+ * live with the canonicalizer (`gr-f-digest-excludes-self-field`,
+ * `gr-f-digest-nfc-equivalence`, `gr-f-digest-nfc-key-dup-refused`).
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  CANON_VERSION,
+  CANON_MAX_BYTES,
+  CanonError,
+  canonicalize,
+  canonicalValue,
+  isCanonical,
+  verifyCanonical,
+  sha256Hex,
+  digestOf,
+  digestExcluding,
+} from "../src/partition/canon.js";
+import { canonicalJson as foldCanonical } from "../src/findings/fold.js";
+
+/* helpers ---------------------------------------------------------- */
+
+const CANON = (src: string): string => canonicalize(src);
+
+const REFUSED = (src: string, code: string): void => {
+  assert.throws(
+    () => canonicalize(src),
+    (e: unknown) => e instanceof CanonError && e.code === code,
+    `expected refusal (${code}) for ${JSON.stringify(src)}`,
+  );
+};
+
+/* =========================================================================
+ * THE CONTRACT'S OWN VECTORS (§14.12.3, docs/11:8105ff) — verbatim,
+ * normative. A canonicalizer that cannot reproduce EVERY vector is a
+ * version bump (tre-canonical-json/2), never a silent change.
+ * ========================================================================= */
+
+test("canon-vector-1: {\"a\":20.0} → {\"a\":20} (trailing-zero strip, money integral)", () => {
+  assert.equal(CANON('{"a":20.0}'), '{"a":20}');
+});
+
+test("canon-vector-2: {\"a\":1.50,\"b\":0.000001,\"c\":-0.0} → {\"a\":1.5,\"b\":0.000001,\"c\":0}", () => {
+  assert.equal(CANON('{"a":1.50,"b":0.000001,"c":-0.0}'), '{"a":1.5,"b":0.000001,"c":0}');
+});
+
+test("canon-vector-3: {\"a\":1e3} → REFUSED (exponent)", () => {
+  REFUSED('{"a":1e3}', "number-exponent");
+});
+
+test("canon-vector-4: {\"a\":0.1234567} → REFUSED (7 fractional digits)", () => {
+  REFUSED('{"a":0.1234567}', "number-precision");
+});
+
+test("canon-vector-5: {\"a\":9007199254740992} → REFUSED (2^53 exclusive edge)", () => {
+  REFUSED('{"a":9007199254740992}', "number-range");
+});
+
+test("canon-vector-6: {\"a\":9007199254740991} → accepted unchanged", () => {
+  assert.equal(CANON('{"a":9007199254740991}'), '{"a":9007199254740991}');
+});
+
+test("canon-vector-7: inter-token whitespace parses and strips; string whitespace untouched; whitespace inside a numeric literal refused (corrected v10 c8-M9)", () => {
+  assert.equal(CANON('{"a": 20.0 }'), '{"a":20}');
+  assert.equal(CANON('{"a":" 20.0 "}'), '{"a":" 20.0 "}');
+  REFUSED("{a:1 0}", "malformed"); // whitespace inside a numeric literal
+});
+
+test("canon-vector-8: NFC-equal duplicate keys REFUSED (U+0065 U+0301 vs U+00E9)", () => {
+  REFUSED('{"\u0065\u0301":1,"\u00e9":2}', "duplicate-key");
+});
+
+test("canon-vector-9: byte-order key sort incl. empty key before ASCII", () => {
+  assert.equal(
+    CANON('{"b":1,"a":[true,null],"":1}'),
+    '{"":1,"a":[true,null],"b":1}',
+  );
+});
+
+test("canon-vector-10: minimal escaping — backslash, quote, \\t short form; raw BEL → \\u0007", () => {
+  // Source: {"a":"x\\y\"z\t" + RAW BEL (schema:8119 spells the
+  // control char literally) }. Canonical: every escape re-emitted,
+  // BEL as \u0007.
+  const src = '{"a":"x\\\\y\\"z\\t\u0007"}';
+  assert.equal(CANON(src), '{"a":"x\\\\y\\"z\\t\\u0007"}');
+});
+
+/* ============ ADDITIONAL (non-contract-listed) vectors — labeled ====== */
+
+test("canon-additional-U0001: U+0001 → \\u0001 (mapping-retained, NOT contract-listed; C3-F3 labeling)", () => {
+  assert.equal(CANON('{"a":"\u0001"}'), '{"a":"\\u0001"}');
+  // the escaped source form canonicalizes identically
+  assert.equal(CANON('{"a":"\\u0001"}'), '{"a":"\\u0001"}');
+});
+
+test("canon-additional-C1-raw: C1 (0x80–0x9F) permitted RAW, never escaped (C4-F2 — escaping would change digests)", () => {
+  const src = '{"a":"\u0085"}'; // NEL raw
+  assert.equal(CANON(src), '{"a":"\u0085"}'); // stays raw
+  assert.ok(!CANON(src).includes("\\u"));
+});
+
+test("canon-additional-shortest-escapes: \\b \\f \\n \\r short forms round-trip from raw and escaped sources", () => {
+  assert.equal(CANON('{"a":"\b\f\n\r"}'), '{"a":"\\b\\f\\n\\r"}');
+  assert.equal(CANON('{"a":"\\b\\f\\n\\r"}'), '{"a":"\\b\\f\\n\\r"}');
+});
+
+test("canon-additional-DEL-raw: DEL (0x7F) is not a JSON-required escape — raw passthrough", () => {
+  assert.equal(CANON('{"a":"\u007f"}'), '{"a":"\u007f"}');
+});
+
+test("canon-additional-utf8-key-order: key sort is UTF-8 BYTE order, not UTF-16 code-unit order", () => {
+  // U+E000 encodes EE 80 80; U+1F600 encodes F0 9F 98 80 — byte
+  // order puts U+E000 first; a UTF-16 sort would lead with the
+  // surrogate pair (0xD83D < 0xE000).
+  const src = '{"\u{1F600}":2,"\uE000":1}';
+  assert.equal(CANON(src), '{"\uE000":1,"\u{1F600}":2}');
+});
+
+test("canon-additional-scaled-bound: 2^53−1 with a fractional tail and the exact negative edge", () => {
+  assert.equal(CANON('{"a":-9007199254740991}'), '{"a":-9007199254740991}');
+  REFUSED('{"a":-9007199254740992}', "number-range"); // symmetric bound
+  REFUSED('{"a":9007199254740991.1}', "number-range"); // scaled overflow
+});
+
+// F3 fix (audit cycle-1): schema v10 c8-M9 pins the bound on the
+// SCALED integer — "value × 10^6 for decimals, the value ITSELF for
+// integers". v1 checked decimals against (2^53−1)×10^6 and admitted
+// 9007199254.740992 (scaled = 2^53, one PAST the closed bound).
+test("canon-f3-scaled-bound: decimals bound at scaled 2^53−1, integers at 2^53−1", () => {
+  // The exact decimal edge: scaled 9007199254740991 ⇒ accepted.
+  assert.equal(CANON('{"a":9007199254.740991}'), '{"a":9007199254.740991}');
+  REFUSED('{"a":9007199254.740992}', "number-range"); // scaled 2^53 — refused
+  REFUSED('{"a":-9007199254.740992}', "number-range"); // symmetric
+  // Trailing-zero forms are the same VALUE domain: 9007199254.7409920
+  // has 7 fractional digits (refused on precision, before range).
+  REFUSED('{"a":9007199254.7409920}', "number-precision");
+  // A decimal that integer-strips INSIDE the bound: 9007199254740991.0
+  // is the integer 9007199254740991 — but its SOURCE is a decimal, so
+  // the scaled rule governs: 9007199254740991 × 10^6 ≫ 2^53−1 ⇒
+  // refused. The integer form (no fraction) is the accepted spelling.
+  REFUSED('{"a":9007199254740991.0}', "number-range");
+  // The integer axis is checked on the value itself (vector 6):
+  assert.equal(CANON('{"a":9007199254740991}'), '{"a":9007199254740991}');
+  // canonicalValue (in-memory) agrees with the parser on both axes.
+  // NOTE: the nearest double to 9007199254.740991 has shortest
+  // round-trip "9007199254.740992" — scaled 2^53 — so the in-memory
+  // literal at the edge is (correctly) REFUSED: the domain is double
+  // values, and no double strictly inside the last scaled step exists.
+  assert.throws(() => canonicalValue(9007199254.740991), (e: unknown) => e instanceof CanonError && e.code === "number-range");
+  assert.throws(() => canonicalValue(9007199254.7409921), (e: unknown) => e instanceof CanonError && e.code === "number-range"); // not representable
+  assert.throws(() => canonicalValue(9007199254740991.5), (e: unknown) => e instanceof CanonError && e.code === "number-range"); // .5 tail: scaled overflow
+  assert.equal(canonicalValue(9007199254.74099), "9007199254.74099"); // one step inside
+});
+
+test("canon-additional-trailing-zeros-and-sign-normalization", () => {
+  assert.equal(CANON('{"a":1.500000,"b":-0,"c":0.0,"d":100.000001}'), '{"a":1.5,"b":0,"c":0,"d":100.000001}');
+});
+
+test("canon-additional-leading-zeros-and-forms-refused", () => {
+  REFUSED('{"a":01}', "malformed"); // leading zero
+  REFUSED('{"a":+1}', "malformed"); // leading plus
+  REFUSED('{"a":-}', "malformed");
+  REFUSED('{"a":.5}', "malformed"); // no leading digit
+  REFUSED('{"a":1.}', "malformed"); // empty fraction
+  REFUSED('{"a":1E+3}', "number-exponent"); // uppercase exponent too
+  REFUSED('{"a":1.5e-2}', "number-exponent");
+});
+
+test("canon-additional-structural-refusals", () => {
+  REFUSED("", "empty-input");
+  REFUSED('{"a":1', "malformed");
+  REFUSED('{"a":1,}', "malformed");
+  REFUSED("[1,2,]", "malformed");
+  REFUSED('{"a":1} {"b":2}', "trailing-content");
+  REFUSED("nul", "malformed");
+  REFUSED("truex", "trailing-content");
+  REFUSED('{"a":"unterminated}', "malformed");
+  REFUSED('{"a":"\\q"}', "invalid-escape");
+  REFUSED('{"a":"\\u12"}', "invalid-escape");
+  REFUSED('{"a":"\\uZZZZ"}', "invalid-escape");
+  REFUSED('{"a":"\uD800"}', "lone-surrogate");
+});
+
+test("canon-additional-escaped-solidus-folds: \\/ canonicalizes to raw / (shortest escaping)", () => {
+  assert.equal(CANON('{"a":"\\/"}'), '{"a":"/"}');
+});
+
+test("canon-additional-lone-surrogate-legal-only-in-pairs", () => {
+  // a valid pair round-trips raw (non-BMP permitted raw content)
+  assert.equal(CANON('{"a":"\u{1F600}"}'), '{"a":"\u{1F600}"}');
+});
+
+// F4 fix (audit cycle-1): object KEYS get the same lone-surrogate
+// screen as string VALUES. canonicalValue used to emit {"\ud800":1} —
+// bytes its own parser refuses with `lone-surrogate`, breaking the
+// fixed-point property on the key axis.
+test("canon-f4-surrogate-keys: lone surrogates in keys refuse at both doors; legal pairs round-trip", () => {
+  assert.throws(() => canonicalValue({ "\ud800": 1 }), (e: unknown) => e instanceof CanonError && e.code === "lone-surrogate");
+  assert.throws(() => canonicalValue({ "a\udc00b": 1 }), (e: unknown) => e instanceof CanonError && e.code === "lone-surrogate");
+  // parser door: the escape form is refused too (it always was)
+  REFUSED('{"\\ud800":1}', "lone-surrogate");
+  // legal pairs in keys keep round-tripping:
+  const src = '{"\u{1F600}":1}';
+  assert.equal(CANON(src), src);
+  assert.equal(canonicalValue({ "\u{1F600}": 1 }), src);
+  // fixed point on the key axis: canonicalValue output re-canonicalizes
+  const out = canonicalValue({ "\u{1F600}x": { "y\u{1F600}": [1, "z"] } });
+  assert.ok(isCanonical(out), "canonicalValue output is canonicalize-parseable and stable");
+  assert.equal(canonicalize(out), out);
+});
+
+test("canon-additional-fixed-point: canonical bytes are a fixed point of canonicalize", () => {
+  const docs = [
+    '{"a":20}',
+    '{"":1,"a":[true,null],"b":1}',
+    '{"a":"x\\\\y\\"z\\t\\u0007"}',
+    '{"a":[[[]],[{}],null,true,false,0,-0.5,"é"]}',
+  ];
+  for (const d of docs) {
+    const c = CANON(d);
+    assert.equal(CANON(c), c, `fixed point for ${d}`);
+    assert.ok(isCanonical(c));
+  }
+  assert.ok(!isCanonical('{"a":20.0}')); // non-canonical stored form
+  assert.ok(!isCanonical("{ }"));
+});
+
+test("canon-additional-1mib-cap: canonical output larger than 1 MiB is refused at canonicalization (C1-F6)", () => {
+  assert.equal(CANON_MAX_BYTES, 1024 * 1024);
+  // one string just over the cap
+  const big = "x".repeat(CANON_MAX_BYTES);
+  REFUSED(`"${big}"`, "over-cap");
+  // just under: accepted (bytes = cap exactly minus overhead)
+  const fits = "x".repeat(CANON_MAX_BYTES - 4);
+  assert.equal(CANON(`"${fits}"`).length, CANON_MAX_BYTES - 2);
+});
+
+test("canon-additional-whitespace-equal-blobs: whitespace variants collapse to one canonical blob (the intake rule vector 7 cites)", () => {
+  const a = CANON('{ "b" : [ 1 , 2 ] , "a" : 20.0 }');
+  const b = CANON('{"b":[1,2],"a":20}');
+  assert.equal(a, b);
+  assert.equal(sha256Hex(a), sha256Hex(b));
+});
+
+/* ======================= canonicalValue (JS values) ================== */
+
+test("canonValue: same domain — NFC, byte sort, closed numbers, -0→0", () => {
+  assert.equal(canonicalValue({ b: 1, a: [true, null], "": 1 }), '{"":1,"a":[true,null],"b":1}');
+  assert.equal(canonicalValue({ "\u00e9": 1 }), CANON('{"\u00e9":1}'));
+  assert.equal(canonicalValue(-0), "0");
+  assert.equal(canonicalValue(20.0), "20");
+  assert.equal(canonicalValue(0.000001), "0.000001");
+  assert.equal(canonicalValue(9007199254740991), "9007199254740991");
+});
+
+test("canonValue: NFC-equal duplicate keys on one JS object REFUSED (vector 8 shape)", () => {
+  const obj = { "\u0065\u0301": 1, "\u00e9": 2 } as Record<string, number>;
+  assert.throws(
+    () => canonicalValue(obj),
+    (e: unknown) => e instanceof CanonError && e.code === "duplicate-key",
+  );
+});
+
+test("canonValue: domain refusals — non-finite, 2^53 edge, float artifact, sparse, unsupported", () => {
+  assert.throws(() => canonicalValue(Number.NaN), (e: unknown) => e instanceof CanonError && e.code === "non-finite");
+  assert.throws(() => canonicalValue(Infinity), (e: unknown) => e instanceof CanonError && e.code === "non-finite");
+  assert.throws(() => canonicalValue(2 ** 53), (e: unknown) => e instanceof CanonError && e.code === "number-range");
+  assert.equal(canonicalValue(2 ** 53 - 1), "9007199254740991");
+  // a binary-float artifact (String form has 17 sig digits) — the
+  // closed form refuses it; NEVER rounded.
+  assert.throws(
+    () => canonicalValue(0.1 + 0.2),
+    (e: unknown) => e instanceof CanonError && (e.code === "number-precision" || e.code === "malformed"),
+  );
+  const sparse: number[] = [1];
+  sparse[3] = 4; // hole at 1..2
+  delete sparse[2];
+  assert.throws(() => canonicalValue(sparse), (e: unknown) => e instanceof CanonError && e.code === "sparse-array");
+  assert.throws(() => canonicalValue(undefined), (e: unknown) => e instanceof CanonError && e.code === "unsupported-type");
+  assert.throws(() => canonicalValue(() => 1), (e: unknown) => e instanceof CanonError && e.code === "unsupported-type");
+  assert.throws(() => canonicalValue(new Date(0)), (e: unknown) => e instanceof CanonError && e.code === "unsupported-type");
+});
+
+test("canonValue: bigint within ±(2^53−1); outside refused; −0n → 0", () => {
+  assert.equal(canonicalValue(9007199254740991n), "9007199254740991");
+  assert.equal(canonicalValue(-0n), "0");
+  assert.throws(() => canonicalValue(2n ** 53n), (e: unknown) => e instanceof CanonError && e.code === "number-range");
+});
+
+test("canonValue agrees with canonicalize on the overlap (decoded documents)", () => {
+  const v = { a: [1, "x", { b: true }], c: null };
+  assert.equal(canonicalValue(v), CANON(JSON.stringify(v)));
+});
+
+/* ================= differential vs fold.ts#canonicalJson ============= */
+
+/* Q6 answer (a): fold.ts stays G1's narrower variant (sorted keys —
+ * JS default order, finiteness-only, no NFC, JSON.stringify number
+ * forms). The differential vectors pin the OVERLAP domain (pure
+ * structures: finite integers within the closed domain, ASCII
+ * strings, BMP-safe keys, JSON-stringifiable numbers) where the two
+ * agree, and pin the DIVERGENCES explicitly so a future "just reuse
+ * fold" shortcut fails CI loudly. */
+
+test("differential-fold: AGREEMENT over the overlap domain", () => {
+  const overlap: unknown[] = [
+    null,
+    true,
+    false,
+    0,
+    1,
+    -7,
+    123456789,
+    4503599627370496, // 2^52, safely representable and form-legal
+    "plain ascii",
+    "",
+    [],
+    {},
+    [1, [2, [3]]],
+    { a: 1, b: [true, null, "x"], c: { d: [] } },
+    { Zebra: 1, apple: 2, "_x": 3, "0": 4 },
+  ];
+  for (const v of overlap) {
+    assert.equal(canonicalValue(v), foldCanonical(v), `agreement on ${JSON.stringify(v)}`);
+  }
+});
+
+test("differential-fold: DIVERGENCES — fold is NOT tre-canonical-json/1 (cycle-0 MAJOR 1 pinned)", () => {
+  // (1) numeric domain: fold serializes float artifacts, we refuse.
+  assert.doesNotThrow(() => foldCanonical(0.1 + 0.2));
+  assert.throws(() => canonicalValue(0.1 + 0.2));
+  // (2) exponent form: fold round-trips huge/tiny doubles as e-notation
+  const eForm = 1e21; // String(1e21) === "1e+21"
+  assert.match(foldCanonical(eForm), /e\+21/);
+  assert.throws(() => canonicalValue(eForm), (e: unknown) => e instanceof CanonError && e.code === "number-exponent");
+  // (3) NFC: fold passes decomposed keys through, we normalize.
+  assert.notEqual(canonicalValue({ "\u0065\u0301": 1 }), foldCanonical({ "\u0065\u0301": 1 }));
+  // (4) key ordering diverges for supplementary-plane keys (fold =
+  // UTF-16 code units; contract = UTF-8 bytes).
+  const keys = { "\u{1F600}": 2, "\uE000": 1 } as Record<string, number>;
+  assert.notEqual(canonicalValue(keys), foldCanonical(keys));
+  // fold.ts documents its domain as "this module's pure structures"
+  // (fold.ts:80–82) — using it for scope/partition digests is
+  // non-conforming; these four witnesses are why.
+});
+
+/* ============================ digests ================================ */
+
+test("gr-f-digest-excludes-self-field: digestExcluding is computable, stable, and independent of the excluded field's own value", () => {
+  const recA = {
+    kind: "dispatch-authorization",
+    id: "01A",
+    ts: 1700000000,
+    episodeId: "ep",
+    snapshotId: "01P",
+    groupIndex: 0,
+    retainedFindings: ["f1"],
+    effectiveScope: ["src/"],
+    scopeDigest: "claim-one",
+  };
+  const recB = { ...recA, scopeDigest: "claim-two" };
+  const d1 = digestExcluding(recA, "scopeDigest");
+  const d2 = digestExcluding(recB, "scopeDigest");
+  assert.equal(d1, d2, "the excluded field must not change the digest");
+  // bound with the record id: a different id ⇒ different digest
+  assert.notEqual(d1, digestExcluding({ ...recA, id: "01B" }, "scopeDigest"));
+  // a different scope ⇒ different digest
+  assert.notEqual(d1, digestExcluding({ ...recA, effectiveScope: ["docs/"] }, "scopeDigest"));
+  // the field must exist (caller bug refusal)
+  assert.throws(
+    () => digestExcluding({ id: "01A" }, "scopeDigest"),
+    (e: unknown) => e instanceof CanonError && e.code === "malformed",
+  );
+});
+
+test("gr-f-digest-nfc-equivalence: decomposed vs precomposed scope paths digest EQUAL", () => {
+  const decomposed = { effectiveScope: ["docs/caf\u0065\u0301/readme.md"] };
+  const precomposed = { effectiveScope: ["docs/caf\u00e9/readme.md"] };
+  assert.equal(digestOf(decomposed), digestOf(precomposed));
+});
+
+test("gr-f-digest-nfc-key-dup-refused: two keys distinct pre-NFC, equal post-NFC ⇒ REFUSED per §14.12.3", () => {
+  const rec = { path: "x", "\u0065\u0301": 1, "\u00e9": 2 };
+  assert.throws(
+    () => digestOf(rec),
+    (e: unknown) => e instanceof CanonError && e.code === "duplicate-key",
+  );
+});
+
+test("digest substrate: digestOf == sha256 of canonical bytes; verifyCanonical is the replay door (stored bytes rule)", () => {
+  const v = { kind: "partition", cycle: 4, groups: [{ members: ["f1"], scope: ["src/"] }] };
+  const bytes = canonicalValue(v);
+  assert.equal(digestOf(v), sha256Hex(bytes));
+  assert.ok(verifyCanonical(bytes, digestOf(v)));
+  assert.ok(!verifyCanonical(bytes + " ", digestOf(v)), "tampered stored bytes never verify");
+  assert.equal(
+    sha256Hex('{"":1,"a":[true,null],"b":1}'),
+    digestOf({ b: 1, a: [true, null], "": 1 }),
+    "vector-9 bytes digest",
+  );
+});
+
+test("version identity: CANON_VERSION is the contract id (a vectors-failing change is tre-canonical-json/2, never silent)", () => {
+  assert.equal(CANON_VERSION, "tre-canonical-json/1");
+});
+
+// G5P-R1-6 fix (audit round-1 F6): the digestExcluding clone used to
+// be a plain `{}`, so `clone["__proto__"] = v` hit the inherited
+// setter — an own `__proto__` field was LOST (two distinct records,
+// one digest) and an object-valued `__proto__` tripped
+// `unsupported-type`. The clone is null-prototype now: `__proto__` is
+// an own data property like any other key.
+test("G5P-R1-6: digestExcluding preserves an own __proto__ field (null- and object-valued)", () => {
+  const withProto = JSON.parse('{"__proto__":null,"scopeDigest":"a"}');
+  const plain = { scopeDigest: "a" };
+  assert.notEqual(
+    digestExcluding(withProto, "scopeDigest"),
+    digestExcluding(plain, "scopeDigest"),
+    "an own __proto__ is a field like any other: it must change the digest",
+  );
+  // object-valued __proto__ digests instead of tripping unsupported-type…
+  const objProto = JSON.parse('{"__proto__":{"polluted":1},"scopeDigest":"a"}');
+  const d = digestExcluding(objProto, "scopeDigest");
+  assert.equal(typeof d, "string");
+  // …stably, and still independent of the excluded field's own value:
+  assert.equal(d, digestExcluding(JSON.parse('{"__proto__":{"polluted":1},"scopeDigest":"ZZZ"}'), "scopeDigest"));
+  assert.notEqual(d, digestExcluding(JSON.parse('{"__proto__":{"polluted":2},"scopeDigest":"a"}'), "scopeDigest"));
+});
+
+// G5P-R2-4 fix (audit round-3 F4): the MAX_DEPTH 256 screen was
+// unvectorized at BOTH doors. 257 nested levels refuse with
+// "too-deep" on the parse door (canonicalize) and on canonicalValue;
+// exactly 256 still pass (the cap is > 256, closed at 256).
+test("G5P-R2-4: documents deeper than 256 refuse with too-deep at both doors; 256 pass", () => {
+  const DEEP_SRC = "[".repeat(257) + "1" + "]".repeat(257);
+  REFUSED(DEEP_SRC, "too-deep");
+  const BOUNDARY_SRC = "[".repeat(256) + "1" + "]".repeat(256);
+  assert.equal(canonicalize(BOUNDARY_SRC), BOUNDARY_SRC, "exactly 256 levels is inside the cap");
+
+  let deep: unknown = 1;
+  for (let i = 0; i < 257; i++) deep = [deep];
+  assert.throws(
+    () => canonicalValue(deep),
+    (e: unknown) => e instanceof CanonError && e.code === "too-deep",
+    "canonicalValue must refuse a 257-deep value",
+  );
+  let boundary: unknown = 1;
+  for (let i = 0; i < 256; i++) boundary = [boundary];
+  assert.equal(canonicalValue(boundary), "[".repeat(256) + "1" + "]".repeat(256));
+});

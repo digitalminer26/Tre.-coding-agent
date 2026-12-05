@@ -1,0 +1,944 @@
+/**
+ * G5 step 3 (second half) — GR-j vectors for `src/partition/snapshot.ts`
+ * (docs/11-orchestrator-schema.md §14.14.5; vector names verbatim from
+ * docs/audits/g5-implementation-mapping.md row j). Every fixture names
+ * the clause it establishes (mapping cycle-1 finding 9).
+ *
+ * Coverage of row j: membership-is-filing-not-receipt; late filings
+ * join the next wave via the positional fence; the c3 two-cycle-budget
+ * counterexample; recompute over computedOverRecordId-only; the
+ * C1-F1/C2-F2 append-atomicity vector (the naive read-then-append
+ * contrast is shown to DIVERGE — a before/after-only assertion would
+ * be vacuous and is not this vector); closures never re-partition an
+ * admitted wave; log-then-act dispatch refusal; safety precedence
+ * (deferral moves work, never obligations).
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { S5Log, S5LockBusyError } from "../src/findings/s5log.js";
+import { digestOf } from "../src/partition/canon.js";
+import {
+  buildPartitionRecord,
+  partitionDigestOf,
+  computeMembership,
+  prefixUpTo,
+  appendWaveStart,
+  recomputeForReplay,
+  findDuplicateRecordId,
+  closedWireShapeErrors,
+  validatePartitionRecord,
+  checkDispatchSnapshotBinding,
+  isClosedUpdateTo,
+  WaveStartAnchorError,
+  WaveStartArgsError,
+  type PrefixRecord,
+  type ReplayCheck,
+} from "../src/partition/snapshot.js";
+
+/* ============================ fixtures ============================= */
+
+/** Minimal audit-finding view (only the fields membership reads). */
+const filed = (id: string, route: "code-fix" | "human-review" = "code-fix", scopeRefs: string[] = ["src/a.ts"], affectedNorm: { doc: string; anchor: string } | null = null): PrefixRecord => ({
+  kind: "audit-finding",
+  id,
+  ts: 0,
+  episodeId: "ep-1",
+  route,
+  scopeRefs,
+  affectedNorm,
+});
+
+const closedUpd = (id: string, findingId: string, to = "accepted-fix"): PrefixRecord => ({
+  kind: "audit-finding-update",
+  id,
+  ts: 0,
+  episodeId: "ep-1",
+  findingId,
+  to,
+});
+
+const waveArgs = (over: Partial<{ id: string; cycle: number; baseCommit: string; computedOver: string; ts: number }> = {}) => ({
+  episodeId: "ep-1",
+  cycle: over.cycle ?? 1,
+  baseCommit: over.baseCommit ?? "abc123",
+  id: over.id ?? "part-1",
+  ts: over.ts ?? 1_700_000_000_000,
+});
+
+/* =================== membership: filing, not receipt ================ */
+
+// §14.14.5 v6 c4-M13 (mapping gr-j-membership-is-filing-not-receipt):
+// the open set is built from FILED audit-finding records; receipt
+// kinds are never inputs — the membership builder has no
+// receipt-shaped input at all, so a receipted-but-unfiled submission
+// is absent BY CONSTRUCTION.
+test("gr-j-membership-is-filing-not-receipt: deferral/receipt records never grant membership; filed findings do", () => {
+  const log: PrefixRecord[] = [
+    { kind: "submission-receipt", id: "rcpt-1", ts: 0, episodeId: "ep-1" },
+    { kind: "submission-deferral", id: "defer-1", ts: 0, episodeId: "ep-1" },
+    filed("f1"),
+  ];
+  const m = computeMembership(log);
+  assert.deepEqual(m.memberIds, ["f1"], "only the FILED finding is a member; the receipt/deferral kinds contributed nothing");
+  assert.deepEqual(m.excluded, []);
+});
+
+// §14.14.5: "Open" = route code-fix and not closed. human-review
+// filings are data (excluded, routine), never an error.
+test("gr-j-open-set: human-review excluded, all five closures excluded, malformed excluded fail-closed", () => {
+  for (const to of ["accepted-fix", "rejected-refuted", "rejected-duplicate", "closed-residual", "superseded"]) {
+    assert.ok(isClosedUpdateTo(to), `${to} is a closure`);
+  }
+  assert.ok(!isClosedUpdateTo("acknowledged"), "a non-closure update-to does not close");
+
+  const log: PrefixRecord[] = [
+    filed("f-hr", "human-review"),
+    filed("f-closed"),
+    closedUpd("u1", "f-closed", "superseded"),
+    filed("f-open"),
+    { kind: "audit-finding", id: "f-bad-scope", ts: 0, episodeId: "ep-1", route: "code-fix", scopeRefs: undefined as unknown as string[] },
+    { kind: "audit-finding", id: "f-bad-norm", ts: 0, episodeId: "ep-1", route: "code-fix", scopeRefs: ["x"], affectedNorm: { doc: "d" } as unknown as null },
+  ];
+  const m = computeMembership(log);
+  assert.deepEqual(m.memberIds, ["f-open"]);
+  assert.deepEqual(
+    m.excluded.map((e) => [e.id, e.reason]),
+    [
+      ["f-hr", "route-not-code-fix"],
+      ["f-closed", "closed"],
+    ],
+  );
+  // F5 (audit cycle-1): malformed open code-fix filings are NOT
+  // silent exclusions — they land on `malformed` and refuse the
+  // snapshot (see the gr-j-malformed-integrity test below).
+  assert.deepEqual(
+    m.malformed.map((e) => [e.id, e.reason]),
+    [
+      ["f-bad-scope", "invalid-scope-refs"],
+      ["f-bad-norm", "invalid-affected-norm"],
+    ],
+  );
+  assert.throws(
+    () => buildPartitionRecord(waveArgs({ id: "p-mal" }), log, "f-bad-norm"),
+    WaveStartArgsError,
+    "a malformed open filing refuses the whole wave-start — obligations are never silently dropped",
+  );
+});
+
+// §14.10.1 transport posture: duplicate filings of one id collapse to
+// the FIRST filing position (redelivered lines never re-order intake).
+test("gr-j-duplicate-filing-collapses-first-position", () => {
+  const log: PrefixRecord[] = [filed("f1"), filed("f2"), filed("f1", "code-fix", ["src/z.ts"])];
+  assert.deepEqual(computeMembership(log).memberIds, ["f1", "f2"]);
+});
+
+/* ================= the positional fence (v5 c3-B3) ================= */
+
+// §14.14.5 v5: the fence is the append position — membership is over
+// exactly the prefix through `computedOverRecordId` (mapping
+// gr-j-recompute-over-computedOverRecordId-only: records after the
+// anchor are invisible to this snapshot).
+test("gr-j-recompute-over-computedOverRecordId-only: records after the anchor are invisible", () => {
+  const log: PrefixRecord[] = [filed("f1"), filed("f2"), filed("f3")];
+  const { record, membership } = buildPartitionRecord(waveArgs({ id: "p-anchored" }), log, "f2");
+  assert.equal(record.computedOverRecordId, "f2");
+  assert.deepEqual(membership.memberIds, ["f1", "f2"], "f3 filed after the anchor is not a member");
+  assert.deepEqual(record.groups[0]!.members, ["f1", "f2"]);
+
+  // gr-j-late-filing-next-wave: f3 joins the NEXT wave — wave 2's
+  // anchor is its own append position (the log tail), after f3.
+  const w2 = buildPartitionRecord(waveArgs({ id: "p-2", cycle: 2 }), log, "f3");
+  assert.deepEqual(w2.membership.memberIds, ["f1", "f2", "f3"]);
+});
+
+// The c3 counterexample (mapping gr-j-two-cycle-budget-dispatches-
+// filed): auditor filings land AFTER wave-1's snapshot line; wave-2's
+// append position is after every filing, so both are members — the
+// two-cycle budget cannot strand a filed finding.
+test("gr-j-two-cycle-budget-dispatches-filed: filings after wave 1 all join wave 2", () => {
+  const log: PrefixRecord[] = [filed("gate-0")];
+  const w1 = buildPartitionRecord(waveArgs({ id: "p-1" }), log, "gate-0");
+  // wave 1 dispatches… auditors file two more findings meanwhile:
+  log.push(filed("a-1"), filed("a-2"));
+  const w2 = buildPartitionRecord(waveArgs({ id: "p-2", cycle: 2 }), log, "a-2");
+  assert.deepEqual(w1.membership.memberIds, ["gate-0"]);
+  assert.deepEqual(w2.membership.memberIds, ["gate-0", "a-1", "a-2"]);
+});
+
+test("fence: a missing anchor is refused (nothing can be built over an unknown line)", () => {
+  const log: PrefixRecord[] = [filed("f1")];
+  assert.throws(() => buildPartitionRecord(waveArgs(), log, "ghost"), WaveStartAnchorError);
+  assert.equal(prefixUpTo(log, "f1").ok, true);
+});
+
+test("args: bad envelope args are refused before any work", () => {
+  const log: PrefixRecord[] = [filed("f1")];
+  assert.throws(() => buildPartitionRecord({ ...waveArgs(), cycle: -1 }, log, "f1"), WaveStartArgsError);
+  assert.throws(() => buildPartitionRecord({ ...waveArgs(), baseCommit: "" }, log, "f1"), WaveStartArgsError);
+  assert.throws(() => buildPartitionRecord({ ...waveArgs(), id: "" }, log, "f1"), WaveStartArgsError);
+});
+
+/* ============ closures never re-partition an admitted wave ========== */
+
+// §14.14.5: later closures never re-partition an admitted wave —
+// the snapshot is NEVER rewritten: recompute over its own anchor
+// re-derives the ORIGINAL groups even after closure lines land, and
+// the next wave simply omits the closed finding.
+test("gr-j-closures-dont-repartition: recompute over the anchor survives later closures", () => {
+  const log: PrefixRecord[] = [filed("f1"), filed("f2")];
+  const { record } = buildPartitionRecord(waveArgs(), log, "f2");
+  log.push(record); // F2: the snapshot stands in the log right after its anchor
+  // wave admitted; f1 gets closed afterwards:
+  log.push(closedUpd("u1", "f1"));
+  const replay = recomputeForReplay(record, log);
+  assert.equal(replay.ok, true, "the recorded snapshot re-derives EXACTLY over its anchor despite the later closure");
+  assert.deepEqual(replay.derivedGroups![0]!.members, ["f1", "f2"]);
+
+  const w2 = buildPartitionRecord(waveArgs({ id: "p-2", cycle: 2 }), log, "u1");
+  assert.deepEqual(w2.membership.memberIds, ["f2"], "the NEXT wave omits the closed finding");
+});
+
+/* ===================== safety precedence (v6) ======================= */
+
+// §14.14.5 v6: deferral moves WORK, never obligations —
+// submission-deferral records are not consulted by membership; a
+// durably filed finding is a member regardless of any deferral of its
+// submission (mapping gr-j-safety-precedence-deferral-keeps-holder).
+test("gr-j-safety-precedence-deferral-keeps-holder: deferring the submission does not defer the obligation", () => {
+  const log: PrefixRecord[] = [
+    filed("f-held-obligation"),
+    { kind: "submission-deferral", id: "defer-1", ts: 0, episodeId: "ep-1" },
+  ];
+  const { membership } = buildPartitionRecord(waveArgs(), log, "defer-1");
+  assert.deepEqual(membership.memberIds, ["f-held-obligation"]);
+});
+
+/* =============== atomic compute-and-append (C1-F1/C2-F2) ============ */
+
+async function freshLogPath(name: string): Promise<string> {
+  const dir = await mkdtemp(path.join(tmpdir(), `snapshot-${name}-`));
+  return path.join(dir, "s5.jsonl");
+}
+
+const S5Rec = { id: "", kind: "" }; // type anchor only
+void S5Rec;
+
+// Mapping gr-j-membership-append-atomic (C1-F1, hardened C2-F2): the
+// vector injects a filing BETWEEN an unlocked read and the append
+// (the prohibited pattern) and shows the NAIVE read-then-append
+// admits a snapshot whose membership excludes a filing the log
+// already ordered before its line — the test FAILS for
+// read-then-append (divergence demonstrated), PASSES for appendUnit
+// (the rival is refused INSIDE the locked section; everything the
+// log ordered before the snapshot's line is a member). A
+// before/after-only assertion is vacuous and is NOT this vector.
+test("gr-j-membership-append-atomic: naive read-then-append diverges; appendUnit cannot", async () => {
+  /* ---- the prohibited pattern, run for real to show its crime ---- */
+  const naiveLog = new S5Log<PrefixRecord>({ path: await freshLogPath("naive") });
+  naiveLog.append(filed("f1"));
+  const staleRead = naiveLog.replay().records; // read… lock RELEASED
+  // …rival filing lands…
+  naiveLog.append(filed("f2"));
+  // …append computed over the STALE read:
+  const naive = buildPartitionRecord(waveArgs({ id: "p-naive" }), staleRead, "f1");
+  naiveLog.append(naive.record as unknown as PrefixRecord);
+  const after = naiveLog.replay().records;
+  const iF2 = after.findIndex((r) => r.id === "f2");
+  const iSnap = after.findIndex((r) => r.id === "p-naive");
+  assert.ok(iF2 !== -1 && iSnap !== -1 && iF2 < iSnap, "the log ordered f2 BEFORE the snapshot's own line");
+  assert.ok(
+    !naive.record.groups.flatMap((g) => g.members).includes("f2"),
+    "THE BUG the contract forbids: membership excludes a filing the log already ordered before the snapshot line",
+  );
+
+  /* ---- the shipped pattern: ONE appendUnit over the LOCKED prefix ---- */
+  const p = await freshLogPath("atomic");
+  const log = new S5Log<PrefixRecord>({ path: p });
+  log.append(filed("f1"));
+  // A filing the log orders before the snapshot EXISTS and must be a
+  // member (the lock tail covers it):
+  log.append(filed("f2"));
+  const rival = new S5Log<PrefixRecord>({ path: p, lockWaitMs: 1 });
+  let busySeen = false;
+  const seam = {
+    appendUnit: (make: (prefix: { readonly records: readonly PrefixRecord[] }) => readonly PrefixRecord[]) =>
+      log.appendUnit((locked) => {
+        // INSIDE the locked section, at the exact moment between the
+        // compute's read and the append, attempt the rival filing:
+        try {
+          rival.append(filed("f-slip-in"));
+        } catch (e) {
+          if (e instanceof S5LockBusyError) busySeen = true;
+          else throw e;
+        }
+        return make(locked);
+      }),
+  };
+  const res = appendWaveStart(seam, waveArgs({ id: "p-atomic" }));
+  assert.equal(busySeen, true, "a filing cannot slip between the compute and the append — the rival met the lock");
+  assert.equal(res.unit.status, "acked");
+  assert.ok(res.record.groups.flatMap((g) => g.members).includes("f2"), "everything ordered before the line is a member");
+  assert.ok(!res.record.groups.flatMap((g) => g.members).includes("f-slip-in"), "the refused rival filing is not in the log");
+  assert.deepEqual(res.record.computedOverRecordId, "f2", "the fence is the lock tail");
+  assert.equal(recomputeForReplay(res.record, log.replay().records).ok, true);
+});
+
+test("wave-start on an empty log: no anchor, nothing appended", async () => {
+  const log = new S5Log<PrefixRecord>({ path: await freshLogPath("empty") });
+  assert.throws(() => appendWaveStart(log, waveArgs()), WaveStartAnchorError);
+  assert.deepEqual(log.replay().records, [], "the refused wave-start left the log untouched");
+});
+
+// F1 fix (audit cycle-1): the digest is computed INSIDE the locked
+// make() BEFORE the record is handed to append. A value that passes
+// every arg screen but is unrepresentable in tre-canonical-json/1
+// (ts: 1e-7 stringifies with an exponent) used to be DURABLY APPENDED
+// and only then blow up the digest — caller saw an exception after
+// the partition stood in the log, and a same-id retry hit
+// S5ReplayIntegrityError. Now: refusal, nothing written.
+test("f1-digest-before-append: an unrepresentable ts never leaves a durable half-record", async () => {
+  const log = new S5Log<PrefixRecord>({ path: await freshLogPath("f1") });
+  log.append(filed("f1"));
+  assert.throws(
+    () => appendWaveStart(log, waveArgs({ id: "p-exp", ts: 1e-7 })),
+    WaveStartArgsError,
+    "ts 1e-7 is screened before any append",
+  );
+  assert.equal(log.replay().records.filter((r) => r.kind === "partition").length, 0, "NOTHING durable after the refused wave-start");
+  assert.throws(() => appendWaveStart(log, waveArgs({ id: "p-big", ts: 1e21 })), WaveStartArgsError);
+  assert.throws(() => appendWaveStart(log, waveArgs({ id: "p-frac7", ts: 0.1234567 })), WaveStartArgsError);
+  // A screened ts digests fine and appends (no false refusal):
+  const ok = appendWaveStart(log, waveArgs({ id: "p-ok" }));
+  assert.equal(ok.unit.status, "acked");
+  assert.equal(log.replay().records.filter((r) => r.kind === "partition").length, 1);
+  // The pre-append digest equals the post-append recomputation (the
+  // returned digest is what stands in the log):
+  const reread = log.replay().records.find((r) => r.kind === "partition");
+  assert.equal(ok.digest, partitionDigestOf(reread as never));
+});
+
+test("f6-validator-never-throws: malformed group shapes return {ok:false, errors}, never a TypeError", () => {
+  const { record } = buildPartitionRecord(waveArgs(), [filed("f1")], "f1");
+  const cases: unknown[] = [
+    { ...record, groups: [{ members: 4, scope: ["src/"] }] }, // was: "4 is not iterable"
+    { ...record, groups: [null] },                              // was: TypeError on null
+    { ...record, groups: [{ members: ["f1"], scope: null }] },
+    { ...record, groups: "nope" },
+    { ...record, groups: [undefined] },
+    { ...record, groups: [{ members: ["f1", 7], scope: ["*"] }] },
+  ];
+  for (const c of cases) {
+    let v: { ok: boolean; errors: string[] };
+    assert.doesNotThrow(() => { v = validatePartitionRecord(c as never); }, `must not throw on ${JSON.stringify(c)}`);
+    assert.equal(v!.ok, false, `must refuse ${JSON.stringify(c)}`);
+    assert.ok(v!.errors.length > 0);
+  }
+});
+
+test("replay redelivery: the byte-identical snapshot re-files (nothing written); a divergent copy is integrity-refused", async () => {
+  const log = new S5Log<PrefixRecord>({ path: await freshLogPath("refiled") });
+  log.append(filed("f1"));
+  const first = appendWaveStart(log, waveArgs({ id: "p-1" }));
+  assert.equal(first.unit.status, "acked");
+  // transport redelivery of the SAME bytes (crash-retry of the acked
+  // unit): NDR-r case (b) — refiled, nothing written.
+  const again = log.appendUnit(() => [first.record as unknown as PrefixRecord]);
+  assert.equal(again.status, "refiled-only", "byte-identical snapshot: transport redelivery, one copy stands");
+  assert.equal(log.replay().records.filter((r) => r.kind === "partition").length, 1);
+});
+
+/* ===================== replay determinism (GR-j.5) ================== */
+
+test("gr-j.5 recomputeForReplay: groups re-derive exactly; a tampered record is detected", () => {
+  const log: PrefixRecord[] = [
+    filed("f1", "code-fix", ["src/"]),
+    filed("f2", "code-fix", ["src/x.ts"]),
+    filed("f3", "code-fix", ["docs/"]),
+  ];
+  const { record } = buildPartitionRecord(waveArgs(), log, "f3");
+  assert.equal(record.groups.length, 2, "src/ + src/x.ts join; docs/ separate");
+  assert.deepEqual(
+    recomputeForReplay(record, log, { requirePredecessor: false }).derivedGroups,
+    record.groups,
+    "detached re-derivation over the anchor",
+  );
+
+  const tampered = { ...record, groups: [{ members: ["f1", "f2", "f3"], scope: ["*"] }] };
+  const bad = recomputeForReplay(tampered, log, { requirePredecessor: false });
+  assert.equal(bad.ok, false);
+  assert.equal(bad.digestMatches, false);
+});
+
+// F2 fix (audit cycle-1): the positional fence is verified on replay.
+// A stale anchor that skips filings physically preceding the snapshot
+// fails even when the groups re-derive over the named prefix.
+test("f2-positional-fence: replay refuses a partition whose predecessor is not its anchor", () => {
+  // [f1, f2, partition(anchor=f1, members=[f1])] — f2 was filed
+  // before the partition line but the anchor skipped it.
+  const stale = buildPartitionRecord(waveArgs({ id: "p-stale" }), [filed("f1"), filed("f2")], "f1").record;
+  const log: PrefixRecord[] = [filed("f1"), filed("f2"), stale];
+  const r = recomputeForReplay(stale, log);
+  assert.equal(r.ok, false, "the stale-anchor partition is refused");
+  assert.match(r.errors.join(" "), /positional fence/);
+  // …while the same record re-derives fine in detached mode:
+  assert.equal(recomputeForReplay(stale, log, { requirePredecessor: false }).ok, true);
+
+  // The fence is position, not membership: a partition IMMEDIATELY
+  // after its anchor passes even when later lines exist.
+  const okLog: PrefixRecord[] = [filed("f1"), filed("f2")];
+  const good = buildPartitionRecord(waveArgs({ id: "p-good" }), okLog, "f2").record;
+  okLog.push(good, filed("f3"));
+  assert.equal(recomputeForReplay(good, okLog).ok, true);
+});
+
+test("f2-positional-fence: a partition absent from the log is refused (positional mode)", () => {
+  const { record } = buildPartitionRecord(waveArgs(), [filed("f1")], "f1");
+  const r = recomputeForReplay(record, []);
+  assert.equal(r.ok, false);
+  assert.equal(r.derivedGroups, null);
+  assert.match(r.errors.join(" "), /does not stand in the replayed log/);
+});
+
+/* ===================== digest: the record, not a field ============== */
+
+test("partitionDigest is the digest OF the record (canon.ts digestOf), not a field of it", () => {
+  const { record } = buildPartitionRecord(waveArgs(), [filed("f1")], "f1");
+  assert.ok(!("partitionDigest" in record), "no partitionDigest field on the snapshot itself (mapping: two records, two fields)");
+  const d = partitionDigestOf(record);
+  assert.match(d, /^[0-9a-f]{64}$/);
+  assert.equal(d, digestOf(record));
+  // determinism: an equal record built fresh digests identically
+  const again = buildPartitionRecord(waveArgs(), [filed("f1")], "f1").record;
+  assert.equal(partitionDigestOf(again), d);
+  // a different fence digests differently
+  const other = buildPartitionRecord(waveArgs(), [filed("f1"), filed("f2")], "f2").record;
+  assert.notEqual(partitionDigestOf(other), d);
+});
+
+/* ============ log-then-act: dispatch binding (§14.14.5) ============= */
+
+test("gr-j-no-snapshot-dispatch-refused: log-then-act — no log record, no dispatch; a drifted cache digest is not the snapshot", () => {
+  const log: PrefixRecord[] = [filed("f1")];
+  const { record } = buildPartitionRecord(waveArgs(), log, "f1");
+  const full: PrefixRecord[] = [...log, record as unknown as PrefixRecord];
+
+  const missing = checkDispatchSnapshotBinding(full, "p-1-nope", undefined);
+  assert.equal(missing.ok, false);
+  assert.equal((missing as { reason: string }).reason, "no-snapshot");
+
+  const good = checkDispatchSnapshotBinding(full, "part-1", partitionDigestOf(record));
+  assert.equal(good.ok, true);
+
+  const stale = checkDispatchSnapshotBinding(full, "part-1", "0".repeat(64));
+  assert.equal(stale.ok, false);
+  assert.equal((stale as { reason: string }).reason, "digest-mismatch");
+});
+
+// G5P-R2-1 fix (audit round-3 F1): the digest argument is required —
+// omitting it used to return {ok:true} for ANY record found by id, so
+// a tampered, non-canonical record cleared the §14.14.5 door with no
+// digest recomputed. Now an absent expectation is a refusal and the
+// digest is always recomputed FROM THE LOG.
+test("G5P-R2-1: checkDispatchSnapshotBinding with no expected digest refuses — a tampered log record never binds", () => {
+  const log: PrefixRecord[] = [filed("f1")];
+  const { record } = buildPartitionRecord(waveArgs(), log, "f1");
+  // a tampered, non-canonical record standing in the log under the id
+  const tampered = { ...(record as object), groups: [{ members: ["f1"], scope: ["/etc/passwd"] }] } as unknown as typeof record;
+  const tamperedLog: PrefixRecord[] = [...log, tampered as unknown as PrefixRecord];
+
+  const noDigest = checkDispatchSnapshotBinding(tamperedLog, "part-1", undefined);
+  assert.equal(noDigest.ok, false, "an omitted expectation is a refusal, never a binding");
+  assert.equal((noDigest as { reason: string }).reason, "digest-mismatch");
+
+  // even the honest record's digest does not bind the tampered bytes
+  const againstTampered = checkDispatchSnapshotBinding(tamperedLog, "part-1", partitionDigestOf(record));
+  assert.equal(againstTampered.ok, false);
+  assert.equal((againstTampered as { reason: string }).reason, "digest-mismatch");
+
+  // the honest pairing still binds
+  const honest = checkDispatchSnapshotBinding([...log, record as unknown as PrefixRecord], "part-1", partitionDigestOf(record));
+  assert.equal(honest.ok, true);
+});
+
+// G5P-R4-1 fix (audit round-5 F1): the dispatch door applies the same
+// three hard screens replay applies to the same log — (a) a
+// canonicalization failure is {ok:false}, never an exception;
+// (b) duplicate ids refuse instead of resolving to the first copy;
+// (c) a standing record failing validatePartitionRecord never binds.
+test("G5P-R4-1: checkDispatchSnapshotBinding screens canonicalization failure, duplicate ids, and invalid standing records", () => {
+  const log: PrefixRecord[] = [filed("f1")];
+  const { record } = buildPartitionRecord(waveArgs(), log, "f1");
+
+  // (a) externally-written `ts:1e21` — finite, JSON-parseable, refused
+  // by the canonicalizer's number grammar: must refuse, not throw.
+  const expTs = { ...(record as object), ts: 1e21 } as unknown as typeof record;
+  let bound: ReturnType<typeof checkDispatchSnapshotBinding> = { ok: false, reason: "no-snapshot" };
+  assert.doesNotThrow(() => {
+    bound = checkDispatchSnapshotBinding(
+      [...log, expTs as unknown as PrefixRecord],
+      "part-1",
+      partitionDigestOf(record),
+    );
+  }, "a canonicalization failure must never throw out of the binding call");
+  assert.equal(bound!.ok, false, "a non-canonicalizable standing record never binds");
+  assert.equal((bound as { reason: string }).reason, "digest-mismatch");
+
+  // (b) two divergent same-id partition records: integrity fault, not
+  // a first-copy lookup — the honest digest must NOT bind the log.
+  const divergent = { ...(record as object), cycle: 99 } as unknown as PrefixRecord;
+  const dupLog: PrefixRecord[] = [...log, record as unknown as PrefixRecord, divergent];
+  const dup = checkDispatchSnapshotBinding(dupLog, "part-1", partitionDigestOf(record));
+  assert.equal(dup.ok, false, "a duplicated id in the log refuses the binding");
+  assert.equal((dup as { reason: string }).reason, "digest-mismatch");
+
+  // (c) a record failing validatePartitionRecord whose digest the
+  // caller supplies: defense-in-depth — the door binds only VALID
+  // snapshots even over a matching digest.
+  const invalid = { ...(record as object), cycle: -1 } as unknown as typeof record;
+  const invalidLog: PrefixRecord[] = [...log, invalid as unknown as PrefixRecord];
+  assert.equal(validatePartitionRecord(invalid).ok, false, "fixture: the record fails the standing screen");
+  const inv = checkDispatchSnapshotBinding(invalidLog, "part-1", partitionDigestOf(invalid));
+  assert.equal(inv.ok, false, "an invalid standing record never binds even with a matching digest");
+  assert.equal((inv as { reason: string }).reason, "digest-mismatch");
+});
+
+// G5P-R5-1 fix (audit round-6 F1): a matching digest alone never binds
+// — the standing record must also pass positional recomputeForReplay
+// (closed wire shape, standing validation, fence, membership).
+test("G5P-R5-1: checkDispatchSnapshotBinding refuses a record positional replay refuses, despite a matching digest", () => {
+  const log: PrefixRecord[] = [filed("f1"), filed("f2")];
+  // stale anchor: the snapshot skipped f2, which physically precedes it
+  const stale = buildPartitionRecord(waveArgs({ id: "p-stale" }), log, "f1").record;
+  const staleLog: PrefixRecord[] = [...log, stale as unknown as PrefixRecord];
+  assert.equal(recomputeForReplay(stale, staleLog).ok, false, "fixture: replay refuses the stale snapshot");
+  const bound = checkDispatchSnapshotBinding(staleLog, "p-stale", partitionDigestOf(stale));
+  assert.equal(bound.ok, false, "the stale-anchor snapshot must not bind on its own digest");
+  assert.equal((bound as { reason: string }).reason, "digest-mismatch");
+
+  // unknown top-level field: replay refuses, so the binding must too
+  const smuggled = { ...(stale as object), extraField: "x" } as unknown as typeof stale;
+  const smuggledLog: PrefixRecord[] = [filed("f1"), smuggled as unknown as PrefixRecord];
+  assert.equal(recomputeForReplay(smuggled, smuggledLog).ok, false, "fixture: replay refuses the unknown field");
+  const sm = checkDispatchSnapshotBinding(smuggledLog, "p-stale", partitionDigestOf(smuggled));
+  assert.equal(sm.ok, false, "a record with an unknown top-level field never binds");
+  assert.equal((sm as { reason: string }).reason, "digest-mismatch");
+
+  // the honest pairing (partition immediately after its anchor) still binds
+  const good = buildPartitionRecord(waveArgs({ id: "p-good" }), log, "f2").record;
+  const goodLog: PrefixRecord[] = [...log, good as unknown as PrefixRecord];
+  assert.equal(recomputeForReplay(good, goodLog).ok, true, "fixture: the honest snapshot replays");
+  const g = checkDispatchSnapshotBinding(goodLog, "p-good", partitionDigestOf(good));
+  assert.equal(g.ok, true, "a replay-clean snapshot still binds");
+});
+
+// G5P-R5-2 fix (audit round-6 F2): the envelope's `taskId?: string |
+// null` is screened at construction AND in record validation — a
+// non-string/non-null taskId used to be acked, appended, and replayed.
+test("G5P-R5-2: a non-string/non-null taskId is refused at construction and by validatePartitionRecord", () => {
+  const badArgs = { ...waveArgs(), taskId: 123 } as unknown as Parameters<typeof buildPartitionRecord>[0];
+  assert.throws(() => buildPartitionRecord(badArgs, [filed("f1")], "f1"), WaveStartArgsError, "checkArgs refuses taskId:123");
+  assert.throws(() => buildPartitionRecord({ ...badArgs, taskId: {} } as typeof badArgs, [filed("f1")], "f1"), WaveStartArgsError);
+
+  const good = buildPartitionRecord(waveArgs(), [filed("f1")], "f1").record;
+  const numeric = { ...(good as object), taskId: 123 } as unknown as typeof good;
+  const v = validatePartitionRecord(numeric);
+  assert.equal(v.ok, false, "validatePartitionRecord rejects taskId:123");
+  assert.match(v.errors.join(" "), /taskId/);
+  // null and string taskIds remain legal
+  assert.equal(validatePartitionRecord({ ...(good as object), taskId: null } as unknown as typeof good).ok, true);
+  assert.equal(validatePartitionRecord({ ...(good as object), taskId: "t-1" } as unknown as typeof good).ok, true);
+  // and positional replay refuses the durable malformed record too
+  const log: PrefixRecord[] = [filed("f1"), numeric as unknown as PrefixRecord];
+  assert.equal(recomputeForReplay(numeric, log).ok, false, "replay refuses a standing taskId:123 record");
+});
+
+/* ===================== wire validation ============================== */
+
+test("validatePartitionRecord: the built record validates; structural violations are named", () => {
+  const { record } = buildPartitionRecord(waveArgs(), [filed("f1", "code-fix", [])], "f1");
+  assert.deepEqual(record.groups[0]!.scope, ["*"], "the unscoped group records [\"*\"] (§14.14.3 v3)");
+  assert.deepEqual(validatePartitionRecord(record), { ok: true, errors: [] });
+
+  const bad = {
+    ...record,
+    kind: "finding" as unknown as "partition",
+    groups: [
+      { members: ["f1", "f2"], scope: ["src/"] },
+      { members: ["f1"], scope: [] },
+    ],
+  };
+  const v = validatePartitionRecord(bad);
+  assert.equal(v.ok, false);
+  assert.ok(v.errors.some((e) => e.includes("kind")));
+  assert.ok(v.errors.some((e) => e.includes("empty scope")));
+  assert.ok(v.errors.some((e) => e.includes("appears in groups")));
+});
+
+test("envelope: the built record carries the exact wire shape (no extra fields — a stray field is a digest fork)", () => {
+  const { record } = buildPartitionRecord(waveArgs({ id: "p-e" }), [filed("f1")], "f1");
+  assert.deepEqual(
+    Object.keys(record).sort(),
+    ["baseCommit", "computedOverRecordId", "cycle", "episodeId", "groups", "id", "kind", "schema", "ts"],
+  );
+  assert.equal(record.schema, "tre-supervisor/1");
+  assert.equal(record.kind, "partition");
+});
+
+/* ============ audit round-2: F1/F2/F3 integrity vectors ============ */
+
+// G5P-R1-1 fix: positional replay must verify the record that STANDS
+// IN THE LOG — a same-ID substitute with forged envelope fields is
+// refused, not digested.
+test("G5P-R1-1: replay refuses a same-ID substitute with forged contents", () => {
+  const p = buildPartitionRecord(waveArgs({ id: "p-1" }), [filed("f1")], "f1").record;
+  const log: PrefixRecord[] = [filed("f1"), p];
+  const forged = { ...p, baseCommit: "forged" };
+  const r = recomputeForReplay(forged as typeof p, log);
+  assert.equal(r.ok, false, "a same-ID substitute must not pass the positional fence");
+  assert.equal(r.digestMatches, false);
+  assert.match(r.errors.join(" "), /different canonical content/);
+  // …and the honest record still passes:
+  assert.equal(recomputeForReplay(p, log).ok, true);
+});
+
+// G5P-R1-1 fix: closed wire shape — unknown fields are refused before
+// any derivation (positional and detached).
+test("G5P-R1-1: closed wire shape rejects unknown fields on replay", () => {
+  const p = buildPartitionRecord(waveArgs({ id: "p-1" }), [filed("f1")], "f1").record;
+  const log: PrefixRecord[] = [filed("f1"), p];
+  const extra = { ...p, sneaky: true } as typeof p;
+  const r = recomputeForReplay(extra, log, { requirePredecessor: false });
+  assert.equal(r.ok, false);
+  assert.match(r.errors.join(" "), /unknown top-level field "sneaky"/);
+  assert.deepEqual(closedWireShapeErrors(p), [], "the built record is closed-shape clean");
+});
+
+// G5P-R1-2 fix: duplicate ids are an integrity fault in replay and
+// construction — the F2 probe ([f, other, duplicate-f, p] with p
+// naming the first f) must NOT pass the positional fence.
+test("G5P-R1-2: replay refuses a log with duplicate record ids (fence-split probe)", () => {
+  const p = buildPartitionRecord(waveArgs({ id: "p-1" }), [filed("f")], "f").record;
+  const log: PrefixRecord[] = [filed("f"), filed("other"), filed("f"), p];
+  const r = recomputeForReplay(p, log);
+  assert.equal(r.ok, false, "the duplicate-anchor log must be refused, not fence-passed");
+  assert.match(r.errors.join(" "), /duplicate record id/);
+  assert.equal(findDuplicateRecordId([filed("a"), filed("b")]), null);
+  assert.equal(findDuplicateRecordId([filed("a"), filed("b"), filed("a")]), "a");
+  // construction refuses the same way:
+  assert.throws(
+    () => buildPartitionRecord(waveArgs({ id: "p-x" }), [filed("f"), filed("f")], "f"),
+    WaveStartArgsError,
+  );
+});
+
+// G5P-R1-3 fix: membership (first-accept-wins) and the grouping index
+// (first-wins, explicit) now agree: with duplicate ids screened out of
+// construction (F2), grouping reads the SAME first accepted filing — a
+// divergent duplicate can never grant membership from one copy and
+// scope data from another.
+test("G5P-R1-3: grouping uses the first filing's scope; the divergent-duplicate split is impossible", () => {
+  const fFirst = filed("f", "code-fix", ["src/a"]);
+  const fDup = filed("f", "code-fix", ["src/b"]);
+  // G5P-R3-F3: the closure now targets a FILED finding ("tail-1") —
+  // an update over a ghost id is a malformed integrity fault, not a
+  // routine no-op (see the G5P-R3-F3 tests below).
+  const tail = filed("tail-1");
+  // membership: the first-accepted copy is "f"…
+  assert.deepEqual(computeMembership([fFirst, tail, closedUpd("u1", "tail-1"), fDup]).memberIds, ["f"]);
+  // …construction REFUSES the divergent duplicate outright (F2 screen),
+  // so no grouping can ever be built from a mixed pairing:
+  assert.throws(
+    () => buildPartitionRecord(waveArgs({ id: "p-g" }), [fFirst, tail, closedUpd("u1", "tail-1"), fDup], "u1"),
+    WaveStartArgsError,
+  );
+  // the honest single-copy build derives the first filing's scope:
+  const p = buildPartitionRecord(waveArgs({ id: "p-g" }), [fFirst, tail, closedUpd("u1", "tail-1")], "u1").record;
+  assert.deepEqual(p.groups[0]!.scope, ["src/a"]);
+});
+
+// G5P-R1-4 fix (audit round-1 F4): array-of-strings was the whole
+// malformed screen, so wire-valid but PATH-invalid scopeRefs — the
+// whole-repository wildcard `"*"` (the §14.14.3 unscoped-group marker,
+// never a filing scope), `..` escapes, absolute paths — sailed into
+// grouping and widened the partition's authorization. Every open
+// filing is now screened with the intake-equivalent validateScopeRefs.
+test("G5P-R1-4: wildcard/dotdot/absolute scopeRefs are malformed integrity errors, never grouping input", () => {
+  for (const refs of [["*"], ["../x"], ["/abs"], ["src/a.ts", "*"], ["a/../b"], ["C:\\evil"]]) {
+    const bad = filed("f-bad", "code-fix", refs);
+    const m = computeMembership([bad]);
+    assert.deepEqual(m.memberIds, [], `"${refs.join(",")}" never grants membership`);
+    assert.deepEqual(
+      m.malformed.map((e) => [e.id, e.reason]),
+      [["f-bad", "invalid-scope-refs"]],
+      `"${refs.join(",")}" is a malformed integrity error, not an exclusion`,
+    );
+    assert.throws(
+      () => buildPartitionRecord(waveArgs({ id: "p-bad" }), [bad], "f-bad"),
+      WaveStartArgsError,
+      `a partition over "${refs.join(",")}" refuses — the wildcard can never become scope:["*"]`,
+    );
+  }
+  // legal paths (and the legal empty = unscoped array) are untouched:
+  const m2 = computeMembership([filed("f-ok", "code-fix", ["src/a.ts", "docs/guide.md#h1"]), filed("f-u", "code-fix", [])]);
+  assert.deepEqual(m2.memberIds, ["f-ok", "f-u"]);
+  assert.deepEqual(m2.malformed, []);
+});
+
+// G5P-R1-5 fix (audit round-1 F5): crash-retry idempotence against a
+// REAL S5 log. Before the fix the retry rebuilt the same id over the
+// now-later tail — different bytes ⇒ S5ReplayIntegrityError at the
+// transport, and the caller could never learn its own acked snapshot.
+test("G5P-R1-5: retrying appendWaveStart with the same args re-files the durable partition (never S5ReplayIntegrityError)", async () => {
+  const log = new S5Log<PrefixRecord>({ path: await freshLogPath("retry") });
+  log.append(filed("f1"));
+  const first = appendWaveStart(log, waveArgs({ id: "p-r" }));
+  assert.equal(first.unit.status, "acked");
+
+  const retry = appendWaveStart(log, waveArgs({ id: "p-r" }));
+  assert.equal(retry.unit.status, "refiled-only", "the retry writes nothing");
+  assert.deepEqual(retry.record, first.record, "the retry returns the DURABLE record");
+  assert.equal(retry.digest, first.digest);
+  assert.equal(log.replay().records.filter((r) => r.kind === "partition").length, 1);
+
+  // later filings never rebuild the standing id: the durable snapshot
+  // (fenced over its own anchor) stands and re-files.
+  log.append(filed("f2"));
+  const late = appendWaveStart(log, waveArgs({ id: "p-r" }));
+  assert.equal(late.unit.status, "refiled-only");
+  assert.deepEqual(late.record, first.record, "the standing bytes are returned verbatim, not recomputed over f2");
+  assert.equal(log.replay().records.filter((r) => r.kind === "partition").length, 1);
+
+  // id reuse with a DIFFERENT envelope is an integrity refusal — never
+  // a silent new snapshot, and nothing is appended by the refusal.
+  assert.throws(() => appendWaveStart(log, waveArgs({ id: "p-r", cycle: 2 })), WaveStartArgsError);
+  assert.throws(() => appendWaveStart(log, { ...waveArgs({ id: "p-r" }), baseCommit: "deadbeef" }), WaveStartArgsError);
+  assert.equal(log.replay().records.filter((r) => r.kind === "partition").length, 1, "the refusals appended nothing");
+  const after = log.replay().records.filter((r) => r.kind === "partition");
+  assert.equal(after.length, 1);
+  assert.deepEqual(after[0], first.record);
+});
+
+// G5P-R2-2 fix (audit round-3 F2): the "an id is never reused" refusal
+// covered only cycle/baseCommit arms (inside G5P-R1-5); the episodeId,
+// ts, and taskId mismatch arms are now vectorized too — each refuses
+// with WaveStartArgsError and appends nothing.
+test("G5P-R2-2: appendWaveStart retry with a mismatched episodeId/ts/taskId envelope refuses — an id is never reused", async () => {
+  const log = new S5Log<PrefixRecord>({ path: await freshLogPath("env-mismatch") });
+  log.append(filed("f1"));
+  const first = appendWaveStart(log, { ...waveArgs({ id: "p-m" }), taskId: "t-1" });
+  assert.equal(first.unit.status, "acked");
+
+  const arms: Array<[string, Record<string, unknown>]> = [
+    ["episodeId", { ...waveArgs({ id: "p-m" }), taskId: "t-1", episodeId: "ep-2" }],
+    ["ts", { ...waveArgs({ id: "p-m" }), taskId: "t-1", ts: 1_700_000_000_001 }],
+    ["taskId", { ...waveArgs({ id: "p-m" }), taskId: "t-2" }],
+    ["taskId-dropped", { ...waveArgs({ id: "p-m" }) }],
+  ];
+  for (const [name, args] of arms) {
+    assert.throws(
+      () => appendWaveStart(log, args as unknown as Parameters<typeof appendWaveStart>[1]),
+      (e: unknown) => e instanceof WaveStartArgsError && /an id is never reused/.test((e as Error).message),
+      `${name} mismatch must refuse with the never-reused integrity error`,
+    );
+  }
+  assert.equal(log.replay().records.filter((r) => r.kind === "partition").length, 1, "no refusal appended anything");
+
+  // the fully identical envelope still re-files (the R1-5 path is untouched)
+  const again = appendWaveStart(log, { ...waveArgs({ id: "p-m" }), taskId: "t-1" });
+  assert.equal(again.unit.status, "refiled-only");
+});
+
+// G5P-R2-5 fix (audit round-3 F5): validatePartitionRecord now re-runs
+// validateScopeRef on group scopes (cheaply, standalone) — a wire-valid
+// but §14.14.1-malformed scope ("/absolute", "a/../b", a "*" misplaced
+// among path refs) no longer passes standalone validation. The exact
+// single-entry unscoped marker ["*"] (§14.14.3) remains the one legal
+// wildcard.
+test("G5P-R2-5: validatePartitionRecord refuses malformed scope forms, accepts the exact [\"*\"] marker", () => {
+  const { record } = buildPartitionRecord(waveArgs(), [filed("f1")], "f1");
+  const withScope = (scope: string[]) => ({ ...record, groups: [{ members: ["f1"], scope }] }) as typeof record;
+
+  for (const badScope of [["/absolute"], ["a/../b"], ["src/a.ts", "*"], ["*"], ["*"].concat(["src/a.ts"])].filter((s) => s.length > 1 || s[0] === "/absolute" || s[0] === "a/../b")) {
+    const v = validatePartitionRecord(withScope(badScope));
+    assert.equal(v.ok, false, `"${badScope.join(",")}" must not pass standalone validation`);
+    assert.ok(v.errors.some((e) => e.includes("14.14.1")), `the §14.14.1 violation must be named for "${badScope.join(",")}"`);
+  }
+
+  // legal forms untouched: the exact unscoped marker and repo-relative refs
+  assert.deepEqual(validatePartitionRecord(withScope(["*"])), { ok: true, errors: [] });
+  assert.deepEqual(validatePartitionRecord(withScope(["src/a.ts", "docs/guide.md#h1"])), { ok: true, errors: [] });
+});
+
+// G5P-R3-1 fix (audit round-4 F1): replay validates the COMPLETE
+// standing partition before deriving anything — an envelope-invalid
+// standing record (schema:"bogus", cycle:-1, baseCommit:"") whose
+// groups re-derive used to replay ok:true. Replay reproduces a VALID
+// snapshot, not merely a group match; the validation errors come back
+// as replay integrity failures in BOTH modes.
+test("G5P-R3-1: replay refuses an envelope-invalid standing partition even when its groups re-derive", () => {
+  const p = buildPartitionRecord(waveArgs({ id: "p-inv" }), [filed("f1")], "f1").record;
+  const log: PrefixRecord[] = [filed("f1"), p];
+  const bogus = { ...p, schema: "bogus", cycle: -1, baseCommit: "" } as unknown as typeof p;
+
+  const detached = recomputeForReplay(bogus, log, { requirePredecessor: false });
+  assert.equal(detached.ok, false, "groups re-deriving is NOT replay passing");
+  assert.equal(detached.digestMatches, false);
+  assert.match(detached.errors.join(" "), /integrity:.*schema is "bogus"/);
+  assert.match(detached.errors.join(" "), /cycle must be a non-negative integer/);
+  assert.match(detached.errors.join(" "), /baseCommit must be a non-empty string/);
+
+  const positional = recomputeForReplay(bogus, log);
+  assert.equal(positional.ok, false);
+  assert.match(positional.errors.join(" "), /not a valid snapshot/);
+
+  // the honest record still replays ok in both modes
+  assert.equal(recomputeForReplay(p, log).ok, true);
+  assert.equal(recomputeForReplay(p, log, { requirePredecessor: false }).ok, true);
+});
+
+// G5P-R3-2 fix (audit round-4 F2): a record that passes envelope
+// validation but cannot be CANONICALIZED (ts:1e-7 — finite, but the
+// canonical number grammar refuses exponent notation) used to throw
+// CanonError out of the replay digest comparison. Every digest path
+// in recomputeForReplay (positional fence and detached rebuild) now
+// routes canonicalization failures into {ok:false, errors:[integrity…]}
+// so the record reaches history-integrity handling, not the caller's
+// stack.
+test("G5P-R3-2: a non-canonicalizable standing record returns an integrity failure — replay never throws", () => {
+  const p = buildPartitionRecord(waveArgs({ id: "p-exp" }), [filed("f1")], "f1").record;
+  const log: PrefixRecord[] = [filed("f1"), p];
+  const expTs = { ...p, ts: 1e-7 } as typeof p;
+  assert.deepEqual(validatePartitionRecord(expTs), { ok: true, errors: [] }, "1e-7 is finite — envelope validation alone lets it through");
+
+  let positional: ReplayCheck | undefined;
+  assert.doesNotThrow(() => {
+    positional = recomputeForReplay(expTs, log);
+  }, "positional fence digest must not throw");
+  assert.equal(positional!.ok, false);
+  assert.equal(positional!.digestMatches, false);
+  assert.match(positional!.errors.join(" "), /cannot be canonicalized/);
+
+  let detached: ReplayCheck | undefined;
+  assert.doesNotThrow(() => {
+    detached = recomputeForReplay(expTs, log, { requirePredecessor: false });
+  }, "detached rebuild digest must not throw");
+  assert.equal(detached!.ok, false);
+  assert.match(detached!.errors.join(" "), /cannot be canonicalized/);
+});
+
+/* =================== G5P-R3 round-3 fixes =========================== */
+
+// G5P-R3-F1 fix (audit round-3 F1): the old ts screen was a finite
+// check + a closed-FORM regex over String(ts) — integers >= 2^53
+// stringify with literal digits (2**53 -> "9007199254740992"), passed
+// both screens, and escaped appendWaveStart as a RAW CanonError
+// number-range at the digest (atomicity held via the s5log
+// pre-mutation check, but the module's named-error contract was
+// broken). The ts is now screened with the canonizer itself
+// (canonicalValueToken): form, precision, non-finite, AND the exact
+// scaled +/- (2^53-1) domain — every refusal arrives as the
+// contractual WaveStartArgsError before any append.
+test("G5P-R3-F1: ts is screened with the canonizer — 2^53 arrives as WaveStartArgsError, never a raw CanonError", async () => {
+  const log = new S5Log<PrefixRecord>({ path: await freshLogPath("r3f1") });
+  log.append(filed("f1"));
+  for (const ts of [2 ** 53, -(2 ** 53), 10 ** 16, 9007199254.740992]) {
+    assert.throws(
+      () => appendWaveStart(log, waveArgs({ id: "p-r3f1", ts })),
+      WaveStartArgsError,
+      `ts ${ts} (outside the canonical domain) is a named args refusal`,
+    );
+    assert.equal(
+      log.replay().records.filter((r) => r.kind === "partition").length,
+      0,
+      `nothing durable after the refused ts ${ts}`,
+    );
+  }
+  // the closed bound itself is INCLUSIVE (vector 6): MAX_SAFE_INTEGER
+  // appends clean — no false refusal at the boundary.
+  const ok = appendWaveStart(log, waveArgs({ id: "p-r3f1-ok", ts: Number.MAX_SAFE_INTEGER }));
+  assert.equal(ok.unit.status, "acked");
+  // buildPartitionRecord (the pure builder) refuses the same way:
+  assert.throws(
+    () => buildPartitionRecord(waveArgs({ id: "p-r3f1-b", ts: 2 ** 53 }), [filed("f1")], "f1"),
+    WaveStartArgsError,
+  );
+});
+
+// G5P-R3-F3 fix (audit round-3 F3): a wire-fault audit-finding-update
+// (unknown `to`, or a closure naming a finding never filed in the
+// prefix) used to be a SILENT no-op in computeMembership — the old
+// comment read "an update for an unknown id is the disposition
+// validator's problem, inert here" — asymmetric with the F5
+// malformed-filing policy. Both halves of the pair are now integrity
+// faults on Membership.malformed, refusing every consumer that
+// consults it (construction, retry, replay).
+test("G5P-R3-F3: wire-fault updates are malformed integrity faults, never silent no-ops", () => {
+  // (a) unknown `to`: not one of the five named closures.
+  const badTo: PrefixRecord = { kind: "audit-finding-update", id: "u-bad", ts: 0, episodeId: "ep-1", findingId: "f-open", to: "acknowledged" };
+  const m1 = computeMembership([filed("f-open"), badTo]);
+  assert.deepEqual(m1.memberIds, ["f-open"], "an unknown to never closes (the OLD inert behavior on the closure side stands)…");
+  assert.deepEqual(
+    m1.malformed.map((e) => [e.id, e.reason]),
+    [["u-bad", "unknown-update-to"]],
+    "…but the wire fault itself is marked, not dropped",
+  );
+  // (b) ghost findingId: a well-formed closure over a never-filed id.
+  const ghost = closedUpd("u-ghost", "f-never-filed");
+  const m2 = computeMembership([filed("f-open"), ghost]);
+  assert.deepEqual(m2.memberIds, ["f-open"]);
+  assert.deepEqual(
+    m2.malformed.map((e) => [e.id, e.reason]),
+    [["u-ghost", "ghost-finding-id"]],
+  );
+  // (c) a missing findingId is the ghost case too.
+  const noTarget: PrefixRecord = { kind: "audit-finding-update", id: "u-null", ts: 0, episodeId: "ep-1", to: "accepted-fix" };
+  assert.deepEqual(
+    computeMembership([filed("f-open"), noTarget]).malformed.map((e) => [e.id, e.reason]),
+    [["u-null", "ghost-finding-id"]],
+  );
+  // (d) first-occurrence only: a transport redelivery of the SAME bad
+  // record reports once (mirrors the duplicate-filing posture).
+  const m4 = computeMembership([filed("f-open"), ghost, ghost]);
+  assert.equal(m4.malformed.length, 1, "one fault, one report — redeliveries stay inert");
+  // (e) routine closures over FILED findings are untouched.
+  const m5 = computeMembership([filed("f-a"), filed("f-b"), closedUpd("u-ok", "f-a")]);
+  assert.deepEqual(m5.memberIds, ["f-b"]);
+  assert.deepEqual(m5.malformed, [], "a lawful closure is data, never an integrity fault");
+});
+
+test("G5P-R3-F3: consumers refuse snapshots over prefixes with wire-fault updates", () => {
+  // construction refuses…
+  assert.throws(
+    () => buildPartitionRecord(waveArgs({ id: "p-r3a" }), [filed("f1"), closedUpd("u-ghost", "nope")], "u-ghost"),
+    WaveStartArgsError,
+    "a ghost-target closure inside the anchored prefix refuses the wave-start",
+  );
+  assert.throws(
+    () => buildPartitionRecord(waveArgs({ id: "p-r3b" }), [filed("f1"), closedUpd("u-badto", "f1", "acknowledged")], "u-badto"),
+    WaveStartArgsError,
+    "an unknown-to closure inside the anchored prefix refuses the wave-start",
+  );
+  // …and replay of a STANDING partition refuses when a wire-fault
+  // update lands inside its recorded anchor (the F3 symmetry: the
+  // wave was planned before the fault existed; replay re-reads the
+  // same prefix the construction read).
+  const log: PrefixRecord[] = [filed("f1")];
+  const { record } = buildPartitionRecord(waveArgs(), log, "f1");
+  log.push(record);
+  log.push(closedUpd("u1", "f1")); // lawful closure AFTER the anchor — replay stands
+  assert.equal(recomputeForReplay(record, log).ok, true, "a later lawful closure never re-partitions");
+  // The ghost sits INSIDE the anchor (before it) so the positional
+  // fence stays intact and the malformed screen is what refuses. Such
+  // a prefix can only arrive via an external write — construction
+  // over it refuses (shown above) — so the standing record is built
+  // over the clean shape and replayed against the faulted bytes.
+  const clean: PrefixRecord[] = [filed("f1"), filed("f2")];
+  const p2 = buildPartitionRecord(waveArgs({ id: "p-r3c" }), clean, "f2").record;
+  const faulted: PrefixRecord[] = [filed("f1"), closedUpd("u-ghost", "nope"), filed("f2"), p2];
+  const replay = recomputeForReplay(p2, faulted);
+  assert.equal(replay.ok, false, "replay refuses the ghost-target prefix its own anchor covers");
+  assert.match(replay.errors.join(" "), /ghost-finding-id/);
+});
