@@ -69,18 +69,20 @@
   omitted `gr-b-same-file-diff-anchors-serialize`; (3) HANDOFF step-1
   entry said findings-records 31 tests, actual 28 (my count error,
   caught by the auditor) — ALL FOLDED (nits-only, zero behavior
-  change). Cycle 2 (fresh context, on the folded text): diff scoped
-  exactly to the folds; EVERY HANDOFF number re-verified against
+  change). Cycle 2 (fresh context, on the folded text): diff verified
+  to contain the three nit folds (plus this round's audit-record
+  paragraph itself); the step-2/HANDOFF numbers re-verified against
   actual commands (28/43/21 targeted; 3694/3680/0/14 full; step-1
-  commit stat 6 files +2770/−28); all 8 mapping vectors re-probed
-  independently vs rebuilt dist/ — **APPROVE WITH NITS**, sole
-  residual nit prompt-scope-only (the diff also carried this round's
-  audit-record paragraph; the prompt said "three folds" — conceded,
-  the paragraph is the record its own accuracy check verified; "no
-  src/ change existed to defend"). **Zero open findings against the
-  module stand after two cycles (both approvals, no code findings);**
-  no CLEAN×2 closure is claimed for this round (Hong set no budget;
-  a 3rd cycle would confirm, not inform — awaiting owner call).
+  commit stat 6 files +2770/−28 — the historical step-1 full-suite
+  totals were checked for consistency, not independently rerun); all
+  8 mapping vectors re-probed independently vs rebuilt dist/ —
+  **APPROVE WITH NITS**, sole residual nit prompt-scope-only (the
+  diff carried more than the "three folds" the prompt described —
+  conceded; "no src/ change existed to defend"). **Zero open findings
+  against the module identified across two cycles (both approvals, no
+  code findings);** no CLEAN×2 closure is claimed for this round
+  (Hong set no budget; whether a 3rd cycle would confirm or surface
+  new findings is unknown by construction — awaiting owner call).
 - **NEXT:** step 3 per the mapping order — `canon.ts` FIRST (the
   conforming `tre-canonical-json/1` canonicalizer, C2-F5: pulled
   ahead of snapshot which digests with it; conformance vectors +
