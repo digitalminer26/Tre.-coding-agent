@@ -137,7 +137,7 @@ test("G5P-R9-2: canonicalPath/pathOverlap/intersectAuthority fold NFD and NFC sp
     { wildcard: false, paths: [canonicalPath(nfd)] },
     { allow: ["docs"], deny: ["docs/secré.ts"] },
   );
-  assert.deepEqual(res, { ok: false, unauthorized: ["docs/secré.ts"] }, "the denied file is refused regardless of the entry's spelling");
+  assert.deepEqual(res, { ok: false, unauthorized: ["docs/secré.ts"], excluded: [] }, "the denied file is refused regardless of the entry's spelling");
   // the inverse direction: an NFD-spelled deny catches the NFC scope entry.
   const res2 = intersectAuthority(
     { wildcard: false, paths: [canonicalPath(nfc)] },
@@ -171,13 +171,13 @@ test("gr-d-intersect: wildcard scope intersects TO the authority (never a whole-
     { wildcard: false, paths: ["src/a.ts", "secrets/b.md"] },
     { allow: ["src"], deny: ["legacy"] },
   );
-  assert.deepEqual(inter, { ok: false, unauthorized: ["secrets/b.md"] });
+  assert.deepEqual(inter, { ok: false, unauthorized: ["secrets/b.md"], excluded: [] });
   // a deny INSIDE a scope entry fails closed (no silent narrowing):
   const denied = intersectAuthority(
     { wildcard: false, paths: ["src"] },
     { allow: ["src"], deny: ["src/secret.ts"] },
   );
-  assert.deepEqual(denied, { ok: false, unauthorized: ["src"] });
+  assert.deepEqual(denied, { ok: false, unauthorized: ["src"], excluded: [] });
 });
 
 test("gr-d-intersect F1 (audit cycle 1): a deny NESTED inside a wildcard-scope allow NEVER survives as a grant — the prefix is dropped whole and reported excluded", () => {
@@ -1399,4 +1399,87 @@ test("G5P-R12-1: a root-canonicalizing allow is excluded from effective, never a
   assert.equal(mixed.ok, true);
   assert.deepEqual(mixed.effective, [], "nested-deny drops docs; root-grant is excluded, not effective");
   assert.deepEqual(mixed.excluded, [".", "docs"]);
+});
+
+// G5P-R13-1 fix (audit round-8 F1): the `"*"` exemption in `canonAuth`
+// was literal, but comparisons run over CANONICAL strings — an allow
+// spelled `./*`, `*//`, `././*`, `.//*`, or `./*#anchor` collapsed to
+// the `"*"` MARKER via `canonicalPath` and became a whole-repo grant
+// (glob back door: `validateScopeRef` refuses glob chars on the SCOPE
+// side, but EpisodeAuthority entries never pass it — the contract
+// admits exactly one wildcard spelling, the literal `"*"`). Such an
+// allow now grants NOTHING and is reported in `excluded`; such a deny
+// sets deny-ALL explicitly.
+test("G5P-R13-1: a pre-canonical wildcard authority entry is no glob back door", () => {
+  const variants = ["./*", "*//", "././*", ".//*", "./*#anchor"];
+  for (const v of variants) {
+    // Concrete scope: the collapsed-marker allow authorizes nothing —
+    // the exact probe from the audit round (secret file, allow ["./*"]).
+    const r = intersectAuthority(canonicalUnion([["src/secret/file"]]), { allow: [v], deny: [] });
+    assert.equal(r.ok, false, `${v} must not authorize a concrete path`);
+    if (!r.ok) assert.deepEqual(r.unauthorized, ["src/secret/file"]);
+    // Wildcard scope: excluded (reported, original spelling), never effective.
+    const w = intersectAuthority({ wildcard: true, paths: ["*"] }, { allow: [v, "src"], deny: [] });
+    assert.equal(w.ok, true);
+    assert.deepEqual(w.effective, ["src"], `${v} never appears in effective`);
+    assert.deepEqual(w.excluded, [v], `${v} is reported for escalation`);
+    // Deny side: fail-closed deny-ALL (was already covered-by-marker;
+    // pinned so a future `covered` change cannot loosen it).
+    const d = intersectAuthority(canonicalUnion([["src/x"]]), { allow: ["src"], deny: [v] });
+    assert.equal(d.ok, false, `${v} as deny denies every path`);
+  }
+  // The literal marker keeps working — regression pin.
+  const star = intersectAuthority(canonicalUnion([["src/x"]]), { allow: ["*"], deny: [] });
+  assert.equal(star.ok, true);
+  assert.deepEqual(star.effective, ["src/x"]);
+  // `..` precedence: x/../* canonicalizes to "x/../*" (canonicalPath
+  // RETAINS `..`) — it stays in the R11-1 malformed class, not this one.
+  const dot = intersectAuthority({ wildcard: true, paths: ["*"] }, { allow: ["x/../*"], deny: [] });
+  assert.equal(dot.ok, true);
+  assert.deepEqual(dot.effective, [], "the '..'-bearing entry grants nothing");
+  assert.deepEqual(dot.excluded, ["x/../*"]);
+});
+
+// G5P-R13-2 (audit OF the R13-1 fix): the concrete-scope branch used
+// to return without any clause report, so a dropped malformed allow
+// vanished silently whenever a DIFFERENT allow (or the unauthorized
+// verdict alone) decided the outcome — probe: scope ["src/x"], allow
+// ["./*","src"] returned excluded:[] even though the "./*" clause was
+// refused interpretation. The R11-1 "reported, never silently
+// vanished" policy now holds on BOTH branches and BOTH arms: every
+// dropped allow clause (star-collapse, root-canonicalizing,
+// `..`-malformed) rides out in `excluded` with its NFC-normalized
+// input spelling, byte-sorted, whatever else the authority list contains.
+test("G5P-R13-2: a dropped allow clause is reported on the concrete branch too — never silently vanished", () => {
+  // The audit probe: malformed clause + a VALID allow that carries
+  // the scope — ok:true, the valid grant effective, the clause reported.
+  const mixed = intersectAuthority(canonicalUnion([["src/x"]]), { allow: ["./*", "src"], deny: [] });
+  assert.equal(mixed.ok, true);
+  assert.deepEqual(mixed.effective, ["src/x"]);
+  assert.deepEqual(mixed.excluded, ["./*"], "the star-collapse clause is escalated, not vanished");
+  // ok:false arm: a valid allow that does NOT cover the path + all
+  // three clause classes — every dropped clause reported alongside
+  // the unauthorized verdict, byte order.
+  const all3 = intersectAuthority(canonicalUnion([["docs/y"]]), { allow: ["x/..", ".", "*//"], deny: [] });
+  assert.equal(all3.ok, false);
+  assert.deepEqual(all3.unauthorized, ["docs/y"]);
+  assert.deepEqual(all3.excluded, ["*//", ".", "x/.."], "byte order: '*'(0x2A) < '.'(0x2E)");
+  // ok:false arm with a GRANTING valid allow + deny: the granted
+  // outcome stands (fail-closed via deny) and the clause still rides.
+  const denied = intersectAuthority(canonicalUnion([["src/x"]]), { allow: ["src", "././*"], deny: ["src/x"] });
+  assert.equal(denied.ok, false, "the deny still refuses the path");
+  assert.deepEqual(denied.unauthorized, ["src/x"]);
+  assert.deepEqual(denied.excluded, ["././*"]);
+  // Input spelling is retained but NFC-normalized, including anchors;
+  // escalation consumers must not assume byte-identical policy text.
+  const unicode = intersectAuthority(canonicalUnion([["src/x"]]), {
+    allow: ["src", "./*#cafe\u0301", ".#cafe\u0301", "x/..#cafe\u0301"], deny: [],
+  });
+  assert.equal(unicode.ok, true);
+  assert.deepEqual(unicode.excluded, [".#café", "./*#café", "x/..#café"]);
+  // Clean concrete scope keeps excluded EMPTY — regression pin: the
+  // report is only for clauses the derivation actually dropped.
+  const clean = intersectAuthority(canonicalUnion([["src/x"]]), { allow: ["src"], deny: [] });
+  assert.equal(clean.ok, true);
+  assert.deepEqual(clean.excluded, [], "no dropped clause, no report");
 });

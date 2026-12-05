@@ -256,10 +256,26 @@ export type IntersectResult =
        * cycle-1: a deny nested inside an allow cannot be subtracted
        * from `effective`, so the prefix is dropped whole and
        * reported — the caller escalates, never silently narrows).
-       * Empty for concrete scopes. */
+       * G5P-R13-2: on BOTH branches now — every allow clause the
+       * derivation dropped (malformed `..`, root-canonicalizing,
+       * star-collapse) is reported, whatever the scope shape. Dropped
+       * malformed clauses retain their input path spelling and anchor,
+       * NFC-normalized (not necessarily byte-identical to the input).
+       * A caller must escalate when this list is nonempty, even if
+       * `ok` is true; this pure function does not enforce escalation. */
       excluded: readonly string[];
     }
-  | { ok: false; unauthorized: readonly string[] };
+  | {
+      ok: false;
+      unauthorized: readonly string[];
+      /** G5P-R13-2 (audit of the R13-1 fix): the concrete branch
+       * used to return `{ok:false}` with NO clause report, so a
+       * malformed allow vanished silently whenever some OTHER allow
+       * (or the unauthorized verdict alone) decided the outcome —
+       * exactly the silent-vanishing the R11-1 policy refuses. The
+       * dropped clauses ride out here too; the caller escalates. */
+      excluded: readonly string[];
+    };
 
 /**
  * EFFECTIVE AUTHORIZATION = partition scope ∩ §14.7 episode
@@ -325,15 +341,62 @@ export function intersectAuthority(
     (entry.normalize("NFC").split("#")[0] ?? "").split("/").some((s) => s === "..");
   const canonAuth = (entry: string): string =>
     entry === "*" ? "*" : canonicalPath(entry.normalize("NFC"));
+  // G5P-R13-1 fix (audit round-8 F1): the `"*"` exemption in
+  // `canonAuth` was LITERAL (`entry === "*"`) but every comparison
+  // below runs over CANONICAL strings (`covered`): an allow entry
+  // spelled `./*`, `*//`, `././*`, `.//*`, or `./*#anchor` survives
+  // `canonicalPath` AS `"*"` (the `.` and empty segments are dropped)
+  // and became a whole-repo grant through a glob back door. The
+  // EpisodeAuthority contract admits EXACTLY ONE wildcard spelling —
+  // the literal marker (the adapter converts globs to prefixes and
+  // never hands this module a glob; the scope side refuses glob chars
+  // at intake via `validateScopeRef`). Probe: intersectAuthority over
+  // scope ["src/secret/file"] with allow ["./*"] returned ok:true
+  // with effective the full path set. Such entries join the R11-1
+  // malformed class: as an ALLOW they grant NOTHING and are reported
+  // in `excluded` (NFC-normalized input spelling), never effective;
+  // as a DENY they were already fail-closed (canonical `"*"` covers
+  // every path via `covered`) and now set deny-ALL explicitly, so
+  // the posture no longer depends on `covered`'s marker handling.
+  // The `hasDotDot` clause keeps precedence: `x/../*` canonicalizes
+  // to `x/../*` (canonicalPath RETAINS `..`), so it stays in the
+  // `..`-malformed class, never this one.
+  const starCollapse = (entry: string): boolean =>
+    entry !== "*" && !hasDotDot(entry) && canonAuth(entry) === "*";
   const allowMalformed = authority.allow.filter((a) => a !== "*" && hasDotDot(a));
-  const allow = authority.allow.filter((a) => !(a !== "*" && hasDotDot(a))).map(canonAuth);
+  const allowStarRaw = authority.allow
+    .filter((a) => a !== "*" && !hasDotDot(a) && canonAuth(a) === "*")
+    .map((a) => a.normalize("NFC"));
+  // G5P-R13-2 (audit of the R13-1 fix): rootRaw lifted OUT of the
+  // wildcard branch — the R11-1/R12-1/R13-1 "reported, never
+  // silently vanished" policy applies to every dropped allow clause
+  // on EVERY branch. The concrete branch used to drop these clauses
+  // without a trace (probe: scope ["src/x"], allow ["./*","src"]
+  // returned ok:true with excluded:[] — the malformed clause
+  // vanished because a DIFFERENT allow decided the outcome). The
+  // Input spellings are NFC-normalized (not necessarily byte-identical
+  // to the policy file), paired once here and returned on both branches.
+  const rootRaw = authority.allow
+    .filter((a) => a !== "*" && !hasDotDot(a) && canonAuth(a) === "")
+    .map((a) => a.normalize("NFC"));
+  const droppedClauses = [
+    ...rootRaw,
+    ...allowStarRaw,
+    ...allowMalformed.map((a) => a.normalize("NFC")),
+  ].sort(utf8Less);
+  const allow = authority.allow
+    .filter((a) => !starCollapse(a) && !(a !== "*" && hasDotDot(a)))
+    .map(canonAuth);
   const denyRaw = authority.deny.map(canonAuth);
   // A deny that canonicalizes to "" OR carries a `..` segment denies
   // the repo (root-denial or uninterpretable denial): fail-closed as
   // deny-all — wildcard branch drops every allow, concrete branch
   // makes every path unauthorized.
+  // G5P-R13-1: a deny collapsing to the `"*"` MARKER (`./*` and
+  // friends) is likewise deny-ALL, stated explicitly rather than
+  // relying on `covered` recognizing the collapsed string.
   const denyAll =
-    denyRaw.some((d) => d === "") ||
+    denyRaw.some((d) => d === "" || d === "*") ||
     authority.deny.some((d) => d !== "*" && hasDotDot(d));
   const deny = denyAll ? ["*"] : denyRaw;
   if (scope.wildcard) {
@@ -372,16 +435,12 @@ export function intersectAuthority(
     // now excluded exactly like a `..`-malformed grant (reported,
     // never effective). The concrete-scope branch was already
     // fail-closed here (an empty prefix covers no path).
-    // `excluded` reports the ORIGINAL spelling (a caller escalating
-    // a clause must see what the policy file said — not the empty
-    // string it collapsed to), so the raw entries are paired here.
-    const rootRaw = authority.allow
-      .filter((a) => a !== "*" && !hasDotDot(a) && canonAuth(a) === "")
-      .map((a) => a.normalize("NFC"));
+    // `excluded` reports the NFC-normalized input spelling, not the
+    // empty string it collapsed to; these clauses are paired once
+    // above (G5P-R13-2) and folded in here.
     const excluded = [
       ...allow.filter((a) => a !== "" && drops(a)),
-      ...rootRaw,
-      ...allowMalformed.map((a) => a.normalize("NFC")),
+      ...droppedClauses,
     ].sort(utf8Less);
     const effective = allow.filter((a) => a !== "" && !drops(a)).sort(utf8Less);
     return { ok: true, effective, excluded };
@@ -396,6 +455,12 @@ export function intersectAuthority(
     if (!allowed || denied) unauthorized.push(p);
   }
   // G5P-R8-1 fix: byte-order sort on every scope list this function returns.
-  if (unauthorized.length > 0) return { ok: false, unauthorized: unauthorized.sort(utf8Less) };
-  return { ok: true, effective: [...scope.paths].sort(utf8Less), excluded: [] };
+  // G5P-R13-2: dropped malformed/root/star allow clauses are reported
+  // on THIS branch too (NFC-normalized input spellings) — a clause the derivation
+  // refused to interpret never vanishes silently, whatever decided
+  // the outcome. The caller escalates needs-owner over `excluded`
+  // exactly as in the wildcard branch.
+  if (unauthorized.length > 0)
+    return { ok: false, unauthorized: unauthorized.sort(utf8Less), excluded: droppedClauses };
+  return { ok: true, effective: [...scope.paths].sort(utf8Less), excluded: droppedClauses };
 }
