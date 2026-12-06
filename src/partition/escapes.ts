@@ -838,7 +838,18 @@ export function foldEscapeStates(
     byEscape.set(e.escapeId, updated);
     return updated;
   };
+  const seenPrivileged = new Map<string, EscapePrefixRecord>();
   for (const r of live) {
+    if (PRIVILEGED_ESCAPE_KINDS.includes(r.kind)) {
+      const previous = seenPrivileged.get(r.id);
+      if (previous !== undefined) {
+        // §14.10.3: identical redelivery is a no-op by record id,
+        // including the fold's diagnostics, not a second consumption.
+        try { if (digestOf(previous) === digestOf(r)) continue; } catch { /* malformed */ }
+      } else {
+        seenPrivileged.set(r.id, r);
+      }
+    }
     if (r.kind === "scope-escape") {
       if (byEscape.has(r.id)) {
         errors.push(`scope-escape id "${r.id}" appears twice in the episode log (one record, one id) — the second copy changes nothing`);

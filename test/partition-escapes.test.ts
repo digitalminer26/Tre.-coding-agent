@@ -562,6 +562,18 @@ test('audit §14.10.3: identical record redelivery idempotent; divergent id refu
   assert.equal(foldEscapeStates([...escapeAtCycle1(), r, {...r, authority: 'tty:/dev/other'}, a], EP).escapes[0]!.state, 'open');
 });
 
+test('audit c2-b §14.10.3: identical privileged redelivery produces no second-consumption diagnostic', () => {
+  for (const [r, act] of [
+    [waiverRecord(), waiverAct(waiverRecord(), ACT_W1)],
+    [resolutionRecord(), resolutionAct(resolutionRecord(), ACT_R1)],
+  ] as const) {
+    const prefix = [...escapeAtCycle1(), r, act];
+    const original = foldEscapeStates(prefix, EP);
+    assert.deepEqual(foldEscapeStates([...prefix, { ...r }], EP), original);
+    assert.deepEqual(foldEscapeStates([...escapeAtCycle1(), r, { ...r }, act], EP), original);
+  }
+});
+
 test('audit F4 §14.14.4: malformed escape blocks clean closure not append', () => {
   const v = boundaryVerdict([{...escapeAtCycle1()[0]!, paths: []}], EP);
   assert.equal(v.needsOwner, true); assert.equal(v.cleanCloseAllowed, false); assert.equal(v.appendable, true); assert.ok(v.integrityFaults.length);
