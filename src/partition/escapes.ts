@@ -138,6 +138,24 @@ export interface EscapePrefixRecord extends AuthorizePrefixRecord {
   sessionRef?: string | null;
 }
 
+/* ===================== owner identity (audit-4c F1b) ================ */
+
+/**
+ * Owner-identity truth gathered AT INTAKE (§14.14.4, docs/11:11016:
+ * "the authority is the episode owner's (§14.7)"; §14.10.3 R6: a tty
+ * path that is not a character device makes the act invalid —
+ * `ttyCharacterDevice`, records.ts:579, is FILESYSTEM truth and can
+ * only be supplied by the caller — the pure fold never probes it).
+ * The fold enforces: the consuming record's `authority` EQUALS
+ * `ownerIdentity.authority`, the consuming act's `channel` EQUALS
+ * it, and `channelIsCharacterDevice` is true; any violation refuses
+ * consumption (fail closed, reported).
+ */
+export interface OwnerIdentity {
+  readonly authority: string;
+  readonly channelIsCharacterDevice: boolean;
+}
+
 /* ============================ errors ================================ */
 
 export type EscapeArgsErrorCode =
@@ -263,15 +281,14 @@ const RESOLUTION_WIRE_FIELDS: readonly string[] = Object.freeze([
  * the escape must exist BEFORE this line and still be `open` there.
  * Never throws; every failure is a named error.
  */
-export function validateResolution(
-  rec: unknown,
-  prefix: readonly EscapePrefixRecord[],
-): { ok: boolean; errors: string[] } {
-  const errors: string[] = [];
-  if (rec === null || typeof rec !== "object" || Array.isArray(rec)) {
-    return { ok: false, errors: ["wire shape: the supplied scope-escape-resolution record is not a plain object"] };
-  }
+/** The shape door of `scope-escape-resolution` (closed wire fields,
+ * envelope, closed decision enum, `tty:` owner authority shape) —
+ * factored out so the fold can classify a shape-door failure as a
+ * BLOCKING integrity fault (audit-4c F4) separately from a matching
+ * refusal (which is ordinary and non-blocking). */
+function resolutionShapeErrors(rec: object): string[] {
   const r = rec as Record<string, unknown>;
+  const errors: string[] = [];
   for (const key of Object.keys(r)) {
     if (!RESOLUTION_WIRE_FIELDS.includes(key)) {
       errors.push(`wire shape: unknown top-level field "${key}" on scope-escape-resolution "${String(r.id)}"`);
@@ -292,15 +309,33 @@ export function validateResolution(
     errors.push(`authority "${String(r.authority)}" is not a tty: owner authority (§14.7; docs/11:11022 requires authority:"tty:…")`);
   }
   if (typeof r.note !== "string") errors.push("note must be a string (advisory text, bytes bound by the act's noteDigest)");
+  return errors;
+}
+
+export function validateResolution(
+  rec: unknown,
+  prefix: readonly EscapePrefixRecord[],
+  opts: EscapeFoldOptions = {},
+): { ok: boolean; errors: string[] } {
+  if (rec === null || typeof rec !== "object" || Array.isArray(rec)) {
+    return { ok: false, errors: ["wire shape: the supplied scope-escape-resolution record is not a plain object"] };
+  }
+  const r = rec as Record<string, unknown>;
+  const errors: string[] = resolutionShapeErrors(r);
   if (errors.length > 0) return { ok: false, errors };
 
   // Prefix matching at the record's own position (records strictly
   // before it; an out-of-band record validates against the whole
-  // supplied prefix).
+  // supplied prefix). OPENNESS IS PAIRING-BASED (audit-4c F2): an
+  // escape is consumed at a line only by a RECORD whose §14.10.3
+  // act/effect pair is complete (docs/11:11033 "consumed one-for-one
+  // per §14.10.3") — a bare earlier ACT never consumes, so the
+  // valid act-before-record ordering folds and validates alike.
+  const pairing = pairEscapeActs(prefix, opts);
   const idx = prefix.findIndex((p) => p.kind === "scope-escape-resolution" && p.id === r.id);
   const upto = idx === -1 ? prefix : prefix.slice(0, idx);
   const res = r as unknown as EscapePrefixRecord & { id: string; episodeId: string };
-  const match = matchOpenEscape(upto, res);
+  const match = matchOpenEscape(upto, res, pairing);
   if (match === null) {
     const raw = prefix.find((p) => p.kind === "scope-escape" && p.id === res.escapeId);
     if (raw === undefined) {
@@ -348,15 +383,13 @@ const WAIVER_WIRE_FIELDS: readonly string[] = Object.freeze([
  * PRESENCE (any value, even explicit null) fails the closed-field
  * door — `gr-i-waiver-validates-without-taskid`.
  */
-export function validateWaiver(
-  rec: unknown,
-  prefix: readonly EscapePrefixRecord[],
-): { ok: boolean; errors: string[] } {
-  const errors: string[] = [];
-  if (rec === null || typeof rec !== "object" || Array.isArray(rec)) {
-    return { ok: false, errors: ["wire shape: the supplied scope-escape-waiver record is not a plain object"] };
-  }
+/** The shape door of the `scope-escape-waiver` record (closed wire
+ * fields + envelope + `tty:` authority REQUIRED, records.ts:1902) —
+ * factored so the fold can mark a shape-door failure a BLOCKING
+ * integrity fault (audit-4c F4). */
+function waiverShapeErrors(rec: object): string[] {
   const r = rec as Record<string, unknown>;
+  const errors: string[] = [];
   for (const key of Object.keys(r)) {
     if (!WAIVER_WIRE_FIELDS.includes(key)) {
       errors.push(`wire shape: unknown top-level field "${key}" on scope-escape-waiver "${String(r.id)}" (the waiver has no taskId/authId fields — finding 5)`);
@@ -371,12 +404,29 @@ export function validateWaiver(
   if (!isOwnerAuthorityShape(r.authority)) {
     errors.push(`authority "${String(r.authority)}" is not a tty: owner authority (REQUIRED on the waiver, records.ts:1902)`);
   }
+  return errors;
+}
+
+export function validateWaiver(
+  rec: unknown,
+  prefix: readonly EscapePrefixRecord[],
+  opts: EscapeFoldOptions = {},
+): { ok: boolean; errors: string[] } {
+  if (rec === null || typeof rec !== "object" || Array.isArray(rec)) {
+    return { ok: false, errors: ["wire shape: the supplied scope-escape-waiver record is not a plain object"] };
+  }
+  const r = rec as Record<string, unknown>;
+  const errors: string[] = waiverShapeErrors(r);
   if (errors.length > 0) return { ok: false, errors };
 
+  // OPENNESS IS PAIRING-BASED (audit-4c F2, docs/11:11033): the
+  // escape is consumed at a line only by a complete §14.10.3
+  // act/effect pair — a bare earlier act never consumes.
+  const pairing = pairEscapeActs(prefix, opts);
   const idx = prefix.findIndex((p) => p.kind === "scope-escape-waiver" && p.id === r.id);
   const upto = idx === -1 ? prefix : prefix.slice(0, idx);
   const wv = r as unknown as EscapePrefixRecord & { id: string; episodeId: string };
-  const match = matchOpenEscape(upto, wv);
+  const match = matchOpenEscape(upto, wv, pairing);
   if (match === null) {
     const raw = prefix.find((p) => p.kind === "scope-escape" && p.id === wv.escapeId);
     if (raw === undefined) {
@@ -427,6 +477,43 @@ export interface EscapeFold {
    * second consumptions, unpaired records) — reported, never
    * thrown */
   readonly errors: readonly string[];
+  /**
+   * THE BLOCKING-FAULT SET (audit-4c F4; §14.12.3 history-integrity
+   * posture — an integrity fault is NEVER permission to close
+   * clean; the §14.12.3 verdict table, docs/11:7818/7929, lists
+   * `history-integrity-fault` and "escape-obligation open without
+   * waiver" among the needs-owner/unclosable-clean conditions).
+   * EXACT BLOCKING RULE (stated per the audit-4c F4 directive): a
+   * fault is recorded iff the prefix holds
+   *  (a) a MALFORMED `scope-escape` record (shape-door failure —
+   *      the escape never enters the fold, yet an unreadable escape
+   *      fact may never open clean closure),
+   *  (b) a MALFORMED `scope-escape-resolution`/`scope-escape-waiver`
+   *      record (shape-door failure at the record's own line), or
+   *  (c) an ACT PAIRING CONFLICT on a privileged record — the
+   *      sticky F3 conflict (>=2 acts claiming one record, or any
+   *      claim arriving after a claim on that record was reported
+   *      rejected: ALL claims are rejected forever).
+   * NOT faults (plain `errors`): a second consumption attempt on an
+   * already-consumed escape, a dangling act naming no record, a
+   * payload/record field mismatch, a digest- or owner-identity-
+   * refused act, and an escapeId naming no escape — these refuse
+   * consumption and leave the escape OPEN (and an open escape
+   * blocks by itself, so they need no fault to block).
+   * Boundary predicates treat ANY integrityFaults entry as
+   * blocking: needsOwner true, cleanCloseAllowed false, citing the
+   * fault.
+   */
+  readonly integrityFaults: readonly { readonly recordId: string; readonly reason: string }[];
+  /**
+   * True iff the fold VERIFIED every consumption against a supplied
+   * {@link OwnerIdentity} (F1b). False when no ownerIdentity was
+   * supplied — consumers that require owner-identity assurance MUST
+   * refuse to trust a fold with `ownerIdentityVerified === false`
+   * even though every consumption it made re-derived its act
+   * digest (the pure half of §14.14.4's identity clause).
+   */
+  readonly ownerIdentityVerified: boolean;
 }
 
 export interface EscapeFoldOptions {
@@ -437,6 +524,22 @@ export interface EscapeFoldOptions {
    * records"), so their state effects vanish and the escapes they
    * had consumed recompute to `open`. */
   readonly invalidIds?: ReadonlySet<string>;
+  /** Owner-identity truth gathered at intake (F1b; docs/11:11016 +
+   * §14.10.3 R6/records.ts:579). When supplied, a consuming record
+   * whose `authority` !== this authority, whose consuming act's
+   * `channel` !== this authority, or whose
+   * `channelIsCharacterDevice` is false NEVER consumes (reported,
+   * fail closed). When absent the fold still refuses any act whose
+   * `payloadDigest` fails re-derivation (F1a) and reports
+   * `ownerIdentityVerified: false`. */
+  readonly ownerIdentity?: OwnerIdentity;
+  /** INTERNAL (audit-4c F1a): skip the payloadDigest re-derivation
+   * gate in the pairing. ONLY {@link authorityRecompute}'s
+   * "before" fold — the state as it stood when the boundaries were
+   * evaluated, i.e. trusting digests the caller has not yet
+   * disproven — may set this; every other fold re-derives (F1a: an
+   * act whose digest fails re-derivation NEVER pairs). */
+  readonly trustActDigests?: boolean;
 }
 
 /** The record kinds whose invalidity the disproven-authority rule
@@ -464,8 +567,26 @@ function isPrivilegedConsumptionAct(r: EscapePrefixRecord): boolean {
  *    the null member outright would reproduce the c7-B1 defect of
  *    refusing every conforming act).
  *  - waiver act payload `{escapeId}` exactly vs the waiver record.
- * An act consumed by two records is reported and pairs with
- * NEITHER (double-spend, fail-closed).
+ * audit-4c enforcement added to the pairing itself:
+ *  - F1a (docs/11:11021–11023 "one act, one record"; §14.10.3 the
+ *    payloadDigest re-derivation standard, records.ts:750): an act
+ *    whose `payloadDigest` does NOT re-derive via
+ *    `ownerActPayloadDigest` NEVER pairs (fail closed, reported).
+ *    `opts.trustActDigests` is the one documented exemption — the
+ *    "as it stood before the discovery" fold of
+ *    {@link authorityRecompute} only.
+ *  - F1b (docs/11:11016 "the authority is the episode owner's
+ *    (§14.7)"; §14.10.3 R6/records.ts:579): when `opts.ownerIdentity`
+ *    is supplied, a consuming record whose `authority` !== the owner
+ *    authority, a consuming act whose `channel` !== the owner
+ *    authority, or `channelIsCharacterDevice === false` refuses the
+ *    pair (reported, fail closed).
+ *  - F3: conflicts are STICKY — once >=2 well-formed claims hit one
+ *    record, EVERY claim on that record (present and future) is
+ *    rejected forever; duplicate ACT ids are rejected (one record,
+ *    one id) and a second act under an already-paired act id never
+ *    pairs. An act reused across two records is reported and pairs
+ *    with NEITHER (double-spend, fail-closed).
  */
 interface ActPairing {
   /** record id → act id (the consuming pair) */
@@ -473,21 +594,47 @@ interface ActPairing {
   /** act id → record id */
   readonly byAct: ReadonlyMap<string, string>;
   readonly errors: readonly string[];
+  /** sticky F3 conflicts (record id + why) — BLOCKING integrity
+   * faults (audit-4c F4 rule (c)) */
+  readonly conflicts: readonly { readonly recordId: string; readonly reason: string }[];
 }
 
-function pairEscapeActs(prefix: readonly EscapePrefixRecord[]): ActPairing {
+function pairEscapeActs(prefix: readonly EscapePrefixRecord[], opts: EscapeFoldOptions = {}): ActPairing {
   const errors: string[] = [];
+  const conflicts: { recordId: string; reason: string }[] = [];
   const byRecord = new Map<string, string>();
   const byAct = new Map<string, string>();
+  const conflicted = new Set<string>(); // sticky (F3)
+  const seenActIds = new Set<string>(); // F3: one record, one id
   const records = new Map<string, EscapePrefixRecord>();
   for (const r of prefix) {
     if (PRIVILEGED_ESCAPE_KINDS.includes(r.kind) && typeof r.id === "string") {
+      if (records.has(r.id)) {
+        // a duplicate privileged-record id is itself a conflict —
+        // its (future) pairs are blocked forever (F3, one id one
+        // record); the FIRST copy stays the pairing candidate.
+        errors.push(`privileged record id "${r.id}" appears twice (one record, one id) — its consumption is conflicted forever`);
+        conflicted.add(r.id);
+        conflicts.push({ recordId: r.id, reason: "duplicate privileged-record id in the prefix (one record, one id) — consumption conflicted forever" });
+        continue;
+      }
       records.set(r.id, r);
     }
   }
   for (const act of prefix) {
     if (!isPrivilegedConsumptionAct(act)) continue;
     const actId = act.id;
+    if (seenActIds.has(actId)) {
+      errors.push(`owner-act id "${actId}" appears twice (one record, one id) — the second copy never pairs (audit-4c F3)`);
+      continue;
+    }
+    seenActIds.add(actId);
+    // F1a (fail closed): a digest that fails re-derivation disproves
+    // the permission — the act pairs with NOTHING.
+    if (opts.trustActDigests !== true && !ownerActDigestValid(act)) {
+      errors.push(`act "${actId}": payloadDigest does not re-derive from {op,payload} (digest-mismatched — §14.10.3, records.ts:750) — never pairs, consumption refused (audit-4c F1a)`);
+      continue;
+    }
     const eff = act.effectRecordIds;
     if (!Array.isArray(eff) || eff.length !== 1 || typeof eff[0] !== "string") {
       errors.push(`act "${actId}": effectRecordIds must be exactly one record id (the record the act authorizes, §14.10.3 effect binding)`);
@@ -533,18 +680,48 @@ function pairEscapeActs(prefix: readonly EscapePrefixRecord[]): ActPairing {
       errors.push(`act "${actId}": ${mismatch}`);
       continue;
     }
+    // F1b: owner identity (intake-gathered truth, docs/11:11016 +
+    // §14.10.3 R6). Supplied ⇒ enforced on BOTH sides of the pair;
+    // any violation refuses the pair (reported). These refusals are
+    // NOT sticky conflicts: a later act from the real owner may
+    // still form the pair (the refusal refuses only ITS pair).
+    if (opts.ownerIdentity !== undefined) {
+      const oi = opts.ownerIdentity;
+      if (rec.authority !== oi.authority) {
+        errors.push(`act "${actId}" / record "${rec.id}": record authority "${String(rec.authority)}" !== the episode owner authority "${oi.authority}" (§14.14.4, docs/11:11016 — the authority is the episode owner's) — consumption refused (audit-4c F1b)`);
+        continue;
+      }
+      if (act.channel !== oi.authority) {
+        errors.push(`act "${actId}": channel "${String(act.channel)}" !== the episode owner authority "${oi.authority}" (docs/11:11016 — the confirming channel is the owner's) — consumption refused (audit-4c F1b)`);
+        continue;
+      }
+      if (oi.channelIsCharacterDevice !== true) {
+        errors.push(`act "${actId}": the owner channel is NOT a character device (§14.10.3 R6: a tty path that is not a character device makes the act invalid — records.ts:579) — consumption refused (audit-4c F1b)`);
+        continue;
+      }
+    }
+    // F3: sticky conflict. Every well-formed claim is counted; the
+    // second claim poisons the record forever.
+    if (conflicted.has(rec.id)) {
+      const why = `record "${rec.id}": claim by act "${actId}" rejected — this record's consumption is in PERMANENT conflict (every claim is rejected forever, audit-4c F3)`;
+      errors.push(why);
+      conflicts.push({ recordId: rec.id, reason: `claim by act "${actId}" rejected after a prior conflict (sticky, audit-4c F3)` });
+      continue;
+    }
     const prior = byRecord.get(rec.id);
     if (prior !== undefined) {
       errors.push(`record "${rec.id}" is claimed by acts "${prior}" and "${actId}" (consumption is one-for-one — an act/record pair is consumed once)`);
       byRecord.delete(rec.id); // fail closed: neither act counts
       const dropped = byAct.get(prior);
       if (dropped !== undefined && dropped === rec.id) byAct.delete(prior);
+      conflicted.add(rec.id); // STICKY (audit-4c F3): all future claims die
+      conflicts.push({ recordId: rec.id, reason: `claimed by >=2 acts ("${prior}" and "${actId}") — all claims rejected forever (audit-4c F3)` });
       continue;
     }
     byRecord.set(rec.id, actId);
     byAct.set(actId, rec.id);
   }
-  return { byRecord, byAct, errors };
+  return { byRecord, byAct, errors, conflicts };
 }
 
 /** Find the escape an escapeId names, OPEN at the current replay
@@ -553,29 +730,40 @@ function pairEscapeActs(prefix: readonly EscapePrefixRecord[]): ActPairing {
 function matchOpenEscape(
   upto: readonly EscapePrefixRecord[],
   consumer: EscapePrefixRecord,
+  pairing: ActPairing,
 ): EscapePrefixRecord | null {
-  return openEscapeAt(upto, consumer.escapeId);
+  return openEscapeAt(upto, consumer.escapeId, pairing);
 }
 
 /** The `scope-escape` record named `escapeId`, considering only
  * consumptions strictly inside `upto` (append order): returns the
  * escape record iff the escape exists in `upto` and has no valid
- * consuming act before this line; null otherwise. Consumption here
- * counts the owner ACT (the permission, §14.10.3) — consistent with
- * the fold, where an unpaired record NEVER consumes; a record's
- * act-less presence leaves the escape open (fail-closed against
- * forging consumption, and the pairing validator reports the
- * unpaired record). Matching validation is stated in terms of the
- * escape being UNRESOLVED (docs/11:11021). */
-function openEscapeAt(upto: readonly EscapePrefixRecord[], escapeId: string | undefined): EscapePrefixRecord | null {
+ * consumption before this line; null otherwise.
+ * audit-4c F2 (docs/11:11033 "Waiver/resolution acts are consumed
+ * one-for-one per §14.10.3 (one act, one record)"): consumption is
+ * counted ONLY by a COMPLETE act/effect-record PAIR — both the act
+ * and its effect record inside `upto` — exactly as the fold's
+ * pairing map computes it. The HEAD reading counted a BARE earlier
+ * act carrying the escapeId, so the valid ordering
+ * [escape, act, record] was rejected (the act poisoned its own
+ * record's matching). An UNPAIRED record (or bare act) still never
+ * consumes — the fail-closed half is unchanged. */
+function openEscapeAt(upto: readonly EscapePrefixRecord[], escapeId: string | undefined, pairing: ActPairing): EscapePrefixRecord | null {
   if (typeof escapeId !== "string" || escapeId === "") return null;
   let esc: EscapePrefixRecord | null = null;
   let consumed = false;
   for (const r of upto) {
-    if (r.kind === "scope-escape" && r.id === escapeId) esc = r;
-    else if (isPrivilegedConsumptionAct(r)) {
-      const p = r.payload;
-      if (p !== null && typeof p === "object" && (p as Record<string, unknown>).escapeId === escapeId) consumed = true;
+    if (r.kind === "scope-escape" && r.id === escapeId) {
+      esc = r;
+    } else if (isPrivilegedConsumptionAct(r)) {
+      // the pair consumes only when BOTH members are inside `upto`
+      // AND the effect record targets THIS escapeId (a pair for a
+      // different escape consumes nothing here)
+      const recId = pairing.byAct.get(r.id);
+      if (recId !== undefined) {
+        const effRec = upto.find((x) => x.id === recId && PRIVILEGED_ESCAPE_KINDS.includes(x.kind));
+        if (effRec !== undefined && effRec.escapeId === escapeId) consumed = true;
+      }
     }
   }
   return esc !== null && !consumed ? esc : null;
@@ -593,8 +781,11 @@ function raw_episode_of(r: EscapePrefixRecord): string {
  * paired with its consuming act (unpaired records never consume —
  * fail-closed, docs/11:11021 "one act, one record"). A record that
  * fails matching is REPORTED and skipped (it changes nothing).
- * Deterministic, pure, no clock — the same prefix always folds to
- * the same states.
+ * audit-4c F4: the fold also collects {@link EscapeFold.integrityFaults}
+ * (malformed escape/privileged records + sticky pairing conflicts)
+ * — reported, never thrown; the blocking rule is stated on the
+ * field. Deterministic, pure, no clock — the same prefix always
+ * folds to the same states.
  */
 export function foldEscapeStates(
   prefix: readonly EscapePrefixRecord[],
@@ -603,8 +794,11 @@ export function foldEscapeStates(
 ): EscapeFold {
   const invalid = opts.invalidIds ?? new Set<string>();
   const live = prefix.filter((r) => !invalid.has(r.id) && raw_episode_of(r) === episodeId);
-  const pairing = pairEscapeActs(live);
+  const pairing = pairEscapeActs(live, opts);
   const errors: string[] = [...pairing.errors];
+  // audit-4c F4 rule (c): sticky act-pairing conflicts are BLOCKING
+  // integrity faults.
+  const integrityFaults: { recordId: string; reason: string }[] = [...pairing.conflicts];
   const entries: EscapeStateEntry[] = [];
   const byEscape = new Map<string, EscapeStateEntry>();
   const setState = (
@@ -629,7 +823,13 @@ export function foldEscapeStates(
       }
       const shape = validateEscapeRecord(r);
       if (!shape.ok) {
-        errors.push(`scope-escape "${r.id}" fails its shape door (${shape.errors.join("; ")}) — not opened`);
+        // audit-4c F4 rule (a): a malformed escape NEVER vanishes
+        // from the obligation predicate — the first fold reported
+        // the failure and SKIPPED it, so a prefix whose only escape
+        // was malformed closed CLEAN. A record the log holds but
+        // cannot read is the definition of an integrity fault.
+        errors.push(`scope-escape "${r.id}" fails its shape door (${shape.errors.join("; ")}) — not opened, BLOCKING integrity fault (audit-4c F4)`);
+        integrityFaults.push({ recordId: String(r.id ?? ""), reason: `malformed scope-escape record (shape door: ${shape.errors.join("; ")})` });
         continue;
       }
       const entry: EscapeStateEntry = {
@@ -648,6 +848,15 @@ export function foldEscapeStates(
       continue;
     }
     if (r.kind === "scope-escape-resolution" || r.kind === "scope-escape-waiver") {
+      // audit-4c F4 rule (b): a MALFORMED privileged record is a
+      // blocking integrity fault (checked before any matching
+      // question so a broken record is never quietly "not there").
+      const shapeErrors = r.kind === "scope-escape-resolution" ? resolutionShapeErrors(r) : waiverShapeErrors(r);
+      if (shapeErrors.length > 0) {
+        errors.push(`${r.kind} "${r.id}" fails its shape door (${shapeErrors.join("; ")}) — refused, BLOCKING integrity fault (audit-4c F4)`);
+        integrityFaults.push({ recordId: String(r.id ?? ""), reason: `malformed ${r.kind} record (shape door: ${shapeErrors.join("; ")})` });
+        continue;
+      }
       const target = r.escapeId !== undefined ? byEscape.get(r.escapeId) : undefined;
       if (target === undefined) {
         errors.push(`${r.kind} "${r.id}": escapeId "${String(r.escapeId)}" names no open escape of this episode at this line — refused, no state change (docs/11:11021)`);
@@ -661,7 +870,7 @@ export function foldEscapeStates(
         errors.push(`${r.kind} "${r.id}": no consuming §14.10.3 owner act (consumption is one-for-one — an unpaired record never consumes, docs/11:11021)`);
         continue;
       }
-      const door = r.kind === "scope-escape-resolution" ? validateResolution(r, live) : validateWaiver(r, live);
+      const door = r.kind === "scope-escape-resolution" ? validateResolution(r, live, opts) : validateWaiver(r, live, opts);
       if (!door.ok) {
         errors.push(`${r.kind} "${r.id}": refused at matching (${door.errors.join("; ")}) — no state change (mismatches are refused at intake)`);
         continue;
@@ -669,35 +878,61 @@ export function foldEscapeStates(
       setState(target, r.kind === "scope-escape-resolution" ? { state: "resolved", resolvedBy: r.id } : { state: "waived", waivedBy: r.id });
     }
   }
-  return { escapes: entries, open: entries.filter((e) => e.state === "open"), errors };
+  return {
+    escapes: entries,
+    open: entries.filter((e) => e.state === "open"),
+    errors,
+    integrityFaults,
+    ownerIdentityVerified: opts.ownerIdentity !== undefined,
+  };
 }
 
 /* ===================== obligation predicates ========================= */
 
 /**
- * The verdict-table predicate (v6 c4-B3, docs/11:11004): TRUE iff
- * the episode has at least one escape in state `open` at the end of
- * the prefix — "every boundary AFTER an escape's line, in every
- * later cycle, is `needs-owner` until a valid matching
- * resolution"; a waiver lifts the blocking (state `waived` is NOT
- * open), the own-round rule is separate. This gate constrains CLEAN
- * closure only — a `needs-owner` boundary is always appendable
- * (docs/11:11034, no deadlock).
+ * THE BLOCKING PREDICATE (audit-4c F4; v6 c4-B3, docs/11:11004 +
+ * the §14.12.3 verdict table, docs/11:7818/7929): TRUE iff the
+ * episode has at least one escape in state `open` at the end of the
+ * prefix OR at least one {@link EscapeFold.integrityFaults} entry —
+ * "every boundary AFTER an escape's line, in every later cycle, is
+ * `needs-owner` until a valid matching resolution"; a waiver lifts
+ * the blocking (state `waived` is NOT open), the own-round rule is
+ * separate. An integrity fault is NEVER permission to close clean
+ * (a faulted episode is class O: needs-owner, unclosable-clean).
+ * This gate constrains CLEAN closure only — a `needs-owner`
+ * boundary is always appendable (docs/11:11034, no deadlock).
+ */
+export function escapeObligationPending(
+  prefix: readonly EscapePrefixRecord[],
+  episodeId: string,
+  opts: EscapeFoldOptions = {},
+): boolean {
+  const fold = foldEscapeStates(prefix, episodeId, opts);
+  return fold.open.length > 0 || fold.integrityFaults.length > 0;
+}
+
+/**
+ * The verdict-table predicate (v6 c4-B3, docs/11:11004; audit-4c
+ * F4: an open escape OR any integrity fault fires it — the HEAD
+ * reading let a malformed escape vanish from the predicate).
  */
 export function boundaryNeedsOwner(
   prefix: readonly EscapePrefixRecord[],
   episodeId: string,
   opts: EscapeFoldOptions = {},
 ): boolean {
-  return foldEscapeStates(prefix, episodeId, opts).open.length > 0;
+  return escapeObligationPending(prefix, episodeId, opts);
 }
 
 /**
  * The full boundary verdict input for §14.14.4 (mapping row i:
  * "blocks CLEAN closure, not boundary existence"):
- *  - `needsOwner` — the episode-global open-escape gate above;
+ *  - `needsOwner` — the episode-global gate above (open escape or
+ *    ANY integrity fault — audit-4c F4);
  *  - `cleanCloseAllowed` — false exactly when needsOwner (the
  *    external-obligation gate's "appended only when met or waived");
+ *  - `blockingReasons` — the cited reasons (open escapes / faults)
+ *    a refusal names (audit-4c F4: the verdict must CITE the fault);
  *  - `appendable` — ALWAYS true: an unresolved escape never blocks
  *    the boundary record itself (`gr-i-boundary-still-appendable`).
  */
@@ -705,14 +940,23 @@ export function boundaryVerdict(
   prefix: readonly EscapePrefixRecord[],
   episodeId: string,
   opts: EscapeFoldOptions = {},
-): { needsOwner: boolean; cleanCloseAllowed: boolean; appendable: true; openEscapeIds: readonly string[] } {
+): { needsOwner: boolean; cleanCloseAllowed: boolean; appendable: true; openEscapeIds: readonly string[]; blockingReasons: readonly string[]; integrityFaults: readonly { recordId: string; reason: string }[] } {
   const fold = foldEscapeStates(prefix, episodeId, opts);
-  const needsOwner = fold.open.length > 0;
+  // audit-4c F4: ANY integrity fault blocks — an integrity fault is
+  // NEVER permission to close clean (§14.12.3 posture). The verdict
+  // CITES every blocking reason (open escapes first, then faults).
+  const needsOwner = fold.open.length > 0 || fold.integrityFaults.length > 0;
+  const blockingReasons: string[] = [
+    ...fold.open.map((e) => `escape "${e.escapeId}" is open (episode-global obligation, docs/11:11004)`),
+    ...fold.integrityFaults.map((f) => `integrity fault on record "${f.recordId}": ${f.reason} (audit-4c F4 — an integrity fault is never permission to close clean)`),
+  ];
   return {
     needsOwner,
     cleanCloseAllowed: !needsOwner,
     appendable: true,
     openEscapeIds: fold.open.map((e) => e.escapeId),
+    blockingReasons,
+    integrityFaults: fold.integrityFaults,
   };
 }
 
@@ -750,7 +994,16 @@ export function roundUncleanForever(
 export function ownerActDigestValid(act: EscapePrefixRecord): boolean {
   if (act.kind !== "owner-act" || typeof act.op !== "string") return false;
   if (typeof act.payloadDigest !== "string" || !isSha256Hex(act.payloadDigest)) return false;
-  return ownerActPayloadDigest(act.op, act.payload) === act.payloadDigest;
+  // audit-4c F5: the contract above promises FALSE ON ANY MISMATCH —
+  // a payload the canonicalizer REFUSES (undefined, a bare NaN, a
+  // lone surrogate, depth beyond the cap — `tre-canonical-json/1`
+  // throws CanonError) is the extreme mismatch and must return
+  // false, not throw. HEAD called the canonicalizer bare and threw.
+  try {
+    return ownerActPayloadDigest(act.op, act.payload) === act.payloadDigest;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -859,7 +1112,7 @@ export function authorityRecompute(
   episodeId: string,
   args: RecomputeArgs,
 ): RecomputeResult {
-  const before = foldEscapeStates(prefix, episodeId);
+  const before = foldEscapeStates(prefix, episodeId, { trustActDigests: true });
   const invalidIds: string[] = [];
   for (const r of prefix) {
     if (raw_episode_of(r) !== episodeId) continue;
@@ -993,7 +1246,8 @@ export function constructResolutionAct(
     throw new EscapeArgsError("escape-consumed", `the resolution record "${resolutionRecordId}" already has its consuming act (one act, one record)`);
   }
   if (!isEscapeDecision(fields.decision)) throw new EscapeArgsError("bad-field", `decision "${fields.decision}" is not in the closed enum`);
-  const open = openEscapeAt(prefix.filter((r) => raw_episode_of(r) === env.episodeId), fields.escapeId);
+  const epPrefix = prefix.filter((r) => raw_episode_of(r) === env.episodeId);
+  const open = openEscapeAt(epPrefix, fields.escapeId, pairEscapeActs(epPrefix));
   if (open === null) {
     const raw = prefix.find((r) => r.kind === "scope-escape" && r.id === fields.escapeId);
     throw new EscapeArgsError(raw === undefined ? "escape-unknown" : "escape-consumed", raw === undefined ? `escapeId "${fields.escapeId}" names no scope-escape record in the prefix` : `escapeId "${fields.escapeId}" is already consumed (one act, one record)`);
@@ -1060,7 +1314,8 @@ export function constructWaiverAct(
   if (eff !== undefined && prefix.some((r) => isPrivilegedConsumptionAct(r) && Array.isArray(r.effectRecordIds) && r.effectRecordIds[0] === waiverRecordId)) {
     throw new EscapeArgsError("escape-consumed", `the waiver record "${waiverRecordId}" already has its consuming act (one act, one record)`);
   }
-  const open = openEscapeAt(prefix.filter((r) => raw_episode_of(r) === env.episodeId), escapeId);
+  const epPrefix = prefix.filter((r) => raw_episode_of(r) === env.episodeId);
+  const open = openEscapeAt(epPrefix, escapeId, pairEscapeActs(epPrefix));
   if (open === null) {
     const raw = prefix.find((r) => r.kind === "scope-escape" && r.id === escapeId);
     throw new EscapeArgsError(raw === undefined ? "escape-unknown" : "escape-consumed", raw === undefined ? `escapeId "${escapeId}" names no scope-escape record in the prefix` : `escapeId "${escapeId}" is already consumed (one act, one record)`);
