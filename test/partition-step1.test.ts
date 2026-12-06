@@ -44,6 +44,7 @@ import {
 import {
   resolveChain,
   validateActiveTailCitation,
+  validateDeferralViewIntegrity,
   type DeferralChainEntry,
 } from "../src/partition/deferral.js";
 import {
@@ -393,6 +394,44 @@ test("gr-l-tail-minimal: a branched chain (two deferrals, same deferralOf) has N
 test("gr-l-tail-minimal: a broken chain (non-first null / missing predecessor) refuses", () => {
   assert.deepEqual(resolveChain(chainOf({ id: D2, deferralOf: D1 }), "sub-1"), { ok: false, reason: "chain-broken" }, "orphan successor (predecessor absent from the view)");
   assert.deepEqual(resolveChain(chainOf({ id: D1, deferralOf: null }, { id: D2, deferralOf: null }), "sub-1"), { ok: false, reason: "chain-broken" }, "two roots");
+});
+
+test("def-cycle2 P-M (audit cycle 2): a duplicate deferral id ANYWHERE in the view refuses every citation — even a correct one over the shadowed record", () => {
+  // Cross-submission duplicate: subA's d1 and subB's d2 share one id.
+  // Pre-fix, find() hit subA's d1 for EVERY citation, so citing subB's
+  // genuine tail returned "submission-mismatch" (misleading) while
+  // citing subA's d1 ADMITTED over a corrupt view. Both directions now
+  // fail closed with the dedicated reason.
+  const forked = chainOf({ id: D1, deferralOf: null }, { id: D1, deferralOf: null, submissionId: "sub-B" });
+  assert.deepEqual(validateActiveTailCitation({ submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D1 }, forked), { ok: false, reason: "duplicate-entry-id" }, "the shadowing view never adjudicates");
+  assert.deepEqual(validateActiveTailCitation({ submissionId: "sub-B", receiptId: "rcpt-1", viaDeferralId: D1 }, forked), { ok: false, reason: "duplicate-entry-id" }, "the shadowed citation fails CLOSED, not with a misleading mismatch");
+  assert.deepEqual(resolveChain(forked, "sub-1"), { ok: false, reason: "duplicate-entry-id" }, "resolveChain screens the FULL view, not just the filtered members");
+  // The report form (the validatePrefixIntegrity precedent): counts
+  // and first-appearance order across submissions.
+  const dup = chainOf({ id: D1, deferralOf: null }, { id: "D9", deferralOf: null, submissionId: "sub-B" }, { id: "D9", deferralOf: "D9x", submissionId: "sub-B" }, { id: D1, deferralOf: "D1", submissionId: "sub-C" });
+  const rep = validateDeferralViewIntegrity(dup);
+  assert.equal(rep.ok, false);
+  if (rep.ok === false) {
+    assert.equal(rep.errors.length, 2);
+    assert.ok(rep.errors[0]!.includes(`"${D1}"`) && rep.errors[0]!.includes("2 times"));
+    assert.ok(rep.errors[1]!.includes('"D9"') && rep.errors[1]!.includes("2 times"));
+  }
+  assert.deepEqual(validateDeferralViewIntegrity(chainOf({ id: D1, deferralOf: null }, { id: D2, deferralOf: D1 })), { ok: true }, "a clean view reports ok");
+});
+
+test("def-cycle2 P-J (audit cycle 2, pin): the minimal chain view is episode-blind BY DESIGN — single-episode slicing is the producer's contract (S5 append order is the log's truth; ts is advisory)", () => {
+  // The documented step-1 scope: this view carries NO episodeId field;
+  // a cross-episode splice of SAME-submission records is admitted here
+  // and refused upstream only if the producer slices the prefix per
+  // episode (the schema's one-episode-per-chain rule). Pinned so a
+  // future edit cannot silently widen the validator's assumptions —
+  // if episode-awareness is ever wanted it must arrive as an explicit
+  // episodeId field in DeferralChainEntry + append-side validation.
+  const cross: DeferralChainEntry[] = [
+    { id: D1, receiptId: "rcpt-1", submissionId: "sub-1", deferralOf: null },
+    { id: D2, receiptId: "rcpt-1", submissionId: "sub-1", deferralOf: D1 },
+  ];
+  assert.equal(validateActiveTailCitation({ submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D2 }, cross).ok, true);
 });
 
 /* ================= C4-F1: the drain producer + class vectors ========== */

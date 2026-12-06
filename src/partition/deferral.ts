@@ -18,6 +18,8 @@
  *
  * Purity: consumes a PLAIN record view (never fs, never the s5log
  * type — the producer passes the prefix slice it already holds).
+ * Episode-blind BY DESIGN (cycle-2 audit pin): the view carries no
+ * episodeId — single-episode slicing is the producer's contract.
  * Replay determinism: the tail is derived from the records ALONE
  * (schema:11152 "replay recomputes the tail deterministically
  * (whichever record landed is the tail)").
@@ -75,11 +77,49 @@ export type TailCitationFailure =
    * terminal record cites stale lineage (schema:11184
    * "viaDeferralId MUST name the chain TAIL … what is malformed is
    * a terminal record naming a NON-TAIL deferral") */
-  | "not-tail";
+  | "not-tail"
+  /** cycle-2 audit (deferral seam, probe P-M): TWO records ANYWHERE
+   * in the view share one id — S5's unique-id-in-log invariant is
+   * broken (a forked/corrupt view). Cross-submission duplicates
+   * shadow citations (the shadowed deferral becomes permanently
+   * uncitable while the shadowing record may admit), so NO citation
+   * is adjudicated over a duplicate-id view (fail closed — the same
+   * class the `duplicate-record-id` screen closes in authorize.ts) */
+  | "duplicate-entry-id";
 
 export type TailCitationResult =
   | { ok: true; tail: DeferralChainEntry }
   | { ok: false; reason: TailCitationFailure };
+
+/** Report form for externally-supplied views (the
+ * `validatePrefixIntegrity` precedent in authorize.ts): every
+ * duplicated id with its entry count, in FIRST-APPEARANCE order of
+ * the id; `ok` means the view's id set is unique across ALL
+ * submissions. Callers owning an S5 read can screen a prefix slice
+ * before handing it to the citable entry points. */
+export function validateDeferralViewIntegrity(
+  entries: readonly DeferralChainEntry[],
+): { ok: true } | { ok: false; errors: string[] } {
+  const counts = new Map<string, number>();
+  for (const e of entries) counts.set(e.id, (counts.get(e.id) ?? 0) + 1);
+  const errors: string[] = [];
+  for (const [id, n] of counts) {
+    if (n > 1) errors.push(`deferral id "${id}" appears ${n} times in the view (one record, one id)`);
+  }
+  return errors.length === 0 ? { ok: true } : { ok: false, errors };
+}
+
+/** Throw form is N/A here (this module reports, never throws — the
+ * fail-closed channel is the union reason); the check form used by
+ * both entry points. */
+function hasDuplicateEntryIds(entries: readonly DeferralChainEntry[]): boolean {
+  const seen = new Set<string>();
+  for (const e of entries) {
+    if (seen.has(e.id)) return true;
+    seen.add(e.id);
+  }
+  return false;
+}
 
 /**
  * Resolve the chain (linear path) for one submission over the view,
@@ -94,7 +134,14 @@ export function resolveChain(
   entries: readonly DeferralChainEntry[],
   submissionId: string,
   originalReceiptId?: string,
-): { ok: true; chain: DeferralChainEntry[]; tail: DeferralChainEntry } | { ok: false; reason: "chain-broken" | "deferral-branch" | "chain-receipt-mismatch" } {
+): { ok: true; chain: DeferralChainEntry[]; tail: DeferralChainEntry } | { ok: false; reason: "chain-broken" | "deferral-branch" | "chain-receipt-mismatch" | "duplicate-entry-id" } {
+  // Cycle-2 audit (P-M): the WHOLE view's ids must be unique — a
+  // duplicate anywhere forks the log (S5's unique-id invariant), and
+  // cross-submission duplicates shadow citations. Checked on the
+  // full view, not just this submission's filtered members.
+  if (hasDuplicateEntryIds(entries)) {
+    return { ok: false, reason: "duplicate-entry-id" };
+  }
   // Members in append order; ids unique in a log, but defend the
   // view contract: duplicate ids ⇒ ambiguous ⇒ broken.
   const members: DeferralChainEntry[] = [];
@@ -162,6 +209,14 @@ export function validateActiveTailCitation(
   citation: TailCitation,
   entries: readonly DeferralChainEntry[],
 ): TailCitationResult {
+  // Fail closed BEFORE adjudication (cycle-2 audit, P-M): over a
+  // duplicate-id view even a correct citation is indeterminate
+  // (find() may hit the shadowing record — a genuine tail can
+  // return a misleading "submission-mismatch" while the shadowing
+  // foreign record admits). Screen the view first, in every case.
+  if (hasDuplicateEntryIds(entries)) {
+    return { ok: false, reason: "duplicate-entry-id" };
+  }
   const cited = entries.find((e) => e.id === citation.viaDeferralId);
   if (cited === undefined) return { ok: false, reason: "no-such-deferral" };
   if (cited.submissionId !== citation.submissionId) {
