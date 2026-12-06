@@ -465,6 +465,59 @@ test("gr-i-boundary-still-appendable: an unresolved escape blocks CLEAN closure,
   assert.equal(v.appendable, true, "the boundary itself always appends — no deadlock (docs/11:11034)");
 });
 
+test("audit-4c3 P7 docs/11:11043-11049 + §14.12.3: an invalidIds skip is never silent — marking a NON-privileged record (the escape event) invalid must not clear its obligation quietly", () => {
+  // CONFIRMED DEFECT (repro: node against dist at be633c0):
+  // foldEscapeStates([escape], EP, { invalidIds: new Set([ESC1]) })
+  // produced entries=0, open=0, integrityFaults=[] and
+  // boundaryVerdict ⇒ needsOwner=false, cleanCloseAllowed=true —
+  // the episode's ONLY obligation vanished silently. The clause
+  // licenses skipping ONLY proven-invalid privileged records
+  // (docs/11:11048 "prefix replay skips invalid privileged
+  // records"); a disproven resolution/waiver path ENTERS
+  // history-integrity-fault (docs/11:11040-11044, §14.12.3), so
+  // ANY skip that removes a record the log holds must block clean
+  // closure with a cited reason — and skipping a non-privileged
+  // scope-escape event outright can never open clean closure
+  // (same posture as the F4 rule-(a) malformed-escape fault).
+  const prefix = escapeAtCycle1();
+  const before = boundaryVerdict(prefix, EP);
+  assert.equal(before.needsOwner, true, "sanity: the escape blocks while the log stands");
+
+  // (1) the escape EVENT itself marked invalid: the state recompute
+  // still proceeds (the record is skipped, entry vanishes) BUT the
+  // skip is a BLOCKING integrity fault, cited.
+  const fold = foldEscapeStates(prefix, EP, { invalidIds: new Set([ESC1]) });
+  assert.equal(fold.escapes.length, 0, "the skip is effective (recompute semantics unchanged)");
+  assert.equal(fold.integrityFaults.length, 1, "the removal is REPORTED as a blocking fault, never silently");
+  assert.equal(fold.integrityFaults[0]!.recordId, ESC1, "the fault cites the removed record");
+  const v = boundaryVerdict(prefix, EP, { invalidIds: new Set([ESC1]) });
+  assert.equal(v.needsOwner, true, "an episode whose only escape was skipped is NEVER clean-closable");
+  assert.equal(v.cleanCloseAllowed, false, "the skip is never permission to close clean");
+  assert.ok(v.blockingReasons.some((r) => r.includes(ESC1) && r.includes("proven invalid")), `the verdict cites the skip: ${v.blockingReasons.join("|")}`);
+
+  // (2) the legitimate disproven-authority flow still works and is
+  // ALSO reported: the invalid ACT's skip reopens the escape AND
+  // (P7) cites the skip itself.
+  const rec = resolutionRecord();
+  const act = resolutionAct(rec, ACT_R1);
+  const resolved = [...escapeAtCycle1(), rec, act];
+  assert.equal(boundaryNeedsOwner(resolved, EP), false, "sanity: resolved stands clean");
+  const tamperedAct: EscapePrefixRecord = { ...act, payloadDigest: digestOf("not the payload") };
+  const res = authorityRecompute([...escapeAtCycle1(), rec, tamperedAct], EP, {
+    isInvalid: (r) => r.kind === "owner-act" && !ownerActDigestValid(r),
+  });
+  assert.deepEqual(res.reopened, [ESC1], "the escape still recomputes to open");
+  const after = boundaryVerdict([...escapeAtCycle1(), rec, tamperedAct], EP, { invalidIds: new Set(res.invalidRecordIds) });
+  assert.equal(after.needsOwner, true, "reopened escape blocks (as the forged-act vector already required)");
+  assert.ok(after.integrityFaults.some((f) => f.recordId === ACT_R1), "the skip of the disproven act is itself cited (audit-4c3 P7)");
+
+  // (3) NON-destructive invalidIds (id not present in this episode's
+  // prefix) removed nothing — NOT a fault, nothing to report.
+  const harmless = foldEscapeStates(prefix, EP, { invalidIds: new Set([ulid("ZZZ9")]) });
+  assert.equal(harmless.integrityFaults.length, 0, "an id that removed nothing is not silently counted, and not a fault either");
+  assert.equal(harmless.escapes.length, 1, "the escape stands untouched");
+});
+
 /* ===================== builders (mint doors) ======================== */
 
 test("builders: escape event, resolution record+act, waiver record+act round-trip through the validators", () => {

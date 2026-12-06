@@ -493,7 +493,16 @@ export interface EscapeFold {
    *  (c) an ACT PAIRING CONFLICT on a privileged record — the
    *      sticky F3 conflict (>=2 acts claiming one record, or any
    *      claim arriving after a claim on that record was reported
-   *      rejected: ALL claims are rejected forever).
+   *      rejected: ALL claims are rejected forever), or
+   *  (d) an {@link EscapeFoldOptions.invalidIds} entry that
+   *      actually removed a record of THIS episode from the fold
+   *      (audit-4c3 P7: the disproven-authority skip is itself a
+   *      history-integrity-fault path — docs/11:11040–11044 "the
+   *      episode ENTERS history-integrity-fault" — so a skipped
+   *      record is REPORTED, never silently; marking a
+   *      NON-privileged record (e.g. a scope-escape event, which
+   *      docs/11:11048 licenses skipping NOT at all) must never
+   *      clear an obligation quietly).
    * NOT faults (plain `errors`): a second consumption attempt on an
    * already-consumed escape, a dangling act naming no record, a
    * payload/record field mismatch, a digest- or owner-identity-
@@ -822,6 +831,33 @@ export function foldEscapeStates(
   // audit-4c F4 rule (c): sticky act-pairing conflicts are BLOCKING
   // integrity faults.
   const integrityFaults: { recordId: string; reason: string }[] = [...pairing.conflicts];
+  // audit-4c3 P7 rule (d) (fail-closed; docs/11:11043–11049 + the
+  // §14.12.3 posture): every invalidIds entry that ACTUALLY removed
+  // a record of this episode from the fold is an integrity fault,
+  // never a silent deletion. The clause licenses skipping proven-
+  // invalid resolution/waiver records and their owner acts, and
+  // even that path enters `history-integrity-fault` (docs/11:11040)
+  // — so a skip that drops a record the log holds (including a
+  // NON-privileged one such as a scope-escape event, which the
+  // clause does NOT license skipping at all) must block clean
+  // closure with a cited reason (the F4 rule-(a) posture: a record
+  // the log holds and the fold drops is an integrity fault). The
+  // state recompute itself proceeds (the skip stays effective —
+  // consumed escapes reopen); only SILENT removal is refused. An
+  // id that removed nothing (not in this episode's prefix) is not
+  // a fault: nothing vanished.
+  if (invalid.size > 0) {
+    const reportedSkip = new Set<string>();
+    for (const r of prefix) {
+      if (raw_episode_of(r) !== episodeId || !invalid.has(r.id) || reportedSkip.has(r.id)) continue;
+      reportedSkip.add(r.id);
+      integrityFaults.push({
+        recordId: String(r.id),
+        reason: `record "${String(r.id)}" (${String(r.kind)}) skipped as proven invalid (invalidIds) — a disproven record removed from the fold is never permission to close clean (docs/11:11043–11049 disproven-authority ⇒ history-integrity-fault, §14.12.3; audit-4c3 P7)`,
+      });
+      errors.push(`invalidIds skipped record "${String(r.id)}" (${String(r.kind)}) — REPORTED, never silently (audit-4c3 P7)`);
+    }
+  }
   const entries: EscapeStateEntry[] = [];
   const byEscape = new Map<string, EscapeStateEntry>();
   const setState = (
