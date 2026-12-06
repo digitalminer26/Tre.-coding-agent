@@ -145,7 +145,7 @@ export type TailCitationResult =
  * duplicated id with its entry count, in FIRST-APPEARANCE order of
  * the id; PLUS the episode rules — `ok` means the view's id set is
  * unique across ALL submissions, EVERY entry carries a usable
- * (non-empty string) episodeId, AND the view stays inside ONE
+ * (non-blank string) episodeId, AND the view stays inside ONE
  * episode. Kept in lockstep with the entry points' checks (an
  * unusable episodeId is reported as such, never miscounted as a
  * second episode — cycle-3 audit of d1fdae8, F1). Callers owning an
@@ -167,7 +167,7 @@ export function validateDeferralViewIntegrity(
     if (n > 1) errors.push(`deferral id "${id}" appears ${n} times in the view (one record, one id)`);
   }
   if (invalidEpisodes > 0) {
-    errors.push(`${invalidEpisodes} entr${invalidEpisodes === 1 ? "y has" : "ies have"} no usable episodeId (non-empty string required)`);
+    errors.push(`${invalidEpisodes} entr${invalidEpisodes === 1 ? "y has" : "ies have"} no usable episodeId (non-blank string required)`);
   }
   if (episodes.size > 1) {
     errors.push(`the view spans ${episodes.size} episodes (${[...episodes].join(", ")}) — one deferral chain lives in ONE episode`);
@@ -207,12 +207,17 @@ function spansMultipleEpisodes(entries: readonly DeferralChainEntry[]): boolean 
 
 /** Cycle-3 audit (of d1fdae8, F1): episode fields are CHECKED at
  * runtime, not just typed — the `episodeId` on entries (and on a
- * citation) must be a non-empty string before any episode logic
+ * citation) must be a non-blank string before any episode logic
  * runs. `undefined === undefined` passing the citation bind and an
  * absent field aliasing the "first entry" sentinel are both closed
- * here. */
+ * here.
+ * (Cycle-4 audit of d978bb9, F1): BLANK means blank — a
+ * whitespace-only id (" ", "\t\n") is as unusable as "" (the
+ * previous length check admitted it while the docs said blank
+ * refuses). Ids are compared by strict equality; trim only decides
+ * USABILITY, never aliases two different ids. */
 function isUsableEpisode(value: string | undefined): value is string {
-  return typeof value === "string" && value.length > 0;
+  return typeof value === "string" && value.trim().length > 0;
 }
 
 /** Report-form counterpart of hasInvalidEpisode (kept in lockstep —

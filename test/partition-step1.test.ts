@@ -491,6 +491,36 @@ test("def-cycle3 d1f audit F1: episode fields are CHECKED at runtime — malform
   assert.deepEqual(resolveChain(headless, "sub-1"), { ok: false, reason: "invalid-episode" }, "the sentinel-swallowed head no longer resolves a tail");
   const blanked = chainOf({ id: D1, deferralOf: null }).map((e, i) => (i === 0 ? { ...e, episodeId: "" } : e));
   assert.deepEqual(resolveChain(blanked, "sub-1"), { ok: false, reason: "invalid-episode" });
+  // Cycle-4 audit of d978bb9, F1: BLANK means blank — a
+  // whitespace-only episodeId admitted pre-fix (length>0 passed).
+  const wsEntry = chainOf({ id: D1, deferralOf: null }).map((e) => ({ ...e, episodeId: "   " }));
+  const wsCitation = { episodeId: "\t\n", submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D1 };
+  assert.deepEqual(resolveChain(wsEntry, "sub-1"), { ok: false, reason: "invalid-episode" }, "a whitespace-only entry episode refuses");
+  assert.deepEqual(validateActiveTailCitation(wsCitation, wsEntry), { ok: false, reason: "invalid-episode" }, "whitespace on BOTH sides is not a match, it is two malformed fields (pre-fix: admitted)");
+  assert.equal(validateDeferralViewIntegrity(wsEntry).ok, false, "the report agrees on whitespace-only views");
+  // Cycle-4 audit of d978bb9, F2: the ORIGINAL d1fdae8 bypass
+  // asserted directly — citation AND entry both missing episodeId
+  // in the SAME call (pre-fix: undefined === undefined admitted).
+  const naked = [asEntry({ ...noEp })];
+  assert.deepEqual(
+    validateActiveTailCitation({ submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D1 } as unknown as Parameters<typeof validateActiveTailCitation>[0], naked),
+    { ok: false, reason: "invalid-episode" },
+    "both-sides-missing in one call refuses (the original bypass, asserted end to end)",
+  );
+  // Malformed MIDDLE entry (the earlier suite only pinned a missing
+  // head and a single blank entry — coverage the audit called out).
+  // Built WITHOUT the chainOf spread: chainOf defaults episodeId,
+  // so spreading over it would silently repair the defect.
+  const midBroken = [
+    chainOf({ id: D1, deferralOf: null })[0]!,
+    asEntry({ id: D2, receiptId: "rcpt-1", submissionId: "sub-1", deferralOf: D1 }),
+    chainOf({ id: U("def3"), deferralOf: D2 })[0]!,
+  ];
+  assert.deepEqual(resolveChain(midBroken, "sub-1"), { ok: false, reason: "invalid-episode" }, "an episode-less member in the MIDDLE refuses too");
+  assert.deepEqual(
+    validateActiveTailCitation({ episodeId: "ep-1", submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: U("def3") }, midBroken),
+    { ok: false, reason: "invalid-episode" },
+  );
   // Report/enforcement AGREE (pre-fix the report could cry "2
   // episodes (, ep)" while resolveChain admitted the same view).
   assert.equal(validateDeferralViewIntegrity(headless).ok, false, "the report flags what the entry points refuse");
