@@ -332,14 +332,37 @@ export function validateResolution(
   prefix: readonly EscapePrefixRecord[],
   opts: EscapeFoldOptions = {},
 ): { ok: boolean; errors: string[] } {
-  // cycle-2 T4 (never-throw door): a hostile RECORD (a throwing
-  // field getter) or a hostile PREFIX entry escaping into matching
-  // must refuse fail closed, never propagate. One guard over the
-  // whole body — an access failure is a refusal with a cited error.
+  // cycle-6 AUDIT-B1 (independent audit of 1a558bc..3ef77cb, probe
+  // probe-audit-door-cascade.mjs): the door is a gate too. A
+  // fresh-wrapper getter cascade (each level a NEW opts — the
+  // WeakSet reentry guard cannot see it) recursed UNBOUNDED through
+  // this door (600 frames measured) and answered ok:true with zero
+  // errors — the outer permission was granted on an option
+  // evaluation truncated by over-depth refusals the getters
+  // discarded, the exact laundering shape cycle-3 B2(b)/cycle-4
+  // B1-fix closed on every OTHER exported entry point. Fix: the
+  // SAME bound — enterGate() caps the cascade at MAX_GATE_DEPTH
+  // (an over-depth door call is a cited refusal), and the
+  // laundering rule (GATE_REFUSALS snapshotted BEFORE the body,
+  // consulted after) voids an ok:true whose window contained any
+  // refusal: an ok:true IS a permission, and the door never grants
+  // one on a truncated subtree's behalf (docs/11 §14.12.3).
+  // cycle-2 T4 (never-throw door) still wraps the body below.
+  const refusalsAtEntry = GATE_REFUSALS;
+  if (!enterGate()) return blockingDoorVerdict("resolution");
   try {
-    return validateResolutionInner(rec, prefix, opts);
+    const result = validateResolutionInner(rec, prefix, opts);
+    if (GATE_REFUSALS > refusalsAtEntry && result.ok) {
+      return {
+        ok: false,
+        errors: [...result.errors, `resolution intake door refused: depth-bound evidence from this call's own option evaluation — ${depthFault().reason} (cycle-6 audit-B1 laundering rule; an ok:true here would license intake on a subtree whose evaluation was refused)`],
+      };
+    }
+    return result;
   } catch {
     return { ok: false, errors: ["wire shape: the supplied scope-escape-resolution record (or its prefix path) has an UNREADABLE record field (a field getter threw) — refused fail closed, reported (cycle-2 T4; the door never throws — docs/11 §14.12.3 posture)"] };
+  } finally {
+    GATE_DEPTH--;
   }
 }
 
@@ -511,12 +534,27 @@ export function validateWaiver(
   prefix: readonly EscapePrefixRecord[],
   opts: EscapeFoldOptions = {},
 ): { ok: boolean; errors: string[] } {
-  // cycle-2 T4 (never-throw door): see validateResolution — one
-  // guard over the whole body, an access failure is a cited refusal.
+  // cycle-6 AUDIT-B1: the SAME depth bound + laundering rule as
+  // validateResolution — the waiver is the MORE privileged act
+  // (owner authority ONLY), so its door is bound identically: an
+  // over-depth call is a cited refusal and any refusal inside the
+  // call's own window voids an ok:true. cycle-2 T4 (never-throw)
+  // still wraps the body below.
+  const refusalsAtEntry = GATE_REFUSALS;
+  if (!enterGate()) return blockingDoorVerdict("waiver");
   try {
-    return validateWaiverInner(rec, prefix, opts);
+    const result = validateWaiverInner(rec, prefix, opts);
+    if (GATE_REFUSALS > refusalsAtEntry && result.ok) {
+      return {
+        ok: false,
+        errors: [...result.errors, `waiver intake door refused: depth-bound evidence from this call's own option evaluation — ${depthFault().reason} (cycle-6 audit-B1 laundering rule; an ok:true here would license intake on a subtree whose evaluation was refused)`],
+      };
+    }
+    return result;
   } catch {
     return { ok: false, errors: ["wire shape: the supplied scope-escape-waiver record (or its prefix path) has an UNREADABLE record field (a field getter threw) — refused fail closed, reported (cycle-2 T4; the door never throws — docs/11 §14.12.3 posture)"] };
+  } finally {
+    GATE_DEPTH--;
   }
 }
 
@@ -1943,6 +1981,17 @@ function blockingFold(): EscapeFold {
   };
 }
 
+/** Fully-formed BLOCKING door result for an over-depth intake door
+ * (cycle-6 audit-B1: the doors join the bound — an over-depth door
+ * call is a cited refusal, never a permission). */
+function blockingDoorVerdict(which: "resolution" | "waiver"): { ok: boolean; errors: string[] } {
+  const f = depthFault();
+  return {
+    ok: false,
+    errors: [`verdict API recursion depth bound exceeded — the ${which} intake door refused without doing the work: ${f.reason} (cycle-6 audit-B1; docs/11 §14.12.3 posture)`],
+  };
+}
+
 /**
  * Build the SANITIZED internal-options snapshot from a caller's
  * opts (cycle-2 T2 rewrite of the cycle-2 X2 guard; audit-5c4
@@ -2587,6 +2636,18 @@ export function authorityRecompute(
   episodeId: string,
   args: RecomputeArgs,
 ): RecomputeResult {
+  // cycle-6 AUDIT-B1 (completeness): the recompute door invokes a
+  // CALLER-SUPPLIED predicate (isInvalid) and folds twice — the
+  // same unbound-callback surface as the intake doors. Bound +
+  // laundering rule identical: over-depth is a conservative refusal
+  // (an empty after-fold keeps every escape OPEN, so downstream
+  // verdicts block), and any refusal inside this call's window
+  // (isInvalid nested the API past the bound and discarded the
+  // blocking results) rides the audit-5c4 F-V3 unknownValidity
+  // channel — unverified validity is never evidence of validity.
+  const refusalsAtEntry = GATE_REFUSALS;
+  if (!enterGate()) return blockedRecompute(episodeId, prefix);
+  try {
   // audit-5c4 R1: the ONLY legal trusted-digest fold — the state as
   // it stood when the boundaries were evaluated. Calls the
   // NON-exported implementation directly; every exported surface
@@ -2633,7 +2694,112 @@ export function authorityRecompute(
   const unknownValidity: CheckerUnavailableReport | null = checkerFaults.length > 0
     ? { faultKind: "checker-unavailable", episodeId, checkedRecordIds: checkerFaults.map((f) => f.recordId) }
     : null;
+  // cycle-6 AUDIT-B1 laundering rule: a depth refusal inside this
+  // call's window (isInvalid nested the API past the bound and
+  // discarded the blocking results) is unknown validity — it rides
+  // the F-V3 channel, never the proven faultReport. If the refusal
+  // TRUNCATED this call's own after-fold (the fold came back
+  // refused), the reopened/disproven computation below it is
+  // refusal-derived and proves NOTHING — a faultReport is reserved
+  // for PROVEN invalidity (docs/11:11043), so the result is
+  // rebuilt conservatively: before stands (it completed), after is
+  // the conservative all-open scan, nothing disproven, validity
+  // unknown.
+  if (GATE_REFUSALS > refusalsAtEntry) {
+    const afterRefused = after.integrityFaults.some((f) => /cycle-3 B2 depth/.test(f.reason));
+    if (afterRefused) {
+      const openScan = openScanEntries(episodeId, prefix);
+      return {
+        before,
+        after: { ...after, escapes: openScan, open: openScan },
+        invalidRecordIds: invalidIds,
+        reopened: [],
+        disprovenAuthority: false,
+        faultReport: null,
+        unknownValidity: {
+          faultKind: "checker-unavailable",
+          episodeId,
+          checkedRecordIds: [...(unknownValidity?.checkedRecordIds ?? []), DEPTH_REFUSAL_CHECK_ID],
+        },
+      };
+    }
+    return {
+      before,
+      after,
+      invalidRecordIds: invalidIds,
+      reopened,
+      disprovenAuthority,
+      faultReport,
+      unknownValidity: {
+        faultKind: "checker-unavailable",
+        episodeId,
+        checkedRecordIds: [...(unknownValidity?.checkedRecordIds ?? []), DEPTH_REFUSAL_CHECK_ID],
+      },
+    };
+  }
   return { before, after, invalidRecordIds: invalidIds, reopened, disprovenAuthority, faultReport, unknownValidity };
+  } finally {
+    GATE_DEPTH--;
+  }
+}
+
+/** The sentinel entry a laundering refusal adds to unknownValidity's
+ * checkedRecordIds (cycle-6 audit-B1): not a record ULID, so the
+ * consumer's onward feed can never mistake it for a record whose
+ * validity was merely unchecksble — it names the gate refusal
+ * itself. */
+const DEPTH_REFUSAL_CHECK_ID = "depth-refusal(cycle-6 audit-B1)";
+
+/** The conservative all-open scan of an episode's escape events
+ * (cycle-6 audit-B1): an unscanned/truncated prefix can never be
+ * claimed consumed, so every escape event is reported OPEN (built
+ * from the readable prefix WITHOUT running the fold's pairing
+ * work). Shared by the over-depth recompute refusal and the
+ * truncated-after laundering rebuild. */
+function openScanEntries(episodeId: string, prefix: readonly EscapePrefixRecord[]): {
+  escapeId: string; episodeId: string; cycle: number; taskId: string; authId: string;
+  state: "open"; resolvedBy: null; waivedBy: null; line: number;
+}[] {
+  return readablePrefix(prefix)
+    .filter((r) => raw_episode_of(r) === episodeId && r.kind === "scope-escape")
+    .map((r, line) => ({
+      escapeId: String((r as { id: string }).id),
+      episodeId,
+      cycle: Number((r as { cycle?: number }).cycle ?? 0),
+      taskId: String((r as { taskId?: string }).taskId ?? ""),
+      authId: String((r as { authId?: string }).authId ?? ""),
+      state: "open" as const,
+      resolvedBy: null,
+      waivedBy: null,
+      line,
+    }));
+}
+
+/** The over-depth authorityRecompute refusal (cycle-6 audit-B1):
+ * before = a refused fold (never the trusted fold — an unrun
+ * trusted fold cannot be claimed either), after = a refused fold
+ * (empty state: every escape stays OPEN downstream), validity of
+ * the whole scan UNKNOWN via the F-V3 channel. */
+function blockedRecompute(episodeId: string, prefix: readonly EscapePrefixRecord[]): RecomputeResult {
+  const refused = blockingFold();
+  // Conservative after-state: every escape event of the episode is
+  // reported OPEN (an unscanned prefix can never be claimed
+  // consumed), built from the readable prefix WITHOUT running the
+  // fold's pairing work.
+  const openEntries = openScanEntries(episodeId, prefix);
+  return {
+    before: refused,
+    after: {
+      ...refused,
+      escapes: openEntries,
+      open: openEntries,
+    },
+    invalidRecordIds: [],
+    reopened: [],
+    disprovenAuthority: false,
+    faultReport: null,
+    unknownValidity: { faultKind: "checker-unavailable", episodeId, checkedRecordIds: [DEPTH_REFUSAL_CHECK_ID] },
+  };
 }
 
 /* ===================== builders (mint doors) ========================= */

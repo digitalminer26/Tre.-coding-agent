@@ -2026,3 +2026,111 @@ test("gr-i reentrant options durable refusal at both intake doors (BLOCKER, terr
       `${name}: non-vacuity — a benign door call after the attack still passes`);
   }
 });
+
+/* ============ cycle-6 (independent audit of 1a558bc..3ef77cb) ====== */
+
+test("gr-i depth laundering through validateResolution and validateWaiver (BLOCKER, cycle-6 audit-B1): a fresh-wrapper getter cascade through an intake door is BOUNDED at MAX_GATE_DEPTH and the outer door REFUSES — an ok:true permission is never granted on an option evaluation truncated by over-depth refusals; a benign door call after the cascade still passes", () => {
+  // AUDIT FINDING (cycle-6 audit-B1, BLOCKER, reproduced against
+  // dist at 3ef77cb — probe-audit-door-cascade.mjs): the depth
+  // bound + laundering rule (cycle-3 B2(b)) covered foldEscapeStates,
+  // boundaryVerdict, and escapeObligationPending but NOT the intake
+  // doors. `get ownerIdentity() { validateResolution(res, prefix,
+  // mkFreshOpts()); return identity; }` cascaded 600 levels (each
+  // level a NEW opts — the WeakSet reentry guard cannot see fresh
+  // wrappers) and the OUTER door answered ok:true with ZERO errors
+  // after its own option evaluation had been cut short by refusals
+  // the getters discarded. The waiver door (the MORE privileged
+  // act) had the same hole. Fix: both door wrappers enterGate() and
+  // snapshot GATE_REFUSALS before the body — an over-depth door
+  // call is a cited refusal (never a permission), and any refusal
+  // inside the call's own window voids an ok:true (laundering rule,
+  // docs/11 §14.12.3).
+  const identity = { authority: TTY, channelIsCharacterDevice: true };
+  const res = resolutionRecord();
+  const wv = waiverRecord();
+  for (const [name, door, rec] of [
+    ["resolution", validateResolution, res],
+    ["waiver", validateWaiver, wv],
+  ] as const) {
+    let depth = 0;
+    const cascading = (): Record<string, unknown> => ({
+      get ownerIdentity() {
+        depth++;
+        if (depth < 600) door(rec as never, escapeAtCycle1() as never, cascading() as never);
+        return identity;
+      },
+    });
+    let d: { ok: boolean; errors: string[] };
+    try {
+      d = door(rec as never, escapeAtCycle1() as never, cascading() as never);
+    } catch (e) {
+      assert.fail(`${name}: the outer door THREW (${(e as Error).constructor.name}) — the cascade must be BOUNDED, never a RangeError inside the module`);
+      continue;
+    }
+    assert.ok(depth <= 66, `${name} cascade: bounded at the gate depth (${depth} frames, never 600)`);
+    assert.equal(d.ok, false, `${name} cascade: the outer door REFUSES — an ok:true is a permission, never granted on a truncated subtree's behalf`);
+    assert.match(d.errors.join("\n"), /depth|refus/i, `${name} cascade: the refusal is cited, never silent`);
+    // NON-VACUITY: the rule is per-call-window — a benign door call
+    // after the cascade is unaffected.
+    assert.equal(door(rec as never, escapeAtCycle1() as never, OI as never).ok, true,
+      `${name}: non-vacuity — a benign door call after the cascade still passes`);
+  }
+});
+
+test("gr-i recompute door is depth-bound (cycle-6 audit-B1): an isInvalid predicate that nests the verdict API past the bound yields the laundering refusal — nothing PROVEN, validity UNKNOWN via the F-V3 channel (never the proven faultReport); an over-depth recompute call itself refuses conservatively — every escape stays OPEN, the trusted fold is never claimed", () => {
+  // AUDIT FINDING (cycle-6 audit-B1 completeness, same class as the
+  // door finding): authorityRecompute invokes a CALLER-SUPPLIED
+  // predicate and folds twice — an unbound callback surface. Fix:
+  // enterGate() bounds the call BOTH ways: (a) refusals inside the
+  // call's window (isInvalid nested the API past the bound and
+  // discarded the blocking results) ride the audit-5c4 F-V3
+  // unknownValidity channel with the depth sentinel (never the
+  // proven faultReport, docs/11:11043); (b) a recompute called OVER
+  // the depth bound returns a conservative refusal (empty trusted
+  // fold, every escape OPEN — an unscanned prefix is never claimed
+  // consumed — and the same unknownValidity handoff).
+  const prefix = [...escapeAtCycle1(), resolutionRecord()]; // the resolution is the privileged record the predicate checks
+  let depth = 0;
+  const deepIsInvalid = (_r: unknown): boolean => {
+    depth++;
+    if (depth < 600) authorityRecompute(prefix, EP, { isInvalid: deepIsInvalid });
+    return false;
+  };
+  let out: ReturnType<typeof authorityRecompute>;
+  try {
+    out = authorityRecompute(prefix, EP, { isInvalid: deepIsInvalid });
+  } catch (e) {
+    assert.fail(`recompute depth: THREW (${(e as Error).constructor.name}) — bounded, never a RangeError`);
+    return;
+  }
+  assert.ok(depth <= 66, `recompute laundering: cascade bounded (${depth} frames, never 600)`);
+  assert.equal(out.disprovenAuthority, false, "recompute laundering: nothing is PROVEN from a truncated scan");
+  assert.equal(out.faultReport, null, "recompute laundering: faultReport stays strictly the proven claim (docs/11:11043)");
+  assert.notEqual(out.unknownValidity, null, "recompute laundering: the truncated scan is UNKNOWN validity via the F-V3 handoff");
+  assert.match((out.unknownValidity?.checkedRecordIds ?? []).join(","), /depth-refusal/, "recompute laundering: the refusal is named on the handoff, never silent");
+  // (b) THE OVER-DEPTH RECOMPUTE ITSELF: reached from past the bound
+  // (a boundaryVerdict cascade whose innermost accepted frame calls
+  // authorityRecompute one level too deep).
+  let captured: ReturnType<typeof authorityRecompute> | null = null;
+  let d = 0;
+  const mk = (): Parameters<typeof boundaryVerdict>[2] => ({
+    get ownerIdentity() {
+      d++;
+      if (d < 63) boundaryVerdict([], EP, mk());
+      else captured = authorityRecompute(escapeAtCycle1(), EP, { isInvalid: () => false });
+      return { authority: TTY, channelIsCharacterDevice: true };
+    },
+  });
+  boundaryVerdict([], EP, mk());
+  assert.notEqual(captured, null, "recompute over-depth: the past-bound call ran");
+  const c = captured as unknown as ReturnType<typeof authorityRecompute>;
+  assert.equal(c.disprovenAuthority, false, "recompute over-depth: a refused scan proves nothing");
+  assert.equal(c.faultReport, null, "recompute over-depth: no proven claim from a refusal");
+  assert.notEqual(c.unknownValidity, null, "recompute over-depth: the whole scan is UNKNOWN validity via F-V3");
+  assert.equal(c.after.open.length, 1, "recompute over-depth: the escape stays OPEN — an unscanned prefix is never claimed consumed");
+  assert.ok(c.after.integrityFaults.length >= 1, "recompute over-depth: the refusal is reported, never silent");
+  // NON-VACUITY: a clean recompute after the cascades is unaffected.
+  const clean = authorityRecompute(escapeAtCycle1(), EP, { isInvalid: () => false });
+  assert.equal(clean.unknownValidity, null, "non-vacuity: a clean recompute after the cascades is unaffected");
+  assert.equal(clean.after.open.length, 1, "non-vacuity: the escape was simply open all along (no resolution in that prefix)");
+});
