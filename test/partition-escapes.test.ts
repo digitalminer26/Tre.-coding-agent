@@ -2134,3 +2134,55 @@ test("gr-i recompute door is depth-bound (cycle-6 audit-B1): an isInvalid predic
   assert.equal(clean.unknownValidity, null, "non-vacuity: a clean recompute after the cascades is unaffected");
   assert.equal(clean.after.open.length, 1, "non-vacuity: the escape was simply open all along (no resolution in that prefix)");
 });
+test("gr-i truncated after-fold rebuild (cycle-6 audit-B1 completeness): a PRIVILEGED RECORD whose field getter cascades the verdict API past the bound during the after-fold yields the conservative rebuild — faultReport stays null (nothing PROVEN from a truncated fold), every escape of the episode reported OPEN by the scan (an unscanned pairing is never claimed consumed), validity UNKNOWN via F-V3 with the depth sentinel; a clean recompute after the attack is unaffected", () => {
+  // The gr-i depth test above bounds the CASCADE itself; this vector
+  // exercises the SECOND half of the fix: the laundering rebuild that
+  // fires when a refusal TRUNCATES the call's own after-fold (probe
+  // probe-audit-recompute-afterrefused.mjs). The cascade fires on
+  // EVERY read of the note (not a read count) so the branch is
+  // selected deterministically regardless of how many times either
+  // fold touches the field.
+  const cascadePastBound = (): void => {
+    let d = 0;
+    const mk = (): Parameters<typeof boundaryVerdict>[2] => ({
+      get ownerIdentity() {
+        d++;
+        if (d < 200) boundaryVerdict([], EP, mk());
+        return { authority: TTY, channelIsCharacterDevice: true };
+      },
+    });
+    boundaryVerdict([], EP, mk());
+  };
+  let reads = 0;
+  const hostile = {
+    ...resolutionRecord(),
+    get note(): string {
+      reads++;
+      cascadePastBound(); // EVERY read: refusals land inside whichever fold reads the field
+      return "owner widened scope for the vendored header";
+    },
+  } as unknown as EscapePrefixRecord;
+  const prefix = [...escapeAtCycle1(), hostile];
+  const out = authorityRecompute(prefix, EP, { isInvalid: (r) => r === hostile });
+  assert.ok(reads >= 1, "precondition: the folds actually read the cascading field");
+  // The after-fold carries the depth refusal — THE branch condition.
+  assert.ok(
+    out.after.integrityFaults.some((f) => /depth/.test(f.reason)),
+    `after-fold carries the depth refusal (branch condition held): ${out.after.integrityFaults.map((f) => f.reason.slice(0, 40)).join("|")}`,
+  );
+  // Conservative rebuild: nothing PROVEN from a truncated fold.
+  assert.equal(out.faultReport, null, "rebuild: faultReport stays strictly the proven claim — a truncated fold proves nothing (docs/11:11043)");
+  assert.equal(out.disprovenAuthority, false, "rebuild: a refusal-derived fold is never evidence of disproven authority");
+  // Escapes are never claimed consumed: the open scan reports them OPEN.
+  const open = out.after.open.map((e) => e.escapeId);
+  assert.ok(open.includes(ESC1), `rebuild: the escape is reported OPEN by the conservative scan (never claimed consumed): ${open.join(",")}`);
+  // Validity UNKNOWN via the F-V3 channel, with the sentinel named.
+  assert.notEqual(out.unknownValidity, null, "rebuild: the truncated scan is UNKNOWN validity via F-V3");
+  assert.match((out.unknownValidity?.checkedRecordIds ?? []).join(","), /depth-refusal/, "rebuild: the gate refusal is named on the handoff");
+  // NON-VACUITY: a clean recompute after the attack is unaffected —
+  // the full pairing (resolution + its consuming owner-act) still
+  // resolves and carries NO unknown-validity handoff.
+  const clean = authorityRecompute([...escapeAtCycle1(), resolutionRecord(), resolutionAct(resolutionRecord(), ACT_R1)], EP, { isInvalid: () => false });
+  assert.equal(clean.unknownValidity, null, "non-vacuity: clean recompute after the attack has no unknownValidity");
+  assert.equal(clean.after.escapes.find((e) => e.escapeId === ESC1)?.state, "resolved", "non-vacuity: the clean fold still pairs resolution+act to resolved (the attack left no global taint)");
+});
