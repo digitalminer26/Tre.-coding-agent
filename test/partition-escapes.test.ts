@@ -1,0 +1,523 @@
+/**
+ * G5 step 5 — GR-i vectors for `src/partition/escapes.ts`
+ * (docs/11-orchestrator-schema.md §14.14.4; vector names verbatim
+ * from docs/audits/g5-implementation-mapping.md row i:321/:460).
+ * Every fixture names the clause it establishes.
+ *
+ * Coverage of row i: durable escape event shape door; EPISODE-GLOBAL
+ * open-escape obligation (v6 c4-B3 — cycle 1's escape still blocks
+ * cycle 3, the v5 counterexample); resolution matching refused at
+ * intake (escapeId exists+unresolved, taskId/authId EQUALITY, tty:
+ * owner authority — never a bare non-null check); the two DISTINCT
+ * shapes with TWO DISTINCT validators (resolution record with
+ * taskId/authId vs waiver record WITHOUT them — cycle-0 finding 5);
+ * states open/resolved/waived replay-derived, one forward
+ * consumption per escape; waiver ≠ resolution (C20-F1 pair: a valid
+ * waiver lifts FUTURE blocking while the own round stays unclean
+ * forever under BOTH); consumption one-for-one with the §14.10.3
+ * owner act (record-without-act / act reused / noteDigest
+ * mismatch / noteDigest-null-binds-only-empty-note); disproven
+ * authority recomputes state to `open` for later boundaries with the
+ * fault REPORT handed to the shared §14.12.3 machinery (G3 owns the
+ * lifecycle — no mutation here); blocks CLEAN closure, not boundary
+ * existence (no deadlock).
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  validateEscapeRecord,
+  validateResolution,
+  validateWaiver,
+  foldEscapeStates,
+  boundaryNeedsOwner,
+  boundaryVerdict,
+  roundUncleanForever,
+  validateEscapeActConsumption,
+  ownerActDigestValid,
+  authorityRecompute,
+  buildEscapeEvent,
+  buildResolutionRecord,
+  buildWaiverRecord,
+  constructResolutionAct,
+  constructWaiverAct,
+  isOwnerAuthorityShape,
+  isEscapeDecision,
+  EscapeArgsError,
+  type EscapePrefixRecord,
+} from "../src/partition/escapes.js";
+import { digestOf } from "../src/partition/canon.js";
+import { ownerActPayloadDigest } from "../src/partition/authorize.js";
+import { ENVELOPE_SCHEMA, ESCAPE_DECISION_CLOSED_SET } from "../src/findings/records.js";
+
+/* ============================ fixtures ============================= */
+
+/** Conforming ULIDs (first char 0–7, Crockford alphabet, 26 chars)
+ * — same helper shape as partition-authorize.test.ts. */
+const ulid = (seed: string): string =>
+  `01J0000000000000000000${seed.padEnd(4, "0").slice(0, 4)}`.slice(0, 26);
+
+const EP = "ep-1";
+const ESC1 = ulid("E5C1"); // escape event, cycle 1
+const ESC2 = ulid("E5C2"); // second escape event
+const RES1 = ulid("R351"); // resolution record for ESC1
+const RES2 = ulid("R352"); // resolution record for ESC2
+const WVR1 = ulid("W41V1"); // waiver record
+const ACT_R1 = ulid("AC71"); // act consuming RES1
+const ACT_R2 = ulid("AC72"); // act consuming RES2
+const ACT_W1 = ulid("AC7W1"); // act consuming WVR1
+
+const TTY = "tty:/dev/console";
+const TASK_A = "01TASKAAAAAAAAAAAAAAAA0";
+const AUTH_A = ulid("AU7H1");
+
+/** The clause-shaped minimal prefix: one escape event at cycle 1. */
+const escapeAtCycle1 = (): EscapePrefixRecord[] => [
+  {
+    kind: "scope-escape",
+    schema: ENVELOPE_SCHEMA,
+    id: ESC1,
+    ts: 100,
+    episodeId: EP,
+    cycle: 1,
+    taskId: TASK_A,
+    authId: AUTH_A,
+    paths: ["../outside/x.ts"],
+    evidenceRef: "diff:cycle1#hunks-out-of-scope",
+  },
+];
+
+/** A well-formed resolution record matching ESC1. */
+const resolutionRecord = (over: Partial<EscapePrefixRecord> = {}): EscapePrefixRecord => ({
+  kind: "scope-escape-resolution",
+  schema: ENVELOPE_SCHEMA,
+  id: RES1,
+  ts: 200,
+  episodeId: EP,
+  escapeId: ESC1,
+  taskId: TASK_A,
+  decision: "accepted-widen",
+  authId: AUTH_A,
+  authority: TTY,
+  note: "owner widened scope for the vendored header",
+  ...over,
+});
+
+/** A well-formed waiver record (§14.14.4: {escapeId, authority}
+ * exactly — NO taskId/authId). */
+const waiverRecord = (over: Partial<EscapePrefixRecord> = {}): EscapePrefixRecord => ({
+  kind: "scope-escape-waiver",
+  schema: ENVELOPE_SCHEMA,
+  id: WVR1,
+  ts: 210,
+  episodeId: EP,
+  escapeId: ESC1,
+  authority: TTY,
+  ...over,
+});
+
+/** The §14.10.3 owner act consuming a resolution record
+ * (payload field-for-field with the record; noteDigest binds the
+ * note's bytes). */
+const resolutionAct = (
+  rec: EscapePrefixRecord,
+  actId: string,
+  over: { payload?: Record<string, unknown>; effectRecordIds?: readonly string[]; digest?: (op: string, p: unknown) => string } = {},
+): EscapePrefixRecord => {
+  const payload =
+    over.payload ??
+    {
+      escapeId: rec.escapeId,
+      taskId: rec.taskId,
+      decision: rec.decision,
+      authId: rec.authId,
+      noteDigest: digestOf(String(rec.note)),
+    };
+  const op = "scope-escape-resolution";
+  return {
+    kind: "owner-act",
+    schema: ENVELOPE_SCHEMA,
+    id: actId,
+    ts: (rec.ts ?? 0) + 1,
+    episodeId: EP,
+    op,
+    payload,
+    payloadDigest: (over.digest ?? ownerActPayloadDigest)(op, payload),
+    channel: TTY,
+    sessionRef: null,
+    effectRecordIds: over.effectRecordIds ?? [String(rec.id)],
+  };
+};
+
+/** The §14.10.3 owner act consuming a waiver record (payload
+ * {escapeId} exactly). */
+const waiverAct = (rec: EscapePrefixRecord, actId: string): EscapePrefixRecord => {
+  const payload = { escapeId: rec.escapeId };
+  return {
+    kind: "owner-act",
+    schema: ENVELOPE_SCHEMA,
+    id: actId,
+    ts: (rec.ts ?? 0) + 1,
+    episodeId: EP,
+    op: "scope-escape-waiver",
+    payload,
+    payloadDigest: ownerActPayloadDigest("scope-escape-waiver", payload),
+    channel: TTY,
+    sessionRef: null,
+    effectRecordIds: [String(rec.id)],
+  };
+};
+
+/* ==================== shape doors (both kinds) ====================== */
+
+test("gr-i escape event shape door: the clause-shaped record passes, each field violation refused", () => {
+  const esc = escapeAtCycle1()[0];
+  assert.deepEqual(validateEscapeRecord(esc), { ok: true, errors: [] });
+  // paths are OBSERVED out-of-scope paths (evidence): the door
+  // requires them non-empty, but does not demand scope-canonicality.
+  assert.equal(validateEscapeRecord({ ...esc, paths: [] }).ok, false);
+  assert.equal(validateEscapeRecord({ ...esc, authId: "" }).ok, false);
+  assert.equal(validateEscapeRecord({ ...esc, cycle: -1 }).ok, false);
+  assert.equal(validateEscapeRecord({ ...esc, ghostField: 1 }).ok, false);
+  assert.equal(validateEscapeRecord(null).ok, false);
+});
+
+test("gr-i owner authority is NOT a bare non-null check (cycle-1 terra F3)", () => {
+  assert.equal(isOwnerAuthorityShape(TTY), true);
+  assert.equal(isOwnerAuthorityShape(""), false);
+  assert.equal(isOwnerAuthorityShape("tty:"), false); // prefix alone is not an authority
+  assert.equal(isOwnerAuthorityShape("https://owner.example"), false); // non-tty never matches
+  assert.equal(isOwnerAuthorityShape(null), false);
+  assert.deepEqual([...ESCAPE_DECISION_CLOSED_SET], ["accepted-widen", "reverted", "rescoped"]);
+  assert.equal(isEscapeDecision("accepted-widen"), true);
+  assert.equal(isEscapeDecision("force-push"), false);
+});
+
+/* ================= episode-global obligation (v6 c4-B3) ============ */
+
+test("gr-i-global-until-resolved: cycle 1's escape still blocks cycle 3 (the v5 counterexample)", () => {
+  // A clean-looking cycle-3 prefix (no escape of its own) does NOT
+  // outlive the unresolved cycle-1 escape — the v5 wording "of this
+  // cycle" let it vanish by cycle 3.
+  const prefix = escapeAtCycle1();
+  assert.equal(boundaryNeedsOwner(prefix, EP), true);
+  const v = boundaryVerdict(prefix, EP);
+  assert.equal(v.needsOwner, true);
+  assert.equal(v.cleanCloseAllowed, false);
+  assert.deepEqual(v.openEscapeIds, [ESC1]);
+
+  // A VALID resolution (record + act pair) lifts the obligation for
+  // LATER boundaries: a later clean prefix no longer needs-owner.
+  const rec = resolutionRecord();
+  const resolved = [...prefix, rec, resolutionAct(rec, ACT_R1)];
+  assert.equal(boundaryNeedsOwner(resolved, EP), false);
+  assert.equal(boundaryVerdict(resolved, EP).cleanCloseAllowed, true);
+
+  // Other episodes are unaffected (episode-scoped fold).
+  assert.equal(boundaryNeedsOwner(prefix, "ep-other"), false);
+});
+
+/* =================== own-round rule (permanent) ===================== */
+
+test("gr-i-own-round-forever-unclean: resolution lifts later blocking, never rewrites the escape's own round", () => {
+  const rec = resolutionRecord();
+  const resolved = [...escapeAtCycle1(), rec, resolutionAct(rec, ACT_R1)];
+  assert.equal(roundUncleanForever(resolved, EP, 1), true, "cycle 1 stays unclean forever after resolution");
+  assert.equal(roundUncleanForever(resolved, EP, 2), false, "a cycle with no escape event is not flagged");
+  assert.equal(roundUncleanForever(escapeAtCycle1(), EP, 1), true, "even while open the own round is unclean");
+});
+
+/* ================= resolution matching (intake refusal) ============= */
+
+test("gr-i-resolution-mismatch-refused-at-intake: every clause mismatch is a named refusal", () => {
+  const prefix = escapeAtCycle1();
+  // well-formed passes
+  const ok = resolutionRecord();
+  assert.deepEqual(validateResolution(ok, [...prefix, ok]), { ok: true, errors: [] });
+
+  // taskId not EQUAL to the escape record's
+  const badTask = validateResolution(resolutionRecord({ taskId: "01TASKBBBBBBBBBBBBBBBBB0" }), prefix);
+  assert.equal(badTask.ok, false);
+  assert.match(badTask.errors.join("|"), /taskId .* != the escape record's/);
+
+  // authId not EQUAL
+  const badAuth = validateResolution(resolutionRecord({ authId: ulid("AU999") }), prefix);
+  assert.equal(badAuth.ok, false);
+  assert.match(badAuth.errors.join("|"), /authId .* != the escape record's/);
+
+  // escapeId names nothing
+  const ghost = validateResolution(resolutionRecord({ escapeId: ulid("GHOST") }), prefix);
+  assert.equal(ghost.ok, false);
+  assert.match(ghost.errors.join("|"), /names no scope-escape record/);
+
+  // a consumed escape cannot be consumed twice (one act, one record)
+  const rec = resolutionRecord();
+  const consumed = [...prefix, rec, resolutionAct(rec, ACT_R1)];
+  const again = resolutionRecord({ id: RES2, ts: 300 });
+  const dup = validateResolution(again, consumed);
+  assert.equal(dup.ok, false);
+  assert.match(dup.errors.join("|"), /not open at this line/);
+
+  // authority is the episode owner's (§14.7): non-tty refused even though non-null (F3)
+  const badAuthority = validateResolution(resolutionRecord({ authority: "ci-bot:merge-gate" }), prefix);
+  assert.equal(badAuthority.ok, false);
+  assert.match(badAuthority.errors.join("|"), /not a tty: owner authority/);
+
+  // decision outside the closed enum refused
+  const badDecision = validateResolution(resolutionRecord({ decision: "ship-it" }), prefix);
+  assert.equal(badDecision.ok, false);
+});
+
+/* ==================== two shapes, two validators ==================== */
+
+test("gr-i-waiver-distinct-from-resolution: C20-F1 pair — a valid waiver lifts FUTURE blocking while the OWN round stays unclean forever", () => {
+  const prefix = escapeAtCycle1();
+  const wv = waiverRecord();
+  const waived = [...prefix, wv, waiverAct(wv, ACT_W1)];
+
+  // fold: ESC1 lands in the DISTINCT state "waived" (factually
+  // unresolved, non-blocking) — not "resolved".
+  const fold = foldEscapeStates(waived, EP);
+  assert.equal(fold.escapes.length, 1);
+  assert.equal(fold.escapes[0]!.state, "waived");
+  assert.equal(fold.escapes[0]!.resolvedBy, null);
+  assert.equal(fold.escapes[0]!.waivedBy, WVR1);
+  assert.deepEqual(fold.open.map((e) => e.escapeId), []);
+
+  // FIRST half of the pair: after the valid waiver, the NEXT
+  // boundary does NOT carry needs-owner from the waived escape —
+  // an implementation treating `waived` as blocking (the pre-fold
+  // "until a valid resolution" reading) fails here.
+  assert.equal(boundaryNeedsOwner(waived, EP), false);
+  assert.equal(boundaryVerdict(waived, EP).cleanCloseAllowed, true);
+
+  // SECOND half: the escape's OWN round's verdict stays unclean
+  // forever under the waiver too (docs/11:11033).
+  assert.equal(roundUncleanForever(waived, EP, 1), true);
+
+  // resolved is also distinct from waived (both non-blocking,
+  // different facts).
+  const rec = resolutionRecord();
+  const resolved = [...prefix, rec, resolutionAct(rec, ACT_R1)];
+  assert.equal(foldEscapeStates(resolved, EP).escapes[0]!.state, "resolved");
+});
+
+test("gr-i-waiver-validates-without-taskid: the clause-shaped waiver passes; a taskId-bearing waiver is malformed (finding 5)", () => {
+  const prefix = escapeAtCycle1();
+  const wv = waiverRecord();
+  // The well-formed waiver act per §14.14.4 validates clean — a
+  // validator that required taskId/authId would make every valid
+  // waiver malformed.
+  assert.deepEqual(validateWaiver(wv, [...prefix, wv]), { ok: true, errors: [] });
+  // A taskId- or authId-bearing waiver IS malformed (any value,
+  // even explicit null — the waiver has no such field).
+  const withTask = validateWaiver({ ...wv, taskId: TASK_A } as EscapePrefixRecord, prefix);
+  assert.equal(withTask.ok, false);
+  assert.match(withTask.errors.join("|"), /unknown top-level field "taskId"/);
+  const withAuthNull = validateWaiver({ ...wv, authId: null } as unknown as EscapePrefixRecord, prefix);
+  assert.equal(withAuthNull.ok, false);
+  assert.match(withAuthNull.errors.join("|"), /unknown top-level field "authId"/);
+  // waiver matching is escapeId-exists-and-unresolved + authority
+  const ghost = validateWaiver(waiverRecord({ escapeId: ulid("GHOST") }), prefix);
+  assert.equal(ghost.ok, false);
+  const noAuth = validateWaiver({ ...wv, authority: "" }, prefix);
+  assert.equal(noAuth.ok, false);
+});
+
+test("gr-i three states: one forward consumption per escape — a consumed escape refuses both kinds", () => {
+  const prefix = escapeAtCycle1();
+  const rec = resolutionRecord();
+  const resolved = [...prefix, rec, resolutionAct(rec, ACT_R1)];
+  // a waiver arriving after a valid resolution is refused in the
+  // fold (state is terminal; refusal is reported, nothing changes)
+  const lateWaiver = waiverRecord({ id: WVR1, ts: 400 });
+  const fold = foldEscapeStates([...resolved, lateWaiver, waiverAct(lateWaiver, ACT_W1)], EP);
+  assert.equal(fold.escapes[0]!.state, "resolved");
+  assert.ok(fold.errors.some((e) => /already "resolved"/.test(e)), fold.errors.join("|"));
+});
+
+/* ================= consumption one-for-one (C1-F3) ================== */
+
+test("gr-i-act-consumption-one-for-one: record-without-act / reused act / noteDigest mismatch refused; the well-formed pair consumes clean", () => {
+  const prefix = escapeAtCycle1();
+
+  // well-formed pair: ok
+  const rec = resolutionRecord();
+  const clean = [...prefix, rec, resolutionAct(rec, ACT_R1)];
+  assert.deepEqual(validateEscapeActConsumption(clean, EP), { ok: true, errors: [] });
+  assert.equal(foldEscapeStates(clean, EP).escapes[0]!.state, "resolved");
+
+  // resolution RECORD with NO consuming act: refused at intake —
+  // an unpaired record never consumes (fail-closed)
+  const noAct = [...prefix, rec];
+  const r1 = validateEscapeActConsumption(noAct, EP);
+  assert.equal(r1.ok, false);
+  assert.match(r1.errors.join("|"), /NO consuming §14.10.3 owner act/);
+  assert.equal(foldEscapeStates(noAct, EP).escapes[0]!.state, "open");
+  assert.equal(boundaryNeedsOwner(noAct, EP), true);
+
+  // an act reused for two records: reported, pairs with NEITHER
+  const rec2 = resolutionRecord({ id: RES2, ts: 250 });
+  const reusedAct = resolutionAct(rec, ACT_R1, { effectRecordIds: [RES1] });
+  const reusedPair = [...prefix, rec, rec2, reusedAct, resolutionAct(rec2, ACT_R1, { effectRecordIds: [RES2] })];
+  const r2 = validateEscapeActConsumption(reusedPair, EP);
+  assert.equal(r2.ok, false);
+  assert.ok(r2.errors.some((e) => /appears twice/.test(e)), r2.errors.join("|"));
+
+  // two acts claiming the same record: reported, consumed by neither
+  const twoActs = [...prefix, rec, resolutionAct(rec, ACT_R1), resolutionAct(rec, ACT_R2)];
+  const r3 = validateEscapeActConsumption(twoActs, EP);
+  assert.equal(r3.ok, false);
+  assert.ok(r3.errors.some((e) => /claimed by acts/.test(e)), r3.errors.join("|"));
+
+  // noteDigest-mismatched act: the note's bytes are not bound
+  // (schema:3721) → refused; the escape stays open.
+  const lying = resolutionAct(rec, ACT_R1, {
+    payload: { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, noteDigest: digestOf("a DIFFERENT note") },
+  });
+  const r4 = validateEscapeActConsumption([...prefix, rec, lying], EP);
+  assert.equal(r4.ok, false);
+  assert.match(r4.errors.join("|"), /noteDigest does not re-derive/);
+  assert.equal(foldEscapeStates([...prefix, rec, lying], EP).escapes[0]!.state, "open");
+
+  // dangling act (effect names no record): refused — leaves an
+  // unconsumed authorization dangling (docs/11:11023)
+  const dangling = resolutionAct(rec, ACT_R1, { effectRecordIds: [ulid("NOPE1")] });
+  const r5 = validateEscapeActConsumption([...prefix, dangling], EP);
+  assert.equal(r5.ok, false);
+  assert.match(r5.errors.join("|"), /no scope-escape-resolution\/waiver record with that id/);
+});
+
+test("gr-i noteDigest null binds ONLY an empty note (explicit-null member, schema:3719)", () => {
+  const prefix = escapeAtCycle1();
+  const emptyNote = resolutionRecord({ note: "", decision: "reverted" });
+  const nullAct = resolutionAct(emptyNote, ACT_R1, {
+    payload: { escapeId: ESC1, taskId: TASK_A, decision: "reverted", authId: AUTH_A, noteDigest: null },
+  });
+  // reverted + empty note + null digest: the "no bytes to bind"
+  // pairing — consumable.
+  assert.equal(foldEscapeStates([...prefix, emptyNote, nullAct], EP).escapes[0]!.state, "resolved");
+  // a NON-empty note against a null digest is a mismatch.
+  const fullNote = resolutionRecord({ note: "substantive owner note", decision: "rescoped" });
+  const lyingNull = resolutionAct(fullNote, ACT_R1, {
+    payload: { escapeId: ESC1, taskId: TASK_A, decision: "rescoped", authId: AUTH_A, noteDigest: null },
+  });
+  const fold = foldEscapeStates([...prefix, fullNote, lyingNull], EP);
+  assert.equal(fold.escapes[0]!.state, "open");
+  assert.ok(fold.errors.some((e) => /null binds only an empty note/.test(e)), fold.errors.join("|"));
+});
+
+/* ==================== disproven authority (c5-M12) ================== */
+
+test("gr-i-forged-act-recomputes-open: digest-disproven act ⇒ state recomputes to open + fault REPORTED to shared §14.12.3 (handoff only)", () => {
+  const rec = resolutionRecord();
+  const act = resolutionAct(rec, ACT_R1);
+  const prefix = [...escapeAtCycle1(), rec, act];
+  // trusted fold: resolved, nothing blocking
+  assert.equal(boundaryNeedsOwner(prefix, EP), false);
+  assert.equal(ownerActDigestValid(act), true);
+
+  // The act is LATER shown digest-mismatched (its recorded
+  // payloadDigest no longer re-derives from {op,payload} — the
+  // payloadDigest re-derivation standard, §14.10.3). At append
+  // time it paired cleanly (before-fold: resolved); the discovery
+  // recomputes it.
+  const tampered: EscapePrefixRecord = { ...act, payloadDigest: digestOf("not the payload") };
+  assert.equal(ownerActDigestValid(tampered), false, "tampered payload fails the self-serve re-derivation");
+  const suspectPrefix = [...escapeAtCycle1(), rec, tampered];
+
+  const res = authorityRecompute(suspectPrefix, EP, {
+    isInvalid: (r) => r.kind === "owner-act" && !ownerActDigestValid(r),
+  });
+  assert.equal(res.before.escapes[0]!.state, "resolved", "the state boundaries were evaluated under");
+  assert.equal(res.after.escapes[0]!.state, "open", "prefix replay skips invalid privileged records");
+  assert.deepEqual(res.invalidRecordIds, [ACT_R1]);
+  assert.deepEqual(res.reopened, [ESC1]);
+  assert.equal(res.disprovenAuthority, true);
+  // fault REPORT ONLY — faultKind + handoff payload; the episode's
+  // G3 consumer opens history-integrity-fault under the SHARED
+  // §14.12.3 definition (v8/c6-M5). Nothing here mutates durable
+  // boundaries.
+  assert.deepEqual(res.faultReport, {
+    faultKind: "disproven-authority",
+    episodeId: EP,
+    invalidRecordIds: [ACT_R1],
+    reopenedEscapeIds: [ESC1],
+  });
+  // and downstream: every boundary evaluated AFTER the invalid
+  // record's line needs-owner again.
+  assert.equal(boundaryNeedsOwner(suspectPrefix, EP, { invalidIds: new Set(res.invalidRecordIds) }), true);
+
+  // nothing forged ⇒ no fault report, states stand
+  const cleanRes = authorityRecompute(prefix, EP, {
+    isInvalid: (r) => r.kind === "owner-act" && !ownerActDigestValid(r),
+  });
+  assert.equal(cleanRes.disprovenAuthority, false);
+  assert.equal(cleanRes.faultReport, null);
+  assert.deepEqual(cleanRes.reopened, []);
+});
+
+/* ==================== no deadlock (c5-M3) ============================ */
+
+test("gr-i-boundary-still-appendable: an unresolved escape blocks CLEAN closure, never the boundary record itself", () => {
+  const v = boundaryVerdict(escapeAtCycle1(), EP);
+  assert.equal(v.needsOwner, true, "the obligation stands");
+  assert.equal(v.cleanCloseAllowed, false, "clean closure is blocked");
+  assert.equal(v.appendable, true, "the boundary itself always appends — no deadlock (docs/11:11034)");
+});
+
+/* ===================== builders (mint doors) ======================== */
+
+test("builders: escape event, resolution record+act, waiver record+act round-trip through the validators", () => {
+  const esc = buildEscapeEvent(
+    { id: ESC1, ts: 100, episodeId: EP },
+    { cycle: 1, taskId: TASK_A, authId: AUTH_A, paths: ["../outside/x.ts"], evidenceRef: "diff:cycle1" },
+    [],
+  );
+  assert.deepEqual(validateEscapeRecord(esc), { ok: true, errors: [] });
+  let prefix: EscapePrefixRecord[] = [esc];
+
+  // fresh-id refusal (duplicate) — the builder throws, never mints
+  assert.throws(() => buildEscapeEvent({ id: ESC1, ts: 101, episodeId: EP }, { cycle: 2, taskId: TASK_A, authId: AUTH_A, paths: ["p"], evidenceRef: "e" }, prefix), EscapeArgsError);
+
+  // resolution: act payload is field-for-field with the record,
+  // noteDigest = digestOf(note)
+  const rec = buildResolutionRecord(
+    { id: RES1, ts: 200, episodeId: EP },
+    { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, authority: TTY, note: "widened" },
+    prefix,
+  );
+  prefix = [...prefix, rec];
+  const act = constructResolutionAct({ id: ACT_R1, ts: 201, episodeId: EP, channel: TTY, sessionRef: null }, RES1, { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, note: "widened" }, prefix);
+  assert.equal(act.payload.noteDigest, digestOf("widened"));
+  assert.equal(act.payloadDigest, ownerActPayloadDigest("scope-escape-resolution", act.payload));
+  assert.equal(act.effectRecordIds.length, 1);
+  assert.deepEqual(act.effectRecordIds[0], RES1);
+  prefix = [...prefix, act];
+  assert.equal(ownerActDigestValid(act), true);
+  assert.deepEqual(validateEscapeActConsumption(prefix, EP), { ok: true, errors: [] });
+  assert.equal(foldEscapeStates(prefix, EP).escapes[0]!.state, "resolved");
+
+  // consumed escape: the builder throws escape-consumed
+  assert.throws(
+    () => constructResolutionAct({ id: ACT_R2, ts: 300, episodeId: EP, channel: TTY, sessionRef: null }, RES2, { escapeId: ESC1, taskId: TASK_A, decision: "reverted", authId: AUTH_A, note: "" }, prefix),
+    (e: unknown) => e instanceof EscapeArgsError && e.code === "escape-consumed",
+  );
+
+  // waiver round-trip for a second escape
+  const esc2 = buildEscapeEvent({ id: ESC2, ts: 400, episodeId: EP }, { cycle: 2, taskId: TASK_A, authId: AUTH_A, paths: ["/etc/hosts"], evidenceRef: "diff:cycle2" }, prefix);
+  prefix = [...prefix, esc2];
+  const wv = buildWaiverRecord({ id: WVR1, ts: 410, episodeId: EP }, { escapeId: ESC2, authority: TTY }, prefix);
+  prefix = [...prefix, wv];
+  const wvAct = constructWaiverAct({ id: ACT_W1, ts: 411, episodeId: EP, channel: TTY, sessionRef: null }, WVR1, ESC2, prefix);
+  assert.deepEqual(Object.keys(wvAct.payload), ["escapeId"]);
+  assert.deepEqual(validateEscapeActConsumption([...prefix, wvAct], EP), { ok: true, errors: [] });
+  const fold = foldEscapeStates([...prefix, wvAct], EP);
+  assert.deepEqual(
+    fold.escapes.map((e) => [e.escapeId, e.state]),
+    [
+      [ESC1, "resolved"],
+      [ESC2, "waived"],
+    ],
+  );
+  assert.equal(roundUncleanForever([...prefix, wvAct], EP, 2), true, "the waived escape's own round stays unclean forever");
+});

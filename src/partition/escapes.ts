@@ -1,0 +1,1167 @@
+/**
+ * `src/partition/escapes.ts` — G5 step 5 (GR-i): the `scope-escape`
+ * durable-event state machine, the shape-specific resolution/waiver
+ * validators, the episode-global obligation predicate, and the
+ * disproven-authority recompute hook
+ * (docs/11-orchestrator-schema.md §14.14.4; mapping row `i`,
+ * docs/audits/g5-implementation-mapping.md:321 + :460).
+ *
+ * Clause map (each pinned by a vector named in mapping row i):
+ *
+ * 1. THE ESCAPE EVENT (§14.14.4 v5 c3; docs/11:11001). Every escape
+ *    appends `{kind:"scope-escape", id, ts, episodeId, cycle, taskId,
+ *    authId, paths[], evidenceRef}`. The verdict table reads THIS
+ *    record — {@link validateEscapeRecord} is the shape door,
+ *    {@link buildEscapeEvent} the mint-time builder.
+ *
+ * 2. EPISODE-GLOBAL OBLIGATION (v6 c4-B3; docs/11:11004): every
+ *    boundary AFTER an escape's line, in every later cycle, is
+ *    `needs-owner` until a valid matching `scope-escape-resolution`
+ *    appears — a later clean cycle cannot outlive an unresolved
+ *    escape (the v5 wording "of this cycle" let cycle 1's escape
+ *    vanish by cycle 3; the v5 counterexample is
+ *    `gr-i-global-until-resolved`). {@link boundaryNeedsOwner} is the
+ *    verdict-table predicate; {@link foldEscapeStates} derives the
+ *    three obligation states replay-only.
+ *
+ * 3. RESOLUTION MATCHING (docs/11:11017): `escapeId` names an
+ *    existing UNRESOLVED escape, `taskId`/`authId` EQUAL the escape
+ *    record's, `authority` is the episode owner's (a `tty:` owner
+ *    authority, §14.7), `decision` is the closed enum — mismatches
+ *    are refused at intake ({@link validateResolution}). Resolution
+ *    affects LATER boundaries only; the escape's own round stays
+ *    unclean forever — reported, never rewritten
+ *    ({@link roundUncleanForever}, `gr-i-own-round-forever-unclean`).
+ *
+ * 4. WAIVER ≠ RESOLUTION (v7 c5-M3; docs/11:11030): a waiver act
+ *    record has NO `taskId`/`authId` fields (cycle-0 self-audit
+ *    finding 5: validating a waiver against taskId/authId would make
+ *    every valid waiver malformed; a taskId-bearing waiver IS
+ *    malformed — `gr-i-waiver-validates-without-taskid`). The escape
+ *    stays FACTUALLY unresolved; the waiver lifts only the blocking
+ *    effect on FUTURE boundaries, the own round stays unclean under
+ *    BOTH (`gr-i-waiver-distinct-from-resolution`, the C20-F1
+ *    vector pair). Waiver matching: escapeId-exists-and-unresolved +
+ *    owner authority ONLY ({@link validateWaiver}).
+ *
+ * 5. THREE STATES, REPLAY-DERIVED: `open` (appended, no valid
+ *    consumption), `resolved` (valid matching resolution paired with
+ *    its consuming §14.10.3 act), `waived` (same for the waiver).
+ *    A state advances ONLY out of `open` (one forward consumption
+ *    per escape — a second resolution/waiver attempt on a
+ *    consumed-or-unknown escape is refused).
+ *
+ * 6. CONSUMPTION ONE-FOR-ONE (§14.10.3; docs/11:11021): the
+ *    resolution OWNER ACT payload is `{escapeId, taskId, decision,
+ *    authId, noteDigest|null}` (schema:3719 — field-for-field with
+ *    the record; `noteDigest` binds the note's BYTES as the
+ *    canonical sha256 `digestOf(note)`; the explicit-null member is
+ *    consumable ONLY against an empty-string note — "no bytes to
+ *    bind" — any other pairing is a mismatch); the waiver ACT
+ *    payload is `{escapeId}` exactly. The act↔record binding is the
+ *    effect binding (exactly one id, `effectRecordIds:[recordId]`,
+ *    records.ts:757). {@link validateEscapeActConsumption} reports
+ *    records with no consuming act, acts with no record, acts
+ *    reused for two records, payload/record field mismatches,
+ *    noteDigest mismatches, and acts whose `payloadDigest` does not
+ *    re-derive (`gr-i-act-consumption-one-for-one`). The fold applies
+ *    a state transition ONLY for a record paired with its act — an
+ *    unpaired record never consumes (fail-closed: one act, one
+ *    record; a waiver never leaves an unconsumed authorization
+ *    dangling).
+ *
+ * 7. DISPROVEN AUTHORITY (v7 c5-M12; docs/11:11043): if a
+ *    resolution/waiver's owner act is LATER shown forged or
+ *    digest-mismatched, the escape's state RECOMPUTES to `open` for
+ *    every boundary evaluated AFTER the invalid record's line —
+ *    prefix replay skips invalid privileged records; boundaries
+ *    already durable are NEVER rewritten (this module is pure over
+ *    the prefix: it reports, the caller's boundaries stand); the
+ *    episode enters `history-integrity-fault` under the SHARED
+ *    §14.12.3 definition (v8/c6-M5) — the faultKind here is
+ *    `disproven-authority` and the handoff is a REPORT ONLY
+ *    (`gr-i-forged-act-recomputes-open`, fault machinery DEFERRED
+ *    to G3). {@link authorityRecompute}; {@link ownerActDigestValid}
+ *    is the self-serve digest re-derivation a caller uses to turn a
+ *    tampered act into a proven-invalid id.
+ *
+ * 8. BLOCKS CLEAN CLOSURE, NOT BOUNDARY EXISTENCE (v7 c5-M3;
+ *    docs/11:11034): a boundary with an open escape appends normally
+ *    with verdict `needs-owner` — an unresolved escape must never
+ *    deadlock the log ({@link boundaryVerdict} always reports
+ *    `appendable: true`, `gr-i-boundary-still-appendable`).
+ *
+ * Contract-island posture (snapshot.ts/authorize.ts precedent): pure
+ * over plain record views — no fs, no git, no clock, no tty probe.
+ * The §14.7 fact "authority is the EPISODE OWNER's" decomposes into
+ * the shape door (a non-empty `tty:`-prefixed authority string — the
+ * only owner-confirmation channel §14.10.3 defines; a
+ * non-`tty:`-shaped authority never matches) plus the channel
+ * classification (`ttyCharacterDevice`, records.ts:579) which is
+ * filesystem truth and lives at the append door / G3, never in the
+ * pure fold. Ids and timestamps arrive in args (supervisor-minted).
+ */
+import { digestOf } from "./canon.js";
+import { ownerActPayloadDigest } from "./authorize.js";
+import type { AuthorizePrefixRecord } from "./authorize.js";
+import { ENVELOPE_SCHEMA, ESCAPE_DECISION_CLOSED_SET, isUlid, isSha256Hex } from "../findings/records.js";
+
+/* ===================== the plain record view ======================== */
+
+/**
+ * The minimal record view the escape fold reads — extends the
+ * authorize module's {@link AuthorizePrefixRecord} (which itself
+ * extends snapshot's PrefixRecord) with the fields the three escape
+ * kinds and the two owner-act ops carry. Structurally satisfied by
+ * the wire records (records.ts `ScopeEscapeRecord`,
+ * `ScopeEscapeResolutionRecord`, `ScopeEscapeWaiverRecord`,
+ * `OwnerAct`); unknown kinds stay `{kind}` pass-throughs. Array
+ * ORDER is S5 append order — the log's truth (latest = last).
+ */
+export interface EscapePrefixRecord extends AuthorizePrefixRecord {
+  /* scope-escape fields */
+  cycle?: number;
+  taskId?: string;
+  authId?: string;
+  paths?: readonly string[];
+  evidenceRef?: string;
+  /* scope-escape-resolution / scope-escape-waiver fields */
+  escapeId?: string;
+  decision?: string;
+  authority?: string;
+  note?: string;
+  /* owner-act effect-binding + digest fields */
+  effectRecordIds?: readonly string[];
+  payloadDigest?: string;
+  /** "tty:<dev>" — WHERE the confirmation was collected */
+  channel?: string;
+  sessionRef?: string | null;
+}
+
+/* ============================ errors ================================ */
+
+export type EscapeArgsErrorCode =
+  | "bad-envelope"
+  | "duplicate-record-id"
+  | "escape-unknown"
+  | "escape-consumed"
+  | "bad-field";
+
+/** Caller/args faults, thrown from the builders BEFORE any result
+ * (the `AuthorizationArgsError`/`WaveStartArgsError` precedent): a
+ * throw means no record, ever. Prefix-level refusals are NOT errors
+ * — they are `ok:false` outcomes of the validators. */
+export class EscapeArgsError extends Error {
+  readonly code: EscapeArgsErrorCode;
+  constructor(code: EscapeArgsErrorCode, message: string) {
+    super(`escapes: ${message}`);
+    this.name = "EscapeArgsError";
+    this.code = code;
+  }
+}
+
+/* ===================== shared vocabulary doors ====================== */
+
+/** True iff `v` is a well-formed OWNER AUTHORITY string: the
+ * `tty:`-prefixed channel (§14.14.4: the resolution record must
+ * carry `authority:"tty:…"`; the waiver record's authority is
+ * REQUIRED, records.ts:1902). This is the SHAPE door only — the
+ * episode-owner identity (which tty, and `ttyCharacterDevice`,
+ * records.ts:579) is filesystem truth outside the pure fold. */
+export function isOwnerAuthorityShape(v: unknown): v is string {
+  return typeof v === "string" && v.startsWith("tty:") && v.length > 4;
+}
+
+/** True iff `v` is a member of the closed decision enum
+ * (`ESCAPE_DECISION_CLOSED_SET`, records.ts:1873). */
+export function isEscapeDecision(v: unknown): v is string {
+  return typeof v === "string" && (ESCAPE_DECISION_CLOSED_SET as readonly string[]).includes(v);
+}
+
+/* ===================== escape event (shape door) ==================== */
+
+/** The closed top-level wire field set of `scope-escape`
+ * (§14.10.1 unknown-value rule; shape from records.ts
+ * `ScopeEscapeRecord`). */
+const ESCAPE_WIRE_FIELDS: readonly string[] = Object.freeze([
+  "schema",
+  "id",
+  "ts",
+  "episodeId",
+  "kind",
+  "cycle",
+  "taskId",
+  "authId",
+  "paths",
+  "evidenceRef",
+]);
+
+/**
+ * Shape validation for the durable `scope-escape` event — the
+ * never-throws door (the `validateDispatchAuthorizationRecord`
+ * precedent). `paths` are OBSERVED out-of-scope paths (evidence,
+ * not granted scope), so the door requires a non-empty array of
+ * non-empty strings; scope-entry canonicality is NOT imposed on
+ * evidence.
+ */
+export function validateEscapeRecord(rec: unknown): { ok: boolean; errors: string[] } {
+  const errors: string[] = [];
+  if (rec === null || typeof rec !== "object" || Array.isArray(rec)) {
+    return { ok: false, errors: ["wire shape: the supplied scope-escape record is not a plain object"] };
+  }
+  const r = rec as Record<string, unknown>;
+  for (const key of Object.keys(r)) {
+    if (!ESCAPE_WIRE_FIELDS.includes(key)) {
+      errors.push(`wire shape: unknown top-level field "${key}" on scope-escape "${String(r.id)}"`);
+    }
+  }
+  if (r.kind !== "scope-escape") errors.push(`kind must be "scope-escape", got ${String(r.kind)}`);
+  if (r.schema !== ENVELOPE_SCHEMA) errors.push(`schema must be "${ENVELOPE_SCHEMA}"`);
+  if (typeof r.id !== "string" || !isUlid(r.id)) errors.push(`id "${String(r.id)}" is not a conforming ULID`);
+  if (typeof r.ts !== "number" || !Number.isFinite(r.ts)) errors.push("ts must be a finite number");
+  if (typeof r.episodeId !== "string" || r.episodeId === "") errors.push("episodeId is required");
+  if (typeof r.cycle !== "number" || !Number.isInteger(r.cycle) || r.cycle < 0) {
+    errors.push("cycle must be a non-negative integer");
+  }
+  if (typeof r.taskId !== "string" || r.taskId === "") errors.push("taskId is required (the escape names the task that escaped)");
+  if (typeof r.authId !== "string" || r.authId === "") errors.push("authId is required (the governing dispatch-authorization id)");
+  if (!Array.isArray(r.paths) || r.paths.length === 0) {
+    errors.push("paths must be a non-empty array (an escape with no observed path is not an escape)");
+  } else if (!r.paths.every((p) => typeof p === "string" && p !== "")) {
+    errors.push("paths entries must be non-empty strings");
+  }
+  if (typeof r.evidenceRef !== "string" || r.evidenceRef === "") errors.push("evidenceRef is required");
+  return { ok: errors.length === 0, errors };
+}
+
+/* ===================== resolution (shape + matching) ================ */
+
+/** The closed top-level wire field set of `scope-escape-resolution`
+ * (docs/11:11017; records.ts `ScopeEscapeResolutionRecord`). */
+const RESOLUTION_WIRE_FIELDS: readonly string[] = Object.freeze([
+  "schema",
+  "id",
+  "ts",
+  "episodeId",
+  "kind",
+  "escapeId",
+  "taskId",
+  "decision",
+  "authId",
+  "authority",
+  "note",
+]);
+
+/**
+ * Matching validation for a `scope-escape-resolution` RECORD
+ * (§14.14.4, docs/11:11020 — "matching validation: `escapeId` names
+ * an existing unresolved escape, `taskId`/`authId` EQUAL the escape
+ * record's, and the authority is the episode owner's (§14.7);
+ * mismatches are refused at intake"). Shape door first (closed wire
+ * fields, envelope, closed decision enum, `tty:` owner authority),
+ * then the prefix matching, evaluated at the record's OWN position:
+ * the escape must exist BEFORE this line and still be `open` there.
+ * Never throws; every failure is a named error.
+ */
+export function validateResolution(
+  rec: unknown,
+  prefix: readonly EscapePrefixRecord[],
+): { ok: boolean; errors: string[] } {
+  const errors: string[] = [];
+  if (rec === null || typeof rec !== "object" || Array.isArray(rec)) {
+    return { ok: false, errors: ["wire shape: the supplied scope-escape-resolution record is not a plain object"] };
+  }
+  const r = rec as Record<string, unknown>;
+  for (const key of Object.keys(r)) {
+    if (!RESOLUTION_WIRE_FIELDS.includes(key)) {
+      errors.push(`wire shape: unknown top-level field "${key}" on scope-escape-resolution "${String(r.id)}"`);
+    }
+  }
+  if (r.kind !== "scope-escape-resolution") errors.push(`kind must be "scope-escape-resolution", got ${String(r.kind)}`);
+  if (r.schema !== ENVELOPE_SCHEMA) errors.push(`schema must be "${ENVELOPE_SCHEMA}"`);
+  if (typeof r.id !== "string" || !isUlid(r.id)) errors.push(`id "${String(r.id)}" is not a conforming ULID`);
+  if (typeof r.ts !== "number" || !Number.isFinite(r.ts)) errors.push("ts must be a finite number");
+  if (typeof r.episodeId !== "string" || r.episodeId === "") errors.push("episodeId is required");
+  if (typeof r.escapeId !== "string" || r.escapeId === "") errors.push("escapeId is required");
+  if (typeof r.taskId !== "string" || r.taskId === "") errors.push("taskId is required (field-for-field with the escape record)");
+  if (!isEscapeDecision(r.decision)) {
+    errors.push(`decision "${String(r.decision)}" is not in {${ESCAPE_DECISION_CLOSED_SET.join("|")}}`);
+  }
+  if (typeof r.authId !== "string" || r.authId === "") errors.push("authId is required (the escape's governing authorization id)");
+  if (!isOwnerAuthorityShape(r.authority)) {
+    errors.push(`authority "${String(r.authority)}" is not a tty: owner authority (§14.7; docs/11:11022 requires authority:"tty:…")`);
+  }
+  if (typeof r.note !== "string") errors.push("note must be a string (advisory text, bytes bound by the act's noteDigest)");
+  if (errors.length > 0) return { ok: false, errors };
+
+  // Prefix matching at the record's own position (records strictly
+  // before it; an out-of-band record validates against the whole
+  // supplied prefix).
+  const idx = prefix.findIndex((p) => p.kind === "scope-escape-resolution" && p.id === r.id);
+  const upto = idx === -1 ? prefix : prefix.slice(0, idx);
+  const res = r as unknown as EscapePrefixRecord & { id: string; episodeId: string };
+  const match = matchOpenEscape(upto, res);
+  if (match === null) {
+    const raw = prefix.find((p) => p.kind === "scope-escape" && p.id === res.escapeId);
+    if (raw === undefined) {
+      errors.push(`escapeId "${String(res.escapeId)}" names no scope-escape record in the prefix before this line (docs/11:11020)`);
+    } else {
+      errors.push(`escapeId "${String(res.escapeId)}" is not open at this line (a consumed escape cannot be consumed twice — one act, one record, §14.10.3)`);
+    }
+    return { ok: false, errors };
+  }
+  if (raw_episode_of(match) !== res.episodeId) {
+    errors.push(`episodeId "${res.episodeId}" does not match the escape's episode "${raw_episode_of(match)}" (episode-global means WITHIN the episode's log)`);
+    return { ok: false, errors };
+  }
+  if (res.taskId !== match.taskId) {
+    errors.push(`taskId "${String(res.taskId)}" != the escape record's taskId "${String(match.taskId)}" (matching validation, docs/11:11021)`);
+  }
+  if (res.authId !== match.authId) {
+    errors.push(`authId "${String(res.authId)}" != the escape record's authId "${String(match.authId)}" (matching validation, docs/11:11021)`);
+  }
+  return { ok: errors.length === 0, errors };
+}
+
+/* ===================== waiver (shape + matching) ==================== */
+
+/** The closed top-level wire field set of the `scope-escape-waiver`
+ * ACT RECORD (docs/11:11030: `{kind, id, ts, episodeId, escapeId,
+ * authority}` — NO taskId/authId fields). */
+const WAIVER_WIRE_FIELDS: readonly string[] = Object.freeze([
+  "schema",
+  "id",
+  "ts",
+  "episodeId",
+  "kind",
+  "escapeId",
+  "authority",
+]);
+
+/**
+ * Matching validation for a `scope-escape-waiver` act RECORD
+ * (§14.14.4 v7 c5-M3): escapeId-exists-and-unresolved + owner
+ * authority ONLY (mapping row i, cycle-0 self-audit finding 5 —
+ * validating a waiver against taskId/authId would make every valid
+ * waiver malformed). A taskId- or authId-bearing waiver IS
+ * malformed: the waiver shape has NO such field, so the field's
+ * PRESENCE (any value, even explicit null) fails the closed-field
+ * door — `gr-i-waiver-validates-without-taskid`.
+ */
+export function validateWaiver(
+  rec: unknown,
+  prefix: readonly EscapePrefixRecord[],
+): { ok: boolean; errors: string[] } {
+  const errors: string[] = [];
+  if (rec === null || typeof rec !== "object" || Array.isArray(rec)) {
+    return { ok: false, errors: ["wire shape: the supplied scope-escape-waiver record is not a plain object"] };
+  }
+  const r = rec as Record<string, unknown>;
+  for (const key of Object.keys(r)) {
+    if (!WAIVER_WIRE_FIELDS.includes(key)) {
+      errors.push(`wire shape: unknown top-level field "${key}" on scope-escape-waiver "${String(r.id)}" (the waiver has no taskId/authId fields — finding 5)`);
+    }
+  }
+  if (r.kind !== "scope-escape-waiver") errors.push(`kind must be "scope-escape-waiver", got ${String(r.kind)}`);
+  if (r.schema !== ENVELOPE_SCHEMA) errors.push(`schema must be "${ENVELOPE_SCHEMA}"`);
+  if (typeof r.id !== "string" || !isUlid(r.id)) errors.push(`id "${String(r.id)}" is not a conforming ULID`);
+  if (typeof r.ts !== "number" || !Number.isFinite(r.ts)) errors.push("ts must be a finite number");
+  if (typeof r.episodeId !== "string" || r.episodeId === "") errors.push("episodeId is required");
+  if (typeof r.escapeId !== "string" || r.escapeId === "") errors.push("escapeId is required");
+  if (!isOwnerAuthorityShape(r.authority)) {
+    errors.push(`authority "${String(r.authority)}" is not a tty: owner authority (REQUIRED on the waiver, records.ts:1902)`);
+  }
+  if (errors.length > 0) return { ok: false, errors };
+
+  const idx = prefix.findIndex((p) => p.kind === "scope-escape-waiver" && p.id === r.id);
+  const upto = idx === -1 ? prefix : prefix.slice(0, idx);
+  const wv = r as unknown as EscapePrefixRecord & { id: string; episodeId: string };
+  const match = matchOpenEscape(upto, wv);
+  if (match === null) {
+    const raw = prefix.find((p) => p.kind === "scope-escape" && p.id === wv.escapeId);
+    if (raw === undefined) {
+      errors.push(`escapeId "${String(wv.escapeId)}" names no scope-escape record in the prefix before this line (waiver matching: exists-and-unresolved)`);
+    } else {
+      errors.push(`escapeId "${String(wv.escapeId)}" is not open at this line (a consumed escape cannot be consumed twice — one act, one record, §14.10.3)`);
+    }
+    return { ok: false, errors };
+  }
+  if (raw_episode_of(match) !== wv.episodeId) {
+    errors.push(`episodeId "${wv.episodeId}" does not match the escape's episode "${raw_episode_of(match)}"`);
+  }
+  return { ok: errors.length === 0, errors };
+}
+
+/* ===================== the three-state fold ========================== */
+
+/** The three obligation states, exactly (v7 c5-M3: "an escape's
+ * obligation has exactly three states"). `waived` is DISTINCT from
+ * `resolved`: the escape stays FACTUALLY unresolved — only the
+ * blocking effect on FUTURE boundaries ends. */
+export type EscapeObligationState = "open" | "resolved" | "waived";
+
+/** One escape's replay-derived entry. `resolvedBy`/`waivedBy` name
+ * the record line that consumed the escape (never the act — the act
+ * is provenance, the record is the durable fact). */
+export interface EscapeStateEntry {
+  readonly escapeId: string;
+  readonly episodeId: string;
+  readonly cycle: number;
+  readonly taskId: string;
+  readonly authId: string;
+  readonly state: EscapeObligationState;
+  readonly resolvedBy: string | null;
+  readonly waivedBy: string | null;
+  /** 0-based line of the escape event in the folded slice */
+  readonly line: number;
+}
+
+export interface EscapeFold {
+  /** every escape event of the episode, append order */
+  readonly escapes: readonly EscapeStateEntry[];
+  /** the blocking set: state === "open" (v6 c4-B3 — resolved AND
+   * waived escapes are excluded; treating `waived` as blocking is
+   * the pre-fold reading that fails C20-F1) */
+  readonly open: readonly EscapeStateEntry[];
+  /** fold-level integrity reports (duplicate escape ids, refused
+   * second consumptions, unpaired records) — reported, never
+   * thrown */
+  readonly errors: readonly string[];
+}
+
+export interface EscapeFoldOptions {
+  /** Ids of privileged records PROVEN invalid (forged or
+   * digest-disproven — the proof arrives from the caller; see
+   * {@link authorityRecompute}). Replay skips these records entirely
+   * (docs/11:11048 "prefix replay skips invalid privileged
+   * records"), so their state effects vanish and the escapes they
+   * had consumed recompute to `open`. */
+  readonly invalidIds?: ReadonlySet<string>;
+}
+
+/** The record kinds whose invalidity the disproven-authority rule
+ * names (docs/11:11043: "a resolution/waiver's owner-act"). */
+export const PRIVILEGED_ESCAPE_KINDS: readonly string[] = Object.freeze([
+  "scope-escape-resolution",
+  "scope-escape-waiver",
+]);
+
+function isPrivilegedConsumptionAct(r: EscapePrefixRecord): boolean {
+  return r.kind === "owner-act" && (r.op === "scope-escape-resolution" || r.op === "scope-escape-waiver");
+}
+
+/**
+ * Pair every escape-consumption ACT with the record it authorizes,
+ * over the (already-skipped) prefix. The binding is the effect
+ * binding (§14.10.3, records.ts:757: exactly one id) PLUS
+ * field-for-field payload/record equality (schema:3719):
+ *  - resolution act payload `{escapeId, taskId, decision, authId,
+ *    noteDigest|null}` vs the resolution record's fields;
+ *    `noteDigest` is `digestOf(record.note)` (the canonical sha256
+ *    binding the note's bytes); the explicit-null member pairs ONLY
+ *    with an empty-string note (null = "no bytes to bind"; a
+ *    non-empty note against a null digest is a mismatch — refusing
+ *    the null member outright would reproduce the c7-B1 defect of
+ *    refusing every conforming act).
+ *  - waiver act payload `{escapeId}` exactly vs the waiver record.
+ * An act consumed by two records is reported and pairs with
+ * NEITHER (double-spend, fail-closed).
+ */
+interface ActPairing {
+  /** record id → act id (the consuming pair) */
+  readonly byRecord: ReadonlyMap<string, string>;
+  /** act id → record id */
+  readonly byAct: ReadonlyMap<string, string>;
+  readonly errors: readonly string[];
+}
+
+function pairEscapeActs(prefix: readonly EscapePrefixRecord[]): ActPairing {
+  const errors: string[] = [];
+  const byRecord = new Map<string, string>();
+  const byAct = new Map<string, string>();
+  const records = new Map<string, EscapePrefixRecord>();
+  for (const r of prefix) {
+    if (PRIVILEGED_ESCAPE_KINDS.includes(r.kind) && typeof r.id === "string") {
+      records.set(r.id, r);
+    }
+  }
+  for (const act of prefix) {
+    if (!isPrivilegedConsumptionAct(act)) continue;
+    const actId = act.id;
+    const eff = act.effectRecordIds;
+    if (!Array.isArray(eff) || eff.length !== 1 || typeof eff[0] !== "string") {
+      errors.push(`act "${actId}": effectRecordIds must be exactly one record id (the record the act authorizes, §14.10.3 effect binding)`);
+      continue;
+    }
+    const rec = records.get(eff[0]);
+    if (rec === undefined) {
+      errors.push(`act "${actId}": effectRecordIds names "${eff[0]}" — no scope-escape-resolution/waiver record with that id exists (one act, one record)`);
+      continue;
+    }
+    const expectedKind = act.op === "scope-escape-resolution" ? "scope-escape-resolution" : "scope-escape-waiver";
+    if (rec.kind !== expectedKind) {
+      errors.push(`act "${actId}" (op ${String(act.op)}): effect record "${rec.id}" has kind "${String(rec.kind)}" (expected "${expectedKind}")`);
+      continue;
+    }
+    const p = (act.payload ?? {}) as Record<string, unknown>;
+    let mismatch: string | null = null;
+    if (act.op === "scope-escape-resolution") {
+      const closedOk =
+        Object.keys(p).every((k) => ["escapeId", "taskId", "decision", "authId", "noteDigest"].includes(k)) &&
+        Object.keys(p).length === 5;
+      if (!closedOk) {
+        mismatch = `payload fields ${JSON.stringify(Object.keys(p))} != the closed {escapeId,taskId,decision,authId,noteDigest} (schema:3719)`;
+      } else if (p.escapeId !== rec.escapeId || p.taskId !== rec.taskId || p.decision !== rec.decision || p.authId !== rec.authId) {
+        mismatch = `payload ${JSON.stringify(p)} does not equal the record's {escapeId,taskId,decision,authId} (field-for-field, schema:3719)`;
+      } else if (p.noteDigest === null) {
+        if (rec.note !== "") mismatch = `noteDigest is null but the record's note is non-empty (null binds only an empty note)`;
+      } else if (typeof p.noteDigest === "string" && isSha256Hex(p.noteDigest)) {
+        if (p.noteDigest !== digestOf(rec.note)) mismatch = `noteDigest does not re-derive as digestOf(record.note) — the note's bytes are not bound (schema:3721)`;
+      } else {
+        mismatch = `noteDigest "${String(p.noteDigest)}" is neither null nor 64-char sha256 hex`;
+      }
+    } else {
+      const closedOk =
+        Object.keys(p).every((k) => k === "escapeId") && Object.keys(p).length === 1;
+      if (!closedOk) {
+        mismatch = `payload fields ${JSON.stringify(Object.keys(p))} != the closed {escapeId} (schema:3727)`;
+      } else if (p.escapeId !== rec.escapeId) {
+        mismatch = `payload.escapeId "${String(p.escapeId)}" != the record's escapeId "${String(rec.escapeId)}"`;
+      }
+    }
+    if (mismatch !== null) {
+      errors.push(`act "${actId}": ${mismatch}`);
+      continue;
+    }
+    const prior = byRecord.get(rec.id);
+    if (prior !== undefined) {
+      errors.push(`record "${rec.id}" is claimed by acts "${prior}" and "${actId}" (consumption is one-for-one — an act/record pair is consumed once)`);
+      byRecord.delete(rec.id); // fail closed: neither act counts
+      const dropped = byAct.get(prior);
+      if (dropped !== undefined && dropped === rec.id) byAct.delete(prior);
+      continue;
+    }
+    byRecord.set(rec.id, actId);
+    byAct.set(actId, rec.id);
+  }
+  return { byRecord, byAct, errors };
+}
+
+/** Find the escape an escapeId names, OPEN at the current replay
+ * point (delegates to {@link openEscapeAt}). `null` ⇒ not found or
+ * already consumed. */
+function matchOpenEscape(
+  upto: readonly EscapePrefixRecord[],
+  consumer: EscapePrefixRecord,
+): EscapePrefixRecord | null {
+  return openEscapeAt(upto, consumer.escapeId);
+}
+
+/** The `scope-escape` record named `escapeId`, considering only
+ * consumptions strictly inside `upto` (append order): returns the
+ * escape record iff the escape exists in `upto` and has no valid
+ * consuming act before this line; null otherwise. Consumption here
+ * counts the owner ACT (the permission, §14.10.3) — consistent with
+ * the fold, where an unpaired record NEVER consumes; a record's
+ * act-less presence leaves the escape open (fail-closed against
+ * forging consumption, and the pairing validator reports the
+ * unpaired record). Matching validation is stated in terms of the
+ * escape being UNRESOLVED (docs/11:11021). */
+function openEscapeAt(upto: readonly EscapePrefixRecord[], escapeId: string | undefined): EscapePrefixRecord | null {
+  if (typeof escapeId !== "string" || escapeId === "") return null;
+  let esc: EscapePrefixRecord | null = null;
+  let consumed = false;
+  for (const r of upto) {
+    if (r.kind === "scope-escape" && r.id === escapeId) esc = r;
+    else if (isPrivilegedConsumptionAct(r)) {
+      const p = r.payload;
+      if (p !== null && typeof p === "object" && (p as Record<string, unknown>).escapeId === escapeId) consumed = true;
+    }
+  }
+  return esc !== null && !consumed ? esc : null;
+}
+
+function raw_episode_of(r: EscapePrefixRecord): string {
+  return typeof r.episodeId === "string" ? r.episodeId : "";
+}
+
+/**
+ * THE THREE-STATE FOLD (replay-derived, §14.14.4 v7): scan the
+ * episode's records in append order; `scope-escape` opens an entry,
+ * a `scope-escape-resolution`/`scope-escape-waiver` record consumes
+ * an OPEN entry ONLY when it passes the shape+matching door AND is
+ * paired with its consuming act (unpaired records never consume —
+ * fail-closed, docs/11:11021 "one act, one record"). A record that
+ * fails matching is REPORTED and skipped (it changes nothing).
+ * Deterministic, pure, no clock — the same prefix always folds to
+ * the same states.
+ */
+export function foldEscapeStates(
+  prefix: readonly EscapePrefixRecord[],
+  episodeId: string,
+  opts: EscapeFoldOptions = {},
+): EscapeFold {
+  const invalid = opts.invalidIds ?? new Set<string>();
+  const live = prefix.filter((r) => !invalid.has(r.id) && raw_episode_of(r) === episodeId);
+  const pairing = pairEscapeActs(live);
+  const errors: string[] = [...pairing.errors];
+  const entries: EscapeStateEntry[] = [];
+  const byEscape = new Map<string, EscapeStateEntry>();
+  const setState = (
+    e: EscapeStateEntry,
+    next: { state: EscapeObligationState; resolvedBy?: string; waivedBy?: string },
+  ): EscapeStateEntry => {
+    const updated: EscapeStateEntry = {
+      ...e,
+      state: next.state,
+      resolvedBy: next.resolvedBy !== undefined ? next.resolvedBy : e.resolvedBy,
+      waivedBy: next.waivedBy !== undefined ? next.waivedBy : e.waivedBy,
+    };
+    entries[entries.findIndex((x) => x.escapeId === e.escapeId)] = updated;
+    byEscape.set(e.escapeId, updated);
+    return updated;
+  };
+  for (const r of live) {
+    if (r.kind === "scope-escape") {
+      if (byEscape.has(r.id)) {
+        errors.push(`scope-escape id "${r.id}" appears twice in the episode log (one record, one id) — the second copy changes nothing`);
+        continue;
+      }
+      const shape = validateEscapeRecord(r);
+      if (!shape.ok) {
+        errors.push(`scope-escape "${r.id}" fails its shape door (${shape.errors.join("; ")}) — not opened`);
+        continue;
+      }
+      const entry: EscapeStateEntry = {
+        escapeId: r.id,
+        episodeId,
+        cycle: typeof r.cycle === "number" ? r.cycle : 0,
+        taskId: typeof r.taskId === "string" ? r.taskId : "",
+        authId: typeof r.authId === "string" ? r.authId : "",
+        state: "open",
+        resolvedBy: null,
+        waivedBy: null,
+        line: entries.length,
+      };
+      entries.push(entry);
+      byEscape.set(r.id, entry);
+      continue;
+    }
+    if (r.kind === "scope-escape-resolution" || r.kind === "scope-escape-waiver") {
+      const target = r.escapeId !== undefined ? byEscape.get(r.escapeId) : undefined;
+      if (target === undefined) {
+        errors.push(`${r.kind} "${r.id}": escapeId "${String(r.escapeId)}" names no open escape of this episode at this line — refused, no state change (docs/11:11021)`);
+        continue;
+      }
+      if (target.state !== "open") {
+        errors.push(`${r.kind} "${r.id}": escape "${String(r.escapeId)}" is already "${target.state}" — refused (a consumed escape cannot be consumed twice)`);
+        continue;
+      }
+      if (!pairing.byRecord.has(r.id)) {
+        errors.push(`${r.kind} "${r.id}": no consuming §14.10.3 owner act (consumption is one-for-one — an unpaired record never consumes, docs/11:11021)`);
+        continue;
+      }
+      const door = r.kind === "scope-escape-resolution" ? validateResolution(r, live) : validateWaiver(r, live);
+      if (!door.ok) {
+        errors.push(`${r.kind} "${r.id}": refused at matching (${door.errors.join("; ")}) — no state change (mismatches are refused at intake)`);
+        continue;
+      }
+      setState(target, r.kind === "scope-escape-resolution" ? { state: "resolved", resolvedBy: r.id } : { state: "waived", waivedBy: r.id });
+    }
+  }
+  return { escapes: entries, open: entries.filter((e) => e.state === "open"), errors };
+}
+
+/* ===================== obligation predicates ========================= */
+
+/**
+ * The verdict-table predicate (v6 c4-B3, docs/11:11004): TRUE iff
+ * the episode has at least one escape in state `open` at the end of
+ * the prefix — "every boundary AFTER an escape's line, in every
+ * later cycle, is `needs-owner` until a valid matching
+ * resolution"; a waiver lifts the blocking (state `waived` is NOT
+ * open), the own-round rule is separate. This gate constrains CLEAN
+ * closure only — a `needs-owner` boundary is always appendable
+ * (docs/11:11034, no deadlock).
+ */
+export function boundaryNeedsOwner(
+  prefix: readonly EscapePrefixRecord[],
+  episodeId: string,
+  opts: EscapeFoldOptions = {},
+): boolean {
+  return foldEscapeStates(prefix, episodeId, opts).open.length > 0;
+}
+
+/**
+ * The full boundary verdict input for §14.14.4 (mapping row i:
+ * "blocks CLEAN closure, not boundary existence"):
+ *  - `needsOwner` — the episode-global open-escape gate above;
+ *  - `cleanCloseAllowed` — false exactly when needsOwner (the
+ *    external-obligation gate's "appended only when met or waived");
+ *  - `appendable` — ALWAYS true: an unresolved escape never blocks
+ *    the boundary record itself (`gr-i-boundary-still-appendable`).
+ */
+export function boundaryVerdict(
+  prefix: readonly EscapePrefixRecord[],
+  episodeId: string,
+  opts: EscapeFoldOptions = {},
+): { needsOwner: boolean; cleanCloseAllowed: boolean; appendable: true; openEscapeIds: readonly string[] } {
+  const fold = foldEscapeStates(prefix, episodeId, opts);
+  const needsOwner = fold.open.length > 0;
+  return {
+    needsOwner,
+    cleanCloseAllowed: !needsOwner,
+    appendable: true,
+    openEscapeIds: fold.open.map((e) => e.escapeId),
+  };
+}
+
+/**
+ * The own-round rule (docs/11:11023: "Resolution affects LATER
+ * boundaries only — the round it escaped stays unclean forever (the
+ * escape's own-round rule is separate and permanent)"; under a
+ * waiver the own round stays unclean TOO, docs/11:11033): TRUE iff
+ * the episode's prefix holds ANY `scope-escape` event for `cycle`,
+ * regardless of the escape's state. This module REPORTS the fact —
+ * the caller's recorded verdict stands forever; nothing is rewritten
+ * (`gr-i-own-round-forever-unclean`).
+ */
+export function roundUncleanForever(
+  prefix: readonly EscapePrefixRecord[],
+  episodeId: string,
+  cycle: number,
+): boolean {
+  return prefix.some(
+    (r) => r.kind === "scope-escape" && raw_episode_of(r) === episodeId && r.cycle === cycle,
+  );
+}
+
+/* ===================== consumption one-for-one ====================== */
+
+/**
+ * Self-serve digest re-derivation for escape-consumption owner acts:
+ * `ownerActPayloadDigest(act.op, act.payload)` recomputed and
+ * compared (the `payloadDigest` re-derivation standard,
+ * §14.10.3 / records.ts:750). False on ANY mismatch — a caller that
+ * discovers a mismatch has PROVEN the act invalid and feeds its id
+ * to {@link authorityRecompute} (forgeability itself is external
+ * evidence; the digest is the self-disprovable half).
+ */
+export function ownerActDigestValid(act: EscapePrefixRecord): boolean {
+  if (act.kind !== "owner-act" || typeof act.op !== "string") return false;
+  if (typeof act.payloadDigest !== "string" || !isSha256Hex(act.payloadDigest)) return false;
+  return ownerActPayloadDigest(act.op, act.payload) === act.payloadDigest;
+}
+
+/**
+ * Consumption one-for-one over the prefix (§14.10.3,
+ * docs/11:11021–11023; mapping C1-F3): reports —
+ *  - a resolution/waiver RECORD with no consuming owner act, or an
+ *    ACT with no (matching) record — one act, one record, both
+ *    directions;
+ *  - an act reused for two records (double-spend);
+ *  - payload/record field mismatches incl. noteDigest (pairing is
+ *    field-for-field, schema:3719–3727);
+ *  - acts whose `payloadDigest` does not re-derive (the pairing
+ *    stands as a REPORTED fact; the digest fault is listed —
+ *    disproven authority proper goes to {@link authorityRecompute}).
+ * `ok` means every escape-consumption record and act in the
+ * episode's prefix pairs exactly once.
+ */
+export function validateEscapeActConsumption(
+  prefix: readonly EscapePrefixRecord[],
+  episodeId: string,
+): { ok: boolean; errors: string[] } {
+  const live = prefix.filter((r) => raw_episode_of(r) === episodeId);
+  const pairing = pairEscapeActs(live);
+  const errors: string[] = [...pairing.errors];
+  const consumedRecords = new Set(pairing.byRecord.keys());
+  for (const r of live) {
+    if (PRIVILEGED_ESCAPE_KINDS.includes(r.kind)) {
+      if (!consumedRecords.has(r.id)) {
+        errors.push(`${r.kind} record "${r.id}" has NO consuming §14.10.3 owner act (one act, one record — docs/11:11021)`);
+      }
+    }
+  }
+  const seenActs = new Set<string>();
+  for (const act of live) {
+    if (!isPrivilegedConsumptionAct(act)) continue;
+    if (seenActs.has(act.id)) errors.push(`owner-act id "${act.id}" appears twice (one record, one id)`);
+    seenActs.add(act.id);
+    if (!pairing.byAct.has(act.id)) {
+      // already reported by the pairing (dangling/unclosed/mismatch)
+      // unless it is a plain unconsumed act:
+      if (!errors.some((e) => e.startsWith(`act "${act.id}"`))) {
+        errors.push(`owner-act "${act.id}" (op ${String(act.op)}) consumes no record in the prefix (an act with no record leaves an unconsumed authorization dangling, docs/11:11023)`);
+      }
+    }
+    if (!ownerActDigestValid(act)) {
+      errors.push(`owner-act "${act.id}": payloadDigest does not re-derive from {op,payload} (digest-mismatched — §14.10.3) → proven invalid; run authorityRecompute`);
+    }
+  }
+  return { ok: errors.length === 0, errors };
+}
+
+/* ===================== disproven authority =========================== */
+
+export interface DisprovenAuthorityFaultReport {
+  /** the SHARED §14.12.3 faultKind (v8/c6-M5) — the entry record,
+   * gates, per-fault disposition lifecycle, and exit rule live
+   * there; THIS module hands off the report only (G3 owns the
+   * machinery, mapping row i "fault handoff DEFERRED to G3") */
+  readonly faultKind: "disproven-authority";
+  readonly episodeId: string;
+  readonly invalidRecordIds: readonly string[];
+  readonly reopenedEscapeIds: readonly string[];
+}
+
+export interface RecomputeArgs {
+  /** Caller-supplied proof of invalidity (docs/11:11043: "shown
+   * forged or digest-mismatched"). Acts on every prefix record; a
+   * typical caller marks acts where
+   * `!ownerActDigestValid(act)` plus externally-forged ids. */
+  readonly isInvalid: (rec: EscapePrefixRecord) => boolean;
+}
+
+export interface RecomputeResult {
+  /** the state fold as it stood BEFORE the discovery (all records
+   * trusted) — the durable boundaries were evaluated against THIS */
+  readonly before: EscapeFold;
+  /** the state fold with invalid privileged records skipped
+   * (prefix replay, docs/11:11048) */
+  readonly after: EscapeFold;
+  readonly invalidRecordIds: readonly string[];
+  /** escapes `resolved`/`waived` before but `open` after — the
+   * states that recompute (docs/11:11045: "the escape's state
+   * RECOMPUTES to `open` for every boundary evaluated AFTER the
+   * invalid record's line") */
+  readonly reopened: readonly string[];
+  readonly disprovenAuthority: boolean;
+  /** the handoff report for the shared §14.12.3 machinery — null
+   * when nothing was disproven. Boundaries already durable are
+   * NEVER rewritten (append-only): this is a report, not a
+   * mutation; the episode's G3 consumer opens
+   * `history-integrity-fault` under the SHARED definition. */
+  readonly faultReport: DisprovenAuthorityFaultReport | null;
+}
+
+/**
+ * The disproven-authority recompute hook (v7 c5-M12, docs/11:11043;
+ * `gr-i-forged-act-recomputes-open`): fold the prefix twice — once
+ * trusting everything (the state boundaries were evaluated under),
+ * once skipping the proven-invalid privileged records — and report
+ * the reopened escapes plus the fault report. PURE: neither fold
+ * mutates the input; already-durable boundaries stand (the report
+ * names what would evaluate differently downstream).
+ */
+export function authorityRecompute(
+  prefix: readonly EscapePrefixRecord[],
+  episodeId: string,
+  args: RecomputeArgs,
+): RecomputeResult {
+  const before = foldEscapeStates(prefix, episodeId);
+  const invalidIds: string[] = [];
+  for (const r of prefix) {
+    if (raw_episode_of(r) !== episodeId) continue;
+    const privileged = PRIVILEGED_ESCAPE_KINDS.includes(r.kind) || isPrivilegedConsumptionAct(r);
+    if (privileged && args.isInvalid(r)) invalidIds.push(r.id);
+  }
+  const after = foldEscapeStates(prefix, episodeId, { invalidIds: new Set(invalidIds) });
+  const reopened: string[] = [];
+  for (const b of before.escapes) {
+    const a = after.escapes.find((e) => e.escapeId === b.escapeId);
+    if (b.state !== "open" && (a === undefined || a.state === "open")) reopened.push(b.escapeId);
+  }
+  const disprovenAuthority = reopened.length > 0 || invalidIds.length > 0;
+  const faultReport: DisprovenAuthorityFaultReport | null = disprovenAuthority
+    ? { faultKind: "disproven-authority", episodeId, invalidRecordIds: invalidIds, reopenedEscapeIds: reopened }
+    : null;
+  return { before, after, invalidRecordIds: invalidIds, reopened, disprovenAuthority, faultReport };
+}
+
+/* ===================== builders (mint doors) ========================= */
+
+export interface EscapeEnv {
+  /** the record's own id (supervisor-minted conforming ULID) */
+  readonly id: string;
+  readonly ts: number;
+  readonly episodeId: string;
+}
+
+export interface EscapeEventFields {
+  readonly cycle: number;
+  readonly taskId: string;
+  readonly authId: string;
+  readonly paths: readonly string[];
+  readonly evidenceRef: string;
+}
+
+/** The envelope+fields of a durable escape event; the builder throws
+ * (never mints) on a fresh-id/field violation, then
+ * {@link validateEscapeRecord} re-passes over the result. */
+export function buildEscapeEvent(
+  env: EscapeEnv,
+  fields: EscapeEventFields,
+  prefix: readonly EscapePrefixRecord[],
+): {
+  kind: "scope-escape";
+  schema: typeof ENVELOPE_SCHEMA;
+  id: string;
+  ts: number;
+  episodeId: string;
+  cycle: number;
+  taskId: string;
+  authId: string;
+  paths: readonly string[];
+  evidenceRef: string;
+} {
+  if (!isUlid(env.id)) throw new EscapeArgsError("bad-envelope", `id "${env.id}" is not a conforming ULID`);
+  if (!Number.isFinite(env.ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number");
+  if (env.episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required");
+  if (prefix.some((r) => r.id === env.id)) throw new EscapeArgsError("duplicate-record-id", `id "${env.id}" already exists in the prefix`);
+  if (!Number.isInteger(fields.cycle) || fields.cycle < 0) throw new EscapeArgsError("bad-field", "cycle must be a non-negative integer");
+  if (fields.taskId === "" || fields.authId === "" || fields.evidenceRef === "") throw new EscapeArgsError("bad-field", "taskId/authId/evidenceRef are required non-empty strings");
+  if (fields.paths.length === 0 || !fields.paths.every((p) => typeof p === "string" && p !== "")) throw new EscapeArgsError("bad-field", "paths must be a non-empty array of non-empty strings");
+  const rec = {
+    kind: "scope-escape" as const,
+    schema: ENVELOPE_SCHEMA,
+    id: env.id,
+    ts: env.ts,
+    episodeId: env.episodeId,
+    cycle: fields.cycle,
+    taskId: fields.taskId,
+    authId: fields.authId,
+    paths: fields.paths,
+    evidenceRef: fields.evidenceRef,
+  };
+  const v = validateEscapeRecord(rec);
+  if (!v.ok) throw new EscapeArgsError("bad-field", v.errors.join("; "));
+  return rec;
+}
+
+/** The closed ACT payload of `scope-escape-resolution`
+ * (schema:3719: `{escapeId, taskId, decision, authId,
+ * noteDigest|null}`). */
+export interface EscapeResolutionActPayload {
+  readonly escapeId: string;
+  readonly taskId: string;
+  readonly decision: string;
+  readonly authId: string;
+  readonly noteDigest: string | null;
+}
+
+export interface OwnerActEnv extends EscapeEnv {
+  /** "tty:<dev>" — WHERE the confirmation was collected */
+  readonly channel: string;
+  readonly sessionRef: string | null;
+}
+
+/**
+ * Build the `scope-escape-resolution` OWNER ACT. `resolutionRecordId`
+ * is the id the caller will give the resolution RECORD the act
+ * authorizes (effect binding: exactly one id, records.ts:757); the
+ * act is refused (throws) when the escape is unknown or already
+ * consumed (mirrors `dropDispatchAuthorization`'s fail-closed
+ * builder). `noteDigest` = `digestOf(note)` binding the note's
+ * bytes (schema:3721).
+ */
+export function constructResolutionAct(
+  env: OwnerActEnv,
+  resolutionRecordId: string,
+  fields: { readonly escapeId: string; readonly taskId: string; readonly decision: string; readonly authId: string; readonly note: string },
+  prefix: readonly EscapePrefixRecord[],
+): {
+  kind: "owner-act";
+  schema: typeof ENVELOPE_SCHEMA;
+  id: string;
+  ts: number;
+  episodeId: string;
+  op: "scope-escape-resolution";
+  payload: EscapeResolutionActPayload;
+  payloadDigest: string;
+  channel: string;
+  sessionRef: string | null;
+  effectRecordIds: readonly string[];
+} {
+  requireFreshAct(env, prefix);
+  if (resolutionRecordId === "") throw new EscapeArgsError("bad-field", "resolutionRecordId is required (the act's single effect)");
+  const eff = prefix.find((r) => r.id === resolutionRecordId);
+  if (eff !== undefined && (eff.kind !== "scope-escape-resolution" || eff.episodeId !== env.episodeId)) {
+    throw new EscapeArgsError("bad-field", `effect record "${resolutionRecordId}" exists but is not a scope-escape-resolution of this episode`);
+  }
+  if (eff !== undefined && prefix.some((r) => isPrivilegedConsumptionAct(r) && Array.isArray(r.effectRecordIds) && r.effectRecordIds[0] === resolutionRecordId)) {
+    throw new EscapeArgsError("escape-consumed", `the resolution record "${resolutionRecordId}" already has its consuming act (one act, one record)`);
+  }
+  if (!isEscapeDecision(fields.decision)) throw new EscapeArgsError("bad-field", `decision "${fields.decision}" is not in the closed enum`);
+  const open = openEscapeAt(prefix.filter((r) => raw_episode_of(r) === env.episodeId), fields.escapeId);
+  if (open === null) {
+    const raw = prefix.find((r) => r.kind === "scope-escape" && r.id === fields.escapeId);
+    throw new EscapeArgsError(raw === undefined ? "escape-unknown" : "escape-consumed", raw === undefined ? `escapeId "${fields.escapeId}" names no scope-escape record in the prefix` : `escapeId "${fields.escapeId}" is already consumed (one act, one record)`);
+  }
+  if (fields.taskId !== open.taskId) throw new EscapeArgsError("bad-field", `taskId "${fields.taskId}" != the escape's "${String(open.taskId)}"`);
+  if (fields.authId !== open.authId) throw new EscapeArgsError("bad-field", `authId "${fields.authId}" != the escape's "${String(open.authId)}"`);
+  const payload: EscapeResolutionActPayload = {
+    escapeId: fields.escapeId,
+    taskId: fields.taskId,
+    decision: fields.decision,
+    authId: fields.authId,
+    noteDigest: digestOf(fields.note),
+  };
+  return {
+    kind: "owner-act",
+    schema: ENVELOPE_SCHEMA,
+    id: env.id,
+    ts: env.ts,
+    episodeId: env.episodeId,
+    op: "scope-escape-resolution",
+    payload,
+    payloadDigest: ownerActPayloadDigest("scope-escape-resolution", payload),
+    channel: env.channel,
+    sessionRef: env.sessionRef,
+    effectRecordIds: Object.freeze([resolutionRecordId]),
+  };
+}
+
+/** The closed ACT payload of `scope-escape-waiver` (schema:3727:
+ * `{escapeId}` exactly). */
+export interface EscapeWaiverActPayload {
+  readonly escapeId: string;
+}
+
+/**
+ * Build the `scope-escape-waiver` OWNER ACT (`waiverRecordId` = the
+ * id of the waiver record the act authorizes). Fail-closed like the
+ * resolution builder: unknown or already-consumed escape ⇒ throw.
+ */
+export function constructWaiverAct(
+  env: OwnerActEnv,
+  waiverRecordId: string,
+  escapeId: string,
+  prefix: readonly EscapePrefixRecord[],
+): {
+  kind: "owner-act";
+  schema: typeof ENVELOPE_SCHEMA;
+  id: string;
+  ts: number;
+  episodeId: string;
+  op: "scope-escape-waiver";
+  payload: EscapeWaiverActPayload;
+  payloadDigest: string;
+  channel: string;
+  sessionRef: string | null;
+  effectRecordIds: readonly string[];
+} {
+  requireFreshAct(env, prefix);
+  if (waiverRecordId === "") throw new EscapeArgsError("bad-field", "waiverRecordId is required (the act's single effect)");
+  const eff = prefix.find((r) => r.id === waiverRecordId);
+  if (eff !== undefined && (eff.kind !== "scope-escape-waiver" || eff.episodeId !== env.episodeId)) {
+    throw new EscapeArgsError("bad-field", `effect record "${waiverRecordId}" exists but is not a scope-escape-waiver of this episode`);
+  }
+  if (eff !== undefined && prefix.some((r) => isPrivilegedConsumptionAct(r) && Array.isArray(r.effectRecordIds) && r.effectRecordIds[0] === waiverRecordId)) {
+    throw new EscapeArgsError("escape-consumed", `the waiver record "${waiverRecordId}" already has its consuming act (one act, one record)`);
+  }
+  const open = openEscapeAt(prefix.filter((r) => raw_episode_of(r) === env.episodeId), escapeId);
+  if (open === null) {
+    const raw = prefix.find((r) => r.kind === "scope-escape" && r.id === escapeId);
+    throw new EscapeArgsError(raw === undefined ? "escape-unknown" : "escape-consumed", raw === undefined ? `escapeId "${escapeId}" names no scope-escape record in the prefix` : `escapeId "${escapeId}" is already consumed (one act, one record)`);
+  }
+  const payload: EscapeWaiverActPayload = { escapeId };
+  return {
+    kind: "owner-act",
+    schema: ENVELOPE_SCHEMA,
+    id: env.id,
+    ts: env.ts,
+    episodeId: env.episodeId,
+    op: "scope-escape-waiver",
+    payload,
+    payloadDigest: ownerActPayloadDigest("scope-escape-waiver", payload),
+    channel: env.channel,
+    sessionRef: env.sessionRef,
+    effectRecordIds: Object.freeze([waiverRecordId]),
+  };
+}
+
+/** Build the `scope-escape-resolution` RECORD (no digest fields —
+ * the note's bytes are bound by the ACT; this record carries the
+ * note itself). Freshness-checked; the result re-passes
+ * {@link validateResolution} against `prefix`. */
+export function buildResolutionRecord(
+  env: EscapeEnv,
+  fields: { readonly escapeId: string; readonly taskId: string; readonly decision: string; readonly authId: string; readonly authority: string; readonly note: string },
+  prefix: readonly EscapePrefixRecord[],
+): {
+  kind: "scope-escape-resolution";
+  schema: typeof ENVELOPE_SCHEMA;
+  id: string;
+  ts: number;
+  episodeId: string;
+  escapeId: string;
+  taskId: string;
+  decision: string;
+  authId: string;
+  authority: string;
+  note: string;
+} {
+  if (!isUlid(env.id)) throw new EscapeArgsError("bad-envelope", `id "${env.id}" is not a conforming ULID`);
+  if (!Number.isFinite(env.ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number");
+  if (env.episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required");
+  if (prefix.some((r) => r.id === env.id)) throw new EscapeArgsError("duplicate-record-id", `id "${env.id}" already exists in the prefix`);
+  const rec = {
+    kind: "scope-escape-resolution" as const,
+    schema: ENVELOPE_SCHEMA,
+    id: env.id,
+    ts: env.ts,
+    episodeId: env.episodeId,
+    escapeId: fields.escapeId,
+    taskId: fields.taskId,
+    decision: fields.decision,
+    authId: fields.authId,
+    authority: fields.authority,
+    note: fields.note,
+  };
+  const v = validateResolution(rec, [...prefix, rec]);
+  if (!v.ok) throw new EscapeArgsError("bad-field", v.errors.join("; "));
+  return rec;
+}
+
+/** Build the `scope-escape-waiver` ACT RECORD (fields
+ * `{escapeId, authority}` exactly — finding 5: NO taskId/authId).
+ * The result re-passes {@link validateWaiver}. */
+export function buildWaiverRecord(
+  env: EscapeEnv,
+  fields: { readonly escapeId: string; readonly authority: string },
+  prefix: readonly EscapePrefixRecord[],
+): {
+  kind: "scope-escape-waiver";
+  schema: typeof ENVELOPE_SCHEMA;
+  id: string;
+  ts: number;
+  episodeId: string;
+  escapeId: string;
+  authority: string;
+} {
+  if (!isUlid(env.id)) throw new EscapeArgsError("bad-envelope", `id "${env.id}" is not a conforming ULID`);
+  if (!Number.isFinite(env.ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number");
+  if (env.episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required");
+  if (prefix.some((r) => r.id === env.id)) throw new EscapeArgsError("duplicate-record-id", `id "${env.id}" already exists in the prefix`);
+  const rec = {
+    kind: "scope-escape-waiver" as const,
+    schema: ENVELOPE_SCHEMA,
+    id: env.id,
+    ts: env.ts,
+    episodeId: env.episodeId,
+    escapeId: fields.escapeId,
+    authority: fields.authority,
+  };
+  const v = validateWaiver(rec, [...prefix, rec]);
+  if (!v.ok) throw new EscapeArgsError("bad-field", v.errors.join("; "));
+  return rec;
+}
+
+function requireFreshAct(env: OwnerActEnv, prefix: readonly EscapePrefixRecord[]): void {
+  if (!isUlid(env.id)) throw new EscapeArgsError("bad-envelope", `act id "${env.id}" is not a conforming ULID`);
+  if (!Number.isFinite(env.ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number");
+  if (env.episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required");
+  if (env.channel === "" || !env.channel.startsWith("tty:")) throw new EscapeArgsError("bad-envelope", `channel "${env.channel}" is not a tty: confirmation channel`);
+  if (prefix.some((r) => r.id === env.id)) throw new EscapeArgsError("duplicate-record-id", `act id "${env.id}" already exists in the prefix`);
+}
