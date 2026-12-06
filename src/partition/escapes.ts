@@ -331,7 +331,10 @@ export function validateResolution(
   // act/effect pair is complete (docs/11:11033 "consumed one-for-one
   // per §14.10.3") — a bare earlier ACT never consumes, so the
   // valid act-before-record ordering folds and validates alike.
-  const pairing = pairEscapeActs(prefix, opts);
+  // audit-5c4 F-V2: verdictFoldOptions — the pairing under an
+  // intake door NEVER trusts digests, whatever the caller's opts
+  // object carries at runtime.
+  const pairing = pairEscapeActs(prefix, verdictFoldOptions(opts));
   const readable = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
   const idx = readable.findIndex((p) => p.kind === "scope-escape-resolution" && p.id === r.id);
   const upto = idx === -1 ? readable : readable.slice(0, idx);
@@ -423,7 +426,10 @@ export function validateWaiver(
   // OPENNESS IS PAIRING-BASED (audit-4c F2, docs/11:11033): the
   // escape is consumed at a line only by a complete §14.10.3
   // act/effect pair — a bare earlier act never consumes.
-  const pairing = pairEscapeActs(prefix, opts);
+  // audit-5c4 F-V2: verdictFoldOptions — the pairing under an
+  // intake door NEVER trusts digests, whatever the caller's opts
+  // object carries at runtime.
+  const pairing = pairEscapeActs(prefix, verdictFoldOptions(opts));
   const readable = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
   const idx = readable.findIndex((p) => p.kind === "scope-escape-waiver" && p.id === r.id);
   const upto = idx === -1 ? readable : readable.slice(0, idx);
@@ -542,15 +548,78 @@ export interface EscapeFoldOptions {
    * `channelIsCharacterDevice` is false NEVER consumes (reported,
    * fail closed). When absent the fold still refuses any act whose
    * `payloadDigest` fails re-derivation (F1a) and reports
-   * `ownerIdentityVerified: false`. */
+   * `ownerIdentityVerified: false` — and since audit-5c4 F-V1 the
+   * VERDICT gate treats a consumption under an unverified identity
+   * as blocking (docs/11:11016 "the authority is the episode
+   * owner's (§14.7)" is positive assurance, not a shape check). */
   readonly ownerIdentity?: OwnerIdentity;
-  /** INTERNAL (audit-4c F1a): skip the payloadDigest re-derivation
-   * gate in the pairing. ONLY {@link authorityRecompute}'s
-   * "before" fold — the state as it stood when the boundaries were
-   * evaluated, i.e. trusting digests the caller has not yet
-   * disproven — may set this; every other fold re-derives (F1a: an
-   * act whose digest fails re-derivation NEVER pairs). */
+  /** CHECKER-UNAVAILABLE HANDOFF (audit-5c4 F-V3; §14.12.3: a
+   * checker that fails must not suppress the report and must not
+   * license a clean claim). Entries name privileged records whose
+   * invalidity check THREW — validity is unknown, which is neither
+   * proof of validity nor of forgery. The fold turns every entry
+   * into a BLOCKING {@link EscapeFold.integrityFaults} entry
+   * (unknown validity is never permission to close clean); the
+   * verdict APIs accept this channel so the handoff survives to a
+   * later boundary (the F-V3 defect: `authorityRecompute`'s
+   * checker-faults had no path into a fresh `boundaryVerdict`).
+   * Malformed entries fail closed too (a non-object entry or a
+   * missing/empty `recordId` becomes a fault citing the malformed
+   * entry, never a silent drop). An EMPTY array means "the checker
+   * reported no unavailable records" — same as absent (the
+   * `invalidIds` posture: a handoff that names nothing removes no
+   * assurance). Entries must NOT be forged — use
+   * {@link authorityRecompute} and `invalidIds` for PROVEN
+   * invalidity (docs/11:11043). */
+  readonly checkerFaults?: readonly { readonly recordId: string; readonly reason: string }[];
+}
+
+/**
+ * INTERNAL fold options (audit-5c4 F-V2). `trustActDigests` is
+ * DELIBERATELY absent from the public {@link EscapeFoldOptions}:
+ * a public carrier made every verdict API swallow a
+ * digest-mismatched (self-disproven, §14.10.3, records.ts:750)
+ * act — the F-V2 bypass. The ONLY legal setting is
+ * {@link authorityRecompute}'s "before" fold (the state as it
+ * stood when the boundaries were evaluated), which passes this
+ * shape through the internal call; the verdict APIs
+ * ({@link boundaryVerdict}, {@link boundaryNeedsOwner},
+ * {@link escapeObligationPending}) force the flag OFF on their
+ * internal fold call, so a hostile caller who stuffs the property
+ * back in at runtime still cannot trust digests through them.
+ */
+export interface InternalEscapeFoldOptions extends EscapeFoldOptions {
+  /** INTERNAL ONLY — see the F-V2 note on this interface. */
   readonly trustActDigests?: boolean;
+}
+
+/** Coerce supplied checker-fault entries into blocking integrity
+ * faults (audit-5c4 F-V3). Fail closed on every malformation: a
+ * non-object entry or a missing/empty recordId becomes a fault
+ * citing the malformed entry, never a silent drop. An absent or
+ * EMPTY array means "the checker reported no unavailable records"
+ * — same as absent (the invalidIds posture: a handoff that names
+ * nothing removes no assurance). */
+function foldCheckerFaults(
+  supplied: readonly { recordId: string; reason: string }[] | undefined,
+): { faults: { recordId: string; reason: string }[]; note: string | null } {
+  if (supplied === undefined || !Array.isArray(supplied) || supplied.length === 0) {
+    return { faults: [], note: null };
+  }
+  const faults: { recordId: string; reason: string }[] = [];
+  let note: string | null = null;
+  supplied.forEach((entry, i) => {
+    if (entry === null || typeof entry !== "object" || typeof entry.recordId !== "string" || entry.recordId === "") {
+      faults.push({ recordId: "", reason: `checkerFaults entry #${i} is malformed (audit-5c4 F-V3 — an unreadable unknown-validity handoff is a blocking fault, never a silent drop)` });
+      note = `checkerFaults entry #${i} malformed — reported fail closed (audit-5c4 F-V3)`;
+      return;
+    }
+    faults.push({
+      recordId: entry.recordId,
+      reason: `${typeof entry.reason === "string" && entry.reason !== "" ? entry.reason : "authority invalidity checker failed; validity is unknown (§14.12.3)"} (checker-unavailable handoff, audit-5c4 F-V3 — unknown validity is never permission to close clean)`,
+    });
+  });
+  return { faults, note };
 }
 
 /** The record kinds whose invalidity the disproven-authority rule
@@ -610,7 +679,7 @@ interface ActPairing {
   readonly conflicts: readonly { readonly recordId: string; readonly reason: string }[];
 }
 
-function pairEscapeActs(prefixIn: readonly EscapePrefixRecord[], opts: EscapeFoldOptions = {}): ActPairing {
+function pairEscapeActs(prefixIn: readonly EscapePrefixRecord[], opts: InternalEscapeFoldOptions = {}): ActPairing {
   const prefix = readablePrefix(prefixIn); // audit-4c4: never dereference a non-record entry
   const errors: string[] = [];
   const conflicts: { recordId: string; reason: string }[] = [];
@@ -847,13 +916,19 @@ function readablePrefix(prefix: readonly EscapePrefixRecord[]): EscapePrefixReco
  * audit-4c F4: the fold also collects {@link EscapeFold.integrityFaults}
  * (malformed escape/privileged records + sticky pairing conflicts)
  * — reported, never thrown; the blocking rule is stated on the
- * field. Deterministic, pure, no clock — the same prefix always
- * folds to the same states.
+ * field. audit-5c4 F-V2: the signature takes the INTERNAL options
+ * shape — {@link EscapeFoldOptions} no longer carries
+ * `trustActDigests`, and the verdict APIs force the flag off on
+ * their internal call. audit-5c4 F-V3: {@link
+ * EscapeFoldOptions.checkerFaults} entries are turned into
+ * BLOCKING integrity faults (unknown validity is never permission
+ * to close clean). Deterministic, pure, no clock — the same prefix
+ * always folds to the same states.
  */
 export function foldEscapeStates(
   prefix: readonly EscapePrefixRecord[],
   episodeId: string,
-  opts: EscapeFoldOptions = {},
+  opts: InternalEscapeFoldOptions = {},
 ): EscapeFold {
   const invalid = opts.invalidIds ?? new Set<string>();
   const readable = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
@@ -866,6 +941,15 @@ export function foldEscapeStates(
   // audit-4c F4 rule (c): sticky act-pairing conflicts are BLOCKING
   // integrity faults.
   const integrityFaults: { recordId: string; reason: string }[] = [...pairing.conflicts];
+  // audit-5c4 F-V3: the checker-unavailable handoff arrives as
+  // opts.checkerFaults and becomes BLOCKING integrity faults —
+  // unknown validity is never permission to close clean (§14.12.3:
+  // a checker that fails must not suppress the report and must not
+  // license a clean claim), while staying distinct from a
+  // proven-forgery `disproven-authority` claim (docs/11:11043).
+  const checkerHandoff = foldCheckerFaults(opts.checkerFaults);
+  integrityFaults.push(...checkerHandoff.faults);
+  if (checkerHandoff.note !== null) errors.push(checkerHandoff.note);
   // audit-4c3 P7 rule (d) (fail-closed; docs/11:11043–11049 + the
   // §14.12.3 posture): every invalidIds entry that ACTUALLY removed
   // a record of this episode from the fold is an integrity fault,
@@ -995,31 +1079,79 @@ export function foldEscapeStates(
 /* ===================== obligation predicates ========================= */
 
 /**
+ * audit-5c4 F-V2: strip the internal digest-trust bypass from
+ * caller-supplied options before an authoritative fold. The public
+ * {@link EscapeFoldOptions} no longer declares `trustActDigests`,
+ * but a hostile caller can stuff the property in at runtime (JS
+ * does not enforce types) — so the verdict APIs delete it before
+ * folding. The digest re-derivation gate (§14.10.3, records.ts:750)
+ * is unconditional on every authoritative path.
+ */
+function verdictFoldOptions(opts: EscapeFoldOptions): InternalEscapeFoldOptions {
+  const o: Record<string, unknown> = { ...opts };
+  delete o.trustActDigests;
+  return o as InternalEscapeFoldOptions;
+}
+
+/**
+ * audit-5c4 F-V1 (owner-identity assurance, docs/11:11016 "the
+ * authority is the episode owner's (§14.7)"): TRUE iff a
+ * consumption HAPPENED (some escape reached `resolved`/`waived`)
+ * while no {@link OwnerIdentity} was supplied — the identity clause
+ * is POSITIVE assurance, and pairing under a merely tty-shaped
+ * authority without intake-gathered identity proves nothing. The
+ * consuming privilege MUST require that assurance: an episode with
+ * open escapes or faults already blocks; this predicate closes the
+ * remaining fail-open (a resolved/waived-only episode closing
+ * clean on UNVERIFIED identity). When `opts.ownerIdentity` IS
+ * supplied the pairing enforces identity on every pair (audit-4c
+ * F1b), so the gate never fires.
+ */
+function consumptionIdentityUnassured(fold: EscapeFold, opts: EscapeFoldOptions): boolean {
+  return (
+    opts.ownerIdentity === undefined &&
+    fold.escapes.some((e) => e.state === "resolved" || e.state === "waived")
+  );
+}
+
+/**
  * THE BLOCKING PREDICATE (audit-4c F4; v6 c4-B3, docs/11:11004 +
  * the §14.12.3 verdict table, docs/11:7818/7929): TRUE iff the
  * episode has at least one escape in state `open` at the end of the
- * prefix OR at least one {@link EscapeFold.integrityFaults} entry —
- * "every boundary AFTER an escape's line, in every later cycle, is
- * `needs-owner` until a valid matching resolution"; a waiver lifts
- * the blocking (state `waived` is NOT open), the own-round rule is
- * separate. An integrity fault is NEVER permission to close clean
- * (a faulted episode is class O: needs-owner, unclosable-clean).
- * This gate constrains CLEAN closure only — a `needs-owner`
- * boundary is always appendable (docs/11:11034, no deadlock).
+ * prefix OR at least one {@link EscapeFold.integrityFaults} entry
+ * (incl. the audit-5c4 F-V3 checker-unavailable handoff) OR —
+ * audit-5c4 F-V1 — a consumption happened with no owner-identity
+ * assurance (docs/11:11016). "every boundary AFTER an escape's
+ * line, in every later cycle, is `needs-owner` until a valid
+ * matching resolution"; a waiver lifts the blocking (state `waived`
+ * is NOT open), the own-round rule is separate. An integrity fault
+ * is NEVER permission to close clean (a faulted episode is class O:
+ * needs-owner, unclosable-clean). This gate constrains CLEAN
+ * closure only — a `needs-owner` boundary is always appendable
+ * (docs/11:11034, no deadlock). SINGLE GATE: {@link
+ * boundaryNeedsOwner} and {@link boundaryVerdict} are defined off
+ * this function (the c4-b probe: the three verdict APIs must never
+ * disagree), so F-V1/F-V2/F-V3 apply identically to all three.
  */
 export function escapeObligationPending(
   prefix: readonly EscapePrefixRecord[],
   episodeId: string,
   opts: EscapeFoldOptions = {},
 ): boolean {
-  const fold = foldEscapeStates(prefix, episodeId, opts);
-  return fold.open.length > 0 || fold.integrityFaults.length > 0;
+  const fold = foldEscapeStates(prefix, episodeId, verdictFoldOptions(opts));
+  return (
+    fold.open.length > 0 ||
+    fold.integrityFaults.length > 0 ||
+    consumptionIdentityUnassured(fold, opts)
+  );
 }
 
 /**
  * The verdict-table predicate (v6 c4-B3, docs/11:11004; audit-4c
  * F4: an open escape OR any integrity fault fires it — the HEAD
- * reading let a malformed escape vanish from the predicate).
+ * reading let a malformed escape vanish from the predicate;
+ * audit-5c4 F-V1: an unassured consumption fires it too). Delegates
+ * to {@link escapeObligationPending} — one gate, no disagreement.
  */
 export function boundaryNeedsOwner(
   prefix: readonly EscapePrefixRecord[],
@@ -1033,28 +1165,50 @@ export function boundaryNeedsOwner(
  * The full boundary verdict input for §14.14.4 (mapping row i:
  * "blocks CLEAN closure, not boundary existence"):
  *  - `needsOwner` — the episode-global gate above (open escape or
- *    ANY integrity fault — audit-4c F4);
+ *    ANY integrity fault — audit-4c F4 — or an unassured
+ *    consumption, audit-5c4 F-V1);
  *  - `cleanCloseAllowed` — false exactly when needsOwner (the
  *    external-obligation gate's "appended only when met or waived");
- *  - `blockingReasons` — the cited reasons (open escapes / faults)
- *    a refusal names (audit-4c F4: the verdict must CITE the fault);
+ *  - `blockingReasons` — the cited reasons (open escapes / faults /
+ *    the identity gap) a refusal names (audit-4c F4: the verdict
+ *    must CITE the fault);
+ *  - `ownerIdentityVerified` — the assurance fact (audit-5c4
+ *    F-V1): true iff the fold VERIFIED every consumption against a
+ *    supplied {@link OwnerIdentity}; false means no intake identity
+ *    was gathered and (when any consumption happened) clean closure
+ *    is BLOCKED;
  *  - `appendable` — ALWAYS true: an unresolved escape never blocks
  *    the boundary record itself (`gr-i-boundary-still-appendable`).
+ * audit-5c4 F-V2: the internal fold runs with `trustActDigests`
+ * FORCED OFF — a caller cannot make a self-disproven act consume by
+ * stuffing the flag into these options.
  */
 export function boundaryVerdict(
   prefix: readonly EscapePrefixRecord[],
   episodeId: string,
   opts: EscapeFoldOptions = {},
-): { needsOwner: boolean; cleanCloseAllowed: boolean; appendable: true; openEscapeIds: readonly string[]; blockingReasons: readonly string[]; integrityFaults: readonly { recordId: string; reason: string }[] } {
-  const fold = foldEscapeStates(prefix, episodeId, opts);
+): { needsOwner: boolean; cleanCloseAllowed: boolean; appendable: true; openEscapeIds: readonly string[]; blockingReasons: readonly string[]; integrityFaults: readonly { recordId: string; reason: string }[]; ownerIdentityVerified: boolean } {
+  const fold = foldEscapeStates(prefix, episodeId, verdictFoldOptions(opts));
   // audit-4c F4: ANY integrity fault blocks — an integrity fault is
   // NEVER permission to close clean (§14.12.3 posture). The verdict
   // CITES every blocking reason (open escapes first, then faults).
-  const needsOwner = fold.open.length > 0 || fold.integrityFaults.length > 0;
+  // audit-5c4 F-V1: a consumption on unverified identity blocks too.
+  const identityUnassured = consumptionIdentityUnassured(fold, opts);
+  const needsOwner =
+    fold.open.length > 0 || fold.integrityFaults.length > 0 || identityUnassured;
   const blockingReasons: string[] = [
     ...fold.open.map((e) => `escape "${e.escapeId}" is open (episode-global obligation, docs/11:11004)`),
     ...fold.integrityFaults.map((f) => `integrity fault on record "${f.recordId}": ${f.reason} (audit-4c F4 — an integrity fault is never permission to close clean)`),
   ];
+  if (identityUnassured) {
+    const consumed = fold.escapes
+      .filter((e) => e.state === "resolved" || e.state === "waived")
+      .map((e) => `"${e.escapeId}" (${e.state})`)
+      .join(", ");
+    blockingReasons.push(
+      `owner identity unverified — consumption not assurable: escape(s) ${consumed} were consumed with no OwnerIdentity supplied (docs/11:11016 "the authority is the episode owner's (§14.7)" is positive assurance; pairing without intake identity proves nothing — audit-5c4 F-V1, fail closed)`,
+    );
+  }
   return {
     needsOwner,
     cleanCloseAllowed: !needsOwner,
@@ -1062,6 +1216,7 @@ export function boundaryVerdict(
     openEscapeIds: fold.open.map((e) => e.escapeId),
     blockingReasons,
     integrityFaults: fold.integrityFaults,
+    ownerIdentityVerified: fold.ownerIdentityVerified,
   };
 }
 
@@ -1175,6 +1330,28 @@ export interface DisprovenAuthorityFaultReport {
   readonly reopenedEscapeIds: readonly string[];
 }
 
+/**
+ * THE CHECKER-UNAVAILABLE HANDOFF (audit-5c4 F-V3; §14.12.3
+ * posture: a checker that fails must not suppress the report and
+ * must not license claiming forgery). A DISTINCT signal from
+ * {@link DisprovenAuthorityFaultReport}: an `isInvalid` predicate
+ * that THREW names records whose validity is UNKNOWN — neither
+ * proof of validity (so a later verdict fed this report BLOCKS
+ * clean closure via {@link EscapeFoldOptions.checkerFaults}) nor
+ * proof of forgery (so `faultReport`/`disprovenAuthority` stay
+ * strictly the proven `disproven-authority` claim, docs/11:11043).
+ */
+export interface CheckerUnavailableReport {
+  /** a faultKind-style discriminator DISTINCT from
+   * "disproven-authority" — no forgery is claimed here */
+  readonly faultKind: "checker-unavailable";
+  readonly episodeId: string;
+  /** the privileged records whose invalidity check THREW (name
+   * them onward: feed this list to a later boundaryVerdict via
+   * {@link EscapeFoldOptions.checkerFaults}) */
+  readonly checkedRecordIds: readonly string[];
+}
+
 export interface RecomputeArgs {
   /** Caller-supplied proof of invalidity (docs/11:11043: "shown
    * forged or digest-mismatched"). Acts on every prefix record; a
@@ -1188,7 +1365,8 @@ export interface RecomputeResult {
    * trusted) — the durable boundaries were evaluated against THIS */
   readonly before: EscapeFold;
   /** the state fold with invalid privileged records skipped
-   * (prefix replay, docs/11:11048) */
+   * (prefix replay, docs/11:11048) AND the checker-unavailable
+   * entries carried as BLOCKING integrity faults (audit-5c4 F-V3) */
   readonly after: EscapeFold;
   readonly invalidRecordIds: readonly string[];
   /** escapes `resolved`/`waived` before but `open` after — the
@@ -1198,11 +1376,23 @@ export interface RecomputeResult {
   readonly reopened: readonly string[];
   readonly disprovenAuthority: boolean;
   /** the handoff report for the shared §14.12.3 machinery — null
-   * when nothing was disproven. Boundaries already durable are
-   * NEVER rewritten (append-only): this is a report, not a
-   * mutation; the episode's G3 consumer opens
+   * when nothing was disproven. STRICTLY the PROVEN
+   * `disproven-authority` claim (docs/11:11043) — a throwing
+   * checker NEVER lands here (audit-5c4 F-V3): unknown validity
+   * goes to {@link RecomputeResult.unknownValidity}. Boundaries
+   * already durable are NEVER rewritten (append-only): this is a
+   * report, not a mutation; the episode's G3 consumer opens
    * `history-integrity-fault` under the SHARED definition. */
   readonly faultReport: DisprovenAuthorityFaultReport | null;
+  /** THE UNKNOWN-VALIDITY HANDOFF (audit-5c4 F-V3): non-null iff
+   * any privileged record's invalidity check THREW. The consumer
+   * MUST feed it onward — a later {@link boundaryVerdict} carrying
+   * {@link EscapeFoldOptions.checkerFaults} (the checkedRecordIds,
+   * as {recordId, reason} entries) BLOCKS clean closure while the
+   * validity of those records is unresolved (§14.12.3: a checker
+   * that fails must not suppress the report and must not license
+   * claiming forgery). */
+  readonly unknownValidity: CheckerUnavailableReport | null;
 }
 
 /**
@@ -1236,12 +1426,14 @@ export function authorityRecompute(
       checkerFaults.push({ recordId: String(r.id), reason: "authority invalidity checker failed; validity is unknown (§14.12.3)" });
     }
   }
-  const folded = foldEscapeStates(prefix, episodeId, { invalidIds: new Set(invalidIds) });
-  const after: EscapeFold = checkerFaults.length === 0 ? folded : {
-    ...folded,
-    errors: [...folded.errors, ...checkerFaults.map((f) => `record "${f.recordId}": ${f.reason}`)],
-    integrityFaults: [...folded.integrityFaults, ...checkerFaults],
-  };
+  const after = foldEscapeStates(prefix, episodeId, {
+    invalidIds: new Set(invalidIds),
+    // audit-5c4 F-V3: the checker-unavailable entries flow through
+    // the fold's blocking channel (they land in after.integrityFaults
+    // via opts.checkerFaults), so `after` — and any verdict fed the
+    // same handoff — blocks on unknown validity.
+    checkerFaults,
+  });
   const reopened: string[] = [];
   for (const b of before.escapes) {
     const a = after.escapes.find((e) => e.escapeId === b.escapeId);
@@ -1251,7 +1443,15 @@ export function authorityRecompute(
   const faultReport: DisprovenAuthorityFaultReport | null = disprovenAuthority
     ? { faultKind: "disproven-authority", episodeId, invalidRecordIds: invalidIds, reopenedEscapeIds: reopened }
     : null;
-  return { before, after, invalidRecordIds: invalidIds, reopened, disprovenAuthority, faultReport };
+  // audit-5c4 F-V3: a throwing checker is NOT a disproven-authority
+  // claim (docs/11:11043 reserves faultReport for PROVEN
+  // invalidity) — it is the distinct unknown-validity handoff, and
+  // its consumer must feed the checked ids onward (see
+  // RecomputeResult.unknownValidity).
+  const unknownValidity: CheckerUnavailableReport | null = checkerFaults.length > 0
+    ? { faultKind: "checker-unavailable", episodeId, checkedRecordIds: checkerFaults.map((f) => f.recordId) }
+    : null;
+  return { before, after, invalidRecordIds: invalidIds, reopened, disprovenAuthority, faultReport, unknownValidity };
 }
 
 /* ===================== builders (mint doors) ========================= */

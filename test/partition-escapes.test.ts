@@ -71,6 +71,15 @@ const TTY = "tty:/dev/console";
 const TASK_A = "01TASKAAAAAAAAAAAAAAAA0";
 const AUTH_A = ulid("AU7H1");
 
+/** audit-5c4 F-V1: the verdict APIs now require POSITIVE
+ * owner-identity assurance for a CONSUMPTION (docs/11:11016 "the
+ * authority is the episode owner's (§14.7)"). Fixture: verified
+ * intake identity for the TTY owner — supplied to the verdict calls
+ * that establish non-blocking-after-consumption (the pre-F-V1
+ * versions of those assertions were the confirmed fail-open and are
+ * documented in the audit status file). */
+const OI = { ownerIdentity: { authority: TTY, channelIsCharacterDevice: true } } as const;
+
 /** The clause-shaped minimal prefix: one escape event at cycle 1. */
 const escapeAtCycle1 = (): EscapePrefixRecord[] => [
   {
@@ -208,10 +217,16 @@ test("gr-i-global-until-resolved: cycle 1's escape still blocks cycle 3 (the v5 
 
   // A VALID resolution (record + act pair) lifts the obligation for
   // LATER boundaries: a later clean prefix no longer needs-owner.
+  // audit-5c4 F-V1: the verdict gate now requires POSITIVE
+  // owner-identity assurance for a consumption (docs/11:11016) —
+  // the pre-F-V1 calls without `ownerIdentity` returned clean
+  // (the confirmed fail-open; now vectorized in
+  // gr-i audit-5c4 F-V1). With verified intake identity the
+  // clause's own lifting semantics stand.
   const rec = resolutionRecord();
   const resolved = [...prefix, rec, resolutionAct(rec, ACT_R1)];
-  assert.equal(boundaryNeedsOwner(resolved, EP), false);
-  assert.equal(boundaryVerdict(resolved, EP).cleanCloseAllowed, true);
+  assert.equal(boundaryNeedsOwner(resolved, EP, OI), false);
+  assert.equal(boundaryVerdict(resolved, EP, OI).cleanCloseAllowed, true);
 
   // Other episodes are unaffected (episode-scoped fold).
   assert.equal(boundaryNeedsOwner(prefix, "ep-other"), false);
@@ -288,8 +303,12 @@ test("gr-i-waiver-distinct-from-resolution: C20-F1 pair — a valid waiver lifts
   // boundary does NOT carry needs-owner from the waived escape —
   // an implementation treating `waived` as blocking (the pre-fold
   // "until a valid resolution" reading) fails here.
-  assert.equal(boundaryNeedsOwner(waived, EP), false);
-  assert.equal(boundaryVerdict(waived, EP).cleanCloseAllowed, true);
+  // audit-5c4 F-V1: with VERIFIED owner identity (docs/11:11016);
+  // the pre-F-V1 calls without `ownerIdentity` closed clean on an
+  // unverified identity — the confirmed fail-open, now vectorized
+  // in gr-i audit-5c4 F-V1.
+  assert.equal(boundaryNeedsOwner(waived, EP, OI), false);
+  assert.equal(boundaryVerdict(waived, EP, OI).cleanCloseAllowed, true);
 
   // SECOND half: the escape's OWN round's verdict stays unclean
   // forever under the waiver too (docs/11:11033).
@@ -413,8 +432,10 @@ test("gr-i-forged-act-recomputes-open: digest-disproven act ⇒ state recomputes
   const rec = resolutionRecord();
   const act = resolutionAct(rec, ACT_R1);
   const prefix = [...escapeAtCycle1(), rec, act];
-  // trusted fold: resolved, nothing blocking
-  assert.equal(boundaryNeedsOwner(prefix, EP), false);
+  // trusted fold: resolved, nothing blocking (audit-5c4 F-V1:
+  // identity-assured — the pre-F-V1 no-identity call was the
+  // fail-open; see gr-i audit-5c4 F-V1)
+  assert.equal(boundaryNeedsOwner(prefix, EP, OI), false);
   assert.equal(ownerActDigestValid(act), true);
 
   // The act is LATER shown digest-mismatched (its recorded
@@ -502,7 +523,7 @@ test("audit-4c3 P7 docs/11:11043-11049 + §14.12.3: an invalidIds skip is never 
   const rec = resolutionRecord();
   const act = resolutionAct(rec, ACT_R1);
   const resolved = [...escapeAtCycle1(), rec, act];
-  assert.equal(boundaryNeedsOwner(resolved, EP), false, "sanity: resolved stands clean");
+  assert.equal(boundaryNeedsOwner(resolved, EP, OI), false, "sanity: resolved stands clean (audit-5c4 F-V1: identity-assured — the pre-F-V1 no-identity call was the fail-open)");
   const tamperedAct: EscapePrefixRecord = { ...act, payloadDigest: digestOf("not the payload") };
   const res = authorityRecompute([...escapeAtCycle1(), rec, tamperedAct], EP, {
     isInvalid: (r) => r.kind === "owner-act" && !ownerActDigestValid(r),
@@ -757,4 +778,189 @@ test("gr-i audit-4c4 non-object prefix entries never throw — dropped, reported
     ),
     (e: unknown) => e instanceof EscapeArgsError && e.code === "duplicate-record-id",
   );
+});
+
+/* ============= audit-5c4 F-V1/F-V2/F-V3 (verdict APIs) ============== */
+
+test("gr-i audit-5c4 F-V1 docs/11:11016: a consumption with NO ownerIdentity is never clean-closable (fail-open closed); supplied identity still lifts", () => {
+  // CONFIRMED DEFECT (repro: node against dist at 208102b): escape +
+  // waiver act + valid digest, NO opts.ownerIdentity =>
+  // boundaryVerdict cleanCloseAllowed=true while
+  // fold.ownerIdentityVerified=false — docs/11:11016 "the authority
+  // is the episode owner's (§14.7)" is POSITIVE assurance, and it
+  // was enforced in pairing ONLY when the identity was supplied.
+  const wv = waiverRecord();
+  const waived = [...escapeAtCycle1(), wv, waiverAct(wv, ACT_W1)];
+  const v = boundaryVerdict(waived, EP); // no ownerIdentity
+  assert.equal(foldEscapeStates(waived, EP).escapes[0]!.state, "waived", "the consumption happened");
+  assert.equal(foldEscapeStates(waived, EP).ownerIdentityVerified, false, "and it is unassured");
+  assert.equal(v.ownerIdentityVerified, false, "the verdict SURFACES the assurance fact");
+  assert.equal(v.needsOwner, true, "unassured consumption blocks (audit-5c4 F-V1)");
+  assert.equal(v.cleanCloseAllowed, false, "never clean on unverified identity");
+  assert.ok(v.blockingReasons.some((r) => /owner identity unverified/.test(r) && r.includes(ESC1) && /docs\/11:11016/.test(r)), v.blockingReasons.join("|"));
+  // the resolution shape behaves identically
+  const rec = resolutionRecord();
+  const resolved = [...escapeAtCycle1(), rec, resolutionAct(rec, ACT_R1)];
+  assert.equal(boundaryVerdict(resolved, EP).cleanCloseAllowed, false, "resolved-only, unverified identity: blocked");
+  // same gate on all three verdict APIs (the c4-b single-gate rule)
+  assert.equal(escapeObligationPending(waived, EP), true);
+  assert.equal(boundaryNeedsOwner(waived, EP), true);
+  // SUPPLIED verified identity: pairing enforces it (audit-4c F1b)
+  // and the clause's lifting semantics stand (docs/11:11030).
+  assert.equal(boundaryVerdict(waived, EP, OI).cleanCloseAllowed, true);
+  assert.equal(boundaryVerdict(waived, EP, OI).ownerIdentityVerified, true);
+  // a DIFFERENT owner identity already blocked pre-fix (pairing
+  // refusal leaves the escape open) — unchanged
+  assert.equal(boundaryVerdict(waived, EP, { ownerIdentity: { authority: "tty:/dev/other", channelIsCharacterDevice: true } }).needsOwner, true);
+  // NO consumption => the gate does not fire spuriously: an episode
+  // with no escapes closes clean without an identity.
+  assert.equal(boundaryVerdict([], EP).cleanCloseAllowed, true);
+  // an OPEN escape blocks via its own clause regardless of identity
+  assert.equal(boundaryVerdict(escapeAtCycle1(), EP, OI).cleanCloseAllowed, false);
+});
+
+test("gr-i audit-5c4 F-V2 §14.10.3 records.ts:750: {trustActDigests:true} through a verdict API never makes a digest-mismatched act consume", () => {
+  // CONFIRMED DEFECT (repro: node against dist at 208102b): waiver
+  // act with payloadDigest '0'.repeat(64) — normally OPEN (self-
+  // disproven); passing {trustActDigests:true} to boundaryVerdict
+  // (it was in the PUBLIC EscapeFoldOptions) flipped it to waived +
+  // cleanCloseAllowed=true. The flag now lives only on the internal
+  // options shape and the verdict APIs strip it before folding.
+  const wv = waiverRecord();
+  const badAct = { ...waiverAct(wv, ACT_W1), payloadDigest: "0".repeat(64) };
+  const prefix = [...escapeAtCycle1(), wv, badAct];
+  const bypass = { trustActDigests: true } as unknown as Parameters<typeof boundaryVerdict>[2];
+  const v = boundaryVerdict(prefix, EP, bypass);
+  assert.equal(v.cleanCloseAllowed, false, "the bypass never opens clean closure");
+  assert.equal(v.needsOwner, true);
+  assert.deepEqual(v.openEscapeIds, [ESC1], "the digest-mismatched act never consumes");
+  assert.equal(escapeObligationPending(prefix, EP, bypass), true, "same gate, same result");
+  assert.equal(boundaryNeedsOwner(prefix, EP, bypass), true, "same gate, same result");
+  // the intake doors strip the flag too (defense in depth)
+  assert.equal(validateWaiver(wv, prefix, bypass).ok, true, "matching itself is unaffected");
+  assert.equal(foldEscapeStates(prefix, EP).escapes[0]!.state, "open", "default fold: open");
+  // the INTERNAL before-fold keeps its documented trust (the ONLY
+  // legal use — authorityRecompute's before state): the same
+  // prefix folds to waived when the fold is entered internally.
+  assert.equal(foldEscapeStates(prefix, EP, { trustActDigests: true }).escapes[0]!.state, "waived");
+});
+
+test("gr-i audit-5c4 F-V3 §14.12.3: a throwing checker hands off 'checker-unavailable' (never a disproven-authority claim), and a verdict fed the handoff blocks", () => {
+  // CONFIRMED DEFECT (repro: node against dist at 208102b):
+  // isInvalid always throws => faultReport null,
+  // disprovenAuthority=false, and a fresh boundaryVerdict on the
+  // same prefix returned cleanCloseAllowed=true — the unknown-
+  // validity state had NO handoff into the verdict gate.
+  const wv = waiverRecord();
+  const prefix = [...escapeAtCycle1(), wv, waiverAct(wv, ACT_W1)];
+  const res = authorityRecompute(prefix, EP, {
+    isInvalid: () => {
+      throw new Error("checker unavailable");
+    },
+  });
+  // (a) NO forgery is claimed from a failed check (docs/11:11043
+  // reserves faultReport for PROVEN invalidity)...
+  assert.equal(res.disprovenAuthority, false);
+  assert.equal(res.faultReport, null, "no disproven-authority claim from an unknown");
+  // ...but the unknown-validity handoff EXISTS with a DISTINCT
+  // faultKind-style discriminator and names the checked records.
+  assert.notEqual(res.unknownValidity, null);
+  assert.equal(res.unknownValidity!.faultKind, "checker-unavailable");
+  assert.equal(res.unknownValidity!.episodeId, EP);
+  assert.deepEqual([...res.unknownValidity!.checkedRecordIds].sort(), [WVR1, ACT_W1].sort(), "names both checked privileged records");
+  assert.ok(res.after.integrityFaults.length >= 2, "the after-fold carries the blocking handoff");
+  // FEEDING the handoff to a verdict BLOCKS clean closure (§14.12.3
+  // — a checker that fails must not license a clean claim). Identity
+  // supplied so the block comes from the checker handoff alone.
+  const fed = boundaryVerdict(prefix, EP, {
+    ...OI,
+    checkerFaults: res.unknownValidity!.checkedRecordIds.map((recordId) => ({
+      recordId,
+      reason: "authority invalidity checker failed; validity is unknown (§14.12.3)",
+    })),
+  });
+  assert.equal(fed.cleanCloseAllowed, false, "unknown validity blocks clean closure");
+  assert.equal(fed.needsOwner, true);
+  assert.ok(fed.blockingReasons.some((r) => /checker-unavailable/.test(r)), fed.blockingReasons.join("|"));
+  assert.equal(escapeObligationPending(prefix, EP, { ...OI, checkerFaults: [{ recordId: WVR1, reason: "checker down" }] }), true, "the same gate on the obligation predicate");
+  // sanity: the identical prefix with NO handoff and verified
+  // identity closes clean — the block is the handoff, not noise.
+  assert.equal(boundaryVerdict(prefix, EP, OI).cleanCloseAllowed, true);
+  // malformed handoff entries fail closed (reported, never dropped)
+  const malformed = boundaryVerdict(prefix, EP, {
+    ...OI,
+    checkerFaults: [null as unknown as { recordId: string; reason: string }, { recordId: "", reason: "x" } as { recordId: string; reason: string }],
+  });
+  assert.equal(malformed.cleanCloseAllowed, false, "a malformed handoff is a blocking fault, never a silent drop");
+  // (b) a PROVEN-invalid record still claims disproven-authority
+  // exactly as before (docs/11:11043) — the handoff is additive.
+  const rec = resolutionRecord();
+  const act = resolutionAct(rec, ACT_R1);
+  const tampered: EscapePrefixRecord = { ...act, payloadDigest: digestOf("not the payload") };
+  const proven = authorityRecompute([...escapeAtCycle1(), rec, tampered], EP, {
+    isInvalid: (r) => {
+      if (r.id === rec.id) throw new Error("checker unavailable"); // mixed: one unknown...
+      return r.id === ACT_R1; // ...and one PROVEN invalid
+    },
+  });
+  assert.equal(proven.disprovenAuthority, true, "the proven half still claims");
+  assert.deepEqual(proven.faultReport, {
+    faultKind: "disproven-authority",
+    episodeId: EP,
+    invalidRecordIds: [ACT_R1],
+    reopenedEscapeIds: [ESC1],
+  }, "faultReport stays strictly the proven claim");
+  assert.notEqual(proven.unknownValidity, null, "and the unknown half reports separately");
+  assert.deepEqual(proven.unknownValidity!.checkedRecordIds, [RES1]);
+  assert.equal(proven.unknownValidity!.faultKind, "checker-unavailable", "the two signals are DISTINCT faultKinds (docs/11:11043 keeps disproven-authority for proven invalidity only)");
+});
+
+/* ========== fresh probe (audit-5c4): single-gate consistency ======== */
+
+test("gr-i audit-5c4 probe: escapeObligationPending === boundaryNeedsOwner === !boundaryVerdict.cleanCloseAllowed across every fixture state", () => {
+  // The c4-b rule, re-derived after F-V1/V2/F-V3: the three verdict
+  // APIs are ONE gate — across open / resolved / waived / fault /
+  // unverified-identity / checker-handoff / bypass-stuffed
+  // fixtures, no fixture may make any two of them disagree.
+  const wv = waiverRecord();
+  const rec = resolutionRecord();
+  const badWact = { ...waiverAct(wv, ACT_W1), payloadDigest: "0".repeat(64) };
+  const stubbedOpts = { trustActDigests: true } as unknown as Parameters<typeof boundaryVerdict>[2];
+  const fixtures: [string, EscapePrefixRecord[], Parameters<typeof boundaryVerdict>[2]][] = [
+    ["empty", [], {}],
+    ["open", escapeAtCycle1(), {}],
+    ["open+OI", escapeAtCycle1(), OI],
+    ["waived-noOI", [...escapeAtCycle1(), wv, waiverAct(wv, ACT_W1)], {}],
+    ["waived-OI", [...escapeAtCycle1(), wv, waiverAct(wv, ACT_W1)], OI],
+    ["resolved-noOI", [...escapeAtCycle1(), rec, resolutionAct(rec, ACT_R1)], {}],
+    ["resolved-OI", [...escapeAtCycle1(), rec, resolutionAct(rec, ACT_R1)], OI],
+    ["bad-digest", [...escapeAtCycle1(), wv, badWact], {}],
+    ["bad-digest+bypass", [...escapeAtCycle1(), wv, badWact], stubbedOpts],
+    ["malformed-escape", [{ ...escapeAtCycle1()[0]!, paths: [] }], {}],
+    ["invalid-skip", escapeAtCycle1(), { invalidIds: new Set([ESC1]) }],
+    ["checker-handoff", [...escapeAtCycle1(), wv, waiverAct(wv, ACT_W1)], { ...OI, checkerFaults: [{ recordId: WVR1, reason: "checker down" }] }],
+    ["wrong-owner-OI", [...escapeAtCycle1(), wv, waiverAct(wv, ACT_W1)], { ownerIdentity: { authority: "tty:/dev/other", channelIsCharacterDevice: true } }],
+    ["not-this-episode", escapeAtCycle1(), {}],
+  ];
+  for (const [name, prefix, opts] of fixtures) {
+    const ep = name === "not-this-episode" ? "ep-other" : EP;
+    const pending = escapeObligationPending(prefix, ep, opts);
+    const needs = boundaryNeedsOwner(prefix, ep, opts);
+    const v = boundaryVerdict(prefix, ep, opts);
+    assert.equal(needs, pending, `${name}: boundaryNeedsOwner vs escapeObligationPending`);
+    assert.equal(v.needsOwner, pending, `${name}: boundaryVerdict.needsOwner vs escapeObligationPending`);
+    assert.equal(v.cleanCloseAllowed, !pending, `${name}: cleanCloseAllowed is the exact negation`);
+    assert.equal(v.appendable, true, `${name}: never deadlocks the boundary (docs/11:11034)`);
+    if (name !== "not-this-episode") {
+      // non-vacuity: every non-empty fixture BLOCKS under the
+      // hardened gate except the two the clause itself lifts — a
+      // verified resolution/waiver (identity-assured consumption,
+      // docs/11:11030) closes clean.
+      const expectClean = name === "empty" || name === "waived-OI" || name === "resolved-OI";
+      if (expectClean) assert.equal(pending, false, `${name}: expected clean per the clause`);
+      else assert.equal(pending, true, `${name}: the hardened gate blocks`);
+    } else {
+      assert.equal(pending, false, "other episodes unaffected");
+    }
+  }
 });
