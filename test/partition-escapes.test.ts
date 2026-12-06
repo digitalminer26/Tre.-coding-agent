@@ -1942,3 +1942,87 @@ test("gr-i cycle-4 B2 (BLOCKER) docs/11 §14.12.3: an option getter that summons
   assert.equal(outer!.cleanCloseAllowed, false, "B2 depth: the outermost verdict is BLOCKING (the truncated inner work never claims clean)");
   assert.ok(outer!.integrityFaults.length >= 1, "B2 depth: reported, never silent");
 });
+
+/* ============ cycle-5 (terra-v4-A blockers on a75b11c) ============= */
+
+test("gr-i depth laundering through escapeObligationPending and boundaryNeedsOwner (BLOCKER, terra-v4-A cycle-4): a fresh-wrapper getter cascade that DISCARDS the inner over-depth refusals still leaves the obligation PENDING — the laundering rule mirrors boundaryVerdict onto the boolean gates (refusal counter snapshotted BEFORE the option evaluation), and a clean later call stays non-vacuously false", () => {
+  // AUDIT FINDING (terra-v4-A BLOCKER 1, reproduced against dist at
+  // a75b11c): escapeObligationPending sanitized its options FIRST
+  // and never consulted the global refusal counter — a getter
+  // cascade whose nested TRUEs were thrown away made the OUTER call
+  // return pending=false on a subtree whose evaluation was refused
+  // past the bound (fail-open: an unread subtree claimed no
+  // obligation). Fix: snapshot GATE_REFUSALS BEFORE the option
+  // evaluation; any refusal inside this call's own window keeps the
+  // obligation PENDING (docs/11 §14.12.3: an unverifiable input is
+  // never evidence of absence).
+  const identity = { authority: TTY, channelIsCharacterDevice: true };
+  let depth = 0;
+  const cascading = (): Record<string, unknown> => ({
+    get ownerIdentity() {
+      depth++;
+      if (depth < 600) escapeObligationPending([], EP, cascading());
+      return identity;
+    },
+  });
+  assert.equal(escapeObligationPending([], EP, cascading()), true,
+    "pending cascade: the truncated subtree keeps the obligation PENDING (never laundered to false)");
+  assert.ok(depth <= 66, `pending cascade: bounded at the gate depth (${depth} frames, never 600)`);
+  let depth2 = 0;
+  const cascadingNeeds = (): Record<string, unknown> => ({
+    get ownerIdentity() {
+      depth2++;
+      if (depth2 < 600) boundaryNeedsOwner([], EP, cascadingNeeds());
+      return identity;
+    },
+  });
+  assert.equal(boundaryNeedsOwner([], EP, cascadingNeeds()), true,
+    "boundaryNeedsOwner delegates to the same predicate: a refusal inside its window forces needsOwner=true");
+  // NON-VACUITY: the rule is per-call-window, not sticky — an
+  // ordinary clean call after the cascade still closes.
+  assert.equal(escapeObligationPending([], "ep-clean", OI), false,
+    "non-vacuity: a clean obligation call after the cascade is unaffected");
+});
+
+test("gr-i reentrant options durable refusal at both intake doors (BLOCKER, terra-v4-A cycle-4): a carrier the gate durably refused (same-carrier reentry) is REFUSED at validateResolution AND validateWaiver with a cited fault and ZERO further getter runs — intake no longer answers ok:true for a handoff the verdict gate blocks; non-identity option faults keep the documented door semantics (X2 pinned)", () => {
+  // AUDIT FINDING (terra-v4-A BLOCKER 2, reproduced against dist at
+  // a75b11c): the doors read raw opts.ownerIdentity BEFORE the
+  // reentry guard and passed the blocked snapshot to pairing
+  // unenforced — after the attack (blocked verdict, reads===1),
+  // validateResolution/validateWaiver returned ok:true and ran the
+  // hostile getter a SECOND time (fail-open intake; docs/11:11016
+  // positive assurance + §14.12.3). Fix: both doors sanitize ONCE at
+  // entry via verdictFoldOptions and enforce the result BEFORE
+  // identity/pairing: carrier-refusal faults (reentrancy) and an
+  // unreadable ownerIdentity refuse with zero raw re-reads; the
+  // stored IDENTITY_FAILURE fact (cycle-3 G1 channel) refuses a
+  // malformed/durably-failed identity; a non-identity unreadable
+  // option keeps the door's matching semantics (the cycle-2 X2
+  // vector pins it).
+  const res = resolutionRecord();
+  const wv = waiverRecord();
+  for (const [name, door, rec] of [
+    ["resolution", validateResolution, res],
+    ["waiver", validateWaiver, wv],
+  ] as const) {
+    let reads = 0;
+    const opts: Record<string, unknown> = {
+      get ownerIdentity() {
+        reads++;
+        boundaryVerdict([], EP, opts); // same-carrier reentry mid-read
+        return { authority: TTY, channelIsCharacterDevice: true };
+      },
+    };
+    const v = boundaryVerdict([], EP, opts);
+    assert.equal(v.cleanCloseAllowed, false, `${name}: the attacking verdict is blocked (cycle-4 B2)`);
+    assert.equal(reads, 1, `${name}: the getter ran exactly once`);
+    const d = door(rec as never, escapeAtCycle1() as never, opts as never);
+    assert.equal(d.ok, false, `${name}: the ${name} door refuses the durably refused carrier`);
+    assert.equal(reads, 1, `${name}: the door performs ZERO further Gets on the refused carrier`);
+    assert.match(d.errors.join("\n"), /REFUSED|re-entr/i, `${name}: the refusal cites the carrier refusal`);
+    // Non-vacuity at the door: a benign well-formed carrier after
+    // the attack is unaffected (the mark belongs to the attacker).
+    assert.equal(door(rec as never, escapeAtCycle1() as never, OI as never).ok, true,
+      `${name}: non-vacuity — a benign door call after the attack still passes`);
+  }
+});

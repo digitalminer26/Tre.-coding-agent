@@ -355,6 +355,36 @@ function validateResolutionInner(
   const errors: string[] = resolutionShapeErrors(r);
   if (errors.length > 0) return { ok: false, errors };
 
+  // cycle-4 B2-fix (terra-v4-A BLOCKER 2): the door sanitizes the
+  // caller's options ONCE at entry (verdictFoldOptions — the SAME
+  // guard the fold/verdict run) and enforces its result BEFORE
+  // reading identity or pairing: a carrier IN FLIGHT (reentry),
+  // marked REENTRY_SEEN (durable refusal), or carrying ANY option
+  // fault is REFUSED with the fault cited and ZERO further Gets on
+  // the raw carrier (the hostile getter is never granted a second
+  // look through the door). The door used to read raw
+  // opts.ownerIdentity BEFORE the reentry guard and then hand the
+  // blocked snapshot to pairing unenforced — a durably refused
+  // reentrant carrier answered ok:true at this door while the
+  // verdict gate blocked the same handoff (fail-open intake;
+  // docs/11 §14.12.3 + :11016).
+  const sanitizedOpts = verdictFoldOptions(opts);
+  // The door enforces the faults that REFUSE THE CARRIER ITSELF
+  // (reentrancy: in-flight or durable REENTRY_SEEN — the carrier
+  // attacked the gate and gets zero further Gets). An unreadable-
+  // option fault on a NON-identity key (cycle-2 X2) keeps the
+  // documented door semantics (the fault belongs to the fold/verdict
+  // blocking channel; the door reports matching facts) — pinned by
+  // the X2 test; a malformed/unreadable identity is refused below
+  // via the stored IDENTITY_FAILURE fact.
+  const doorOptionFaults = (Array.isArray(sanitizedOpts.optionFaults) ? sanitizedOpts.optionFaults : [])
+    .filter((f) => /cycle-3 B2 reentrancy/.test(f.reason) || f.reason.includes('"ownerIdentity"'));
+  if (doorOptionFaults.length > 0) {
+    return {
+      ok: false,
+      errors: doorOptionFaults.map((f) => `supplied options carrier is REFUSED — the resolution intake door takes no pairing assertion from a carrier the gate itself refuses: ${f.reason} (cycle-4 B2-fix; docs/11 §14.12.3 posture, :11016 positive assurance)`),
+    };
+  }
   // audit-5c5 doors-R3 (cycle-2 CONFIRMED DEFECT): a SUPPLIED-BUT-
   // MALFORMED opts.ownerIdentity (null, {}, 42, an array) used to
   // pass this door with ok:true — the pairing's R3 refusal refuses
@@ -365,24 +395,23 @@ function validateResolutionInner(
   // door is the intake point: it must refuse what the verdict gate
   // will block (docs/11:11016 "the authority is the episode owner's
   // (§14.7)" is positive assurance; a malformed carrier holds none).
-  // An unreadable option (throwing getter) fails closed the same way
-  // (cycle-2 X2: never throw — the module's reported-not-thrown
-  // posture). ABSENT (undefined) identity keeps the door's
-  // documented pairing-free semantics (the F-V1 verdict gate owns
-  // that assurance gap).
+  // The assurance check now consults the ONCE-STORED identity outcome
+  // (cycle-3 G1 channel): verdictFoldOptionsInner already ran
+  // ownerIdentityAssuranceCheck ONCE — on failure it deleted the raw
+  // carrier from the snapshot and stored the failure under
+  // IDENTITY_FAILURE. The door reads that stored fact (zero raw
+  // re-reads; a durably failed carrier, cycle-4 B1, and a carrier
+  // REMOVED by a failed check both land here): any stored identity
+  // fault is refused, cited, ok:false. ABSENT (undefined) identity
+  // keeps the door's documented pairing-free semantics (the F-V1
+  // verdict gate owns that assurance gap).
   {
-    let suppliedIdentity: unknown;
-    try {
-      suppliedIdentity = (opts as { ownerIdentity?: unknown } | null | undefined)?.ownerIdentity;
-    } catch {
-      suppliedIdentity = { unreadable: "a throwing getter carries no assurance" };
-    }
-    const doorIdentity = ownerIdentityAssuranceCheck(suppliedIdentity);
-    if (doorIdentity.fault !== null) {
+    const doorIdentityFault = (sanitizedOpts as Record<symbol, { fault: { recordId: string; reason: string } | null } | undefined>)[IDENTITY_FAILURE]?.fault ?? null;
+    if (doorIdentityFault !== null) {
       return {
         ok: false,
         errors: [
-          `supplied opts.ownerIdentity is malformed — the resolution intake door CANNOT assert an owner-matched pairing (§14.7) against an identity that carries NO assurance: refused fail closed, reported (audit-5c5 doors-R3; docs/11:11016; the fold refuses the same handoff with a BLOCKING integrity fault — audit-5c4 R3)`,
+          `supplied opts.ownerIdentity is malformed — the resolution intake door CANNOT assert an owner-matched pairing (§14.7) against an identity that carries NO assurance: refused fail closed, reported (audit-5c5 doors-R3; docs/11:11016; the fold refuses the same handoff with a BLOCKING integrity fault — audit-5c4 R3) [${doorIdentityFault.reason}]`,
         ],
       };
     }
@@ -397,8 +426,10 @@ function validateResolutionInner(
   // valid act-before-record ordering folds and validates alike.
   // audit-5c4 F-V2: verdictFoldOptions — the pairing under an
   // intake door NEVER trusts digests, whatever the caller's opts
-  // object carries at runtime.
-  const pairing = pairEscapeActs(prefix, verdictFoldOptions(opts));
+  // object carries at runtime. cycle-4 B2-fix: the pairing uses the
+  // SAME single sanitized snapshot the identity check consumed (no
+  // second pass, no raw re-read).
+  const pairing = pairEscapeActs(prefix, sanitizedOpts);
   const readable = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
   const idx = readable.findIndex((p) => p.kind === "scope-escape-resolution" && p.id === r.id);
   const upto = idx === -1 ? readable : readable.slice(0, idx);
@@ -501,26 +532,43 @@ function validateWaiverInner(
   const errors: string[] = waiverShapeErrors(r);
   if (errors.length > 0) return { ok: false, errors };
 
+  // cycle-4 B2-fix (terra-v4-A BLOCKER 2): the SAME single-pass
+  // sanitized-options enforcement as the resolution door — sanitize
+  // ONCE at entry, refuse on ANY option fault (in-flight reentry,
+  // durable REENTRY_SEEN, throwing getter, unreadable descriptor)
+  // with the fault cited and zero further raw Gets, then run the
+  // assurance check on the SNAPSHOT value. The waiver is the MORE
+  // privileged act (owner authority ONLY), so a carrier the gate
+  // itself refuses voids the whole matching question — this door
+  // must refuse exactly what the verdict gate blocks (docs/11
+  // §14.12.3 + :11016).
+  const sanitizedOpts = verdictFoldOptions(opts);
+  const doorOptionFaults = (Array.isArray(sanitizedOpts.optionFaults) ? sanitizedOpts.optionFaults : [])
+    .filter((f) => /cycle-3 B2 reentrancy/.test(f.reason) || f.reason.includes('"ownerIdentity"'));
+  if (doorOptionFaults.length > 0) {
+    return {
+      ok: false,
+      errors: doorOptionFaults.map((f) => `supplied options carrier is REFUSED — the waiver intake door takes no pairing assertion from a carrier the gate itself refuses: ${f.reason} (cycle-4 B2-fix; docs/11 §14.12.3 posture, :11016 positive assurance)`),
+    };
+  }
   // audit-5c5 doors-R3 — the SAME malformed-identity refusal as the
   // resolution door above (cycle-2 CONFIRMED DEFECT: this door used
   // to answer ok:true for opts.ownerIdentity null/{}/42 while the
   // verdict gate blocks the same handoff; the waiver is the MORE
   // privileged act — its matching is owner authority ONLY, so an
   // identity carrier that verifies nothing voids the whole matching
-  // question — docs/11:11016 + §14.10.3 R6).
+  // question — docs/11:11016 + §14.10.3 R6). Like the resolution
+  // door, it consults the ONCE-STORED identity outcome
+  // (IDENTITY_FAILURE, cycle-3 G1 channel — cycle-4 B2-fix): zero
+  // raw re-reads, a durably failed carrier (cycle-4 B1) refused
+  // here too.
   {
-    let suppliedIdentity: unknown;
-    try {
-      suppliedIdentity = (opts as { ownerIdentity?: unknown } | null | undefined)?.ownerIdentity;
-    } catch {
-      suppliedIdentity = { unreadable: "a throwing getter carries no assurance" };
-    }
-    const doorIdentity = ownerIdentityAssuranceCheck(suppliedIdentity);
-    if (doorIdentity.fault !== null) {
+    const doorIdentityFault = (sanitizedOpts as Record<symbol, { fault: { recordId: string; reason: string } | null } | undefined>)[IDENTITY_FAILURE]?.fault ?? null;
+    if (doorIdentityFault !== null) {
       return {
         ok: false,
         errors: [
-          `supplied opts.ownerIdentity is malformed — the waiver intake door CANNOT assert an owner-matched pairing (§14.7) against an identity that carries NO assurance: refused fail closed, reported (audit-5c5 doors-R3; docs/11:11016; the fold refuses the same handoff with a BLOCKING integrity fault — audit-5c4 R3)`,
+          `supplied opts.ownerIdentity is malformed — the waiver intake door CANNOT assert an owner-matched pairing (§14.7) against an identity that carries NO assurance: refused fail closed, reported (audit-5c5 doors-R3; docs/11:11016; the fold refuses the same handoff with a BLOCKING integrity fault — audit-5c4 R3) [${doorIdentityFault.reason}]`,
         ],
       };
     }
@@ -531,8 +579,9 @@ function validateWaiverInner(
   // act/effect pair — a bare earlier act never consumes.
   // audit-5c4 F-V2: verdictFoldOptions — the pairing under an
   // intake door NEVER trusts digests, whatever the caller's opts
-  // object carries at runtime.
-  const pairing = pairEscapeActs(prefix, verdictFoldOptions(opts));
+  // object carries at runtime. cycle-4 B2-fix: the SAME single
+  // sanitized snapshot serves pairing (no second pass).
+  const pairing = pairEscapeActs(prefix, sanitizedOpts);
   const readable = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
   const idx = readable.findIndex((p) => p.kind === "scope-escape-waiver" && p.id === r.id);
   const upto = idx === -1 ? readable : readable.slice(0, idx);
@@ -2198,6 +2247,15 @@ export function escapeObligationPending(
   episodeId: string,
   opts: EscapeFoldOptions = {},
 ): boolean {
+  // cycle-4 B1-fix (terra-v4-A BLOCKER 1): LAUNDERING RULE, mirrored
+  // from boundaryVerdict — the refusal counter is snapshotted BEFORE
+  // this call's option evaluation. A fresh-wrapper getter cascade
+  // under the bound discards the inner over-depth refusals (each
+  // inner TRUE is thrown away by the getter), and this call used to
+  // sanitize FIRST and snapshot NEVER: the refusals inside its own
+  // window were laundered into pending=false. Fail closed: a refusal
+  // inside this call's window means THIS call stays PENDING.
+  const refusalsAtEntry = GATE_REFUSALS;
   // cycle-3 B2(b): depth-bound refusal — an over-depth obligation
   // call is TRUE (fail closed: an unread obligation stays pending).
   if (!enterGate()) return true;
@@ -2210,7 +2268,12 @@ export function escapeObligationPending(
   return (
     fold.open.length > 0 ||
     fold.integrityFaults.length > 0 ||
-    consumptionIdentityUnassured(fold, sanitized)
+    consumptionIdentityUnassured(fold, sanitized) ||
+    // cycle-4 B1-fix: a depth refusal inside this call's own window
+    // (nested results the getters discarded) keeps the obligation
+    // PENDING — an unverifiable subtree is never evidence of no
+    // obligation (docs/11 §14.12.3 posture).
+    GATE_REFUSALS > refusalsAtEntry
   );
   } finally {
     GATE_DEPTH--;
