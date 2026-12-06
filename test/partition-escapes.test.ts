@@ -1048,3 +1048,220 @@ test("gr-i audit-5c4 R3 docs/11:11016 + §14.10.3 R6: a malformed supplied owner
   assert.equal(boundaryVerdict(escapeAtCycle1(), EP).ownerIdentityVerified, false, "no identity supplied: unverified");
   assert.equal(boundaryVerdict(escapeAtCycle1(), EP, OI).ownerIdentityVerified, true, "well-formed supplied: reported verified");
 });
+
+/* ============ cycle-2 (worker v2-a) audit vectors ================== */
+
+test("gr-i cycle-2 X1 docs/11 §14.12.3 posture (R2 doctrine applied to invalidIds): a malformed invalidIds handoff never crashes and never silently vanishes — BLOCKING reported fault, skip does not happen; a real Set still skips and reports (P7)", () => {
+  // CONFIRMED DEFECT (repro against dist at cd5d8ca): the fold read
+  // `opts.invalidIds ?? new Set()` and called `.has` — ANY non-Set
+  // supply (the natural array of ids, a string, a number, an
+  // explicit null) threw `TypeError: invalid.has is not a function`
+  // through foldEscapeStates, boundaryVerdict, boundaryNeedsOwner
+  // and escapeObligationPending — the module's reported-not-thrown
+  // posture (docs/11 §14.12.3, the audit-5c4 R2 rule) broken on the
+  // ONE option channel R2 left unguarded. Fix: normalizeInvalidIds —
+  // absent means ONLY undefined; a Set (or Set-like) is honored;
+  // every other supply skips NOTHING (inventing invalidations from
+  // an unreadable list would be fail-open) and lands as a BLOCKING
+  // integrity fault.
+  const wv = waiverRecord();
+  const resolvedPrefix = [...escapeAtCycle1(), wv, waiverAct(wv, ACT_W1)];
+  const malformations: [string, unknown][] = [
+    ["array", [WVR1]],
+    ["string", WVR1],
+    ["number", 42],
+    ["null", null],
+    ["plain-object", {}],
+    ["has-thrower", { has() { throw new Error("boom"); }, size: 1 }],
+  ];
+  for (const [name, invalidIds] of malformations) {
+    const opts = { ...(OI as object), invalidIds } as unknown as Parameters<typeof boundaryVerdict>[2];
+    const v: ReturnType<typeof boundaryVerdict> = boundaryVerdict(resolvedPrefix, EP, opts); // never throws (X1)
+    assert.equal(v.needsOwner, true, `${name}: a malformed proven-invalid handoff blocks`);
+    assert.equal(v.cleanCloseAllowed, false, `${name}: never closes clean`);
+    assert.ok(v.integrityFaults.length >= 1, `${name}: the malformation is a REPORTED fault`);
+    assert.match(v.blockingReasons.join("\n"), /cycle-2 X1/, `${name}: the fault cites the X1 hardening`);
+    assert.equal(boundaryNeedsOwner(resolvedPrefix, EP, opts), true, `${name}: same gate`);
+    assert.equal(escapeObligationPending(resolvedPrefix, EP, opts), true, `${name}: same gate`);
+    // The skip does NOT happen: no record vanished, the waiver still
+    // consumed (states unchanged) — a handoff the fold cannot read
+    // fabricates NO invalidation (fail-open refused); only the fault
+    // blocks.
+    const fold = foldEscapeStates(resolvedPrefix, EP, opts);
+    assert.deepEqual(fold.escapes.map((e) => e.state), ["waived"], `${name}: nothing is skipped from an unreadable handoff`);
+  }
+  // A REAL Set keeps its documented semantics untouched (P7 skip,
+  // reported): marking the waiver record invalid reopens the escape.
+  const withSet = boundaryVerdict(resolvedPrefix, EP, { ...(OI as object), invalidIds: new Set([WVR1]) } as Parameters<typeof boundaryVerdict>[2]);
+  assert.equal(withSet.needsOwner, true, "real Set: the skipped waiver reopens the escape");
+  assert.deepEqual(withSet.openEscapeIds, [ESC1], "real Set: escape open again");
+  assert.ok(withSet.integrityFaults.some((f) => f.recordId === WVR1), "real Set: the skip is reported (audit-4c3 P7)");
+  // Doors fed a malformed handoff: never crash (their pairing never
+  // reads invalidIds; the fault channel belongs to the fold).
+  assert.equal(validateWaiver(wv, escapeAtCycle1(), { invalidIds: [WVR1] } as never).ok, true, "door: malformed invalidIds is not the door's channel, never a throw");
+});
+
+test("gr-i cycle-2 X2 docs/11 §14.12.3 posture (the R2 rule applied to option READS): a throwing getter on the options object crashes NO verdict API — an unreadable option carries no assurance and is a BLOCKING fault, never a silent absent", () => {
+  // CONFIRMED DEFECT (repro against dist at cd5d8ca): verdictFoldOptions
+  // spread the caller's opts ({...opts}), which PERFORMS a Get on
+  // every own enumerable key — a hostile options object with a
+  // throwing getter (ownerIdentity / checkerFaults / invalidIds /
+  // trustActDigests) propagated the raw error out of foldEscapeStates,
+  // boundaryVerdict, boundaryNeedsOwner and escapeObligationPending.
+  // The R2/R3 rounds hardened option VALUES; this is the option READ
+  // itself. Fix: each key is read inside its own guard; an unreadable
+  // key yields no value AND a BLOCKING optionFaults entry landing in
+  // the fold's integrityFaults (never dropped — treating an
+  // unreadable checkerFaults/identity handoff as merely ABSENT would
+  // be fail-open, docs/11 §14.12.3: a handoff that fails must not
+  // license a clean claim).
+  const hostile = (key: string): Record<string, never> => {
+    const o: Record<string, unknown> = {};
+    Object.defineProperty(o, key, { get() { throw new Error(`${key} getter boom`); }, enumerable: true });
+    return o as Record<string, never>;
+  };
+  const wv = waiverRecord();
+  const resolvedPrefix = [...escapeAtCycle1(), wv, waiverAct(wv, ACT_W1)];
+  for (const key of ["ownerIdentity", "checkerFaults", "invalidIds", "trustActDigests"]) {
+    const opts = hostile(key) as unknown as Parameters<typeof boundaryVerdict>[2];
+    // Non-vacuity: the SAME empty prefix closes clean with {} — the
+    // unreadable option must flip it to blocking, never crash.
+    assert.equal(boundaryVerdict([], EP, {}).cleanCloseAllowed, true, `${key}: baseline empty prefix is clean`);
+    const v: ReturnType<typeof boundaryVerdict> = boundaryVerdict([], EP, opts); // never throws (X2)
+    assert.equal(v.needsOwner, true, `${key}: an option the gate cannot read blocks`);
+    assert.equal(v.cleanCloseAllowed, false, `${key}: never a silent absent`);
+    assert.match(v.blockingReasons.join("\n"), /cycle-2 X2/, `${key}: cites the X2 hardening`);
+    assert.equal(boundaryNeedsOwner(resolvedPrefix, EP, opts), true, `${key}: same gate`);
+    assert.equal(escapeObligationPending(resolvedPrefix, EP, opts), true, `${key}: same gate`);
+    const fold: ReturnType<typeof foldEscapeStates> = foldEscapeStates(resolvedPrefix, EP, opts); // never throws
+    assert.equal(fold.ownerIdentityVerified, false, `${key}: an unreadable identity is no assurance`);
+    assert.ok(fold.integrityFaults.some((f) => f.reason.includes("cycle-2 X2")), `${key}: the fold carries the unreadable-option fault`);
+    // Doors never throw either (their pairing runs under the same
+    // guarded option read). For `ownerIdentity` the door REFUSES
+    // (audit-5c5 doors-R3: an unreadable identity carrier cannot
+    // assert an owner-matched pairing — fail closed at intake too);
+    // for the other keys the unreadable-option fault belongs to the
+    // fold/verdict blocking channel and the door's own matching
+    // result is unchanged (the door REPORTS matching facts, the
+    // gate blocks).
+    if (key === "ownerIdentity") {
+      assert.equal(validateResolution(resolutionRecord(), escapeAtCycle1(), opts).ok, false, `${key}: door refuses an unreadable identity (doors-R3)`);
+      assert.equal(validateWaiver(wv, escapeAtCycle1(), opts).ok, false, `${key}: door refuses an unreadable identity (doors-R3)`);
+    } else {
+      assert.equal(validateResolution(resolutionRecord(), escapeAtCycle1(), opts).ok, true, `${key}: door passes matching, never throws`);
+      assert.equal(validateWaiver(wv, escapeAtCycle1(), opts).ok, true, `${key}: door passes matching, never throws`);
+    }
+  }
+  // A WELL-FORMED option alongside a hostile one: the readable key
+  // still works, the unreadable one still blocks (per-key guard, not
+  // all-or-nothing). Built WITHOUT a spread — spreading the hostile
+  // object would perform the throwing Get in the test itself.
+  const mixed: Record<string, unknown> = { ...(OI as object) };
+  Object.defineProperty(mixed, "checkerFaults", { get() { throw new Error("boom"); }, enumerable: true });
+  const v = boundaryVerdict(resolvedPrefix, EP, mixed as unknown as Parameters<typeof boundaryVerdict>[2]);
+  assert.equal(v.ownerIdentityVerified, true, "readable ownerIdentity still assures");
+  assert.equal(v.needsOwner, true, "the unreadable checkerFaults still blocks");
+  // F-V2/R1 strip survives the rewrite: a stuffed trustActDigests
+  // (readable this time) still never trusts a digest-mismatched act.
+  const badAct = { ...waiverAct(wv, ACT_W1), payloadDigest: "0".repeat(64) };
+  const stuffed = { trustActDigests: true } as unknown as Parameters<typeof foldEscapeStates>[2];
+  assert.deepEqual(foldEscapeStates([...escapeAtCycle1(), wv, badAct], EP, stuffed).open.map((e) => e.escapeId), [ESC1], "X2 must not weaken the F-V2 digest strip");
+});
+
+test("gr-i cycle-2 invariants: hostile fold ordering stays sound, and a clean verdict never disagrees with a no-op authorityRecompute", () => {
+  // INVARIANT vectors (no defect found in these surfaces — pinned so
+  // a future hardening round cannot regress them). docs/11 §14.14.4
+  // (11021/11033 pairing + ordering), §14.12.3 (faults block).
+  const rec = resolutionRecord();
+  // (1) consumption record + act appended BEFORE the escape event:
+  //     the escape still opens and stays open — an unpairable
+  //     forward reference never consumes and never throws.
+  const fwd = [rec, resolutionAct(rec, ACT_R1), ...escapeAtCycle1()];
+  const f1 = foldEscapeStates(fwd, EP, OI);
+  assert.deepEqual(f1.escapes.map((e) => e.state), ["open"], "record-before-escape: the escape opens at its line and nothing consumed it");
+  assert.equal(boundaryVerdict(fwd, EP, OI).needsOwner, true, "record-before-escape: still blocks");
+  // (2) duplicate escape id: ONE entry, the second copy is reported
+  //     and changes nothing; the one legal consumption still applies.
+  const dup = [...escapeAtCycle1(), ...escapeAtCycle1(), rec, resolutionAct(rec, ACT_R1)];
+  const f2 = foldEscapeStates(dup, EP, OI);
+  assert.equal(f2.escapes.length, 1, "duplicate escape id: one entry");
+  assert.deepEqual(f2.escapes[0]!.state, "resolved", "duplicate escape: the single consumption stands");
+  assert.ok(f2.errors.some((e) => e.includes("appears twice")), "duplicate escape: reported, never silent");
+  assert.equal(f2.integrityFaults.length, 0, "duplicate escape id is an error report, not a fault (documented rule (c) scope)");
+  // (3) an act of ANOTHER episode claiming this episode's record:
+  //     episode scoping drops it — the escape stays open.
+  const cross = [...escapeAtCycle1(), rec, { ...resolutionAct(rec, ulid("AC9X")), episodeId: "ep-other" }];
+  assert.deepEqual(foldEscapeStates(cross, EP, OI).escapes.map((e) => e.state), ["open"], "cross-episode act never consumes this episode's record");
+  // (4) non-monotonic ts: append ORDER (array order) is the log's
+  //     truth — resolution still consumes; ts order is irrelevant.
+  const scrambled = [
+    { ...escapeAtCycle1()[0]!, ts: 900 },
+    { ...rec, ts: 10 },
+    { ...resolutionAct(rec, ACT_R1), ts: 5 },
+  ];
+  assert.deepEqual(foldEscapeStates(scrambled, EP, OI).escapes.map((e) => e.state), ["resolved"], "append order, not ts, drives replay");
+  // (5) CONSISTENCY: any prefix a clean boundaryVerdict (identity-
+  //     assured) passes shows NO open escape and NO fault in a
+  //     no-op authorityRecompute ({isInvalid: () => false}) — before
+  //     and after agree, nothing reopens, no fault report.
+  const cleanFixtures: [string, EscapePrefixRecord[]][] = [
+    ["empty", []],
+    ["resolved", [...escapeAtCycle1(), rec, resolutionAct(rec, ACT_R1)]],
+    ["waived", [...escapeAtCycle1(), waiverRecord(), waiverAct(waiverRecord(), ACT_W1)]],
+  ];
+  for (const [name, prefix] of cleanFixtures) {
+    const v = boundaryVerdict(prefix, EP, OI);
+    assert.equal(v.cleanCloseAllowed, true, `${name}: clean under assured identity`);
+    const r = authorityRecompute(prefix, EP, { isInvalid: () => false });
+    assert.equal(r.reopened.length, 0, `${name}: a no-op recompute reopens nothing`);
+    assert.equal(r.disprovenAuthority, false, `${name}: nothing disproven`);
+    assert.equal(r.faultReport, null, `${name}: no fault report`);
+    assert.equal(r.unknownValidity, null, `${name}: no checker faults`);
+    assert.equal(r.after.open.length, 0, `${name}: after shows no open escape`);
+    assert.equal(r.after.integrityFaults.length, 0, `${name}: after shows no fault`);
+    assert.deepEqual(
+      r.after.escapes.map((e) => e.state),
+      r.before.escapes.map((e) => e.state),
+      `${name}: before/after states identical under a no-op recompute`,
+    );
+  }
+});
+
+test("gr-i audit-5c5 doors-R3 docs/11:11016 + §14.7: an intake door fed a malformed ownerIdentity refuses fail closed (the door cannot assert owner-matched pairing against an identity carrying no assurance)", () => {
+  // CONFIRMED DEFECT (repro against dist at cd5d8ca, cycle-2):
+  // validateResolution/validateWaiver accepted a malformed supplied
+  // opts.ownerIdentity (null, {}, 42, []) and returned ok:true,
+  // while the fold/verdict gate refuses the same handoff with a
+  // BLOCKING integrity fault (audit-5c4 R3) — intake asserted what
+  // the authoritative gate would block. Fix: BOTH doors run
+  // ownerIdentityAssuranceCheck on the supplied option BEFORE
+  // pairing; a malformed carrier => ok:false with a cited refusal.
+  // ABSENT (undefined) identity keeps the documented pairing-free
+  // door semantics (the F-V1 verdict gate owns that gap).
+  const wv = waiverRecord();
+  const res = resolutionRecord();
+  const badIdentities: [string, unknown][] = [
+    ["null", null],
+    ["number", 42],
+    ["empty-object", {}],
+    ["array", []],
+    ["no-authority", { channelIsCharacterDevice: true }],
+    ["channel-false", { authority: TTY, channelIsCharacterDevice: false }],
+  ];
+  for (const [name, ownerIdentity] of badIdentities) {
+    const rw = validateWaiver(wv, escapeAtCycle1(), { ownerIdentity } as never);
+    assert.equal(rw.ok, false, `${name}: the waiver door refuses`);
+    assert.match(rw.errors.join("\n"), /malformed/, `${name}: waiver refusal cites the malformation`);
+    assert.match(rw.errors.join("\n"), /doors-R3/, `${name}: waiver refusal cites the finding`);
+    const rr = validateResolution(res, escapeAtCycle1(), { ownerIdentity } as never);
+    assert.equal(rr.ok, false, `${name}: the resolution door refuses`);
+    assert.match(rr.errors.join("\n"), /doors-R3/, `${name}: resolution refusal cites the finding`);
+  }
+  // A well-formed identity still passes the doors unchanged (the
+  // lifting semantics of F-V1 stand at intake too).
+  assert.equal(validateWaiver(wv, escapeAtCycle1(), OI).ok, true, "well-formed identity: waiver door unaffected");
+  assert.equal(validateResolution(res, escapeAtCycle1(), OI).ok, true, "well-formed identity: resolution door unaffected");
+  // Absent identity: documented pairing-free door semantics stand
+  // (the verdict gate owns the consumption-assurance gap, F-V1).
+  assert.equal(validateWaiver(wv, escapeAtCycle1()).ok, true, "absent identity: door matching semantics unchanged");
+});

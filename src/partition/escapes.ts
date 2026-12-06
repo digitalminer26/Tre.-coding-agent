@@ -324,6 +324,39 @@ export function validateResolution(
   const errors: string[] = resolutionShapeErrors(r);
   if (errors.length > 0) return { ok: false, errors };
 
+  // audit-5c5 doors-R3 (cycle-2 CONFIRMED DEFECT): a SUPPLIED-BUT-
+  // MALFORMED opts.ownerIdentity (null, {}, 42, an array) used to
+  // pass this door with ok:true — the pairing's R3 refusal refuses
+  // individual PAIRS, but an unconsumed escape still matches, so the
+  // door asserted an owner-matched pairing against an identity that
+  // verifies nothing, while the same handoff makes the fold/verdict
+  // gate BLOCK with a BLOCKING integrity fault (audit-5c4 R3). The
+  // door is the intake point: it must refuse what the verdict gate
+  // will block (docs/11:11016 "the authority is the episode owner's
+  // (§14.7)" is positive assurance; a malformed carrier holds none).
+  // An unreadable option (throwing getter) fails closed the same way
+  // (cycle-2 X2: never throw — the module's reported-not-thrown
+  // posture). ABSENT (undefined) identity keeps the door's
+  // documented pairing-free semantics (the F-V1 verdict gate owns
+  // that assurance gap).
+  {
+    let suppliedIdentity: unknown;
+    try {
+      suppliedIdentity = (opts as { ownerIdentity?: unknown } | null | undefined)?.ownerIdentity;
+    } catch {
+      suppliedIdentity = { unreadable: "a throwing getter carries no assurance" };
+    }
+    const doorIdentity = ownerIdentityAssuranceCheck(suppliedIdentity);
+    if (doorIdentity.fault !== null) {
+      return {
+        ok: false,
+        errors: [
+          `supplied opts.ownerIdentity is malformed — the resolution intake door CANNOT assert an owner-matched pairing (§14.7) against an identity that carries NO assurance: refused fail closed, reported (audit-5c5 doors-R3; docs/11:11016; the fold refuses the same handoff with a BLOCKING integrity fault — audit-5c4 R3)`,
+        ],
+      };
+    }
+  }
+
   // Prefix matching at the record's own position (records strictly
   // before it; an out-of-band record validates against the whole
   // supplied prefix). OPENNESS IS PAIRING-BASED (audit-4c F2): an
@@ -422,6 +455,31 @@ export function validateWaiver(
   const r = rec as Record<string, unknown>;
   const errors: string[] = waiverShapeErrors(r);
   if (errors.length > 0) return { ok: false, errors };
+
+  // audit-5c5 doors-R3 — the SAME malformed-identity refusal as the
+  // resolution door above (cycle-2 CONFIRMED DEFECT: this door used
+  // to answer ok:true for opts.ownerIdentity null/{}/42 while the
+  // verdict gate blocks the same handoff; the waiver is the MORE
+  // privileged act — its matching is owner authority ONLY, so an
+  // identity carrier that verifies nothing voids the whole matching
+  // question — docs/11:11016 + §14.10.3 R6).
+  {
+    let suppliedIdentity: unknown;
+    try {
+      suppliedIdentity = (opts as { ownerIdentity?: unknown } | null | undefined)?.ownerIdentity;
+    } catch {
+      suppliedIdentity = { unreadable: "a throwing getter carries no assurance" };
+    }
+    const doorIdentity = ownerIdentityAssuranceCheck(suppliedIdentity);
+    if (doorIdentity.fault !== null) {
+      return {
+        ok: false,
+        errors: [
+          `supplied opts.ownerIdentity is malformed — the waiver intake door CANNOT assert an owner-matched pairing (§14.7) against an identity that carries NO assurance: refused fail closed, reported (audit-5c5 doors-R3; docs/11:11016; the fold refuses the same handoff with a BLOCKING integrity fault — audit-5c4 R3)`,
+        ],
+      };
+    }
+  }
 
   // OPENNESS IS PAIRING-BASED (audit-4c F2, docs/11:11033): the
   // escape is consumed at a line only by a complete §14.10.3
@@ -591,6 +649,54 @@ export interface EscapeFoldOptions {
 export interface InternalEscapeFoldOptions extends EscapeFoldOptions {
   /** INTERNAL ONLY — see the F-V2 note on this interface. */
   readonly trustActDigests?: boolean;
+  /** INTERNAL ONLY (cycle-2 X2): unreadable-option faults produced by
+   * {@link readFoldOptions} when a caller-supplied option is a getter
+   * that THROWS. They ride to the fold body here and land in
+   * {@link EscapeFold.integrityFaults} (BLOCKING, reported — a host
+   * that makes an option unreadable proves nothing and must not crash
+   * the gate nor let the option be silently treated as absent,
+   * docs/11 §14.12.3 posture). */
+  readonly optionFaults?: readonly { readonly recordId: string; readonly reason: string }[];
+}
+
+/** Coerce the supplied {@link EscapeFoldOptions.invalidIds} handoff
+ * (cycle-2 X1; the audit-5c4 R2 doctrine applied to the LAST option
+ * channel that still crashed): CONFIRMED DEFECT — foldEscapeStates/
+ * boundaryVerdict/boundaryNeedsOwner/escapeObligationPending threw
+ * `TypeError: invalid.has is not a function` for any non-Set supply
+ * (an array of ids, a string, a number, even an explicit null —
+ * HEAD read `opts.invalidIds ?? new Set()` and called `.has`).
+ * Fail closed, reported, NEVER thrown: absent means ONLY
+ * `undefined`; a real Set (or Set-like: has-function + size-number,
+ * so cross-realm Sets survive) is honored; every other supply is a
+ * malformed proven-invalid handoff that removes nothing on its own
+ * and becomes a BLOCKING integrity fault (a proven-invalid list the
+ * fold cannot read is exactly as untrustworthy as the malformed
+ * checkerFaults handoff of R2 — docs/11 §14.12.3: a handoff that
+ * fails must not suppress the report and must not license a clean
+ * claim). The skip itself does NOT happen under a malformed handoff
+ * — inventing invalidations from an unreadable list would be
+ * fail-OPEN; blocking is the sound half. */
+function normalizeInvalidIds(supplied: unknown): { ids: ReadonlySet<string>; fault: { recordId: string; reason: string } | null } {
+  if (supplied === undefined) return { ids: new Set<string>(), fault: null };
+  if (supplied instanceof Set) return { ids: supplied as ReadonlySet<string>, fault: null };
+  let duck = false;
+  try {
+    duck = supplied !== null && typeof supplied === "object" &&
+      typeof (supplied as { has?: unknown }).has === "function" &&
+      typeof (supplied as { size?: unknown }).size === "number";
+  } catch {
+    duck = false; // hostile getter on has/size — unreadable, fail closed below
+  }
+  if (duck) return { ids: supplied as ReadonlySet<string>, fault: null };
+  const kind = supplied === null ? "null" : Array.isArray(supplied) ? "an array" : `a ${typeof supplied}`;
+  return {
+    ids: new Set<string>(),
+    fault: {
+      recordId: "",
+      reason: `invalidIds is ${kind}, not a Set — a malformed proven-invalid handoff removes nothing on its own and is a BLOCKING fault, never silently treated as absent and never a crash (cycle-2 X1; docs/11 §14.12.3 posture, the audit-5c4 R2 doctrine)`,
+    },
+  };
 }
 
 /** Coerce supplied checker-fault entries into blocking integrity
@@ -1024,9 +1130,29 @@ function foldEscapeStatesInternal(
   episodeId: string,
   opts: InternalEscapeFoldOptions = {},
 ): EscapeFold {
-  const invalid = opts.invalidIds ?? new Set<string>();
+  // cycle-2 X1: `invalidIds` arrives at the public surface through
+  // plain JS objects (types unenforced) — a non-Set supply used to
+  // crash the fold (`invalid.has is not a function`). Normalize fail
+  // closed: a malformed handoff skips nothing and BLOCKS as a
+  // reported fault (the R2 doctrine, docs/11 §14.12.3).
+  const invalidHandoff = normalizeInvalidIds(opts.invalidIds);
+  const invalid = invalidHandoff.ids;
+  // cycle-2 X1 hardening: a DUCK-TYPED Set-like may still throw from
+  // has() — a membership test that explodes means the handoff read
+  // NOTHING (skip nothing) and is reported as a blocking fault below.
+  let membershipFault: { recordId: string; reason: string } | null = null;
+  const removes = (id: unknown): boolean => {
+    if (membershipFault !== null) return false;
+    if (invalid.size === 0) return false;
+    try {
+      return invalid.has(typeof id === "string" ? id : String(id));
+    } catch {
+      membershipFault = { recordId: "", reason: "invalidIds handoff's has() threw mid-scan — the proven-invalid skip is aborted (nothing skipped) and the unreadable handoff is a BLOCKING fault, never a crash (cycle-2 X1; docs/11 §14.12.3 posture)" };
+      return false;
+    }
+  };
   const readable = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
-  const live = readable.filter((r) => !invalid.has(r.id) && raw_episode_of(r) === episodeId);
+  const live = readable.filter((r) => !removes(r.id) && raw_episode_of(r) === episodeId);
   const pairing = pairEscapeActs(live, opts);
   const errors: string[] = [...pairing.errors];
   if (readable.length < prefix.length) {
@@ -1035,6 +1161,20 @@ function foldEscapeStatesInternal(
   // audit-4c F4 rule (c): sticky act-pairing conflicts are BLOCKING
   // integrity faults.
   const integrityFaults: { recordId: string; reason: string }[] = [...pairing.conflicts];
+  // cycle-2 X1: the malformed invalidIds handoff is itself a BLOCKING
+  // fault (a proven-invalid list the fold cannot read is never
+  // permission to close clean).
+  if (invalidHandoff.fault !== null) {
+    integrityFaults.push(invalidHandoff.fault);
+    errors.push("invalidIds handoff is malformed — BLOCKING fault, fail closed, the skip does not happen (cycle-2 X1)");
+  }
+  // cycle-2 X2: unreadable option getters (faults produced by
+  // verdictFoldOptions' guarded key reads) land HERE — BLOCKING
+  // integrity faults, reported, never dropped, never rethrown.
+  if (Array.isArray(opts.optionFaults) && opts.optionFaults.length > 0) {
+    integrityFaults.push(...opts.optionFaults);
+    errors.push(`${opts.optionFaults.length} fold option(s) unreadable (throwing getters) — BLOCKING faults, fail closed (cycle-2 X2)`);
+  }
   // audit-5c4 F-V3: the checker-unavailable handoff arrives as
   // opts.checkerFaults and becomes BLOCKING integrity faults —
   // unknown validity is never permission to close clean (§14.12.3:
@@ -1069,10 +1209,16 @@ function foldEscapeStatesInternal(
   // consumed escapes reopen); only SILENT removal is refused. An
   // id that removed nothing (not in this episode's prefix) is not
   // a fault: nothing vanished.
-  if (invalid.size > 0) {
+  // cycle-2 X1: a mid-scan has() explosion (membershipFault) is itself
+  // reported fail closed.
+  if (membershipFault !== null) {
+    integrityFaults.push(membershipFault);
+    errors.push("invalidIds has() threw mid-scan — skip aborted, BLOCKING fault, fail closed (cycle-2 X1)");
+  }
+  if (invalid.size > 0 && membershipFault === null) {
     const reportedSkip = new Set<string>();
     for (const r of readable) {
-      if (raw_episode_of(r) !== episodeId || !invalid.has(r.id) || reportedSkip.has(r.id)) continue;
+      if (raw_episode_of(r) !== episodeId || !removes(r.id) || reportedSkip.has(r.id)) continue;
       reportedSkip.add(r.id);
       integrityFaults.push({
         recordId: String(r.id),
@@ -1195,8 +1341,49 @@ function verdictFoldOptions(opts: EscapeFoldOptions | undefined | null): Interna
   // audit-5c4 R3(c): an explicit null/undefined/primitive opts (a JS
   // caller ignoring types) normalizes to {} — never a throw (the
   // module's reported-not-thrown posture).
-  const o: Record<string, unknown> = { ...(opts && typeof opts === "object" ? opts : {}) };
-  delete o.trustActDigests;
+  // cycle-2 X2 (CONFIRMED DEFECT): the HEAD spread `{...opts}`
+  // PERFORMS a Get on every own enumerable property, so a hostile
+  // options object with a getter that THROWS (on ownerIdentity,
+  // checkerFaults, invalidIds — any key) made foldEscapeStates,
+  // boundaryVerdict, boundaryNeedsOwner and escapeObligationPending
+  // propagate the raw getter error — the module's never-throw
+  // posture, broken. And treating the unreadable option as merely
+  // ABSENT would be fail-OPEN (an unreadable checkerFaults handoff
+  // must not license a clean claim, docs/11 §14.12.3 — the R2 rule).
+  // The sound half: read each key inside its own guard; an unreadable
+  // key yields NO option value AND a BLOCKING option fault that rides
+  // to the fold body via `optionFaults` and lands in
+  // integrityFaults (reported, never dropped, never a crash).
+  let raw: Record<string, unknown>;
+  try {
+    raw = opts !== null && typeof opts === "object" ? opts as Record<string, unknown> : {};
+  } catch {
+    raw = {};
+  }
+  const o: Record<string, unknown> = {};
+  const optionFaults: { recordId: string; reason: string }[] = [];
+  let keys: string[];
+  try {
+    keys = Object.keys(raw);
+  } catch {
+    keys = [];
+    optionFaults.push({ recordId: "", reason: "fold options object is unreadable (its own key enumeration threw) — no option can be read, BLOCKING fault, fail closed (cycle-2 X2; docs/11 §14.12.3 posture)" });
+  }
+  for (const key of keys) {
+    let value: unknown;
+    try {
+      value = raw[key];
+    } catch {
+      optionFaults.push({ recordId: "", reason: `fold option "${String(key)}" is unreadable (its getter threw) — an option the gate cannot read carries NO assurance and is a BLOCKING fault, never a crash and never silently treated as absent (cycle-2 X2; docs/11 §14.12.3 posture, the audit-5c4 R2 rule applied to option reads)` });
+      continue;
+    }
+    // F-V2/R1 strip is UNCONDITIONAL (audit-5c4 X2 must not weaken
+    // it: the flag never reaches the fold through this path, and a
+    // throwing trustActDigests getter still produces its fault).
+    if (key === "trustActDigests") continue;
+    o[key] = value;
+  }
+  if (optionFaults.length > 0) o.optionFaults = Object.freeze(optionFaults);
   return o as InternalEscapeFoldOptions;
 }
 
@@ -1218,9 +1405,20 @@ function consumptionIdentityUnassured(fold: EscapeFold, opts: EscapeFoldOptions)
   // audit-5c4 R3(c): primitive/null opts (a JS caller ignoring types)
   // normalize to {} — no identity object exists, so a consumption is
   // unassured (fail closed), and nothing dereferences a primitive.
+  // cycle-2 X2: the Get itself can throw (a hostile getter on
+  // `ownerIdentity`) — an option the gate cannot read is treated as
+  // NOT supplied (fail closed: no assurance exists for a consumption
+  // under an unreadable identity option; the fold already carries the
+  // unreadable-option BLOCKING fault via optionFaults).
   const o: EscapeFoldOptions = opts && typeof opts === "object" ? opts : {};
+  let identitySupplied: boolean;
+  try {
+    identitySupplied = o.ownerIdentity !== undefined;
+  } catch {
+    identitySupplied = false;
+  }
   return (
-    o.ownerIdentity === undefined &&
+    identitySupplied === false &&
     fold.escapes.some((e) => e.state === "resolved" || e.state === "waived")
   );
 }
