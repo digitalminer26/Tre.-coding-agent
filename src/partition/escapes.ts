@@ -672,7 +672,21 @@ function pairEscapeActs(prefix: readonly EscapePrefixRecord[], opts: EscapeFoldO
       } else if (p.noteDigest === null) {
         if (rec.note !== "") mismatch = `noteDigest is null but the record's note is non-empty (null binds only an empty note)`;
       } else if (typeof p.noteDigest === "string" && isSha256Hex(p.noteDigest)) {
-        if (p.noteDigest !== digestOf(rec.note)) mismatch = `noteDigest does not re-derive as digestOf(record.note) — the note's bytes are not bound (schema:3721)`;
+        // audit-4c2 F6 (same posture as audit-4c F5): the pairing is
+        // documented REPORTED, NEVER THROWN — a record whose `note`
+        // is absent/non-string (the record fails its own shape door)
+        // or whose bytes the canonicalizer refuses is the extreme
+        // mismatch: refuse the PAIR (the fold's shape door then
+        // reports the record as a blocking integrity fault, rule
+        // (b)), never let a CanonError escape pairEscapeActs.
+        let derived: string | null = null;
+        try {
+          derived = typeof rec.note === "string" ? digestOf(rec.note) : null;
+        } catch {
+          derived = null;
+        }
+        if (derived === null) mismatch = `record "${rec.id}" carries no canonical string note to bind (noteDigest "${String(p.noteDigest)}" binds bytes the record does not have — schema:3721; the record's shape-door failure is reported by the fold)`;
+        else if (p.noteDigest !== derived) mismatch = `noteDigest does not re-derive as digestOf(record.note) — the note's bytes are not bound (schema:3721)`;
       } else {
         mismatch = `noteDigest "${String(p.noteDigest)}" is neither null nor 64-char sha256 hex`;
       }
@@ -1251,7 +1265,17 @@ export function constructResolutionAct(
   if (eff !== undefined && (eff.kind !== "scope-escape-resolution" || eff.episodeId !== env.episodeId)) {
     throw new EscapeArgsError("bad-field", `effect record "${resolutionRecordId}" exists but is not a scope-escape-resolution of this episode`);
   }
-  if (eff !== undefined && prefix.some((r) => isPrivilegedConsumptionAct(r) && Array.isArray(r.effectRecordIds) && r.effectRecordIds[0] === resolutionRecordId)) {
+  // audit-4c2 F7 (docs/11:11033 "consumed one-for-one per §14.10.3
+  // (one act, one record)"; §14.10.3 effect binding): the claim check
+  // must fire on the PREFIX, not only when the effect record is
+  // already appended — an act whose effectRecordIds name a record
+  // NOT YET in the prefix is a claim on that record, so a second act
+  // minted for the same pending id is the double-spend the door
+  // exists to refuse. HEAD checked only when `eff !== undefined`, so
+  // the legitimate act-before-record flow let a caller mint TWO acts
+  // for one pending record; appending both then poisoned the record
+  // with a sticky F3 conflict (escape recomputed OPEN forever).
+  if (prefix.some((r) => isPrivilegedConsumptionAct(r) && Array.isArray(r.effectRecordIds) && r.effectRecordIds[0] === resolutionRecordId)) {
     throw new EscapeArgsError("escape-consumed", `the resolution record "${resolutionRecordId}" already has its consuming act (one act, one record)`);
   }
   if (!isEscapeDecision(fields.decision)) throw new EscapeArgsError("bad-field", `decision "${fields.decision}" is not in the closed enum`);
@@ -1320,7 +1344,9 @@ export function constructWaiverAct(
   if (eff !== undefined && (eff.kind !== "scope-escape-waiver" || eff.episodeId !== env.episodeId)) {
     throw new EscapeArgsError("bad-field", `effect record "${waiverRecordId}" exists but is not a scope-escape-waiver of this episode`);
   }
-  if (eff !== undefined && prefix.some((r) => isPrivilegedConsumptionAct(r) && Array.isArray(r.effectRecordIds) && r.effectRecordIds[0] === waiverRecordId)) {
+  // audit-4c2 F7 (see constructResolutionAct): a prior act's claim
+  // binds even when the effect record is not yet appended.
+  if (prefix.some((r) => isPrivilegedConsumptionAct(r) && Array.isArray(r.effectRecordIds) && r.effectRecordIds[0] === waiverRecordId)) {
     throw new EscapeArgsError("escape-consumed", `the waiver record "${waiverRecordId}" already has its consuming act (one act, one record)`);
   }
   const epPrefix = prefix.filter((r) => raw_episode_of(r) === env.episodeId);

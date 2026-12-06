@@ -570,3 +570,50 @@ test('audit F4 §14.14.4: malformed escape blocks clean closure not append', () 
 test('audit F5 §14.10.3: undefined payload digest validation never throws', () => {
   const r = waiverRecord(); assert.equal(ownerActDigestValid({...waiverAct(r, ACT_W1), payload: undefined}), false);
 });
+
+test('audit-4c2 F6 schema:3721 + reported-never-thrown pairing: a resolution record WITHOUT note against a hex noteDigest refuses the pair, the fold never throws', () => {
+  // The record fails its own shape door (note must be a string);
+  // pairing must NOT evaluate digestOf(undefined) — the fold REPORTS
+  // (shape-door integrity fault per audit-4c F4 rule (b)) and leaves
+  // the escape open instead of throwing a CanonError.
+  const r = waiverRecord({ kind: 'scope-escape-resolution', id: RES1, taskId: TASK_A, decision: 'accepted-widen', authId: AUTH_A });
+  delete (r as Partial<EscapePrefixRecord>).note;
+  const payload = { escapeId: ESC1, taskId: TASK_A, decision: 'accepted-widen', authId: AUTH_A, noteDigest: digestOf('a note the record does not carry') };
+  const act: EscapePrefixRecord = {
+    kind: 'owner-act', schema: ENVELOPE_SCHEMA, id: ACT_R1, ts: 201, episodeId: EP,
+    op: 'scope-escape-resolution', payload,
+    payloadDigest: ownerActPayloadDigest('scope-escape-resolution', payload),
+    channel: TTY, sessionRef: null, effectRecordIds: [RES1],
+  };
+  assert.equal(ownerActDigestValid(act), true, 'the act itself digests fine — the fault is the record');
+  const p = [...escapeAtCycle1(), r, act];
+  const f = foldEscapeStates(p, EP); // HEAD threw CanonError here
+  assert.equal(f.escapes[0]!.state, 'open', 'an unbindable pair never consumes');
+  assert.ok(f.integrityFaults.some((x) => x.recordId === RES1), f.integrityFaults.map((x) => x.reason).join('|'));
+});
+
+test('audit-4c2 F7 docs/11:11033 one act one record: the mint door refuses a SECOND act claiming one pending record id', () => {
+  // Act-before-record flow: the waiver record is not yet appended,
+  // so HEAD's claim check (`eff !== undefined && …`) never fired and
+  // two acts could be minted for the same record id — appending both
+  // poisoned the record with a sticky F3 conflict (escape stuck OPEN
+  // despite a valid owner waiver).
+  const a1 = constructWaiverAct({ id: ACT_W1, ts: 210, episodeId: EP, channel: TTY, sessionRef: null }, WVR1, ESC1, escapeAtCycle1());
+  assert.equal(a1.effectRecordIds[0], WVR1);
+  // act1 is APPENDED, the waiver record is still pending: HEAD's
+  // claim check was gated on `eff !== undefined` and never fired,
+  // so a second act for the same record id minted fine.
+  assert.throws(
+    () => constructWaiverAct({ id: ACT_R1, ts: 211, episodeId: EP, channel: TTY, sessionRef: null }, WVR1, ESC1, [...escapeAtCycle1(), a1]),
+    (e: unknown) => e instanceof EscapeArgsError && e.code === 'escape-consumed',
+  );
+  // the same for the resolution builder
+  const p1 = constructResolutionAct({ id: ACT_R1, ts: 210, episodeId: EP, channel: TTY, sessionRef: null }, RES1, { escapeId: ESC1, taskId: TASK_A, decision: 'accepted-widen', authId: AUTH_A, note: 'x' }, escapeAtCycle1());
+  assert.throws(
+    () => constructResolutionAct({ id: ACT_W1, ts: 211, episodeId: EP, channel: TTY, sessionRef: null }, RES1, { escapeId: ESC1, taskId: TASK_A, decision: 'accepted-widen', authId: AUTH_A, note: 'x' }, [...escapeAtCycle1(), p1]),
+    (e: unknown) => e instanceof EscapeArgsError && e.code === 'escape-consumed',
+  );
+  // the single-act flow still folds clean once the record appends
+  const wrec = waiverRecord();
+  assert.equal(foldEscapeStates([...escapeAtCycle1(), a1, wrec], EP).escapes[0]!.state, 'waived');
+});
