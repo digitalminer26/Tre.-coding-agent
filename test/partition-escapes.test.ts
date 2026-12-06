@@ -2134,7 +2134,7 @@ test("gr-i recompute door is depth-bound (cycle-6 audit-B1): an isInvalid predic
   assert.equal(clean.unknownValidity, null, "non-vacuity: a clean recompute after the cascades is unaffected");
   assert.equal(clean.after.open.length, 1, "non-vacuity: the escape was simply open all along (no resolution in that prefix)");
 });
-test("gr-i truncated after-fold rebuild (cycle-6 audit-B1 completeness): a PRIVILEGED RECORD whose field getter cascades the verdict API past the bound during the after-fold yields the conservative rebuild — faultReport stays null (nothing PROVEN from a truncated fold), every escape of the episode reported OPEN by the scan (an unscanned pairing is never claimed consumed), validity UNKNOWN via F-V3 with the depth sentinel; a clean recompute after the attack is unaffected", () => {
+test("gr-i truncated after-fold rebuild (cycle-6 audit-B1 completeness, corrected by the cycle-6 double-check F1): a PRIVILEGED RECORD whose field getter cascades the verdict API past the bound during the after-fold yields the conservative rebuild — the FOLD-DERIVED claim (reopened) is held at [] and the escape is reported OPEN by the scan (an unscanned pairing is never claimed consumed), validity UNKNOWN via F-V3 with the depth sentinel — but the CHECKER-PROVEN invalidity (a completed isInvalid verdict from BEFORE the fold) is NEVER suppressed: disprovenAuthority stands and the faultReport carries exactly the proven claim with reopenedEscapeIds []. A clean recompute after the attack is unaffected", () => {
   // The gr-i depth test above bounds the CASCADE itself; this vector
   // exercises the SECOND half of the fix: the laundering rebuild that
   // fires when a refusal TRUNCATES the call's own after-fold (probe
@@ -2170,9 +2170,16 @@ test("gr-i truncated after-fold rebuild (cycle-6 audit-B1 completeness): a PRIVI
     out.after.integrityFaults.some((f) => /depth/.test(f.reason)),
     `after-fold carries the depth refusal (branch condition held): ${out.after.integrityFaults.map((f) => f.reason.slice(0, 40)).join("|")}`,
   );
-  // Conservative rebuild: nothing PROVEN from a truncated fold.
-  assert.equal(out.faultReport, null, "rebuild: faultReport stays strictly the proven claim — a truncated fold proves nothing (docs/11:11043)");
-  assert.equal(out.disprovenAuthority, false, "rebuild: a refusal-derived fold is never evidence of disproven authority");
+  // Conservative rebuild on the FOLD-DERIVED half: reopened [] and
+  // the escape reported OPEN (an unscanned pairing never claims
+  // consumption). But the CHECKER half COMPLETED before the fold:
+  // isInvalid(hostile) returned true successfully, so the proven
+  // claim stands (cycle-6 double-check F1 — suppressing it would
+  // launder a proven fault through an unrelated truncation).
+  assert.equal(out.disprovenAuthority, true, "rebuild: checker-proven invalidity (a completed pre-fold verdict) is NEVER suppressed by a later truncation");
+  assert.notEqual(out.faultReport, null, "rebuild: the proven claim rides faultReport (docs/11:11043 reserves it for PROVEN invalidity — invalidIds is proven)");
+  assert.deepEqual([...(out.faultReport?.reopenedEscapeIds ?? [])], [], "rebuild: the faultReport carries NO fold-derived reopened claim (the truncated pairing proves nothing)");
+  assert.ok((out.faultReport?.invalidRecordIds ?? []).includes(String((hostile as { id: string }).id)), "rebuild: the faultReport's proven half is exactly the completed checker verdicts");
   // Escapes are never claimed consumed: the open scan reports them OPEN.
   const open = out.after.open.map((e) => e.escapeId);
   assert.ok(open.includes(ESC1), `rebuild: the escape is reported OPEN by the conservative scan (never claimed consumed): ${open.join(",")}`);
@@ -2185,4 +2192,98 @@ test("gr-i truncated after-fold rebuild (cycle-6 audit-B1 completeness): a PRIVI
   const clean = authorityRecompute([...escapeAtCycle1(), resolutionRecord(), resolutionAct(resolutionRecord(), ACT_R1)], EP, { isInvalid: () => false });
   assert.equal(clean.unknownValidity, null, "non-vacuity: clean recompute after the attack has no unknownValidity");
   assert.equal(clean.after.escapes.find((e) => e.escapeId === ESC1)?.state, "resolved", "non-vacuity: the clean fold still pairs resolution+act to resolved (the attack left no global taint)");
+});
+
+test("gr-i truncated after-fold rebuild, NO proven invalidity (cycle-6 double-check F1 boundary): the same cascading-field attack with isInvalid always false rebuilds with faultReport null and disprovenAuthority false — the proven claim is reinstated ONLY when the checker actually proved something", () => {
+  const cascadePastBound = (): void => {
+    let d = 0;
+    const mk = (): Parameters<typeof boundaryVerdict>[2] => ({
+      get ownerIdentity() {
+        d++;
+        if (d < 200) boundaryVerdict([], EP, mk());
+        return { authority: TTY, channelIsCharacterDevice: true };
+      },
+    });
+    boundaryVerdict([], EP, mk());
+  };
+  const hostile = {
+    ...resolutionRecord(),
+    get note(): string {
+      cascadePastBound();
+      return "owner widened scope for the vendored header";
+    },
+  } as unknown as EscapePrefixRecord;
+  const out = authorityRecompute([...escapeAtCycle1(), hostile], EP, { isInvalid: () => false });
+  assert.ok(out.after.integrityFaults.some((f) => /depth/.test(f.reason)), "precondition: the after-fold carried the depth refusal");
+  assert.equal(out.faultReport, null, "no checker verdict ⇒ the rebuild's proven half is empty ⇒ faultReport stays null");
+  assert.equal(out.disprovenAuthority, false, "no checker verdict ⇒ nothing disproven");
+  assert.notEqual(out.unknownValidity, null, "validity still UNKNOWN via F-V3 with the sentinel");
+  assert.match((out.unknownValidity?.checkedRecordIds ?? []).join(","), /depth-refusal/, "sentinel named even with no proven claim");
+});
+
+test("gr-i over-depth refusal NEVER throws on hostile record fields (cycle-6 double-check F2): the conservative open-scan reads are GUARDED — an escape event whose id getter THROWS, presented to an over-depth authorityRecompute call, yields the conservative refusal (blocking result + F-V3 handoff intact), never an exception escaping the exported API", () => {
+  // Reproduced pre-fix (node probe, cycle-6 double-check): the
+  // ENTRY refusal blockedRecompute -> openScanEntries read
+  // `r.kind`/`r.id` UNGUARDED, so a throwing getter escalated the
+  // over-depth REFUSAL into a thrown exception — losing the blocking
+  // result and the unknown-validity handoff, the exact never-throw
+  // contract cycle-2 T4 pinned for every other surface.
+  const hostileEscape = {
+    ...escapeAtCycle1()[0],
+    get id(): string {
+      throw new Error("hostile id getter");
+    },
+  } as unknown as EscapePrefixRecord;
+  let n = 0;
+  let captured: ReturnType<typeof authorityRecompute> | undefined;
+  let thrown: string | null = null;
+  const mk = (): Parameters<typeof boundaryVerdict>[2] => ({
+    get ownerIdentity() {
+      n++;
+      // Getters stop being read past the bound (an over-depth call
+      // returns blockingVerdict WITHOUT touching its carrier), so the
+      // deepest reachable getter read is n === MAX_GATE_DEPTH: at
+      // that frame GATE_DEPTH is already at the bound, and a nested
+      // authorityRecompute ENTERS over-bound -> the ENTRY refusal.
+      if (n < 64) boundaryVerdict([], EP, mk());
+      else if (captured === undefined) {
+        try {
+          captured = authorityRecompute([hostileEscape], EP, { isInvalid: () => false });
+        } catch (e) {
+          thrown = (e as Error).message;
+        }
+      }
+      return { authority: TTY, channelIsCharacterDevice: true };
+    },
+  });
+  boundaryVerdict([], EP, mk());
+  assert.equal(thrown, null, `the over-depth refusal must never throw (cycle-2 T4 never-throw contract): ${thrown}`);
+  assert.notEqual(captured, undefined, "the over-depth recompute call ran (and returned the refusal)");
+  const c = captured as ReturnType<typeof authorityRecompute>;
+  assert.equal(c.disprovenAuthority, false, "refusal: nothing proven");
+  assert.equal(c.faultReport, null, "refusal: no proven claim from a refusal");
+  assert.notEqual(c.unknownValidity, null, "refusal: validity UNKNOWN via F-V3 — the handoff survived the hostile getter");
+  assert.match((c.unknownValidity?.checkedRecordIds ?? []).join(","), /depth-refusal/, "refusal: the gate refusal is named on the handoff");
+  assert.ok(c.after.integrityFaults.length >= 1, "refusal: the depth fault is reported, never silent");
+  for (const e of c.after.open) {
+    assert.equal(e.state, "open", "refusal: every open-scan entry is OPEN by construction — nothing claimed consumed");
+  }
+  // NON-VACUITY: the same prefix at normal depth, and a clean
+  // over-depth refusal on a benign prefix, both behave normally.
+  const cleanDeep = (() => {
+    let m = 0;
+    let out: ReturnType<typeof authorityRecompute> | undefined;
+    const mk2 = (): Parameters<typeof boundaryVerdict>[2] => ({
+      get ownerIdentity() {
+        m++;
+        if (m < 64) boundaryVerdict([], EP, mk2());
+        else if (out === undefined) out = authorityRecompute(escapeAtCycle1(), EP, { isInvalid: () => false });
+        return { authority: TTY, channelIsCharacterDevice: true };
+      },
+    });
+    boundaryVerdict([], EP, mk2());
+    return out;
+  })();
+  assert.notEqual(cleanDeep?.unknownValidity, null, "non-vacuity: the benign over-depth refusal also carries the F-V3 handoff");
+  assert.ok(cleanDeep?.after.open.some((e) => e.escapeId === ESC1 && e.state === "open"), "non-vacuity: the benign refusal still reports ESC1 OPEN — the F2 guard did not degrade the scan for readable records");
 });

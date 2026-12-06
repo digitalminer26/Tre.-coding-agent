@@ -2708,14 +2708,30 @@ export function authorityRecompute(
   if (GATE_REFUSALS > refusalsAtEntry) {
     const afterRefused = after.integrityFaults.some((f) => /cycle-3 B2 depth/.test(f.reason));
     if (afterRefused) {
+      // cycle-6 double-check F1: the TRUNCATED after-fold proves
+      // nothing — so nothing fold-derived (the reopened comparison)
+      // may be claimed, and the pairing result is rebuilt
+      // conservatively (open scan, reopened []). But the checker
+      // loop COMPLETED BEFORE the fold: each invalidIds entry is a
+      // verdict the predicate returned successfully and is INDEPENDENT
+      // of the truncated pairing — suppressing it is laundering of a
+      // PROVEN fault (the same doctrine as the §14.12.3 checker-
+      // failure test: a checker fault never suppresses proven
+      // authority faults). docs/11:11043 reserves faultReport for
+      // PROVEN invalidity — which invalidIds is — so the proven
+      // claim rides the faultReport/disprovenAuthority channels with
+      // the fold-derived reopenedEscapeIds held at [].
       const openScan = openScanEntries(episodeId, prefix);
+      const proven = invalidIds.length > 0;
       return {
         before,
         after: { ...after, escapes: openScan, open: openScan },
         invalidRecordIds: invalidIds,
         reopened: [],
-        disprovenAuthority: false,
-        faultReport: null,
+        disprovenAuthority: proven,
+        faultReport: proven
+          ? { faultKind: "disproven-authority", episodeId, invalidRecordIds: invalidIds, reopenedEscapeIds: [] }
+          : null,
         unknownValidity: {
           faultKind: "checker-unavailable",
           episodeId,
@@ -2760,14 +2776,25 @@ function openScanEntries(episodeId: string, prefix: readonly EscapePrefixRecord[
   escapeId: string; episodeId: string; cycle: number; taskId: string; authId: string;
   state: "open"; resolvedBy: null; waivedBy: null; line: number;
 }[] {
+  // cycle-6 double-check F2: the NEVER-THROW contract applies to the
+  // REFUSAL path itself — this scan runs on hostile prefixes, so
+  // every field read is GUARDED (cycle-2 T4 doctrine: an unreadable
+  // field degrades to "", never a throw). An unguarded `r.kind`/
+  // `r.id` here threw out of the conservative refusal and defeated
+  // the entire point of the refusal (reproduced: an escape event
+  // with a throwing `id` getter escalated the over-depth refusal
+  // into an exception, losing both the blocking result and the
+  // F-V3 unknown-validity handoff). A degraded (unreadable) entry
+  // is still reported OPEN — an entry this conservative scan cannot
+  // fully read is the LEAST assumable state.
   return readablePrefix(prefix)
-    .filter((r) => raw_episode_of(r) === episodeId && r.kind === "scope-escape")
+    .filter((r) => raw_episode_of(r) === episodeId && safeKind(r) === "scope-escape")
     .map((r, line) => ({
-      escapeId: String((r as { id: string }).id),
+      escapeId: safeId(r),
       episodeId,
-      cycle: Number((r as { cycle?: number }).cycle ?? 0),
-      taskId: String((r as { taskId?: string }).taskId ?? ""),
-      authId: String((r as { authId?: string }).authId ?? ""),
+      cycle: (() => { const c = getField(r, "cycle"); return typeof c === "number" && Number.isFinite(c) ? c : 0; })(),
+      taskId: typeof getField(r, "taskId") === "string" ? String(getField(r, "taskId")) : "",
+      authId: typeof getField(r, "authId") === "string" ? String(getField(r, "authId")) : "",
       state: "open" as const,
       resolvedBy: null,
       waivedBy: null,
