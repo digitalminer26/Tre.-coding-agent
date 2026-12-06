@@ -1833,3 +1833,112 @@ test("gr-i cycle-3 G3 (BLOCKER) docs/11 §14.12.3 reported-never-silent: a Proxy
     assert.equal(v.integrityFaults.length, 0, "G3 non-vacuity: zero faults for a readable unknown key");
   }
 });
+
+/* ================= cycle-4 (terra-v3-B blockers) ================== */
+
+test("gr-i cycle-4 B1 (BLOCKER) docs/11:11016 + §14.12.3: a carrier whose assurance read FAILED is DURABLY unassuried — the SAME poisoned carrier in a FRESH verdict pass is refused BEFORE any further Get (throws-then-valid never verifies cross-pass), with exactly one cited blocking fault on every surface", () => {
+  // AUDIT FINDING B1 (terra-v3-B BLOCKER, reproduced against dist at
+  // 1a558bc): the cycle-3 G1 storage was PER-PASS — a getter that
+  // throws on read #1 then returns valid on read #2 verified cleanly
+  // in a fresh pass with ZERO faults: the failure evidence died with
+  // the pass while the carrier outlived it. Fix: a module-level
+  // WeakSet (FAILED_IDENTITY_CARRIERS) marks every carrier whose
+  // read/screening ever failed; the choke point consults it BEFORE
+  // touching the carrier (zero extra Gets — a poisoned getter is
+  // never granted a second look, nor a second chance to erase its
+  // own evidence).
+  let n = 0;
+  const carrier = {
+    get authority() { if (++n === 1) throw new Error("bad"); return TTY; },
+    channelIsCharacterDevice: true,
+  };
+  const v1 = boundaryVerdict([], EP, { ownerIdentity: carrier } as unknown as Parameters<typeof boundaryVerdict>[2]);
+  assert.equal(v1.cleanCloseAllowed, false, "B1 pass 1: the failed read blocks");
+  assert.equal(v1.ownerIdentityVerified, false, "B1 pass 1: unverified");
+  // THE cross-pass vector: SAME carrier, brand-new opts wrapper.
+  const v2 = boundaryVerdict([], EP, { ownerIdentity: carrier } as unknown as Parameters<typeof boundaryVerdict>[2]);
+  assert.equal(v2.cleanCloseAllowed, false, "B1 pass 2: durability — STILL blocked");
+  assert.equal(v2.ownerIdentityVerified, false, "B1 pass 2: unverified stays unverified");
+  assert.equal(v2.integrityFaults.length, 1, "B1 pass 2: exactly ONE fault (the durable fault REPLACES, never joins)");
+  assert.match(v2.integrityFaults[0]!.reason, /DURABLY UNASSURED|cycle-3 B1/, "B1 pass 2: the fault names the durable refusal");
+  assert.equal(n, 1, "B1: pass 2 ran ZERO further Gets on the carrier (refused before touching)");
+  // fold + obligation surfaces agree on the poisoned carrier
+  let m = 0;
+  const carrier2 = {
+    get authority() { if (++m === 1) throw new Error("bad"); return TTY; },
+    channelIsCharacterDevice: true,
+  };
+  boundaryVerdict([], EP, { ownerIdentity: carrier2 } as unknown as Parameters<typeof boundaryVerdict>[2]); // poison pass
+  const f = foldEscapeStates([], EP, { ownerIdentity: carrier2 } as unknown as Parameters<typeof boundaryVerdict>[2]);
+  assert.equal(f.ownerIdentityVerified, false, "B1 fold: durable refusal");
+  assert.ok(f.integrityFaults.some((x) => /DURABLY UNASSURED|cycle-3 B1/.test(x.reason)), "B1 fold: cited");
+  assert.equal(escapeObligationPending([], EP, { ownerIdentity: carrier2 } as unknown as Parameters<typeof boundaryVerdict>[2]), true, "B1 obligation: same gate blocks");
+  assert.equal(m, 1, "B1: the fold+obligation passes together ran NO further Get");
+});
+
+test("gr-i cycle-4 B2 (BLOCKER) docs/11 §14.12.3: an option getter that summons the gate AGAINST ITS OWN carrier mid-sanitization is refused fail closed — the OUTER pass carries a cited blocking fault, is unverified and un-clean (the discarded nested result cannot launder the attack), future passes of the carrier are durably refused, and a fresh-wrapper cascade is DEPTH-BOUNDED (no RangeError ever escapes an exported API)", () => {
+  // AUDIT FINDING B2 (terra-v3-B BLOCKER, reproduced against dist at
+  // 1a558bc): `get ownerIdentity() { boundaryVerdict([], ep, opts);
+  // return validIdentity; }` — the nested call hit a FRESH
+  // sanitization, its result was discarded by the getter, and the
+  // outer verdict came back verified=true, clean=true, ZERO faults:
+  // the gate was invoked mid-inspection and nothing was reported.
+  // Fix (a): an IN_FLIGHT_OPTS WeakSet — a reentrant same-carrier
+  // pass is refused WITHOUT re-reading the carrier and MARKS it; the
+  // outer pass consults the mark after its own sanitization and
+  // carries the REENTRY_FAULT (one blocking integrity fault via the
+  // X2 channel) + forced ownerIdentityVerified=false; the carrier
+  // joins FAILED_IDENTITY_CARRIERS so EVERY later pass is refused
+  // too (B1 doctrine: it lied once). Fix (b): MAX_GATE_DEPTH=64 on
+  // the exported gates bounds fresh-wrapper cascades — over-depth
+  // calls return a fully-formed BLOCKING verdict/fold without doing
+  // the work; the stack limit is never reached inside the module.
+  const identity = { authority: TTY, channelIsCharacterDevice: true };
+  let calls = 0;
+  const opts: Record<string, unknown> = {
+    get ownerIdentity() {
+      calls++;
+      if (calls <= 3) boundaryVerdict([], EP, opts as Parameters<typeof boundaryVerdict>[2]); // reenter, SAME carrier
+      return identity;
+    },
+  };
+  let v: ReturnType<typeof boundaryVerdict>;
+  try {
+    v = boundaryVerdict([], EP, opts as unknown as Parameters<typeof boundaryVerdict>[2]);
+  } catch (e) {
+    return assert.fail(`B2: the outer call THREW (${(e as Error).message}) — never crash`);
+  }
+  assert.equal(calls, 1, "B2: the getter ran ONCE — the reentrant pass never re-read the carrier");
+  assert.equal(v!.cleanCloseAllowed, false, "B2: the OUTER verdict is un-clean (the discarded nested result cannot launder the attack)");
+  assert.equal(v!.ownerIdentityVerified, false, "B2: an attacking carrier verifies NOTHING");
+  assert.equal(v!.integrityFaults.length, 1, "B2: exactly ONE blocking fault");
+  assert.match(v!.integrityFaults[0]!.reason, /cycle-3 B2/, "B2: the fault cites the reentry");
+  // DURABLE: every later pass of the attacking carrier is refused
+  const v3 = boundaryVerdict([], EP, opts as unknown as Parameters<typeof boundaryVerdict>[2]);
+  assert.equal(v3.cleanCloseAllowed, false, "B2 future pass: refused");
+  assert.equal(v3.ownerIdentityVerified, false, "B2 future pass: unverified forever");
+  assert.match(v3.integrityFaults[0]!.reason, /cycle-3 B2/, "B2 future pass: cited");
+  // (b) DEPTH BOUND: a fresh wrapper per level — a same-carrier
+  // guard cannot (and need not) refuse these; the duty is BOUNDED:
+  // the cascade stops at MAX_GATE_DEPTH and the outer call RETURNS
+  // (never a RangeError, never a hang).
+  let depth = 0;
+  const mk = (): Parameters<typeof boundaryVerdict>[2] => {
+    depth++;
+    return {
+      get ownerIdentity() {
+        if (depth < 600) boundaryVerdict([], EP, mk());
+        return identity;
+      },
+    } as Parameters<typeof boundaryVerdict>[2];
+  };
+  let outer: ReturnType<typeof boundaryVerdict> | null = null;
+  try {
+    outer = boundaryVerdict([], EP, mk());
+  } catch (e) {
+    return assert.fail(`B2 depth: RangeError/throw escaped the exported API (${(e as Error).constructor.name}) — the cascade must be BOUNDED`);
+  }
+  assert.ok(depth <= 66, `B2 depth: the cascade stopped at ${depth} (bound MAX_GATE_DEPTH=64, never 600)`);
+  assert.equal(outer!.cleanCloseAllowed, false, "B2 depth: the outermost verdict is BLOCKING (the truncated inner work never claims clean)");
+  assert.ok(outer!.integrityFaults.length >= 1, "B2 depth: reported, never silent");
+});

@@ -853,6 +853,19 @@ export function ownerIdentityAssuranceCheck(v: unknown): {
   identity: OwnerIdentitySnapshot | null;
 } {
   if (v === undefined) return { valid: false, fault: null, identity: null }; // absent: no assurance, no fault (the F-V1 unassured-consumption gate owns that case)
+  // cycle-3 B1 (BLOCKER, terra-v3-B audit on 1a12264): the CARRIER is
+  // the assurance subject — a carrier (object/function) whose
+  // assurance read or screening EVER failed is durably unassuried.
+  // The FIRST operation after the undefined early-return consults the
+  // module-level FAILED_IDENTITY_CARRIERS WeakSet and returns the
+  // blocking IDENTITY_DURABLE_FAULT WITHOUT TOUCHING THE CARRIER
+  // AGAIN — zero field reads, so a poisoned getter is never granted a
+  // second look (and never a second chance to erase its own evidence
+  // by succeeding later; docs/11:11016, §14.12.3 fail-closed +
+  // reported-never-silent).
+  if (v !== null && (typeof v === "object" || typeof v === "function") && FAILED_IDENTITY_CARRIERS.has(v)) {
+    return { valid: false, fault: IDENTITY_DURABLE_FAULT, identity: null };
+  }
   // cycle-3 G2 (BLOCKER): the shape screening itself must never throw.
   // A REVOKED Proxy answers `typeof` with "object" but throws on
   // almost every other operation — `Array.isArray(v)` propagated
@@ -867,6 +880,12 @@ export function ownerIdentityAssuranceCheck(v: unknown): {
   try {
     isArrayLike = Array.isArray(v);
   } catch {
+    // cycle-3 B1: a carrier that rejects the shape screening itself
+    // (a revoked Proxy) is a failed SCREENING — marked durably
+    // (WeakSet.add/has never trap, so marking is safe even here).
+    // (Array.isArray only ever throws on an object, but the guard is
+    // kept total for type-safety.)
+    if (v !== null && typeof v === "object") FAILED_IDENTITY_CARRIERS.add(v);
     return { valid: false, fault: IDENTITY_UNREADABLE_FAULT, identity: null };
   }
   if (v === null || typeof v !== "object" || isArrayLike) {
@@ -879,6 +898,10 @@ export function ownerIdentityAssuranceCheck(v: unknown): {
   const authority = getField(v, "authority");
   const channel = getField(v, "channelIsCharacterDevice");
   if (authority === UNREADABLE_FIELD || channel === UNREADABLE_FIELD) {
+    // cycle-3 B1: a FAILED READ is evidence about the carrier — mark
+    // it durably unassuried before returning (the check's last touch
+    // on the object; see FAILED_IDENTITY_CARRIERS).
+    FAILED_IDENTITY_CARRIERS.add(v);
     return { valid: false, fault: IDENTITY_NESTED_READ_FAULT, identity: null };
   }
   if (typeof authority !== "string" || channel !== true) {
@@ -912,6 +935,41 @@ const IDENTITY_NESTED_READ_FAULT: { recordId: string; reason: string } = Object.
 const IDENTITY_UNREADABLE_FAULT: { recordId: string; reason: string } = Object.freeze({
   recordId: "",
   reason: `supplied ownerIdentity is unreadable (the carrier itself rejects inspection — e.g. a revoked Proxy throws on the shape check) — an identity whose very existence cannot be screened carries NO assurance and must not crash the check, either intake door, or the pairing: BLOCKING fault, fail closed, reported (cycle-3 G2; the cycle-2 T3 lineage; docs/11:11016; §14.12.3 posture)`,
+});
+
+/**
+ * cycle-3 B1 (BLOCKER, terra-v3-B audit on 1a12264): the DURABLE
+ * failed-carrier registry. A carrier (object or function) whose
+ * assurance read or shape screening EVER failed inside {@link
+ * ownerIdentityAssuranceCheck} is added here — a WeakSet, so marking
+ * holds no strong reference and a garbage carrier costs nothing. The
+ * check's choke point consults it BEFORE any inspection: a marked
+ * carrier is unassuried in EVERY pass, not just the pass where the
+ * failure happened (the cycle-3 G1 per-pass storage ends with the
+ * pass; the CARRIER outlives it, and terra's ruling is that a failed
+ * read is evidence about the carrier, not about the pass —
+ * otherwise a hostile getter erases its own failure by being queried
+ * again in a fresh pass). MARKING RULE (deliberately narrow): only
+ * READ/screening failures mark (the IDENTITY_NESTED_READ_FAULT and
+ * IDENTITY_UNREADABLE_FAULT branches). A malformed-but-fully-readable
+ * carrier is a VALUE defect, not evidence about the carrier — a
+ * plain `{}` the caller later completes must still be able to
+ * verify. Lifetime: the marking is permanent for the carrier object
+ * (no recovery path exists by design: an object that lied once
+ * cannot be un-lied; the caller's only route to assurance is a
+ * FRESH carrier, which is trivially available and distinguishable).
+ * Marking/consulting NEVER touches the carrier (WeakSet operations
+ * are trap-free), so a poisoned getter records zero extra Gets.
+ */
+const FAILED_IDENTITY_CARRIERS = new WeakSet<object>();
+
+/** cycle-3 B1: the BLOCKING fault a durably-failed carrier answers
+ * with on every later pass — replaces (never joins) the per-pass
+ * read fault, so the carrier's failure still reaches each verdict
+ * exactly ONCE per pass. */
+const IDENTITY_DURABLE_FAULT: { recordId: string; reason: string } = Object.freeze({
+  recordId: "",
+  reason: `supplied ownerIdentity carrier is DURABLY UNASSURED — this very object previously FAILED its assurance read (a field getter threw or the carrier rejected screening), and a carrier whose inspection ever failed carries NO assurance in any later pass: the check refuses it BEFORE touching it again (zero further Gets): BLOCKING fault, fail closed, reported (cycle-3 B1; docs/11:11016 owner-identity assurance; §14.12.3 fail-closed + reported-never-silent)`,
 });
 
 /** The record kinds whose invalidity the disproven-authority rule
@@ -1301,7 +1359,36 @@ export function foldEscapeStates(
   episodeId: string,
   opts: EscapeFoldOptions = {},
 ): EscapeFold {
-  return foldEscapeStatesInternal(prefix, episodeId, verdictFoldOptions(opts));
+  // cycle-3 B2(b): recursion-depth bound. A fresh-wrapper option
+  // getter that calls the verdict API per level cannot be caught by
+  // a same-carrier guard — the duty is BOUNDED: at worst
+  // MAX_GATE_DEPTH nested gate entries, then this call returns a
+  // blocking fold WITHOUT doing the work, so the JS stack limit is
+  // never reached inside the module (no RangeError ever escapes an
+  // exported API; the probe's adversarial 600-level getter stops
+  // here). enterGate balances its own counter on refusal; the
+  // finally balances it on every completion path. LAUNDERING RULE
+  // (cycle-3 B2(b)): a refusal inside this call's own window (a
+  // fresh-wrapper getter cascade whose blocking results were
+  // discarded) decorates THIS fold BLOCKING, cited exactly once —
+  // the snapshot is taken BEFORE the option evaluation (the
+  // cascade runs inside verdictFoldOptions, below this line).
+  const refusalsAtEntry = GATE_REFUSALS;
+  if (!enterGate()) return blockingFold();
+  try {
+    const fold = foldEscapeStatesInternal(prefix, episodeId, verdictFoldOptions(opts));
+    if (GATE_REFUSALS > refusalsAtEntry && !citesDepthFault(fold.integrityFaults)) {
+      return {
+        ...fold,
+        errors: Object.freeze([...fold.errors, "fold refused: depth-bound evidence from this fold's own option evaluation — nested gate frames past the bound were refused and their blocking results discarded (cycle-3 B2 laundering rule; audit-4c F4)"]),
+        integrityFaults: Object.freeze([...fold.integrityFaults, depthFault()]),
+        ownerIdentityVerified: false,
+      };
+    }
+    return fold;
+  } finally {
+    GATE_DEPTH--;
+  }
 }
 
 /**
@@ -1632,12 +1719,18 @@ function foldEscapeStatesInternal(
       setState(target, r.kind === "scope-escape-resolution" ? { state: "resolved", resolvedBy: r.id } : { state: "waived", waivedBy: r.id });
     }
   }
+  // cycle-3 B2(a): a pass whose carrier re-entered the gate against
+  // it carries NO assurance — verified is forced false regardless of
+  // what the (sanitized) identity snapshot says; the REENTRY_FAULT
+  // already reached integrityFaults through the optionFaults channel
+  // (cycle-2 X2 injection), so nothing here double-pushes the fault.
+  const optsReentry = (opts as Record<symbol, unknown>)[OPTS_REENTRY] === true;
   return {
     escapes: entries,
     open: entries.filter((e) => e.state === "open"),
     errors,
     integrityFaults,
-    ownerIdentityVerified: identityAssurance.valid,
+    ownerIdentityVerified: identityAssurance.valid && !optsReentry,
   };
 }
 
@@ -1680,6 +1773,126 @@ const sanitizedOptionSnapshots = new WeakSet<object>();
  * reaches integrityFaults exactly ONCE per pass (the fold body is
  * the single origin — the stored fault object is the dedupe anchor). */
 const IDENTITY_FAILURE: unique symbol = Symbol("escapes:identity-failure");
+
+/** cycle-3 B2(a): tag on a sanitized snapshot whose RAW carrier was
+ * observed re-entering the gate mid-sanitization (see REENTRY_SEEN).
+ * The fold consumes it to force `ownerIdentityVerified === false` —
+ * a carrier that summons the gate against itself while being
+ * inspected carries no assurance, whatever its fields say (the
+ * REENTRY_FAULT itself travels the optionFaults channel so the
+ * fault reaches integrityFaults exactly once per pass). */
+const OPTS_REENTRY: unique symbol = Symbol("escapes:opts-reentry");
+
+/* ===================== cycle-3 B2: reentry + depth bounds ============
+ * AUDIT FINDING B2 (terra-v3-B BLOCKER, reproduced against dist at
+ * 1a12264): an options carrier whose OWN getter re-enters the gate
+ * with the SAME opts mid-sanitization produced a nested pass hostile
+ * code discards, while the OUTER verdict closed CLEAN and VERIFIED
+ * with zero faults; and fresh-wrapper recursion (a NEW opts per
+ * level) survived only because the module swallowed a RangeError at
+ * ~1467 levels. Two bounds, both required:
+ *  (a) SAME-CARRIER reentrancy: IN_FLIGHT_OPTS holds the raw caller
+ *      opts for the duration of its sanitization (try/finally — a
+ *      throw-out never leaks the marker). A pass that finds its raw
+ *      opts already in flight IS a reentrant pass: it is marked in
+ *      REENTRY_SEEN and gets its OWN blocking sanitization result
+ *      (the nested caller may discard it — that is its business);
+ *      when the OUTER sanitization finishes it finds the mark and
+ *      carries the blocking fault ITSELF (one fault, cited cycle-3
+ *      B2) and forces the pass unverified/un-clean. REENTRY_SEEN is
+ *      consumed (WeakSet delete) at the check, so a legitimate
+ *      LATER non-reentrant pass on the same object is unaffected.
+ *  (b) RECURSION DEPTH: a WeakSet cannot bound fresh-wrapper
+ *      recursion (every level is a new object), so every exported
+ *      verdict/fold/obligation/door entry increments a module-level
+ *      counter and decrements it in try/finally. Past the cap the
+ *      call returns a fully-formed BLOCKING verdict object WITHOUT
+ *      doing the work — adversarial unbounded nesting is bounded,
+ *      REPORTED, and never reaches the stack limit (no RangeError is
+ *      ever generated inside the module; §14.12.3 reported-not-
+ *      crashed). Internal helpers take the already-sanitized
+ *      snapshot (foldEscapeStatesInternal) and never double-count.
+ */
+const IN_FLIGHT_OPTS = new WeakSet<object>();
+const REENTRY_SEEN = new WeakSet<object>();
+let GATE_DEPTH = 0;
+const MAX_GATE_DEPTH = 64;
+
+/** The blocking fault a reentrant same-carrier pass returns, and the
+ * (identically cited) fault the OUTER pass carries. */
+const REENTRY_FAULT: { recordId: string; reason: string } = Object.freeze({
+  recordId: "",
+  reason: `fold options carrier re-entered the gate during its own sanitization (a getter on the options object called the verdict API with the SAME opts carrier mid-pass) — an options object that summons the gate against itself while being inspected is ADVERSARIAL: the pass carries NO assurance, clean closure is BLOCKED: fail closed, reported (cycle-3 B2 reentrancy; docs/11 §14.12.3 posture)`,
+});
+
+/** Count of gate refusals EVER produced by the depth bound. An
+ * exported call snapshots it on entry and compares on exit: a
+ * refusal that happened DURING this call's own option evaluation
+ * (somewhere in its subtree, through a getter that nested the
+ * verdict API in fresh wrappers and discarded the blocking results)
+ * is evidence THIS call was spawned by an adversarial cascade — the
+ * call it belongs to carries the depth fault too (B2 laundering
+ * rule: a parent that outsourced its option evaluation past the
+ * bound never reports clean on the truncated subtree's behalf). */
+let GATE_REFUSALS = 0;
+
+/** The blocking fault an over-depth call returns (cycle-3 B2(b)). */
+const DEPTH_FAULT: { recordId: string; reason: string } = Object.freeze({
+  recordId: "", reason: `verdict API recursion depth exceeded the bound (MAX_GATE_DEPTH=${MAX_GATE_DEPTH}) — unbounded nesting through option getters is adversarial and is BOUNDED fail closed: this call returns a BLOCKING verdict WITHOUT doing the work, reported, and the stack limit is never reached (no RangeError is generated inside the module) (cycle-3 B2 depth; docs/11 §14.12.3 posture)` });
+function depthFault(): { recordId: string; reason: string } {
+  return DEPTH_FAULT;
+}
+
+/** TRUE iff a fault set already cites the depth bound (the dedupe
+ * anchor: the depth evidence reaches any result EXACTLY ONCE —
+ * nested gate frames inside this call's own window already carry
+ * their fault through the fold's fault list, so only the FIRST
+ * citing frame appends). */
+function citesDepthFault(faults: readonly { reason: string }[]): boolean {
+  return faults.some((f) => /cycle-3 B2 depth/.test(f.reason));
+}
+
+/** Enter an exported gate: TRUE when the call may proceed (the
+ * counter is already incremented and MUST be released with
+ * `GATE_DEPTH--` in a finally block); FALSE when the depth bound is
+ * exceeded (the counter was incremented and released here — the
+ * caller returns the blocking verdict untouched by the work). */
+function enterGate(): boolean {
+  GATE_DEPTH++;
+  if (GATE_DEPTH > MAX_GATE_DEPTH) {
+    GATE_DEPTH--;
+    GATE_REFUSALS++; // evidence for every enclosing call (laundering rule)
+    return false;
+  }
+  return true;
+}
+
+/** Fully-formed BLOCKING verdict object for an over-depth
+ * boundaryVerdict (cycle-3 B2(b) — every channel fail closed). */
+function blockingVerdict(): ReturnType<typeof boundaryVerdict> {
+  const f = depthFault();
+  return {
+    needsOwner: true,
+    cleanCloseAllowed: false,
+    appendable: true,
+    openEscapeIds: [],
+    blockingReasons: [`verdict API recursion depth bound exceeded: ${f.reason} (audit-4c F4 — an integrity fault is never permission to close clean)`],
+    integrityFaults: [f],
+    ownerIdentityVerified: false,
+  };
+}
+
+/** Fully-formed BLOCKING fold for an over-depth foldEscapeStates. */
+function blockingFold(): EscapeFold {
+  const f = depthFault();
+  return {
+    escapes: [],
+    open: [],
+    errors: [`verdict API recursion depth bound exceeded — fold refused (cycle-3 B2 depth; docs/11 §14.12.3 posture)`],
+    integrityFaults: [f],
+    ownerIdentityVerified: false,
+  };
+}
 
 /**
  * Build the SANITIZED internal-options snapshot from a caller's
@@ -1730,6 +1943,63 @@ function verdictFoldOptions(opts: EscapeFoldOptions | undefined | null): Interna
   if (typeof opts === "object" && opts !== null && sanitizedOptionSnapshots.has(opts)) {
     return opts as InternalEscapeFoldOptions;
   }
+  // cycle-3 B2(a): SAME-CARRIER reentrancy guard. If the RAW caller
+  // opts is already being sanitized by an OUTER pass, this pass IS
+  // the reentrant one: mark it (the outer checks after its own
+  // sanitization) and return a BLOCKING sanitization result WITHOUT
+  // re-reading the carrier (a re-read would run the hostile getter
+  // again). The nested caller may discard this result — the MARK is
+  // what the outer carries.
+  if (typeof opts === "object" && opts !== null) {
+    // cycle-3 B2(a) durable refusal: a carrier IN FLIGHT right now
+    // (this pass IS the reentrant one) or marked REENTRY_SEEN by an
+    // earlier attack (B1 doctrine: an object that lied once cannot
+    // be un-lied — every later pass is refused too). In both cases
+    // the gate short-circuits WITHOUT touching the carrier (zero
+    // Gets — the hostile getter is never granted another look).
+    if (IN_FLIGHT_OPTS.has(opts) || REENTRY_SEEN.has(opts)) {
+      REENTRY_SEEN.add(opts);
+      const blocked: InternalEscapeFoldOptions = Object.assign(Object.create(null), {
+        optionFaults: Object.freeze([REENTRY_FAULT]),
+      }) as InternalEscapeFoldOptions;
+      sanitizedOptionSnapshots.add(blocked);
+      return blocked;
+    }
+    IN_FLIGHT_OPTS.add(opts); // held for the duration; released in the finally below
+  }
+  try {
+    const snapshot = verdictFoldOptionsInner(opts);
+    // cycle-3 B2(a) CARRY: the nested reentrant pass was refused and
+    // its blocking result may have been discarded by the hostile
+    // getter — the OUTER pass is the one the caller sees, so AFTER
+    // its own sanitization the outer consults the reentry mark, and
+    // if the carrier re-entered the gate against it: (1) the carrier
+    // is marked REENTRY_SEEN FOREVER (every future pass takes the
+    // durable-refusal branch above) and joins
+    // FAILED_IDENTITY_CARRIERS (a carrier that attacked the gate is
+    // durably unassuried — cycle-3 B1 doctrine), (2) THIS pass
+    // carries the REENTRY_FAULT on its optionFaults channel (→ one
+    // blocking integrity fault via the cycle-2 X2 fold injection,
+    // never lost to a discarded nested result), and (3) the pass is
+    // tagged OPTS_REENTRY so the fold forces ownerIdentityVerified
+    // === false. Fail closed, reported.
+    if (typeof opts === "object" && opts !== null && REENTRY_SEEN.delete(opts)) {
+      FAILED_IDENTITY_CARRIERS.add(opts);
+      REENTRY_SEEN.add(opts);
+      (snapshot as { optionFaults?: readonly { recordId: string; reason: string }[] }).optionFaults =
+        Object.freeze([
+          ...(Array.isArray(snapshot.optionFaults) ? snapshot.optionFaults : []),
+          REENTRY_FAULT,
+        ]);
+      (snapshot as Record<symbol, unknown>)[OPTS_REENTRY] = true;
+    }
+    return snapshot;
+  } finally {
+    if (typeof opts === "object" && opts !== null) IN_FLIGHT_OPTS.delete(opts);
+  }
+}
+
+function verdictFoldOptionsInner(opts: EscapeFoldOptions | undefined | null): InternalEscapeFoldOptions {
   // audit-5c4 R3(c): an explicit null/undefined/primitive opts (a JS
   // caller ignoring types) normalizes to {} — never a throw (the
   // module's reported-not-thrown posture).
@@ -1928,6 +2198,10 @@ export function escapeObligationPending(
   episodeId: string,
   opts: EscapeFoldOptions = {},
 ): boolean {
+  // cycle-3 B2(b): depth-bound refusal — an over-depth obligation
+  // call is TRUE (fail closed: an unread obligation stays pending).
+  if (!enterGate()) return true;
+  try {
   // cycle-3 F1: the SANITIZED snapshot options serve BOTH the fold
   // and the gate — the helper never re-reads the caller's raw opts
   // carrier either (single sanitization, snapshot-only consumers).
@@ -1938,6 +2212,9 @@ export function escapeObligationPending(
     fold.integrityFaults.length > 0 ||
     consumptionIdentityUnassured(fold, sanitized)
   );
+  } finally {
+    GATE_DEPTH--;
+  }
 }
 
 /**
@@ -1982,6 +2259,20 @@ export function boundaryVerdict(
   episodeId: string,
   opts: EscapeFoldOptions = {},
 ): { needsOwner: boolean; cleanCloseAllowed: boolean; appendable: true; openEscapeIds: readonly string[]; blockingReasons: readonly string[]; integrityFaults: readonly { recordId: string; reason: string }[]; ownerIdentityVerified: boolean } {
+  // cycle-3 B2(b): recursion-depth bound (see foldEscapeStates) —
+  // an over-depth verdict call returns a fully-formed BLOCKING
+  // verdict without doing the work; the stack limit is never
+  // reached inside the module. LAUNDERING RULE: this call also
+  // snapshots the global refusal counter — if any gate refusal
+  // happened inside this call's window (a getter nested the verdict
+  // API in fresh wrappers and DISCARDED the blocking results), the
+  // evidence belongs to this call too: the verdict is decorated
+  // BLOCKING (a parent that outsourced option evaluation past the
+  // bound never reports clean on the truncated subtree's behalf;
+  // citesDepthFault keeps the citation EXACTLY ONCE per result).
+  const refusalsAtEntry = GATE_REFUSALS;
+  if (!enterGate()) return blockingVerdict();
+  try {
   // cycle-3 F1: ONE sanitized snapshot feeds the fold AND the gate —
   // consumptionIdentityUnassured reads the snapshot, never the
   // caller's raw opts carrier (the single-read guarantee, cycle-3 F1).
@@ -2007,6 +2298,25 @@ export function boundaryVerdict(
       `owner identity unverified — consumption not assurable: escape(s) ${consumed} were consumed with no OwnerIdentity supplied (docs/11:11016 "the authority is the episode owner's (§14.7)" is positive assurance; pairing without intake identity proves nothing — audit-5c4 F-V1, fail closed)`,
     );
   }
+  // cycle-3 B2(b) laundering rule: a depth refusal inside this
+  // call's window (nested fresh-wrapper gates whose BLOCKING
+  // results the getters discarded) belongs to THIS call too: the
+  // verdict is decorated BLOCKING with the depth fault cited EXACTLY
+  // ONCE (citesDepthFault dedupes — the innermost completing frame
+  // is the one that appends; every frame above it just sees the
+  // fault riding along and does not double-cite).
+  if (GATE_REFUSALS > refusalsAtEntry && !citesDepthFault(fold.integrityFaults)) {
+    blockingReasons.push(`depth-bound evidence from this call's own option evaluation: ${depthFault().reason} (audit-4c F4 — an integrity fault is never permission to close clean)`);
+    return {
+      needsOwner: true,
+      cleanCloseAllowed: false,
+      appendable: true,
+      openEscapeIds: fold.open.map((e) => e.escapeId),
+      blockingReasons,
+      integrityFaults: Object.freeze([...fold.integrityFaults, depthFault()]),
+      ownerIdentityVerified: false,
+    };
+  }
   return {
     needsOwner,
     cleanCloseAllowed: !needsOwner,
@@ -2016,6 +2326,9 @@ export function boundaryVerdict(
     integrityFaults: fold.integrityFaults,
     ownerIdentityVerified: fold.ownerIdentityVerified,
   };
+  } finally {
+    GATE_DEPTH--;
+  }
 }
 
 /**
