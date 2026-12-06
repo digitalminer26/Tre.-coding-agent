@@ -3016,6 +3016,11 @@ export function produceDeferralRefusal(
   }
   const tailCheck = validateActiveTailCitation(
     {
+      // F1 (audit of daee2af): the drained episode is part of the
+      // citation — a chain view spliced from another episode (or a
+      // view whose episode differs from the episode being drained)
+      // refuses here, not by producer convention.
+      episodeId: input.episodeId,
       submissionId: input.submissionId,
       receiptId: input.receiptId,
       viaDeferralId: resolved.tail.id,

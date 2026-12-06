@@ -357,38 +357,39 @@ const D1 = U("def1");
 const D2 = U("def2");
 const D3 = U("def3");
 
-const chainOf = (...spec: { id: string; deferralOf: string | null; submissionId?: string; receiptId?: string }[]): DeferralChainEntry[] =>
+const chainOf = (...spec: { id: string; deferralOf: string | null; submissionId?: string; receiptId?: string; episodeId?: string }[]): DeferralChainEntry[] =>
   spec.map((s) => ({
     id: s.id,
     receiptId: s.receiptId ?? "rcpt-1",
     submissionId: s.submissionId ?? "sub-1",
     deferralOf: s.deferralOf,
+    episodeId: s.episodeId ?? "ep-1",
   }));
 
 test("gr-l-tail-minimal (C3-F2): single-link chain — the citation of the only deferral is the tail", () => {
   const chain = chainOf({ id: D1, deferralOf: null });
-  const r = validateActiveTailCitation({ submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D1 }, chain);
+  const r = validateActiveTailCitation({ episodeId: "ep-1", submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D1 }, chain);
   assert.equal(r.ok, true);
 });
 
 test("gr-l-tail-minimal: re-deferral — the SUCCESSOR is the tail; citing the predecessor is stale lineage", () => {
   const chain = chainOf({ id: D1, deferralOf: null }, { id: D2, deferralOf: D1 });
-  const good = validateActiveTailCitation({ submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D2 }, chain);
+  const good = validateActiveTailCitation({ episodeId: "ep-1", submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D2 }, chain);
   assert.equal(good.ok, true, "the tail citation admits (both shapes feed this one validator)");
-  const stale = validateActiveTailCitation({ submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D1 }, chain);
+  const stale = validateActiveTailCitation({ episodeId: "ep-1", submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D1 }, chain);
   assert.deepEqual(stale, { ok: false, reason: "not-tail" }, "non-tail citation refused (schema:11184)");
 });
 
 test("gr-l-tail-minimal: citation of a missing id / foreign submission / drifting receipt refuses", () => {
   const chain = chainOf({ id: D1, deferralOf: null }, { id: D2, deferralOf: D1 });
-  assert.deepEqual(validateActiveTailCitation({ submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: "D9" }, chain), { ok: false, reason: "no-such-deferral" });
-  assert.deepEqual(validateActiveTailCitation({ submissionId: "sub-OTHER", receiptId: "rcpt-1", viaDeferralId: D2 }, chain), { ok: false, reason: "submission-mismatch" });
-  assert.deepEqual(validateActiveTailCitation({ submissionId: "sub-1", receiptId: "rcpt-WRONG", viaDeferralId: D2 }, chain), { ok: false, reason: "receipt-mismatch" }, "receipt-to-filing lineage checkable end to end");
+  assert.deepEqual(validateActiveTailCitation({ episodeId: "ep-1", submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: "D9" }, chain), { ok: false, reason: "no-such-deferral" });
+  assert.deepEqual(validateActiveTailCitation({ episodeId: "ep-1", submissionId: "sub-OTHER", receiptId: "rcpt-1", viaDeferralId: D2 }, chain), { ok: false, reason: "submission-mismatch" });
+  assert.deepEqual(validateActiveTailCitation({ episodeId: "ep-1", submissionId: "sub-1", receiptId: "rcpt-WRONG", viaDeferralId: D2 }, chain), { ok: false, reason: "receipt-mismatch" }, "receipt-to-filing lineage checkable end to end");
 });
 
 test("gr-l-tail-minimal: a branched chain (two deferrals, same deferralOf) has NO derivable tail — fail closed", () => {
   const chain = chainOf({ id: D1, deferralOf: null }, { id: D2, deferralOf: D1 }, { id: D3, deferralOf: D1 });
-  assert.deepEqual(validateActiveTailCitation({ submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D2 }, chain), { ok: false, reason: "deferral-branch" });
+  assert.deepEqual(validateActiveTailCitation({ episodeId: "ep-1", submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D2 }, chain), { ok: false, reason: "deferral-branch" });
 });
 
 test("gr-l-tail-minimal: a broken chain (non-first null / missing predecessor) refuses", () => {
@@ -403,8 +404,8 @@ test("def-cycle2 P-M (audit cycle 2): a duplicate deferral id ANYWHERE in the vi
   // citing subA's d1 ADMITTED over a corrupt view. Both directions now
   // fail closed with the dedicated reason.
   const forked = chainOf({ id: D1, deferralOf: null }, { id: D1, deferralOf: null, submissionId: "sub-B" });
-  assert.deepEqual(validateActiveTailCitation({ submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D1 }, forked), { ok: false, reason: "duplicate-entry-id" }, "the shadowing view never adjudicates");
-  assert.deepEqual(validateActiveTailCitation({ submissionId: "sub-B", receiptId: "rcpt-1", viaDeferralId: D1 }, forked), { ok: false, reason: "duplicate-entry-id" }, "the shadowed citation fails CLOSED, not with a misleading mismatch");
+  assert.deepEqual(validateActiveTailCitation({ episodeId: "ep-1", submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D1 }, forked), { ok: false, reason: "duplicate-entry-id" }, "the shadowing view never adjudicates");
+  assert.deepEqual(validateActiveTailCitation({ episodeId: "ep-1", submissionId: "sub-B", receiptId: "rcpt-1", viaDeferralId: D1 }, forked), { ok: false, reason: "duplicate-entry-id" }, "the shadowed citation fails CLOSED, not with a misleading mismatch");
   assert.deepEqual(resolveChain(forked, "sub-1"), { ok: false, reason: "duplicate-entry-id" }, "resolveChain screens the FULL view, not just the filtered members");
   // The report form (the validatePrefixIntegrity precedent): counts
   // and first-appearance order across submissions.
@@ -419,19 +420,44 @@ test("def-cycle2 P-M (audit cycle 2): a duplicate deferral id ANYWHERE in the vi
   assert.deepEqual(validateDeferralViewIntegrity(chainOf({ id: D1, deferralOf: null }, { id: D2, deferralOf: D1 })), { ok: true }, "a clean view reports ok");
 });
 
-test("def-cycle2 P-J (audit cycle 2, pin): the minimal chain view is episode-blind BY DESIGN — single-episode slicing is the producer's contract (S5 append order is the log's truth; ts is advisory)", () => {
-  // The documented step-1 scope: this view carries NO episodeId field;
-  // a cross-episode splice of SAME-submission records is admitted here
-  // and refused upstream only if the producer slices the prefix per
-  // episode (the schema's one-episode-per-chain rule). Pinned so a
-  // future edit cannot silently widen the validator's assumptions —
-  // if episode-awareness is ever wanted it must arrive as an explicit
-  // episodeId field in DeferralChainEntry + append-side validation.
-  const cross: DeferralChainEntry[] = [
-    { id: D1, receiptId: "rcpt-1", submissionId: "sub-1", deferralOf: null },
-    { id: D2, receiptId: "rcpt-1", submissionId: "sub-1", deferralOf: D1 },
+test("def-cycle3 F1/F2 (audit of daee2af): the ONE-EPISODE rule is ENFORCED, not assumed — a cross-episode splice refuses in both entry points", () => {
+  // F1 (medium): pre-fix the view carried no episodeId at all, so a
+  // splice of SAME-submission records from TWO episodes derived a
+  // tail from foreign-episode lineage (the "producer slices per
+  // episode" claim was tested by nothing — the old P-J fixture had
+  // no episode fields at all). Now the view carries each record's
+  // episodeId (wire Envelope) and both entry points refuse a view
+  // spanning two episodes, in either check order.
+  const spliced: DeferralChainEntry[] = [
+    { id: D1, episodeId: "ep-1", receiptId: "rcpt-1", submissionId: "sub-1", deferralOf: null },
+    { id: D2, episodeId: "ep-2", receiptId: "rcpt-1", submissionId: "sub-1", deferralOf: D1 },
   ];
-  assert.equal(validateActiveTailCitation({ submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D2 }, cross).ok, true);
+  assert.deepEqual(
+    validateActiveTailCitation({ episodeId: "ep-1", submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D2 }, spliced),
+    { ok: false, reason: "mixed-episode" },
+    "a tail built across two episodes never adjudicates",
+  );
+  assert.deepEqual(resolveChain(spliced, "sub-1"), { ok: false, reason: "mixed-episode" }, "resolveChain enforces it too");
+  // The CITING record's episode is bound: a clean single-episode
+  // view cited from ANOTHER episode is the same structural lie.
+  const clean = chainOf({ id: D1, deferralOf: null }, { id: D2, deferralOf: D1 });
+  assert.deepEqual(
+    validateActiveTailCitation({ episodeId: "ep-OTHER", submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D2 }, clean),
+    { ok: false, reason: "mixed-episode" },
+    "a terminal record in ep-OTHER cannot cite ep-1's chain",
+  );
+  // Positive controls: same-episode citation still admits; the empty
+  // view (no chain to cross) keeps its own failure modes.
+  assert.equal(validateActiveTailCitation({ episodeId: "ep-1", submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D2 }, clean).ok, true);
+  assert.equal(validateDeferralViewIntegrity(spliced).ok, false, "the report form flags the splice");
+  assert.equal(validateDeferralViewIntegrity(clean).ok, true);
+  // Producer boundary (input.episodeId binds the drained episode):
+  // draining episode ep-2 over an ep-1 chain refuses, produces nothing.
+  const res = produceDeferralRefusal(
+    drainInput("unused", { episodeId: "ep-2", chain: clean }),
+    { takenIds: new Set<string>() },
+  );
+  assert.deepEqual(res, { status: "tail-invalid", reason: "mixed-episode" }, "no refusal record on foreign-episode lineage");
 });
 
 /* ================= C4-F1: the drain producer + class vectors ========== */
@@ -614,20 +640,20 @@ test("m11-chain F8 (audit cycle 1): a chain member with a DIFFERENT receipt is a
   // cross-submission splice or laundered chain.
   const spliced = chainOf({ id: D1, deferralOf: null }, { id: D2, deferralOf: D1, receiptId: "rcpt-EVIL" });
   assert.deepEqual(
-    validateActiveTailCitation({ submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D1 }, spliced),
+    validateActiveTailCitation({ episodeId: "ep-1", submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D1 }, spliced),
     { ok: false, reason: "chain-receipt-mismatch" },
     "a foreign receipt ANYWHERE in the view poisons the whole chain (even citing the innocent root)",
   );
   // Citing the spliced member with ITS receipt is also refused — the
   // chain's ORIGINAL receipt (the first member's) is the anchor.
   assert.deepEqual(
-    validateActiveTailCitation({ submissionId: "sub-1", receiptId: "rcpt-EVIL", viaDeferralId: D2 }, spliced),
+    validateActiveTailCitation({ episodeId: "ep-1", submissionId: "sub-1", receiptId: "rcpt-EVIL", viaDeferralId: D2 }, spliced),
     { ok: false, reason: "chain-receipt-mismatch" },
     "the citation receipt anchors to the chain root, never to the spliced member",
   );
   // Positive control: a uniform-receipt chain still admits the tail.
   assert.deepEqual(
-    validateActiveTailCitation({ submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D2 }, chainOf({ id: D1, deferralOf: null }, { id: D2, deferralOf: D1 })).ok,
+    validateActiveTailCitation({ episodeId: "ep-1", submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D2 }, chainOf({ id: D1, deferralOf: null }, { id: D2, deferralOf: D1 })).ok,
     true,
   );
 });
