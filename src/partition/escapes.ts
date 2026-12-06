@@ -223,6 +223,21 @@ const ESCAPE_WIRE_FIELDS: readonly string[] = Object.freeze([
  * evidence.
  */
 export function validateEscapeRecord(rec: unknown): { ok: boolean; errors: string[] } {
+  // cycle-2 T4 (CONFIRMED DEFECT): the doc promised a never-throws
+  // door but a hostile RECORD defeated it — `{ get kind(){ throw } }`
+  // (or any field getter that throws) propagated out of the shape
+  // read. The ENTIRE body now runs under one guard: an access
+  // failure IS a shape failure (an unreadable record is not a
+  // conforming record), refused fail closed and reported — the door
+  // never throws (docs/11 §14.12.3 posture).
+  try {
+    return validateEscapeRecordInner(rec);
+  } catch {
+    return { ok: false, errors: ["wire shape: the supplied scope-escape record has an UNREADABLE record field (a field getter threw) — refused fail closed, reported (cycle-2 T4; the door never throws — docs/11 §14.12.3 posture)"] };
+  }
+}
+
+function validateEscapeRecordInner(rec: unknown): { ok: boolean; errors: string[] } {
   const errors: string[] = [];
   if (rec === null || typeof rec !== "object" || Array.isArray(rec)) {
     return { ok: false, errors: ["wire shape: the supplied scope-escape record is not a plain object"] };
@@ -313,6 +328,22 @@ function resolutionShapeErrors(rec: object): string[] {
 }
 
 export function validateResolution(
+  rec: unknown,
+  prefix: readonly EscapePrefixRecord[],
+  opts: EscapeFoldOptions = {},
+): { ok: boolean; errors: string[] } {
+  // cycle-2 T4 (never-throw door): a hostile RECORD (a throwing
+  // field getter) or a hostile PREFIX entry escaping into matching
+  // must refuse fail closed, never propagate. One guard over the
+  // whole body — an access failure is a refusal with a cited error.
+  try {
+    return validateResolutionInner(rec, prefix, opts);
+  } catch {
+    return { ok: false, errors: ["wire shape: the supplied scope-escape-resolution record (or its prefix path) has an UNREADABLE record field (a field getter threw) — refused fail closed, reported (cycle-2 T4; the door never throws — docs/11 §14.12.3 posture)"] };
+  }
+}
+
+function validateResolutionInner(
   rec: unknown,
   prefix: readonly EscapePrefixRecord[],
   opts: EscapeFoldOptions = {},
@@ -445,6 +476,20 @@ function waiverShapeErrors(rec: object): string[] {
 }
 
 export function validateWaiver(
+  rec: unknown,
+  prefix: readonly EscapePrefixRecord[],
+  opts: EscapeFoldOptions = {},
+): { ok: boolean; errors: string[] } {
+  // cycle-2 T4 (never-throw door): see validateResolution — one
+  // guard over the whole body, an access failure is a cited refusal.
+  try {
+    return validateWaiverInner(rec, prefix, opts);
+  } catch {
+    return { ok: false, errors: ["wire shape: the supplied scope-escape-waiver record (or its prefix path) has an UNREADABLE record field (a field getter threw) — refused fail closed, reported (cycle-2 T4; the door never throws — docs/11 §14.12.3 posture)"] };
+  }
+}
+
+function validateWaiverInner(
   rec: unknown,
   prefix: readonly EscapePrefixRecord[],
   opts: EscapeFoldOptions = {},
@@ -768,21 +813,79 @@ function foldCheckerFaults(
  * dereferenced `opts.ownerIdentity.authority` and threw
  * TypeError on a null identity, R3).
  */
-export function ownerIdentityAssuranceCheck(v: unknown): { valid: boolean; fault: { recordId: string; reason: string } | null } {
-  if (v === undefined) return { valid: false, fault: null }; // absent: no assurance, no fault (the F-V1 unassured-consumption gate owns that case)
-  const wellFormed =
-    v !== null && typeof v === "object" && !Array.isArray(v) &&
-    typeof (v as { authority?: unknown }).authority === "string" &&
-    (v as { channelIsCharacterDevice?: unknown }).channelIsCharacterDevice === true;
-  if (wellFormed) return { valid: true, fault: null };
-  return {
-    valid: false,
-    fault: {
-      recordId: "",
-      reason: `supplied ownerIdentity is malformed (a well-formed OwnerIdentity is a non-null object with a string authority and channelIsCharacterDevice === true) — it can carry NO assurance and must not crash the pairing: BLOCKING fault, fail closed, reported (audit-5c4 R3; docs/11:11016; §14.12.3 posture)`,
-    },
-  };
+/** The SANITIZED identity snapshot a valid check produces (cycle-2
+ * T3): a plain null-prototype object holding the two verified field
+ * VALUES — consumers (the pairing, the doors) use the snapshot and
+ * never re-read the caller's carrier, so a stateful or hostile
+ * getter cannot throw a second time inside the check's consumers. */
+export interface OwnerIdentitySnapshot {
+  readonly authority: string;
+  readonly channelIsCharacterDevice: true;
 }
+
+/**
+ * audit-5c4 R3 (docs/11:11016 + §14.10.3 R6; fail-closed, reported,
+ * NEVER thrown — the module posture): a SUPPLIED ownerIdentity is
+ * usable assurance only when well-formed: a non-null non-array
+ * OBJECT with a string `authority` and `channelIsCharacterDevice`
+ * STRICTLY true. Anything else (null, a primitive, an array, `{}`,
+ * a non-string authority, channelIsCharacterDevice not true) is
+ * SUPPLIED-BUT-MALFORMED: it can verify nothing, so it yields a
+ * BLOCKING integrity fault naming the malformed option AND
+ * `ownerIdentityVerified: false` — never a crash (HEAD's pairing
+ * dereferenced `opts.ownerIdentity.authority` and threw
+ * TypeError on a null identity, R3).
+ * cycle-2 T3 (CONFIRMED DEFECT): the field reads THEMSELVES were
+ * unguarded — `{ get authority(){ throw } }` (or the same on
+ * `channelIsCharacterDevice`) threw out of the CHECK itself at both
+ * intake doors and in pairing, bypassing every R3 guard. Both nested
+ * reads now run under {@link getField}; ANY read failure is
+ * malformed-with-fault ("nested read failed", citing the R3/doors-R3
+ * lineage — an identity whose fields cannot be read carries no more
+ * assurance than `{}`). On success the check returns a SANITIZED
+ * snapshot ({@link OwnerIdentitySnapshot}) and every consumer (the
+ * fold's pairing, the doors) uses the snapshot values, never a
+ * second Get on the caller's object.
+ */
+export function ownerIdentityAssuranceCheck(v: unknown): {
+  valid: boolean;
+  fault: { recordId: string; reason: string } | null;
+  identity: OwnerIdentitySnapshot | null;
+} {
+  if (v === undefined) return { valid: false, fault: null, identity: null }; // absent: no assurance, no fault (the F-V1 unassured-consumption gate owns that case)
+  if (v === null || typeof v !== "object" || Array.isArray(v)) {
+    return { valid: false, fault: IDENTITY_MALFORMED_FAULT, identity: null };
+  }
+  // cycle-2 T3: BOTH nested field reads are guarded. A throwing
+  // getter is a malformed identity (unreadable fields carry no
+  // assurance), reported fail closed — never a crash at the check,
+  // at either door, or in pairing.
+  const authority = getField(v, "authority");
+  const channel = getField(v, "channelIsCharacterDevice");
+  if (authority === UNREADABLE_FIELD || channel === UNREADABLE_FIELD) {
+    return { valid: false, fault: IDENTITY_NESTED_READ_FAULT, identity: null };
+  }
+  if (typeof authority !== "string" || channel !== true) {
+    return { valid: false, fault: IDENTITY_MALFORMED_FAULT, identity: null };
+  }
+  // Sanitized snapshot (null prototype, verified values copied) —
+  // consumers never touch the caller's carrier again.
+  const identity: OwnerIdentitySnapshot = Object.assign(Object.create(null), {
+    authority,
+    channelIsCharacterDevice: true as const,
+  });
+  return { valid: true, fault: null, identity };
+}
+
+const IDENTITY_MALFORMED_FAULT: { recordId: string; reason: string } = Object.freeze({
+  recordId: "",
+  reason: `supplied ownerIdentity is malformed (a well-formed OwnerIdentity is a non-null object with a string authority and channelIsCharacterDevice === true) — it can carry NO assurance and must not crash the pairing: BLOCKING fault, fail closed, reported (audit-5c4 R3; docs/11:11016; §14.12.3 posture)`,
+});
+
+const IDENTITY_NESTED_READ_FAULT: { recordId: string; reason: string } = Object.freeze({
+  recordId: "",
+  reason: `supplied ownerIdentity is malformed — a nested field read FAILED (authority or channelIsCharacterDevice is a getter that threw: "nested read failed") — an identity whose fields cannot be read carries NO assurance and must not crash the check, either intake door, or the pairing: BLOCKING fault, fail closed, reported (cycle-2 T3; the audit-5c4 R3 / audit-5c5 doors-R3 lineage; docs/11:11016; §14.12.3 posture)`,
+});
 
 /** The record kinds whose invalidity the disproven-authority rule
  * names (docs/11:11043: "a resolution/waiver's owner-act"). */
@@ -957,11 +1060,16 @@ function pairEscapeActs(prefixIn: readonly EscapePrefixRecord[], opts: InternalE
     // NEVER dereference it (HEAD threw TypeError on null). The fold
     // adds the blocking malformed-identity fault (R3(a)).
     if (opts.ownerIdentity !== undefined) {
-      if (!ownerIdentityAssuranceCheck(opts.ownerIdentity).valid) {
+      // cycle-2 T3: the pairing consumes the SANITIZED snapshot the
+      // check returns — it never re-reads opts.ownerIdentity's
+      // fields, so a stateful/hostile getter cannot throw a second
+      // time inside the pairing.
+      const identityCheck = ownerIdentityAssuranceCheck(opts.ownerIdentity);
+      if (!identityCheck.valid || identityCheck.identity === null) {
         errors.push(`act "${actId}" / record "${rec.id}": the supplied ownerIdentity is malformed — no assurance to pair against, consumption refused fail closed (audit-5c4 R3; docs/11:11016); the fold reports the malformed identity as a BLOCKING integrity fault`);
         continue;
       }
-      const oi = opts.ownerIdentity;
+      const oi = identityCheck.identity;
       if (rec.authority !== oi.authority) {
         errors.push(`act "${actId}" / record "${rec.id}": record authority "${String(rec.authority)}" !== the episode owner authority "${oi.authority}" (§14.14.4, docs/11:11016 — the authority is the episode owner's) — consumption refused (audit-4c F1b)`);
         continue;
@@ -1045,7 +1153,10 @@ function openEscapeAt(upto: readonly EscapePrefixRecord[], escapeId: string | un
 }
 
 function raw_episode_of(r: EscapePrefixRecord): string {
-  return typeof r.episodeId === "string" ? r.episodeId : "";
+  // cycle-2 T4: guarded read — a throwing `episodeId` getter never
+  // propagates out of a traversal (reads as "" = no episode match).
+  const v = getField(r, "episodeId");
+  return typeof v === "string" ? v : "";
 }
 
 /**
@@ -1074,6 +1185,64 @@ function isRecordView(r: unknown): r is EscapePrefixRecord {
  * so no path helper ever dereferences hostile input (audit-4c4). */
 function readablePrefix(prefix: readonly EscapePrefixRecord[]): EscapePrefixRecord[] {
   return prefix.filter(isRecordView);
+}
+
+/* ============ guarded FIELD reads (cycle-2 T3/T4) ================== */
+
+/** Sentinel returned by {@link getField} when the read itself threw
+ * (a hostile getter on a record/identity field — the cycle-2 T4
+ * class). A record may legitimately hold `undefined`/`null` values;
+ * only a THROWN read maps to this sentinel, so guards never invent
+ * values nor swallow them silently. */
+const UNREADABLE_FIELD: unique symbol = Symbol("escapes:unreadable-field");
+
+/** Read ONE property of a hostile object under guard (cycle-2 T4;
+ * the {@link readablePrefix} posture extended from ENTRIES to
+ * FIELD reads): a throwing getter yields the {@link UNREADABLE_FIELD}
+ * sentinel instead of propagating — callers then fail closed
+ * (refuse/drop+report), never crash. Reading a field ONCE is the
+ * contract; stateful getters that throw on a LATER read are handled
+ * by the per-record try/catch wrappers around the traversals. */
+function getField(obj: unknown, key: string | symbol): unknown {
+  try {
+    return (obj as Record<string, unknown>)[key as string];
+  } catch {
+    return UNREADABLE_FIELD;
+  }
+}
+
+/** Guarded `id` read (cycle-2 T4): a non-string/unreadable id
+ * degrades to "" (never a throw, never a fabricated id). */
+function safeId(r: unknown): string {
+  const v = getField(r, "id");
+  return typeof v === "string" ? v : "";
+}
+
+/** Guarded `kind` read (cycle-2 T4): unreadable/non-string ⇒ "". */
+function safeKind(r: unknown): string {
+  const v = getField(r, "kind");
+  return typeof v === "string" ? v : "";
+}
+
+/** Every field name the fold/pairing traversal may touch on a
+ * record (cycle-2 T4 screening list). */
+const TRAVERSED_FIELDS: readonly string[] = Object.freeze([
+  "schema", "id", "ts", "episodeId", "kind", "cycle", "taskId", "authId",
+  "paths", "evidenceRef", "escapeId", "decision", "authority", "note",
+  "effectRecordIds", "payload", "payloadDigest", "channel", "sessionRef", "op",
+]);
+
+/** True iff EVERY traversed field of `r` reads without throwing
+ * (cycle-2 T4). A record with an unreadable field is EXCLUDED from
+ * the fold like a non-record entry — but, unlike an entry that was
+ * never a record, it is a record the log HOLDS and the fold cannot
+ * read: that is an integrity fault (audit-4c F4 rule-(a) posture),
+ * reported, never silent. */
+function recordFieldsReadable(r: object): boolean {
+  for (const k of TRAVERSED_FIELDS) {
+    if (getField(r, k) === UNREADABLE_FIELD) return false;
+  }
+  return true;
 }
 
 /**
@@ -1137,22 +1306,88 @@ function foldEscapeStatesInternal(
   // reported fault (the R2 doctrine, docs/11 §14.12.3).
   const invalidHandoff = normalizeInvalidIds(opts.invalidIds);
   const invalid = invalidHandoff.ids;
-  // cycle-2 X1 hardening: a DUCK-TYPED Set-like may still throw from
-  // has() — a membership test that explodes means the handoff read
-  // NOTHING (skip nothing) and is reported as a blocking fault below.
-  let membershipFault: { recordId: string; reason: string } | null = null;
-  const removes = (id: unknown): boolean => {
-    if (membershipFault !== null) return false;
-    if (invalid.size === 0) return false;
-    try {
-      return invalid.has(typeof id === "string" ? id : String(id));
-    } catch {
-      membershipFault = { recordId: "", reason: "invalidIds handoff's has() threw mid-scan — the proven-invalid skip is aborted (nothing skipped) and the unreadable handoff is a BLOCKING fault, never a crash (cycle-2 X1; docs/11 §14.12.3 posture)" };
-      return false;
-    }
-  };
+  // cycle-2 T4: FIELD screening (the readablePrefix posture extended
+  // to record FIELDS) — a record holding a throwing getter is
+  // EXCLUDED from the fold like a non-record entry, and REPORTED as
+  // an integrity fault (a record the log holds and the fold cannot
+  // read is the audit-4c F4 rule-(a) definition, never silent). Every
+  // downstream traversal (pairing, shape doors, state loop, the
+  // P7 report) then reads only screened records.
   const readable = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
-  const live = readable.filter((r) => !removes(r.id) && raw_episode_of(r) === episodeId);
+  const screened: EscapePrefixRecord[] = [];
+  const fieldFaults: { recordId: string; reason: string }[] = [];
+  for (const r of readable) {
+    if (recordFieldsReadable(r)) {
+      screened.push(r);
+    } else {
+      fieldFaults.push({
+        recordId: safeId(r),
+        reason: `record has an unreadable field (a field getter threw) — excluded from the fold like a non-record entry and BLOCKING: a record the log holds that the fold cannot read is never permission to close clean (cycle-2 T4; audit-4c F4 rule-(a) posture; docs/11 §14.12.3)`,
+      });
+    }
+  }
+  // cycle-2 T1 (BLOCKER fix): materialize ONE guarded membership
+  // decision per readable record BEFORE filtering — a SINGLE scan,
+  // the per-id boolean snapshotted. The HEAD double-scan (filter
+  // pass + P7 report pass each calling has()) dropped records the
+  // report pass never saw: with a has() that threw on its 2nd call,
+  // the filter had already removed the record, the report pass then
+  // threw on its OWN has() call after the one-time fault check, and
+  // the verdict came back CLEAN with the escape silently gone. A
+  // stateful size getter escaped the same way. Now: the size read and
+  // every has() call are guarded; if ANY guard fails ALL decisions
+  // are DISCARDED and ALL records RETAINED (the skip does not
+  // happen) with ONE blocking X1 membership fault; the P7 skip
+  // report is generated from the SAME immutable snapshot — never a
+  // second has().
+  let membershipFault: { recordId: string; reason: string } | null = null;
+  const membership = new Map<EscapePrefixRecord, boolean>();
+  if (invalidHandoff.fault === null) {
+    // The size read is guarded too (a STATEFUL size getter — returns
+    // once, throws the next time — escaped HEAD's unguarded
+    // `invalid.size === 0` test outside the try). The preliminary
+    // read is one Get; each per-record read runs inside that
+    // record's own guard, so a mid-scan size explosion discards the
+    // partial snapshot exactly like a has() explosion.
+    try {
+      void (invalid as { size?: unknown }).size;
+    } catch {
+      membershipFault = { recordId: "", reason: "invalidIds handoff's size getter threw — the proven-invalid skip is aborted (all records retained, nothing skipped) and the unreadable handoff is a BLOCKING fault, never a crash (cycle-2 T1/X1; docs/11 §14.12.3 posture)" };
+    }
+    if (membershipFault === null) {
+      for (const r of screened) {
+        try {
+          const sz = Number((invalid as { size?: unknown }).size) || 0;
+          if (sz === 0) {
+            membership.set(r, false);
+            continue;
+          }
+          const id = safeId(r); // guarded id read (T4) fed to the guarded has()
+          const decision = invalid.has(id);
+          if (decision) {
+            // STABILITY GUARD (cycle-2 T1): the DECISION is the first
+            // read (the report is generated from the snapshot, NEVER
+            // from this re-read); this second read only proves the
+            // handoff is STABLE at the decision point — a stateful
+            // Set-like that throws (or flips) on the confirming read
+            // can certify no removal, so the WHOLE snapshot is
+            // discarded and nothing is skipped.
+            if (invalid.has(id) !== decision) {
+              membership.clear();
+              membershipFault = { recordId: "", reason: "invalidIds handoff's has() returned DIFFERENT answers for one id on consecutive reads — a stateful membership handoff certifies nothing: all decisions discarded, all records retained (the skip does not happen), ONE BLOCKING fault, never a crash (cycle-2 T1/X1; docs/11 §14.12.3 posture)" };
+              break;
+            }
+          }
+          membership.set(r, decision);
+        } catch {
+          membership.clear(); // DISCARD ALL decisions — skip does not happen
+          membershipFault = { recordId: "", reason: "invalidIds handoff's size/has() read threw mid-scan — the proven-invalid skip is aborted (all records retained, nothing skipped) and the unreadable handoff is a BLOCKING fault, never a crash; the drop-then-report double scan that let a record vanish silently is closed by this single-scan snapshot (cycle-2 T1/X1; docs/11 §14.12.3 posture)" };
+          break;
+        }
+      }
+    }
+  }
+  const live = screened.filter((r) => membership.get(r) !== true && raw_episode_of(r) === episodeId);
   const pairing = pairEscapeActs(live, opts);
   const errors: string[] = [...pairing.errors];
   if (readable.length < prefix.length) {
@@ -1209,16 +1444,26 @@ function foldEscapeStatesInternal(
   // consumed escapes reopen); only SILENT removal is refused. An
   // id that removed nothing (not in this episode's prefix) is not
   // a fault: nothing vanished.
-  // cycle-2 X1: a mid-scan has() explosion (membershipFault) is itself
-  // reported fail closed.
+  // cycle-2 T1: an aborted membership scan (size/has() threw) is ONE
+  // blocking fault — the snapshot was discarded, nothing skipped.
   if (membershipFault !== null) {
     integrityFaults.push(membershipFault);
-    errors.push("invalidIds has() threw mid-scan — skip aborted, BLOCKING fault, fail closed (cycle-2 X1)");
+    errors.push("invalidIds membership read failed — skip aborted, all records retained, BLOCKING fault, fail closed (cycle-2 T1/X1)");
   }
-  if (invalid.size > 0 && membershipFault === null) {
+  // cycle-2 T4: unreadable-field records are blocking faults (their
+  // exclusion is reported, never silent).
+  if (fieldFaults.length > 0) {
+    integrityFaults.push(...fieldFaults);
+    errors.push(`${fieldFaults.length} record(s) hold unreadable fields (throwing getters) — excluded from the fold like non-record entries, BLOCKING faults, fail closed (cycle-2 T4)`);
+  }
+  // T1: the P7 skip report is generated from the SAME immutable
+  // membership snapshot (`membership`), never a second has() call —
+  // the double-scan this replaces dropped records the report pass
+  // never saw.
+  if (membershipFault === null && membership.size > 0) {
     const reportedSkip = new Set<string>();
-    for (const r of readable) {
-      if (raw_episode_of(r) !== episodeId || !removes(r.id) || reportedSkip.has(r.id)) continue;
+    for (const r of screened) {
+      if (membership.get(r) !== true || raw_episode_of(r) !== episodeId || reportedSkip.has(r.id)) continue;
       reportedSkip.add(r.id);
       integrityFaults.push({
         recordId: String(r.id),
@@ -1328,62 +1573,168 @@ function foldEscapeStatesInternal(
 
 /* ===================== obligation predicates ========================= */
 
+/** The option keys the fold consumes (cycle-2 T2(c)): these — and
+ * ONLY these — are read even when supplied NON-enumerable. A
+ * handoff a caller defined non-enumerable (e.g.
+ * `Object.defineProperty(o,"checkerFaults",{value:[...],enumerable:false})`)
+ * IS a supplied handoff: the HEAD spread ignored it SILENTLY
+ * (spread copies own-ENUMERABLE only) — an unreadable/ignored
+ * checkerFaults or identity handoff must not license a clean claim
+ * (docs/11 §14.12.3, the R2 doctrine), so the snapshot build reads
+ * recognized keys from the FULL own-key set (enumerable or not). */
+const RECOGNIZED_OPTION_KEYS: readonly string[] = Object.freeze([
+  "invalidIds",
+  "ownerIdentity",
+  "checkerFaults",
+]);
+
+/** WeakSet tagging OUR sanitized snapshots (cycle-2 T2): verdict APIs
+ * may pass an already-sanitized snapshot through
+ * {@link verdictFoldOptions} a second time (boundaryVerdict →
+ * foldEscapeStates applies it twice); re-sanitizing would discard the
+ * LOCALLY generated optionFaults the first pass injected. A tagged
+ * snapshot is returned untouched (the tag is unforgeable —
+ * WeakSet membership cannot be faked from the caller's side, so the
+ * T2(d) stuffed-optionFaults discard stays unconditional for raw
+ * caller objects). */
+const sanitizedOptionSnapshots = new WeakSet<object>();
+
 /**
- * audit-5c4 F-V2: strip the internal digest-trust bypass from
- * caller-supplied options before an authoritative fold. The public
- * {@link EscapeFoldOptions} no longer declares `trustActDigests`,
- * but a hostile caller can stuff the property in at runtime (JS
- * does not enforce types) — so the verdict APIs delete it before
- * folding. The digest re-derivation gate (§14.10.3, records.ts:750)
- * is unconditional on every authoritative path.
+ * Build the SANITIZED internal-options snapshot from a caller's
+ * opts (cycle-2 T2 rewrite of the cycle-2 X2 guard; audit-5c4
+ * F-V2/R1 strip preserved). Rules, in order:
+ *  - the carrier is enumerated via a GUARDED
+ *    `Reflect.ownKeys` — the full OWN key set, strings AND SYMBOLS,
+ *    enumerable or not. `Object.keys` was the X2 defect's second
+ *    half: it hides symbol keys, so `{ [Symbol("x")]: <throwing
+ *    getter> }` escaped the per-key guard entirely (R2 doctrine: an
+ *    options object with a key the gate cannot read is an unreadable
+ *    option — BLOCKING, never silently absent);
+ *  - every own key (recognized or not; string or symbol) is read
+ *    under guard via its own descriptor (`get` for accessors,
+ *    `value` for data properties): a THROWING GETTER ON ANY OWN KEY
+ *    yields a blocking optionFaults entry;
+ *  - non-enumerable OWN RECOGNIZED keys are read too (above) so a
+ *    supplied handoff is never silently ignored; unrecognized
+ *    non-enumerable keys with readable values are IGNORED (matching
+ *    spread semantics for unknown keys), but a throwing getter on
+ *    ANY of them still faults;
+ *  - inherited keys are NEVER READ: `Reflect.ownKeys` is own-only,
+ *    so a getter defined on `Object.prototype.ownerIdentity` is not
+ *    the caller's option — it counts as ABSENT (no value, no fault;
+ *    reading another object's accessor would invent an option the
+ *    caller never supplied). Without an identity the F-V1 verdict
+ *    gate keeps blocking any consumption, so nothing fails open;
+ *  - `trustActDigests` is STRIPPED UNCONDITIONALLY (F-V2/R1 — the
+ *    flag never reaches the fold through this path; a throwing
+ *    trustActDigests getter still produces its fault);
+ *  - a caller-stuffed `optionFaults` is DISCARDED UNCONDITIONALLY
+ *    (cycle-2 T2(d)/MINOR: the channel is INTERNAL — stuffing fake
+ *    blocking faults was a forgery vector; only LOCALLY generated
+ *    faults are injected, and locally generated ones are never lost:
+ *    the stuffed value is dropped BEFORE any key is read/copyied,
+ *    the snapshot's own channel is built fresh below);
+ *  - the result is a NULL-PROTOTYPE object (`Object.create(null)`)
+ *    holding ONLY guarded copies — from here on the fold, pairing,
+ *    and every verdict helper consume the snapshot and NEVER
+ *    re-dereference the raw caller object.
  */
 function verdictFoldOptions(opts: EscapeFoldOptions | undefined | null): InternalEscapeFoldOptions {
+  // Double-application guard: a snapshot we sanitized already is
+  // returned untouched (its locally generated optionFaults must
+  // survive a second pass — boundaryVerdict/escapeObligationPending
+  // pass their sanitized opts through foldEscapeStates which applies
+  // this function again).
+  if (typeof opts === "object" && opts !== null && sanitizedOptionSnapshots.has(opts)) {
+    return opts as InternalEscapeFoldOptions;
+  }
   // audit-5c4 R3(c): an explicit null/undefined/primitive opts (a JS
   // caller ignoring types) normalizes to {} — never a throw (the
   // module's reported-not-thrown posture).
-  // cycle-2 X2 (CONFIRMED DEFECT): the HEAD spread `{...opts}`
-  // PERFORMS a Get on every own enumerable property, so a hostile
-  // options object with a getter that THROWS (on ownerIdentity,
-  // checkerFaults, invalidIds — any key) made foldEscapeStates,
-  // boundaryVerdict, boundaryNeedsOwner and escapeObligationPending
-  // propagate the raw getter error — the module's never-throw
-  // posture, broken. And treating the unreadable option as merely
-  // ABSENT would be fail-OPEN (an unreadable checkerFaults handoff
-  // must not license a clean claim, docs/11 §14.12.3 — the R2 rule).
-  // The sound half: read each key inside its own guard; an unreadable
-  // key yields NO option value AND a BLOCKING option fault that rides
-  // to the fold body via `optionFaults` and lands in
-  // integrityFaults (reported, never dropped, never a crash).
-  let raw: Record<string, unknown>;
+  let raw: Record<string | symbol, unknown>;
   try {
-    raw = opts !== null && typeof opts === "object" ? opts as Record<string, unknown> : {};
+    raw = opts !== null && typeof opts === "object" ? opts as Record<string | symbol, unknown> : {};
   } catch {
     raw = {};
   }
-  const o: Record<string, unknown> = {};
+  const o: Record<string | symbol, unknown> = Object.create(null); // sanitized snapshot (null prototype)
   const optionFaults: { recordId: string; reason: string }[] = [];
-  let keys: string[];
+  let keys: (string | symbol)[];
   try {
-    keys = Object.keys(raw);
+    // cycle-2 T2(a): own keys INCLUDING symbols (Object.keys hid
+    // symbol-keyed throwing getters from the X2 guard).
+    keys = Reflect.ownKeys(raw);
   } catch {
     keys = [];
-    optionFaults.push({ recordId: "", reason: "fold options object is unreadable (its own key enumeration threw) — no option can be read, BLOCKING fault, fail closed (cycle-2 X2; docs/11 §14.12.3 posture)" });
+    optionFaults.push({ recordId: "", reason: "fold options object is unreadable (its own key enumeration threw) — no option can be read, BLOCKING fault, fail closed (cycle-2 T2/X2; docs/11 §14.12.3 posture)" });
   }
   for (const key of keys) {
-    let value: unknown;
+    // T2(d): the internal optionFaults channel is NEVER copied from
+    // the caller — a stuffed value is discarded before anything else
+    // (no fake blocking fault enters; locals are appended below).
+    if (key === "optionFaults") continue;
+    // Read through the DESCRIPTOR (cycle-2 T2): a data property is
+    // taken as-is (no Get performed); an accessor's get() runs under
+    // guard. The descriptor read itself is guarded too.
+    let desc: PropertyDescriptor | undefined;
     try {
-      value = raw[key];
+      desc = Object.getOwnPropertyDescriptor(raw, key);
     } catch {
-      optionFaults.push({ recordId: "", reason: `fold option "${String(key)}" is unreadable (its getter threw) — an option the gate cannot read carries NO assurance and is a BLOCKING fault, never a crash and never silently treated as absent (cycle-2 X2; docs/11 §14.12.3 posture, the audit-5c4 R2 rule applied to option reads)` });
+      desc = undefined;
+    }
+    if (desc === undefined) {
+      // key vanished between enumeration and descriptor read (a
+      // hostile Proxy): unreadable — fault if recognized, ignore
+      // otherwise (non-Proxy objects cannot reach here).
+      if (typeof key === "string" && RECOGNIZED_OPTION_KEYS.includes(key)) {
+        optionFaults.push({ recordId: "", reason: `fold option "${String(key)}" is unreadable (its descriptor read threw) — an option the gate cannot read carries NO assurance and is a BLOCKING fault, never a crash and never silently treated as absent (cycle-2 T2; docs/11 §14.12.3 posture, the audit-5c4 R2 rule applied to option reads)` });
+      }
       continue;
     }
-    // F-V2/R1 strip is UNCONDITIONAL (audit-5c4 X2 must not weaken
-    // it: the flag never reaches the fold through this path, and a
-    // throwing trustActDigests getter still produces its fault).
+    let value: unknown;
+    let readable: boolean;
+    if ("get" in desc || "set" in desc) {
+      // ONE guarded Get through the descriptor (never a second Get:
+      // a stateful getter that throws on a LATER read must not turn
+      // a successful first read into a lost value).
+      readable = false;
+      try {
+        value = desc.get ? desc.get.call(raw) : undefined;
+        readable = true;
+      } catch {
+        value = undefined;
+      }
+    } else {
+      value = desc.value;
+      readable = true;
+    }
+    const recognized = typeof key === "string" && RECOGNIZED_OPTION_KEYS.includes(key);
+    if (!readable) {
+      // T2(a) doctrine: a throwing getter on ANY own key — recognized
+      // or not, enumerable or not, string or symbol — is an unreadable
+      // option: BLOCKING fault (an options object whose key you
+      // cannot read is unreadable; R2 posture, never silent).
+      optionFaults.push({ recordId: "", reason: `fold option "${String(key)}" is unreadable (its getter threw) — an option the gate cannot read carries NO assurance and is a BLOCKING fault, never a crash and never silently treated as absent (cycle-2 T2/X2; docs/11 §14.12.3 posture, the audit-5c4 R2 rule applied to option reads)` });
+      continue;
+    }
+    // F-V2/R1 strip is UNCONDITIONAL: the flag never reaches the
+    // fold through this path.
     if (key === "trustActDigests") continue;
-    o[key] = value;
+    // Unrecognized keys: only ENUMERABLE readable ones ride along
+    // (matching the old spread's behavior for unknown keys — the
+    // fold ignores them; non-enumerable unknown keys keep being
+    // ignored now that every OWN key still passed its guard).
+    // Recognized keys (enumerable or NOT — T2(c)) are copied so a
+    // supplied handoff can never be silently ignored.
+    if (recognized || desc.enumerable === true) {
+      o[key] = value;
+    }
   }
+  // T2(d): ONLY locally generated faults are injected (a stuffed
+  // caller channel was discarded above; local faults are appended
+  // here so none is lost).
   if (optionFaults.length > 0) o.optionFaults = Object.freeze(optionFaults);
+  sanitizedOptionSnapshots.add(o); // double-application guard (see above)
   return o as InternalEscapeFoldOptions;
 }
 
@@ -1563,14 +1914,18 @@ export function roundUncleanForever(
  * evidence; the digest is the self-disprovable half).
  */
 export function ownerActDigestValid(act: EscapePrefixRecord): boolean {
-  if (act.kind !== "owner-act" || typeof act.op !== "string") return false;
-  if (typeof act.payloadDigest !== "string" || !isSha256Hex(act.payloadDigest)) return false;
-  // audit-4c F5: the contract above promises FALSE ON ANY MISMATCH —
-  // a payload the canonicalizer REFUSES (undefined, a bare NaN, a
-  // lone surrogate, depth beyond the cap — `tre-canonical-json/1`
-  // throws CanonError) is the extreme mismatch and must return
-  // false, not throw. HEAD called the canonicalizer bare and threw.
+  // cycle-2 T4 (audit v2-b finding 4): the FIELD READS THEMSELVES are
+  // inside the guard — a hostile `act` with a throwing `kind`/`op`/
+  // `payloadDigest` getter must return false (the extreme mismatch),
+  // never throw out of the documented false-on-mismatch contract.
   try {
+    if (act.kind !== "owner-act" || typeof act.op !== "string") return false;
+    if (typeof act.payloadDigest !== "string" || !isSha256Hex(act.payloadDigest)) return false;
+    // audit-4c F5: the contract above promises FALSE ON ANY MISMATCH —
+    // a payload the canonicalizer REFUSES (undefined, a bare NaN, a
+    // lone surrogate, depth beyond the cap — `tre-canonical-json/1`
+    // throws CanonError) is the extreme mismatch and must return
+    // false, not throw. HEAD called the canonicalizer bare and threw.
     return ownerActPayloadDigest(act.op, act.payload) === act.payloadDigest;
   } catch {
     return false;

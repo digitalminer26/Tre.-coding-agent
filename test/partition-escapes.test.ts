@@ -1080,7 +1080,7 @@ test("gr-i cycle-2 X1 docs/11 §14.12.3 posture (R2 doctrine applied to invalidI
     assert.equal(v.needsOwner, true, `${name}: a malformed proven-invalid handoff blocks`);
     assert.equal(v.cleanCloseAllowed, false, `${name}: never closes clean`);
     assert.ok(v.integrityFaults.length >= 1, `${name}: the malformation is a REPORTED fault`);
-    assert.match(v.blockingReasons.join("\n"), /cycle-2 X1/, `${name}: the fault cites the X1 hardening`);
+    assert.match(v.blockingReasons.join("\n"), /cycle-2 (T1\/)?X1/, `${name}: the fault cites the X1 hardening`);
     assert.equal(boundaryNeedsOwner(resolvedPrefix, EP, opts), true, `${name}: same gate`);
     assert.equal(escapeObligationPending(resolvedPrefix, EP, opts), true, `${name}: same gate`);
     // The skip does NOT happen: no record vanished, the waiver still
@@ -1130,12 +1130,12 @@ test("gr-i cycle-2 X2 docs/11 §14.12.3 posture (the R2 rule applied to option R
     const v: ReturnType<typeof boundaryVerdict> = boundaryVerdict([], EP, opts); // never throws (X2)
     assert.equal(v.needsOwner, true, `${key}: an option the gate cannot read blocks`);
     assert.equal(v.cleanCloseAllowed, false, `${key}: never a silent absent`);
-    assert.match(v.blockingReasons.join("\n"), /cycle-2 X2/, `${key}: cites the X2 hardening`);
+    assert.match(v.blockingReasons.join("\n"), /cycle-2 (T2\/)?X2/, `${key}: cites the X2 hardening`);
     assert.equal(boundaryNeedsOwner(resolvedPrefix, EP, opts), true, `${key}: same gate`);
     assert.equal(escapeObligationPending(resolvedPrefix, EP, opts), true, `${key}: same gate`);
     const fold: ReturnType<typeof foldEscapeStates> = foldEscapeStates(resolvedPrefix, EP, opts); // never throws
     assert.equal(fold.ownerIdentityVerified, false, `${key}: an unreadable identity is no assurance`);
-    assert.ok(fold.integrityFaults.some((f) => f.reason.includes("cycle-2 X2")), `${key}: the fold carries the unreadable-option fault`);
+    assert.ok(fold.integrityFaults.some((f) => /cycle-2 (T2\/)?X2/.test(f.reason)), `${key}: the fold carries the unreadable-option fault`);
     // Doors never throw either (their pairing runs under the same
     // guarded option read). For `ownerIdentity` the door REFUSES
     // (audit-5c5 doors-R3: an unreadable identity carrier cannot
@@ -1264,4 +1264,209 @@ test("gr-i audit-5c5 doors-R3 docs/11:11016 + §14.7: an intake door fed a malfo
   // Absent identity: documented pairing-free door semantics stand
   // (the verdict gate owns the consumption-assurance gap, F-V1).
   assert.equal(validateWaiver(wv, escapeAtCycle1()).ok, true, "absent identity: door matching semantics unchanged");
+});
+
+/* =================== cycle-2 T-round (terra audit v2-b on 25b543b) =================== */
+
+test("gr-i cycle-2 T1 (BLOCKER) docs/11 §14.12.3 + audit-4c3 P7: a mid-scan membership throw NEVER drops a record and NEVER closes clean — the drop-then-report double scan is replaced by ONE guarded snapshot scan; a real Set keeps P7 skip semantics", () => {
+  // CONFIRMED BLOCKER (reviewer repro against dist at 25b543b): the
+  // invalidIds filter pass dropped the record on has()===true, then
+  // the P7 REPORT pass performed a SECOND has() scan which threw
+  // AFTER the one-time fault check — the escape vanished AND the
+  // verdict came back cleanCloseAllowed:true with no fault at all.
+  // Fix (escapes.ts fold): materialize ONE guarded membership
+  // decision per readable record BEFORE filtering (single scan; the
+  // per-id boolean is snapshotted); guard the size read and every
+  // has() call; ANY guard failure discards ALL decisions, retains
+  // ALL records (the skip does not happen), emits ONE blocking
+  // T1/X1 fault; the P7 skip report is generated from the SAME
+  // immutable snapshot — never a second has().
+  const wv = waiverRecord();
+  const prefix: EscapePrefixRecord[] = [...escapeAtCycle1(), wv, waiverAct(wv, ACT_W1)];
+  // (a) has() throwing on the SECOND call: the decisions are
+  // discarded and ALL records retained — proven on the escape-only
+  // prefix (the escape is still open), on the waiver prefix (the
+  // waiver is NOT skipped away — its state is not even assessed),
+  // and with ONE blocking fault on both.
+  {
+    let n = 0;
+    const opts = { ...(OI as object), invalidIds: { size: 1, has() { if (++n === 2) throw new Error("boom"); return true; } } } as unknown as Parameters<typeof boundaryVerdict>[2];
+    const v: ReturnType<typeof boundaryVerdict> = boundaryVerdict(escapeAtCycle1(), EP, opts); // never throws (T1)
+    assert.equal(v.needsOwner, true, "2nd-call throw: blocks");
+    assert.equal(v.cleanCloseAllowed, false, "2nd-call throw: the vanished-escape clean fail-open is closed");
+    assert.deepEqual(v.openEscapeIds, [ESC1], "2nd-call throw: NOTHING is skipped — the escape is still open");
+    const t1 = v.integrityFaults.filter((f) => /cycle-2 T1\/X1/.test(f.reason));
+    assert.equal(t1.length, 1, "2nd-call throw: exactly ONE membership fault");
+    assert.ok(!v.integrityFaults.some((f) => f.recordId === ESC1 && f.reason.includes("skipped as proven invalid")), "2nd-call throw: NO P7 skip fault — no skip happened, the report cannot claim one");
+    const fold = foldEscapeStates(escapeAtCycle1(), EP, opts); // never throws
+    assert.equal(fold.escapes.length, 0, "2nd-call throw: the escape record was RETAINED (nothing skipped out of the fold)");
+    // Retention proof where a skip WOULD have changed state: the
+    // waiver prefix — had the snapshot been kept, the waiver would
+    // have skipped and reopened ESC1; with the aborted scan the
+    // waiver survives the filter (no assessed state) and ESC1 stays
+    // resolved-closed with only the membership fault blocking.
+    const wv2 = waiverRecord();
+    const wprefix: EscapePrefixRecord[] = [...escapeAtCycle1(), wv2, waiverAct(wv2, ACT_W1)];
+    let n2 = 0;
+    const opts2 = { ...(OI as object), invalidIds: { size: 1, has() { if (++n2 === 2) throw new Error("boom"); return true; } } } as unknown as Parameters<typeof boundaryVerdict>[2];
+    const v2 = boundaryVerdict(wprefix, EP, opts2);
+    assert.deepEqual(v2.openEscapeIds, [], "waiver prefix, 2nd-call throw: no skip happened — the waiver was retained, ESC1 stays resolved (NOT reopened by a half-executed skip)");
+    assert.ok(!v2.integrityFaults.some((f) => f.recordId === WVR1 && f.reason.includes("skipped as proven invalid")), "waiver prefix: no P7 skip fault for the retained waiver");
+  }
+  // (b) two ids claimed, has() throwing on the 2nd call: NEITHER is
+  // dropped, still exactly ONE fault.
+  {
+    let n = 0;
+    const opts = { ...(OI as object), invalidIds: { size: 2, has() { if (++n === 2) throw new Error("boom"); return true; } } } as unknown as Parameters<typeof boundaryVerdict>[2];
+    const v = boundaryVerdict(escapeAtCycle1(), EP, opts);
+    assert.equal(v.integrityFaults.filter((f) => /cycle-2 T1\/X1/.test(f.reason)).length, 1, "two ids: ONE membership fault, not per-record noise");
+    assert.equal(v.cleanCloseAllowed, false, "two ids: never clean");
+    assert.deepEqual(v.openEscapeIds, [ESC1], "two ids: the escape record retained");
+  }
+  // (c) stateful SIZE getter (answers once, then throws) — the
+  // reviewer noted a changing size escapes HEAD's guards. Waiver
+  // prefix: the aborted scan retains the waiver (openEscapeIds
+  // stays empty) instead of skipping it.
+  {
+    let once = false;
+    const wv3 = waiverRecord();
+    const wprefix: EscapePrefixRecord[] = [...escapeAtCycle1(), wv3, waiverAct(wv3, ACT_W1)];
+    const opts = { ...(OI as object), invalidIds: { has() { return true; }, get size() { if (once) throw new Error("size boom"); once = true; return 1; } } } as unknown as Parameters<typeof boundaryVerdict>[2];
+    const v = boundaryVerdict(wprefix, EP, opts); // never throws (T1)
+    assert.equal(v.cleanCloseAllowed, false, "stateful size getter: blocks");
+    assert.ok(v.integrityFaults.some((f) => /cycle-2 T1\/X1/.test(f.reason)), "stateful size getter: cited as T1/X1 membership fault");
+    assert.deepEqual(v.openEscapeIds, [], "stateful size getter: skip aborted — waiver retained, not skipped");
+  }
+  // (d) non-vacuity + P7 preservation: a REAL Set still skips the
+  // waiver, reopens the escape, and REPORTS the skip (audit-4c3 P7).
+  {
+    const withSet = boundaryVerdict(prefix, EP, { ...(OI as object), invalidIds: new Set([WVR1]) } as Parameters<typeof boundaryVerdict>[2]);
+    assert.deepEqual(withSet.openEscapeIds, [ESC1], "real Set: skip still happens (escape reopened)");
+    assert.ok(withSet.integrityFaults.some((f) => f.recordId === WVR1 && f.reason.includes("skipped as proven invalid")), "real Set: the P7 skip report still fires from the snapshot");
+  }
+});
+
+test("gr-i cycle-2 T2 docs/11 §14.12.3 (R2 doctrine at option READS, extended): the option snapshot covers own SYMBOL keys and non-enumerable OWN recognized keys; inherited getters are never read (absent, not a crash); a caller-stuffed optionFaults is DISCARDED — the channel is internal", () => {
+  // CONFIRMED DEFECTS (reviewer probes against dist at 25b543b):
+  // the X2 guard enumerated via Object.keys — an enumerable SYMBOL
+  // key with a throwing getter was EXCLUDED (clean verdict), and
+  // stuffed {optionFaults:[…]} injected fake blocking faults.
+  // Fix: guarded Reflect.ownKeys + descriptors over the full OWN key
+  // set (strings AND symbols), non-enumerable OWN recognized keys
+  // read too (a handoff defined non-enumerable is still a handoff),
+  // all values consumed from the sanitized snapshot only.
+  // (a) enumerable symbol key, throwing getter => blocking, cited.
+  {
+    const o: Record<symbol, unknown> = {};
+    Object.defineProperty(o, Symbol("bad"), { get() { throw new Error("symbol boom"); }, enumerable: true });
+    const v: ReturnType<typeof boundaryVerdict> = boundaryVerdict([], EP, o as unknown as Parameters<typeof boundaryVerdict>[2]); // never throws
+    assert.equal(v.needsOwner, true, "symbol getter: an own key the gate cannot read blocks");
+    assert.equal(v.cleanCloseAllowed, false, "symbol getter: never a silent absent");
+    assert.match(v.blockingReasons.join("\n"), /Symbol\(bad\)/, "symbol getter: the fault names the symbol key");
+    assert.match(v.blockingReasons.join("\n"), /cycle-2 T2/, "symbol getter: cites the T2 hardening");
+  }
+  // (b) caller-stuffed optionFaults is DISCARDED — fake faults
+  // cannot be injected, and the channel stays internal.
+  {
+    assert.equal(boundaryVerdict([], EP, {}).cleanCloseAllowed, true, "baseline: empty prefix closes clean");
+    const v = boundaryVerdict([], EP, { optionFaults: [{ recordId: "x", reason: "fake injected fault" }] } as unknown as Parameters<typeof boundaryVerdict>[2]);
+    assert.equal(v.cleanCloseAllowed, true, "stuffed optionFaults: discarded, no fake block");
+    assert.ok(!JSON.stringify(v.integrityFaults).includes("fake injected fault"), "stuffed optionFaults: the fake fault never surfaces");
+  }
+  // (c) non-enumerable OWN recognized key: a supplied checkerFaults
+  // handoff defined non-enumerable LANDS (blocking) — the old spread
+  // silently ignored it (fail-open on a handoff).
+  {
+    const o: Record<string, unknown> = {};
+    Object.defineProperty(o, "checkerFaults", { value: [{ recordId: WVR1, reason: "non-enumerable handoff" }], enumerable: false });
+    const v = boundaryVerdict([], EP, o as unknown as Parameters<typeof boundaryVerdict>[2]);
+    assert.equal(v.needsOwner, true, "non-enumerable checkerFaults: the handoff lands and blocks");
+    assert.ok(v.integrityFaults.some((f) => f.recordId === WVR1), "non-enumerable checkerFaults: reported on the handoff's record");
+  }
+});
+
+// SIBLING (child process): Object.prototype pollution must NOT crash
+// the verdict — the own-only snapshot never READS an inherited
+// getter, so a prototype `ownerIdentity` getter counts as ABSENT and
+// the F-V1 identity gate keeps blocking without throwing. Run in a
+// CHILD so the test process's Object.prototype is never polluted.
+test("gr-i cycle-2 T2 child-proto: an inherited (Object.prototype) throwing option getter is NEVER READ — the verdict treats it as absent and never crashes (child process, prototype never polluted in this process)", async () => {
+  const modPath = new URL("../src/partition/escapes.js", import.meta.url); // dist/test -> dist/src at test runtime
+  const script = `
+    import { pathToFileURL } from 'node:url';
+    const mod = await import(pathToFileURL(${JSON.stringify(modPath.pathname)}).href);
+    Object.defineProperty(Object.prototype, 'ownerIdentity', { get() { throw new Error('proto boom'); }, configurable: true });
+    const v = mod.boundaryVerdict([], 'ep-1', {});
+    if (v.cleanCloseAllowed !== true) { console.error('EXPECTED the documented empty-prefix clean baseline (no consumption needs no identity) — the proto getter must not change semantics, got blocked'); process.exit(1); }
+    if (JSON.stringify(v).includes('proto boom')) { console.error('the prototype getter must NEVER be read'); process.exit(1); }
+    mod.boundaryNeedsOwner([], 'ep-1', {});
+    mod.foldEscapeStates([], 'ep-1', {});
+    console.log('CHILD-OK');
+  `;
+  const { spawnSync } = await import("node:child_process");
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 30_000 });
+  assert.equal(r.status, 0, `child exited ${r.status}: ${r.stderr.slice(0, 300)}`);
+  assert.ok(r.stdout.includes("CHILD-OK"), `child output: ${r.stdout.slice(0, 200)}`);
+});
+
+test("gr-i cycle-2 T3 (nested identity getters) docs/11:11016 + §14.12.3: a throwing getter on ownerIdentity.authority / .channelIsCharacterDevice crashes NEITHER the assurance check, NOR either intake door, NOR the verdict — it is a malformed identity (no assurance), BLOCKING, cited", () => {
+  // CONFIRMED DEFECT (reviewer repro): ownerIdentityAssuranceCheck
+  // read v.authority / v.channelIsCharacterDevice UNGUARDED —
+  // { get authority(){throw} } propagated out of the check itself,
+  // both doors, and the fold/pairing. Fix: both field reads guarded
+  // INSIDE the check; a failed read is reported as malformed
+  // ("nested read failed") and pairing consumes only the sanitized
+  // null-prototype snapshot the check produced.
+  const wv = waiverRecord();
+  for (const field of ["authority", "channelIsCharacterDevice"] as const) {
+    const inner: Record<string, unknown> = { ...(OI as { ownerIdentity: object }).ownerIdentity };
+    Object.defineProperty(inner, field, { get() { throw new Error(`${field} boom`); }, enumerable: true });
+    const opts = { ownerIdentity: inner } as unknown as Parameters<typeof boundaryVerdict>[2];
+    const v: ReturnType<typeof boundaryVerdict> = boundaryVerdict([], EP, opts); // never throws (T3)
+    assert.equal(v.needsOwner, true, `${field} getter: a malformed-carrier identity blocks`);
+    assert.equal(v.cleanCloseAllowed, false, `${field} getter: never clean`);
+    assert.match(v.blockingReasons.join("\n"), /nested field read FAILED/, `${field} getter: cited as a failed nested read`);
+    assert.match(v.blockingReasons.join("\n"), /cycle-2 T3/, `${field} getter: cites the T3 hardening`);
+    // Both doors refuse (doors-R3 posture: an identity whose fields
+    // cannot be read carries no assurance; intake is refused).
+    assert.equal(validateResolution(resolutionRecord(), escapeAtCycle1(), opts).ok, false, `${field} getter: resolution door refuses, never throws`);
+    assert.equal(validateWaiver(wv, escapeAtCycle1(), opts).ok, false, `${field} getter: waiver door refuses, never throws`);
+  }
+});
+
+test("gr-i cycle-2 T4 (hostile record fields) the never-throw contract HOLDS for getters: validateEscapeRecord / ownerActDigestValid return false (never throw) and a fold EXCLUDES an unreadable record with a BLOCKING fault (readablePrefix posture extended to FIELD reads)", () => {
+  // CONFIRMED DEFECTS (reviewer repros): validateEscapeRecord threw
+  // on { get kind(){throw} } despite the documented never-throws
+  // door; ownerActDigestValid threw on { get payloadDigest(){throw} }
+  // before its catch; fold traversal read r.kind/r.id unguarded.
+  // Fix: every never-throw body is fully wrapped; the fold screens
+  // records through a guarded field accessor and excludes an
+  // unreadable record like a non-record entry, reported BLOCKING.
+  const hostileKind = { get kind() { throw new Error("kind boom"); } } as unknown as EscapePrefixRecord;
+  {
+    let threw = false;
+    let r: ReturnType<typeof validateEscapeRecord> | null = null;
+    try { r = validateEscapeRecord(hostileKind); } catch { threw = true; }
+    assert.equal(threw, false, "validateEscapeRecord: the door NEVER throws on a throwing field getter");
+    assert.equal(r!.ok, false, "validateEscapeRecord: an unreadable record is refused");
+    assert.match(r!.errors.join("|"), /UNREADABLE/, "validateEscapeRecord: cited as an unreadable field");
+  }
+  {
+    let threw = false;
+    let d = true;
+    try { d = ownerActDigestValid({ kind: "owner-act", op: "x", get payloadDigest() { throw new Error("digest boom"); } } as unknown as EscapePrefixRecord); } catch { threw = true; }
+    assert.equal(threw, false, "ownerActDigestValid: never throws on a throwing getter");
+    assert.equal(d, false, "ownerActDigestValid: unreadable digest === mismatch === false");
+  }
+  {
+    // The fold: a throwing-field record among valid ones — excluded,
+    // reported, and the fold still processes the rest (never throws).
+    const fold = foldEscapeStates([hostileKind, ...escapeAtCycle1()], EP, {});
+    assert.ok(fold.integrityFaults.some((f) => /cycle-2 T4/.test(f.reason) && f.reason.includes("unreadable field")), "fold: the unreadable record is a reported BLOCKING fault (cycle-2 T4)");
+    assert.equal(fold.escapes.length, 1, "fold: the unreadable record is EXCLUDED (only the valid escape is tracked)");
+    assert.equal(escapeObligationPending([hostileKind, ...escapeAtCycle1()], EP, OI), true, "obligation: an unreadable record keeps the gate blocked");
+    const v = boundaryVerdict([hostileKind, ...escapeAtCycle1()], EP, OI);
+    assert.equal(v.cleanCloseAllowed, false, "verdict: a record the fold cannot read is never permission to close clean");
+    assert.equal(validateEscapeRecord(escapeAtCycle1()[0]).ok, true, "non-vacuity: the WELL-FORMED escape record still passes the shape door");
+  }
 });
