@@ -1470,3 +1470,208 @@ test("gr-i cycle-2 T4 (hostile record fields) the never-throw contract HOLDS for
     assert.equal(validateEscapeRecord(escapeAtCycle1()[0]).ok, true, "non-vacuity: the WELL-FORMED escape record still passes the shape door");
   }
 });
+
+/* ================= cycle-3 F-round (orchestrator audit on ea1b06a) ================= */
+
+test("gr-i cycle-3 F1 docs/11:11016 + §14.12.3: the verified identity snapshot REPLACES the raw carrier in the internal fold options — a stateful authority getter is read EXACTLY ONCE per sanitization pass through foldEscapeStates AND boundaryVerdict, and the consumption still verifies", () => {
+  // AUDIT FINDING F1 (MEDIUM, orchestrator audit on ea1b06a):
+  // ownerIdentityAssuranceCheck returned a sanitized snapshot and the
+  // fold/pairing consumed the SNAPSHOT values, but the internal
+  // options object produced by verdictFoldOptions still carried the
+  // RAW caller carrier — behavior was correct BY COINCIDENCE (no
+  // consumer happened to touch the raw object a second time), not by
+  // guarantee. Fix: when the check returns valid, the snapshot
+  // REPLACES the raw carrier in the internal options; every later
+  // consumer (pairing per pair, the fold body, the doors the fold
+  // invokes) reads only the null-prototype snapshot's data
+  // properties — zero further Gets on the caller's object.
+  const wv = waiverRecord();
+  const waived: EscapePrefixRecord[] = [...escapeAtCycle1(), wv, waiverAct(wv, ACT_W1)];
+  // Stateful carrier: the FIRST authority read is valid; every later
+  // read returns a non-string. Exactly-once counting per call.
+  const mk = () => {
+    let reads = 0;
+    const carrier = {
+      get authority() { reads++; return reads === 1 ? TTY : 42; },
+      channelIsCharacterDevice: true,
+    };
+    return { reads: () => reads, opts: { ownerIdentity: carrier } as unknown as Parameters<typeof boundaryVerdict>[2] };
+  };
+  {
+    const id = mk();
+    const fold = foldEscapeStates(waived, EP, id.opts); // never throws
+    assert.equal(fold.ownerIdentityVerified, true, "F1: the verified first read yields verified=true (the good outcome is PRESERVED)");
+    assert.equal(fold.escapes[0]!.state, "waived", "F1: the consumption still pairs and lands (the replacement never breaks pairing)");
+    assert.equal(fold.integrityFaults.length, 0, "F1: no fault — the verified snapshot serves every consumer");
+    assert.equal(id.reads(), 1, "F1: the authority getter was read EXACTLY ONCE across the whole fold (pairing + fold body + inner doors consume the snapshot, never the carrier)");
+  }
+  {
+    const id = mk();
+    const v = boundaryVerdict(waived, EP, id.opts); // never throws
+    assert.equal(v.ownerIdentityVerified, true, "F1 verdict: verified from the single verified read");
+    assert.equal(v.cleanCloseAllowed, true, "F1 verdict: unchanged clean behavior — the verified identity closes clean");
+    assert.equal(id.reads(), 1, "F1: the verdict path (fold + consumptionIdentityUnassured) reads the getter EXACTLY ONCE — the sanitized snapshot feeds both");
+  }
+  {
+    // The obligation gate gets the same guarantee (its raw-opts Get
+    // now serves the sanitized snapshot to BOTH the fold and the
+    // unassured-consumption helper) — fresh carrier (stateful by design).
+    const id = mk();
+    assert.equal(escapeObligationPending(waived, EP, id.opts), false, "F1: no obligation once the verified identity lifts the consumption");
+    assert.equal(id.reads(), 1, "F1 obligation gate: the carrier is read EXACTLY ONCE too");
+  }
+  // The resolution shape pairs identically through the snapshot.
+  {
+    const rec = resolutionRecord();
+    const resolved: EscapePrefixRecord[] = [...escapeAtCycle1(), rec, resolutionAct(rec, ACT_R1)];
+    const id = mk();
+    const fold = foldEscapeStates(resolved, EP, id.opts);
+    assert.equal(fold.escapes[0]!.state, "resolved", "F1: resolution consumption lands through the snapshot");
+    assert.equal(fold.ownerIdentityVerified, true, "F1: resolution path verified");
+    assert.equal(id.reads(), 1, "F1: resolution pairing — exactly one authority Get on the caller object");
+  }
+  // Non-vacuity of the counter: a carrier that stays VALID on every
+  // read but COUNTS them — each API call must perform EXACTLY ONE
+  // Get per pass (the sanitization check), zero from consumers. (A
+  // self-poisoning carrier could NOT prove this: after its one valid
+  // read it is permanently INVALID, and an invalid carrier is
+  // re-inspected by the fail-closed paths — reads legitimately >1.)
+  {
+    let gets = 0;
+    const carrier = {
+      get authority() { gets++; return TTY; },
+      channelIsCharacterDevice: true,
+    };
+    const o = { ownerIdentity: carrier } as unknown as Parameters<typeof boundaryVerdict>[2];
+    const v1 = boundaryVerdict(waived, EP, o);
+    assert.equal(v1.ownerIdentityVerified, true, "F1 non-vacuity: call 1 verified");
+    assert.equal(gets, 1, "F1 non-vacuity: call 1 — EXACTLY one Get (fold + gate consumed the snapshot, not the carrier)");
+    const v2 = boundaryVerdict(waived, EP, o);
+    assert.equal(v2.ownerIdentityVerified, true, "F1 non-vacuity: call 2 verified");
+    assert.equal(gets, 2, "F1 non-vacuity: call 2 — exactly ONE more Get (one per sanitization pass — the per-pass single-Read is real, not a WeakSet cache artifact: the raw carrier is re-entered only by the sanitization check itself)");
+  }
+});
+
+test("gr-i cycle-3 F2 docs/11 §14.12.3 (reported-never-silent): a has() returning a truthy NON-BOOLEAN is an uncertifiable membership handoff — nothing skipped, escape stays OPEN, and exactly ONE blocking fault citing F2 appears (the silent truthiness no-op is closed)", () => {
+  // AUDIT FINDING F2 (LOW, orchestrator audit on ea1b06a): the T1
+  // membership snapshot consumed has() through TRUTHINESS — {size:1,
+  // has:()=>1} neither skipped the record nor reported anything: a
+  // fail-CLOSED but SILENT no-op, violating the reported-never-silent
+  // posture. Fix: a non-boolean return (decision OR confirming
+  // re-read) is treated EXACTLY like a throwing has(): all decisions
+  // discarded, all records retained, ONE blocking fault citing F2.
+  const opts1 = { ...(OI as object), invalidIds: { size: 1, has: () => 1 } } as unknown as Parameters<typeof boundaryVerdict>[2];
+  {
+    const fold = foldEscapeStates(escapeAtCycle1(), EP, opts1); // never throws
+    assert.deepEqual(fold.escapes.map((e) => e.state), ["open"], "F2: the escape stays OPEN — a truthy non-boolean skips nothing");
+    const f2 = fold.integrityFaults.filter((f) => /cycle-3 F2/.test(f.reason));
+    assert.equal(f2.length, 1, "F2: exactly ONE blocking membership fault cites the non-boolean contract");
+    assert.match(f2[0]!.reason, /NON-BOOLEAN decision \(number\)/, "F2: the fault names the actual non-boolean type");
+    assert.ok(!fold.integrityFaults.some((f) => f.reason.includes("skipped as proven invalid")), "F2: no P7 skip fault — no skip happened");
+  }
+  {
+    const v = boundaryVerdict(escapeAtCycle1(), EP, opts1);
+    assert.equal(v.cleanCloseAllowed, false, "F2: never clean");
+    assert.deepEqual(v.openEscapeIds, [ESC1], "F2 verdict: the escape is retained and open");
+    assert.equal(v.integrityFaults.filter((f) => /cycle-3 F2/.test(f.reason)).length, 1, "F2 verdict: the fault reaches the verdict");
+  }
+  // The "yes" variant (probe-A lineage: any non-boolean).
+  {
+    const optsYes = { ...(OI as object), invalidIds: { size: 1, has: () => "yes" } } as unknown as Parameters<typeof boundaryVerdict>[2];
+    const v = boundaryVerdict(escapeAtCycle1(), EP, optsYes);
+    assert.equal(v.cleanCloseAllowed, false, "F2 'yes': never clean");
+    assert.deepEqual(v.openEscapeIds, [ESC1], "F2 'yes': nothing skipped");
+    assert.equal(v.integrityFaults.filter((f) => /cycle-3 F2/.test(f.reason)).length, 1, "F2 'yes': one blocking fault");
+  }
+  // A non-boolean on the CONFIRMING re-read (boolean true, then 1)
+  // breaks the stability contract the same way — F2, one fault.
+  {
+    let n = 0;
+    const optsFlip = { ...(OI as object), invalidIds: { size: 1, has: () => (++n === 1 ? true : 1) } } as unknown as Parameters<typeof boundaryVerdict>[2];
+    const v = boundaryVerdict(escapeAtCycle1(), EP, optsFlip);
+    assert.deepEqual(v.openEscapeIds, [ESC1], "F2 confirm-read: the record is retained (all decisions discarded)");
+    assert.equal(v.integrityFaults.filter((f) => /cycle-3 F2/.test(f.reason)).length, 1, "F2: the confirming re-read cites F2");
+    assert.match(v.integrityFaults.find((f) => /cycle-3 F2/.test(f.reason))!.reason, /CONFIRMING re-read/, "F2: cited as the confirming-read non-boolean");
+  }
+  // Non-vacuity: a boolean FALSE stays a legitimate non-membership
+  // answer — records retained AND no F2 fault (only the still-open
+  // escape blocks).
+  {
+    const optsFalse = { ...(OI as object), invalidIds: { size: 1, has: () => false } } as unknown as Parameters<typeof boundaryVerdict>[2];
+    const fold = foldEscapeStates(escapeAtCycle1(), EP, optsFalse);
+    assert.equal(fold.integrityFaults.filter((f) => /cycle-3 F2/.test(f.reason)).length, 0, "F2 non-vacuity: boolean false is a real boolean — no F2 fault");
+    assert.deepEqual(fold.escapes.map((e) => e.state), ["open"], "F2 non-vacuity: record kept, escape open (no membership claimed)");
+  }
+});
+
+test("gr-i cycle-3 F3a docs/11 §14.12.3: a Proxy options object whose ownKeys trap THROWS never crashes any verdict API — the unreadable-options path is BLOCKING (cleanCloseAllowed false, fold survives, cited) — probe-a A2 pinned", () => {
+  // AUDIT FINDING F3 (coverage gap): the cycle-2 T2 guards for a
+  // THROWING Reflect.ownKeys / getOwnPropertyDescriptor had NO test
+  // vector. Reviewer probe-a A2: boundaryVerdict([], EP, new
+  // Proxy({}, {ownKeys(){throw}})). Pinned here for both the verdict
+  // and the public fold.
+  const mkProxy = () => new Proxy({ ownerIdentity: (OI as { ownerIdentity: object }).ownerIdentity }, { ownKeys() { throw new Error("pk"); } }) as unknown as Parameters<typeof boundaryVerdict>[2];
+  {
+    const v: ReturnType<typeof boundaryVerdict> = boundaryVerdict(escapeAtCycle1(), EP, mkProxy()); // never throws (T2/F3a)
+    assert.equal(v.cleanCloseAllowed, false, "F3a: ownKeys-trap throw — never clean");
+    assert.equal(v.needsOwner, true, "F3a: blocks");
+    assert.ok(v.integrityFaults.some((f) => /own key enumeration threw/.test(f.reason) && /cycle-2 T2\/X2/.test(f.reason)), "F3a: cites the unreadable-options path (the T2/X2 rule: an options object whose key set cannot be enumerated is unreadable — BLOCKING, never silent)");
+  }
+  {
+    const fold = foldEscapeStates([], EP, mkProxy()); // never throws
+    assert.equal(fold.integrityFaults.filter((f) => /own key enumeration threw/.test(f.reason)).length, 1, "F3a fold: exactly ONE unreadable-options fault");
+    assert.equal(escapeObligationPending([], EP, mkProxy()), true, "F3a obligation: same gate, same refusal");
+  }
+});
+
+test("gr-i cycle-3 F3b docs/11 §14.12.3: a Proxy options object whose getOwnPropertyDescriptor trap THROWS (recognized key supplied) never crashes — the recognized-option descriptor read failure is BLOCKING (cleanCloseAllowed false) — probe-a A3 pinned", () => {
+  // Reviewer probe-a A3: boundaryVerdict([esc], EP, new Proxy
+  // ({ownerIdentity: OI}, {getOwnPropertyDescriptor(){throw}})). The
+  // key IS recognized and supplied; its descriptor read throws — the
+  // T2 guard faults it BLOCKING rather than treating it as absent.
+  const mkProxy = () => new Proxy({ ownerIdentity: (OI as { ownerIdentity: object }).ownerIdentity }, { getOwnPropertyDescriptor() { throw new Error("gopd"); } }) as unknown as Parameters<typeof boundaryVerdict>[2];
+  {
+    const v = boundaryVerdict(escapeAtCycle1(), EP, mkProxy()); // never throws (T2/F3b)
+    assert.equal(v.cleanCloseAllowed, false, "F3b: gOPD-trap throw — never clean");
+    assert.ok(v.integrityFaults.some((f) => /fold option "ownerIdentity" is unreadable \(its descriptor read threw\)/.test(f.reason) && /cycle-2 T2/.test(f.reason)), "F3b: cites the descriptor-read failure on the recognized option (docs/11 §14.12.3 — never silently absent)");
+    assert.deepEqual(v.openEscapeIds, [ESC1], "F3b: the escape stays open (no identity consumed anything)");
+  }
+  {
+    const fold = foldEscapeStates(escapeAtCycle1(), EP, mkProxy()); // never throws
+    assert.equal(fold.integrityFaults.filter((f) => /descriptor read threw/.test(f.reason)).length, 1, "F3b fold: exactly ONE descriptor fault");
+  }
+});
+
+test("gr-i cycle-3 F3c docs/11 §14.12.3 + audit-4c F4 rule-(a): a throwing getter on a NON-TRAVERSED field ('extra') is pinned to its ACTUAL documented source — the shape door's Object.keys NAME listing (the getter is NEVER CALLED), producing a malformed-record blocking fault, NOT the T4 field screening", () => {
+  // AUDIT FINDING F3(c) (reviewer probe-a A4): a record with
+  // Object.defineProperty(r,'extra',{get(){throw},enumerable:true}).
+  // The CURRENT behavior is cleanCloseAllowed=false with ONE fault —
+  // and reading WHY matters: the T4 field screening only lists
+  // TRAVERSED_FIELDS, so 'extra' passes the screening untouched (the
+  // screening would fault only on a traversed field, cf. the T4
+  // vector's throwing `kind`). The fault ACTUALLY comes from the
+  // shape door (validateEscapeRecordInner): Object.keys lists field
+  // NAMES without invoking any getter, so 'extra' is reported as an
+  // unknown top-level field and the record fails its shape door —
+  // an audit-4c F4 rule-(a) malformed-record fault. Pin the ACTUAL
+  // reason and the never-invoked getter (counter stays 0), so a
+  // future refactor cannot silently relocate the fault.
+  let calls = 0;
+  const rec: EscapePrefixRecord = { ...escapeAtCycle1()[0]! };
+  Object.defineProperty(rec, "extra", { get() { calls++; throw new Error("extra boom"); }, enumerable: true });
+  const v: ReturnType<typeof boundaryVerdict> = boundaryVerdict([rec], EP, OI); // never throws (F3c)
+  assert.equal(v.cleanCloseAllowed, false, "F3c: the throwing-extra record blocks clean closure");
+  assert.equal(v.integrityFaults.length, 1, "F3c: exactly ONE fault (probe-a A4: faults=1)");
+  const f = v.integrityFaults[0]!;
+  assert.equal(f.recordId, ESC1, "F3c: the fault names the record id (shape-door lineage reads the traversed id — readable)");
+  assert.match(f.reason, /malformed scope-escape record \(shape door: wire shape: unknown top-level field "extra"/, "F3c: the fault comes from the SHAPE DOOR unknown-field rule (Object.keys NAME listing), NOT from the T4 traversed-field screening — the ACTUAL documented reason");
+  assert.ok(!/unreadable field/.test(f.reason), "F3c: NOT a T4 unreadable-field fault — 'extra' is not a traversed field");
+  assert.equal(calls, 0, "F3c: the hostile getter was NEVER INVOKED (keys are matched by NAME) — the trap stays untriggered");
+  assert.deepEqual(v.openEscapeIds, [], "F3c: the malformed escape never opens an obligation entry (the shape door refuses it; the fault itself blocks)");
+  // Contrast pin (the OTHER path): a throwing getter on a TRAVERSED
+  // field IS the T4 screening fault — distinguishing the two sources.
+  const rec2: EscapePrefixRecord = { ...escapeAtCycle1()[0]! };
+  Object.defineProperty(rec2, "ts", { get() { throw new Error("ts boom"); }, enumerable: true });
+  const v2 = boundaryVerdict([rec2], EP, OI);
+  assert.ok(v2.integrityFaults.some((f2) => /unreadable field/.test(f2.reason) && /cycle-2 T4/.test(f2.reason)), "F3c contrast: a traversed-field throwing getter IS the T4 unreadable-field fault (probe-a A5 behavior pinned alongside)");
+});

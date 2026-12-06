@@ -1364,15 +1364,38 @@ function foldEscapeStatesInternal(
           }
           const id = safeId(r); // guarded id read (T4) fed to the guarded has()
           const decision = invalid.has(id);
+          // cycle-3 F2: the membership contract is `has(id) ->
+          // BOOLEAN`. A NON-BOOLEAN return (1, "yes", {} — any
+          // non-boolean, truthy OR falsy) is exactly as uncertifiable
+          // as a throwing has(): HEAD's truthiness read made it a
+          // SILENT no-op (the record was neither skipped nor was
+          // anything reported — a fail-closed outcome that violates
+          // the reported-never-silent posture). Treat it EXACTLY like
+          // the throw path: discard ALL decisions, retain ALL
+          // records, ONE blocking fault citing F2 (docs/11 §14.12.3).
+          if (typeof decision !== "boolean") {
+            membership.clear(); // DISCARD ALL decisions — skip does not happen
+            membershipFault = { recordId: "", reason: `invalidIds handoff's has() returned a NON-BOOLEAN decision (${typeof decision}) — a truthy non-boolean neither skips the record nor reports anything: the membership contract (has() returns a boolean) is not enforceable by truthiness, so an uncertifiable membership handoff skips nothing — all decisions discarded, all records retained (the skip does not happen), ONE blocking fault, reported and never a silent coercion, never a crash (cycle-3 F2; the cycle-2 T1/X1 lineage; docs/11 §14.12.3 fail-closed posture)` };
+            break;
+          }
           if (decision) {
-            // STABILITY GUARD (cycle-2 T1): the DECISION is the first
-            // read (the report is generated from the snapshot, NEVER
-            // from this re-read); this second read only proves the
-            // handoff is STABLE at the decision point — a stateful
-            // Set-like that throws (or flips) on the confirming read
-            // can certify no removal, so the WHOLE snapshot is
-            // discarded and nothing is skipped.
-            if (invalid.has(id) !== decision) {
+            // STABILITY GUARD (cycle-2 T1, extended by cycle-3 F2):
+            // the DECISION is the first read (the report is generated
+            // from the snapshot, NEVER from this re-read); this
+            // second read only proves the handoff is STABLE at the
+            // decision point — a stateful Set-like that throws (or
+            // flips) on the confirming read can certify no removal,
+            // so the WHOLE snapshot is discarded and nothing is
+            // skipped. F2 extends the guard: the confirming read must
+            // ALSO be a boolean — a non-boolean confirming read is
+            // the same uncertifiable handoff as a flip or a throw.
+            const confirm = invalid.has(id);
+            if (typeof confirm !== "boolean") {
+              membership.clear(); // DISCARD ALL decisions — skip does not happen
+              membershipFault = { recordId: "", reason: `invalidIds handoff's has() returned a NON-BOOLEAN decision (${typeof confirm}) on the CONFIRMING re-read — a membership handoff that stops certifying booleans mid-decision proves nothing (the cycle-2 T1 stability contract, cycle-3 F2): all decisions discarded, all records retained (the skip does not happen), ONE blocking fault, never silent, never a crash (cycle-3 F2; docs/11 §14.12.3 fail-closed posture)` };
+              break;
+            }
+            if (confirm !== decision) {
               membership.clear();
               membershipFault = { recordId: "", reason: "invalidIds handoff's has() returned DIFFERENT answers for one id on consecutive reads — a stateful membership handoff certifies nothing: all decisions discarded, all records retained (the skip does not happen), ONE BLOCKING fault, never a crash (cycle-2 T1/X1; docs/11 §14.12.3 posture)" };
               break;
@@ -1730,6 +1753,31 @@ function verdictFoldOptions(opts: EscapeFoldOptions | undefined | null): Interna
       o[key] = value;
     }
   }
+  // cycle-3 F1 (orchestrator audit on ea1b06a): a VALID identity
+  // check's sanitized snapshot REPLACES the raw carrier in the
+  // internal options — consumers never hold, let alone re-read, the
+  // caller's object. HEAD returned the sanitized snapshot from
+  // {@link ownerIdentityAssuranceCheck} but left the RAW carrier
+  // sitting on the internal options object: every consumer that ran
+  // its own `ownerIdentityAssuranceCheck(opts.ownerIdentity)` (the
+  // pairing per candidate pair, the fold body) re-entered the
+  // caller's object — the single-read property was a coincidence of
+  // the traversal, not a guarantee, and a future consumer touching
+  // opts.ownerIdentity again could observe a DIFFERENT value from a
+  // stateful getter. The replacement is done HERE (once per
+  // sanitization pass, the check itself still single-Get): after it,
+  // opts.ownerIdentity IS the null-prototype snapshot of verified
+  // field VALUES, so every downstream check/consumer reads ONLY
+  // snapshot data properties — zero further Gets on the caller's
+  // object. An INVALID carrier stays (its documented fail-closed
+  // fault path re-checks the raw value and refuses; only a VERIFIED
+  // identity earns the replacement).
+  if (o.ownerIdentity !== undefined) {
+    const identitySnapshot = ownerIdentityAssuranceCheck(o.ownerIdentity);
+    if (identitySnapshot.valid && identitySnapshot.identity !== null) {
+      o.ownerIdentity = identitySnapshot.identity;
+    }
+  }
   // T2(d): ONLY locally generated faults are injected (a stuffed
   // caller channel was discarded above; local faults are appended
   // here so none is lost).
@@ -1798,11 +1846,15 @@ export function escapeObligationPending(
   episodeId: string,
   opts: EscapeFoldOptions = {},
 ): boolean {
-  const fold = foldEscapeStates(prefix, episodeId, verdictFoldOptions(opts));
+  // cycle-3 F1: the SANITIZED snapshot options serve BOTH the fold
+  // and the gate — the helper never re-reads the caller's raw opts
+  // carrier either (single sanitization, snapshot-only consumers).
+  const sanitized = verdictFoldOptions(opts);
+  const fold = foldEscapeStates(prefix, episodeId, sanitized);
   return (
     fold.open.length > 0 ||
     fold.integrityFaults.length > 0 ||
-    consumptionIdentityUnassured(fold, opts)
+    consumptionIdentityUnassured(fold, sanitized)
   );
 }
 
@@ -1848,12 +1900,16 @@ export function boundaryVerdict(
   episodeId: string,
   opts: EscapeFoldOptions = {},
 ): { needsOwner: boolean; cleanCloseAllowed: boolean; appendable: true; openEscapeIds: readonly string[]; blockingReasons: readonly string[]; integrityFaults: readonly { recordId: string; reason: string }[]; ownerIdentityVerified: boolean } {
-  const fold = foldEscapeStates(prefix, episodeId, verdictFoldOptions(opts));
+  // cycle-3 F1: ONE sanitized snapshot feeds the fold AND the gate —
+  // consumptionIdentityUnassured reads the snapshot, never the
+  // caller's raw opts carrier (the single-read guarantee, cycle-3 F1).
+  const sanitized = verdictFoldOptions(opts);
+  const fold = foldEscapeStates(prefix, episodeId, sanitized);
   // audit-4c F4: ANY integrity fault blocks — an integrity fault is
   // NEVER permission to close clean (§14.12.3 posture). The verdict
   // CITES every blocking reason (open escapes first, then faults).
   // audit-5c4 F-V1: a consumption on unverified identity blocks too.
-  const identityUnassured = consumptionIdentityUnassured(fold, opts);
+  const identityUnassured = consumptionIdentityUnassured(fold, sanitized);
   const needsOwner =
     fold.open.length > 0 || fold.integrityFaults.length > 0 || identityUnassured;
   const blockingReasons: string[] = [
