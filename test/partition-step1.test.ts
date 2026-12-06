@@ -496,7 +496,10 @@ test("def-cycle3 d1f audit F1: episode fields are CHECKED at runtime — malform
   const wsEntry = chainOf({ id: D1, deferralOf: null }).map((e) => ({ ...e, episodeId: "   " }));
   const wsCitation = { episodeId: "\t\n", submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D1 };
   assert.deepEqual(resolveChain(wsEntry, "sub-1"), { ok: false, reason: "invalid-episode" }, "a whitespace-only entry episode refuses");
-  assert.deepEqual(validateActiveTailCitation(wsCitation, wsEntry), { ok: false, reason: "invalid-episode" }, "whitespace on BOTH sides is not a match, it is two malformed fields (pre-fix: admitted)");
+  const validCitation = { ...wsCitation, episodeId: "ep-1" };
+  assert.deepEqual(validateActiveTailCitation(wsCitation, view), { ok: false, reason: "invalid-episode" }, "a whitespace-only citation refuses even with a valid view");
+  assert.deepEqual(validateActiveTailCitation(validCitation, wsEntry), { ok: false, reason: "invalid-episode" }, "a whitespace-only entry refuses even with a valid citation");
+  assert.deepEqual(validateActiveTailCitation({ ...wsCitation, episodeId: "   " }, wsEntry), { ok: false, reason: "invalid-episode" }, "identical whitespace on both sides previously admitted; now it refuses");
   assert.equal(validateDeferralViewIntegrity(wsEntry).ok, false, "the report agrees on whitespace-only views");
   // Cycle-4 audit of d978bb9, F2: the ORIGINAL d1fdae8 bypass
   // asserted directly — citation AND entry both missing episodeId
