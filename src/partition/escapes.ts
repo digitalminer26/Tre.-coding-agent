@@ -853,7 +853,23 @@ export function ownerIdentityAssuranceCheck(v: unknown): {
   identity: OwnerIdentitySnapshot | null;
 } {
   if (v === undefined) return { valid: false, fault: null, identity: null }; // absent: no assurance, no fault (the F-V1 unassured-consumption gate owns that case)
-  if (v === null || typeof v !== "object" || Array.isArray(v)) {
+  // cycle-3 G2 (BLOCKER): the shape screening itself must never throw.
+  // A REVOKED Proxy answers `typeof` with "object" but throws on
+  // almost every other operation — `Array.isArray(v)` propagated
+  // `TypeError: Cannot perform 'IsArray' on a proxy that has been
+  // revoked` out of the check (and out of boundaryVerdict, which
+  // calls it during option sanitization). Any exception during the
+  // screening is an unreadable carrier: malformed-with-fault, never
+  // a crash (docs/11 §14.12.3; the cycle-2 T3 lineage). Later field
+  // reads go through getField, whose guard covers a revoked proxy's
+  // throwing plain-property reads too.
+  let isArrayLike = false;
+  try {
+    isArrayLike = Array.isArray(v);
+  } catch {
+    return { valid: false, fault: IDENTITY_UNREADABLE_FAULT, identity: null };
+  }
+  if (v === null || typeof v !== "object" || isArrayLike) {
     return { valid: false, fault: IDENTITY_MALFORMED_FAULT, identity: null };
   }
   // cycle-2 T3: BOTH nested field reads are guarded. A throwing
@@ -885,6 +901,17 @@ const IDENTITY_MALFORMED_FAULT: { recordId: string; reason: string } = Object.fr
 const IDENTITY_NESTED_READ_FAULT: { recordId: string; reason: string } = Object.freeze({
   recordId: "",
   reason: `supplied ownerIdentity is malformed — a nested field read FAILED (authority or channelIsCharacterDevice is a getter that threw: "nested read failed") — an identity whose fields cannot be read carries NO assurance and must not crash the check, either intake door, or the pairing: BLOCKING fault, fail closed, reported (cycle-2 T3; the audit-5c4 R3 / audit-5c5 doors-R3 lineage; docs/11:11016; §14.12.3 posture)`,
+});
+
+// cycle-3 G2 (BLOCKER, terra audit on 1a12264): a revoked Proxy — or
+// any carrier that rejects the SHAPE screening itself — used to throw
+// out of ownerIdentityAssuranceCheck (`Array.isArray` on a revoked
+// proxy) and crash every exported verdict API. The screening is now
+// guarded; the failure is reported as this BLOCKING fault, never a
+// crash, never silent.
+const IDENTITY_UNREADABLE_FAULT: { recordId: string; reason: string } = Object.freeze({
+  recordId: "",
+  reason: `supplied ownerIdentity is unreadable (the carrier itself rejects inspection — e.g. a revoked Proxy throws on the shape check) — an identity whose very existence cannot be screened carries NO assurance and must not crash the check, either intake door, or the pairing: BLOCKING fault, fail closed, reported (cycle-3 G2; the cycle-2 T3 lineage; docs/11:11016; §14.12.3 posture)`,
 });
 
 /** The record kinds whose invalidity the disproven-authority rule
@@ -1059,6 +1086,16 @@ function pairEscapeActs(prefixIn: readonly EscapePrefixRecord[], opts: InternalE
     // can verify nothing — refuse the pair (fail closed, reported),
     // NEVER dereference it (HEAD threw TypeError on null). The fold
     // adds the blocking malformed-identity fault (R3(a)).
+    // cycle-3 G1 (BLOCKER): an identity whose assurance read FAILED
+    // once is a durable fact stored on the sanitized options — the
+    // raw carrier was deleted from the snapshot, so the pairing must
+    // refuse every claimed pair off the STORED failure (it never
+    // re-reads, and could not re-verify, the carrier).
+    const pairingIdentityFailure = (opts as Record<symbol, { fault: { recordId: string; reason: string } | null } | undefined>)[IDENTITY_FAILURE];
+    if (pairingIdentityFailure !== undefined) {
+      errors.push(`act "${actId}" / record "${rec.id}": the supplied ownerIdentity failed its assurance read (see the BLOCKING identity fault) — no assurance to pair against, consumption refused fail closed (cycle-3 G1; docs/11:11016)`);
+      continue;
+    }
     if (opts.ownerIdentity !== undefined) {
       // cycle-2 T3: the pairing consumes the SANITIZED snapshot the
       // check returns — it never re-reads opts.ownerIdentity's
@@ -1447,7 +1484,17 @@ function foldEscapeStatesInternal(
   // crash: HEAD's pairing dereferenced it and threw on null), and
   // force verified=false below. Absent (undefined) is NOT a fault —
   // the F-V1 unassured-consumption gate owns that case.
-  const identityAssurance = ownerIdentityAssuranceCheck(opts.ownerIdentity);
+  // cycle-3 G1 (BLOCKER): the assurance result was computed ONCE per
+  // sanitization pass; if it failed, the stored failure is consumed
+  // HERE (the single integrityFaults origin — the fault is pushed
+  // exactly once per pass, deduped by the stored result's identity)
+  // and the raw carrier is NEVER re-inspected (the HEAD behavior let
+  // a later consumer's fresh check flip a throws-then-valid getter to
+  // verified=true with zero faults).
+  const foldIdentityFailure = (opts as Record<symbol, { fault: { recordId: string; reason: string } | null } | undefined>)[IDENTITY_FAILURE];
+  const identityAssurance = foldIdentityFailure !== undefined
+    ? { valid: false as const, fault: foldIdentityFailure.fault, identity: null as OwnerIdentitySnapshot | null }
+    : ownerIdentityAssuranceCheck(opts.ownerIdentity);
   if (identityAssurance.fault !== null) {
     integrityFaults.push(identityAssurance.fault);
     errors.push("supplied ownerIdentity is malformed — BLOCKING fault, fail closed (audit-5c4 R3)");
@@ -1622,6 +1669,18 @@ const RECOGNIZED_OPTION_KEYS: readonly string[] = Object.freeze([
  * caller objects). */
 const sanitizedOptionSnapshots = new WeakSet<object>();
 
+/** cycle-3 G1 (BLOCKER, terra audit on 1a12264): the symbol-keyed
+ * slot on the sanitized options snapshot holding the COMPLETE
+ * ownerIdentity assurance result when it was INVALID. The first
+ * failed read is a DURABLE fact: an identity whose read ever failed
+ * carries NO assurance, so the raw carrier is DELETED from the
+ * snapshot (never retained, never re-inspected — a getter that threw
+ * ONCE then returns valid would verify on a second look) and every
+ * consumer in the pass routes off this stored result. The fault
+ * reaches integrityFaults exactly ONCE per pass (the fold body is
+ * the single origin — the stored fault object is the dedupe anchor). */
+const IDENTITY_FAILURE: unique symbol = Symbol("escapes:identity-failure");
+
 /**
  * Build the SANITIZED internal-options snapshot from a caller's
  * opts (cycle-2 T2 rewrite of the cycle-2 X2 guard; audit-5c4
@@ -1706,12 +1765,23 @@ function verdictFoldOptions(opts: EscapeFoldOptions | undefined | null): Interna
       desc = undefined;
     }
     if (desc === undefined) {
-      // key vanished between enumeration and descriptor read (a
-      // hostile Proxy): unreadable — fault if recognized, ignore
-      // otherwise (non-Proxy objects cannot reach here).
-      if (typeof key === "string" && RECOGNIZED_OPTION_KEYS.includes(key)) {
-        optionFaults.push({ recordId: "", reason: `fold option "${String(key)}" is unreadable (its descriptor read threw) — an option the gate cannot read carries NO assurance and is a BLOCKING fault, never a crash and never silently treated as absent (cycle-2 T2; docs/11 §14.12.3 posture, the audit-5c4 R2 rule applied to option reads)` });
-      }
+      // cycle-3 G3 (BLOCKER, terra audit on 1a12264): HEAD faulted
+      // ONLY recognized keys here — an enumerated key whose
+      // descriptor read THREW under an unknown name (e.g. 'extra')
+      // vanished silently and the verdict closed CLEAN. The T2
+      // doctrine ("an options object whose key you cannot read is
+      // unreadable") does not care whether the name is recognized:
+      // a key that ENUMERATED but whose descriptor cannot be read is
+      // an unreadable option whatever its name — ONE blocking fault
+      // per such key (string OR symbol). Recognized keys keep the
+      // exact cycle-2 T2 sentence (the F3b vector pins it). The
+      // unrecognized-IGNORED rule is untouched for keys whose
+      // descriptor read SUCCEEDED (non-enumerable + unknown stay
+      // ignored; readable-but-irrelevant unknown options stay
+      // harmless).
+      optionFaults.push({ recordId: "", reason: typeof key === "string" && RECOGNIZED_OPTION_KEYS.includes(key)
+        ? `fold option "${String(key)}" is unreadable (its descriptor read threw) — an option the gate cannot read carries NO assurance and is a BLOCKING fault, never a crash and never silently treated as absent (cycle-2 T2; docs/11 §14.12.3 posture, the audit-5c4 R2 rule applied to option reads)`
+        : `fold option "${String(key)}" is unreadable (its descriptor read threw on an enumerated key) — a key that enumerated but cannot be inspected is an unreadable option whatever its name: BLOCKING fault, never a crash and never silently treated as absent (cycle-3 G3; the cycle-2 T2 doctrine; docs/11 §14.12.3 posture)` });
       continue;
     }
     let value: unknown;
@@ -1769,13 +1839,25 @@ function verdictFoldOptions(opts: EscapeFoldOptions | undefined | null): Interna
   // opts.ownerIdentity IS the null-prototype snapshot of verified
   // field VALUES, so every downstream check/consumer reads ONLY
   // snapshot data properties — zero further Gets on the caller's
-  // object. An INVALID carrier stays (its documented fail-closed
-  // fault path re-checks the raw value and refuses; only a VERIFIED
-  // identity earns the replacement).
+  // object. cycle-3 G1 (BLOCKER, terra audit on 1a12264) extends
+  // this to the INVALID branch: the check runs ONCE per pass and its
+  // COMPLETE result (valid OR invalid) is stored — the first failed
+  // read is a durable fact, so the raw carrier is DELETED (never
+  // retained, never re-inspected: a getter that threw ONCE then
+  // returns valid must NEVER verify on a second look — the HEAD
+  // behavior kept the raw carrier and a later consumer's fresh check
+  // turned throws-then-valid into verified=true with ZERO faults) —
+  // and the failure is recorded under IDENTITY_FAILURE for every
+  // consumer in the pass. The fault reaches integrityFaults exactly
+  // ONCE per pass: the fold body is the single origin (the stored
+  // fault object is the dedupe anchor).
   if (o.ownerIdentity !== undefined) {
-    const identitySnapshot = ownerIdentityAssuranceCheck(o.ownerIdentity);
-    if (identitySnapshot.valid && identitySnapshot.identity !== null) {
-      o.ownerIdentity = identitySnapshot.identity;
+    const identityResult = ownerIdentityAssuranceCheck(o.ownerIdentity);
+    if (identityResult.valid && identityResult.identity !== null) {
+      o.ownerIdentity = identityResult.identity; // snapshot REPLACES the carrier (cycle-3 F1)
+    } else {
+      delete o.ownerIdentity; // the raw carrier leaves the consumer path FOREVER (cycle-3 G1)
+      o[IDENTITY_FAILURE] = Object.freeze({ fault: identityResult.fault });
     }
   }
   // T2(d): ONLY locally generated faults are injected (a stuffed

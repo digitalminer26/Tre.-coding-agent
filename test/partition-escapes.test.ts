@@ -43,6 +43,7 @@ import {
   constructWaiverAct,
   isOwnerAuthorityShape,
   isEscapeDecision,
+  ownerIdentityAssuranceCheck,
   EscapeArgsError,
   type EscapePrefixRecord,
 } from "../src/partition/escapes.js";
@@ -1674,4 +1675,161 @@ test("gr-i cycle-3 F3c docs/11 §14.12.3 + audit-4c F4 rule-(a): a throwing gett
   Object.defineProperty(rec2, "ts", { get() { throw new Error("ts boom"); }, enumerable: true });
   const v2 = boundaryVerdict([rec2], EP, OI);
   assert.ok(v2.integrityFaults.some((f2) => /unreadable field/.test(f2.reason) && /cycle-2 T4/.test(f2.reason)), "F3c contrast: a traversed-field throwing getter IS the T4 unreadable-field fault (probe-a A5 behavior pinned alongside)");
+});
+
+/* ============ cycle-3 G-round (terra audit on 1a12264) ============= */
+
+test("gr-i cycle-3 G1 (BLOCKER) docs/11:11016 + §14.12.3 fail-closed + reported-never-silent: an identity whose first assurance read THREW is a durable failure — the stored result, not a re-read of the carrier, decides every consumer: cleanCloseAllowed false, ownerIdentityVerified false, ONE blocking fault, the carrier never successfully re-read (throws-then-valid never verifies)", () => {
+  // AUDIT FINDING G1 (terra-v3-A BLOCKER, reproduced against dist at
+  // 1a12264): the F1 block DISCARDED the invalid assurance result and
+  // left the raw carrier on the internal options; the fold body's own
+  // check then re-read the carrier with a FRESH counter — a getter
+  // that threw ONCE then returned valid got verified=true with TWO
+  // reads and ZERO faults. Fix: the check runs ONCE per sanitization
+  // pass and the COMPLETE result is stored; an invalid result DELETES
+  // the raw carrier (symbol-keyed IDENTITY_FAILURE) and every
+  // consumer (fold body, pairing) routes off the stored fact.
+  const mkThrowOnce = () => {
+    let n = 0;
+    const carrier = {
+      get authority() { if (++n === 1) throw new Error("bad"); return TTY; },
+      channelIsCharacterDevice: true,
+    };
+    return { reads: () => n, opts: { ownerIdentity: carrier } as unknown as Parameters<typeof boundaryVerdict>[2] };
+  };
+  {
+    const id = mkThrowOnce();
+    const v: ReturnType<typeof boundaryVerdict> = boundaryVerdict([], EP, id.opts); // never throws
+    assert.equal(v.cleanCloseAllowed, false, "G1: the first failed read blocks clean closure — the throws-then-valid carrier NEVER verifies");
+    assert.equal(v.ownerIdentityVerified, false, "G1: an identity whose read ever failed carries NO assurance");
+    assert.equal(v.integrityFaults.length, 1, "G1: exactly ONE blocking fault per pass (single origin — the stored result)");
+    assert.match(v.integrityFaults[0]!.reason, /nested field read FAILED/, "G1: the fault cites the failed nested read (cycle-2 T3 IDENTITY_NESTED_READ_FAULT lineage)");
+    assert.match(v.integrityFaults[0]!.reason, /cycle-2 T3/, "G1: cited on the T3 lineage");
+    assert.equal(id.reads(), 1, "G1: EXACTLY one Get on the carrier — the throwing first read is its LAST touch (the carrier is never re-read)");
+  }
+  {
+    const id = mkThrowOnce();
+    const fold = foldEscapeStates([], EP, id.opts); // never throws
+    assert.equal(fold.ownerIdentityVerified, false, "G1 fold: verified=false off the stored failure");
+    assert.equal(fold.integrityFaults.length, 1, "G1 fold: exactly ONE identity fault");
+    assert.match(fold.integrityFaults[0]!.reason, /nested field read FAILED/, "G1 fold: cited");
+    assert.equal(id.reads(), 1, "G1 fold: the carrier is touched exactly once — the failed read is terminal");
+  }
+  {
+    const id = mkThrowOnce();
+    assert.equal(escapeObligationPending([], EP, id.opts), true, "G1 obligation gate: the stored failure blocks");
+    assert.equal(id.reads(), 1, "G1 obligation gate: still one Get — one sanitization pass, one check");
+  }
+  // The PAIRING routes off the stored failure too: a consumed prefix
+  // must refuse every claimed pair without a second carrier touch.
+  {
+    const id = mkThrowOnce();
+    const wv = waiverRecord();
+    const waived: EscapePrefixRecord[] = [...escapeAtCycle1(), wv, waiverAct(wv, ACT_W1)];
+    const v = boundaryVerdict(waived, EP, id.opts); // never throws
+    assert.equal(v.cleanCloseAllowed, false, "G1 pairing: the identity failure blocks the consumption");
+    assert.equal(v.ownerIdentityVerified, false, "G1 pairing: unverified off the stored fact");
+    assert.equal(id.reads(), 1, "G1 pairing: the pairing never re-reads the carrier — one Get for the whole pass");
+    assert.ok(v.integrityFaults.some((f) => /nested field read FAILED/.test(f.reason)), "G1 pairing: the blocking fault reaches the verdict");
+  }
+  // The direct check keeps its T3 semantics (one guarded pass).
+  {
+    const id = mkThrowOnce();
+    const r = ownerIdentityAssuranceCheck((id.opts as { ownerIdentity: unknown }).ownerIdentity);
+    assert.equal(r.valid, false, "G1 check: the first failed read invalidates");
+    assert.match(r.fault!.reason, /nested field read FAILED/, "G1 check: cited");
+    assert.equal(id.reads(), 1, "G1 check: the check itself stops at the failed read");
+  }
+  // NON-VACUITY (existing F1 semantics stand): a carrier that throws
+  // on read 2 only is never read twice per pass — the FIRST read is
+  // valid and the consumption verifies clean, with exactly one Get.
+  {
+    let n = 0;
+    const carrier = {
+      get authority() { if (++n === 2) throw new Error("bad"); return TTY; },
+      channelIsCharacterDevice: true,
+    };
+    const opts = { ownerIdentity: carrier } as unknown as Parameters<typeof boundaryVerdict>[2];
+    const v = boundaryVerdict([], EP, opts);
+    assert.equal(v.cleanCloseAllowed, true, "G1 non-vacuity: a first read that succeeds still closes clean");
+    assert.equal(v.ownerIdentityVerified, true, "G1 non-vacuity: the valid first read verifies");
+    assert.equal(n, 1, "G1 non-vacuity: exactly one Get — the never-read-twice contract makes the read-2 trap unreachable");
+  }
+});
+
+test("gr-i cycle-3 G2 (BLOCKER) docs/11 §14.12.3 + docs/11:11016: a REVOKED Proxy identity crashes NOTHING — the shape screening is guarded; every exported surface returns verified=false with ONE blocking fault citing G2, never a throw", () => {
+  // AUDIT FINDING G2 (terra-v3-A BLOCKER, reproduced against dist at
+  // 1a12264): ownerIdentityAssuranceCheck called Array.isArray(v)
+  // UNGUARDED — a revoked Proxy (typeof stays "object") throws
+  // "Cannot perform 'IsArray' on a proxy that has been revoked" out
+  // of boundaryVerdict. Fix: the shape screening runs under a guard;
+  // ANY screening exception is the IDENTITY_UNREADABLE_FAULT (a
+  // carrier whose existence cannot be screened carries no assurance).
+  const mk = (): { opts: Parameters<typeof boundaryVerdict>[2]; proxy: unknown } => {
+    const { proxy, revoke } = Proxy.revocable({ authority: TTY, channelIsCharacterDevice: true }, {});
+    revoke();
+    return { opts: { ownerIdentity: proxy } as unknown as Parameters<typeof boundaryVerdict>[2], proxy };
+  };
+  {
+    const id = mk();
+    let v: ReturnType<typeof boundaryVerdict> | null = null;
+    try { v = boundaryVerdict([], EP, id.opts); } catch (e) { assert.fail(`G2: boundaryVerdict THREW (${(e as Error).message}) — the check must never throw`); }
+    assert.equal(v!.ownerIdentityVerified, false, "G2: an unreadable carrier verifies nothing");
+    assert.equal(v!.cleanCloseAllowed, false, "G2: blocked fail closed");
+    assert.equal(v!.integrityFaults.length, 1, "G2: exactly ONE blocking fault");
+    assert.match(v!.integrityFaults[0]!.reason, /cycle-3 G2/, "G2: the fault cites G2");
+  }
+  {
+    const id = mk();
+    const r = ownerIdentityAssuranceCheck(id.proxy); // the choke point itself
+    assert.equal(r.valid, false, "G2 check: revoked proxy => invalid");
+    assert.ok(r.fault !== null && /cycle-3 G2/.test(r.fault.reason), "G2 check: the unreadable fault cites G2");
+    assert.equal(r.identity, null, "G2 check: no identity escapes the failed screen");
+  }
+  {
+    const id = mk();
+    const fold = foldEscapeStates([], EP, id.opts); // never throws
+    assert.equal(fold.ownerIdentityVerified, false, "G2 fold: unverified");
+    assert.ok(fold.integrityFaults.some((f) => /cycle-3 G2/.test(f.reason)), "G2 fold: cited");
+    assert.equal(escapeObligationPending([], EP, id.opts), true, "G2 obligation: same gate blocks");
+  }
+  // Both intake doors refuse (never throw) — the check is shared.
+  {
+    const id = mk();
+    assert.equal(validateResolution(resolutionRecord(), escapeAtCycle1(), id.opts).ok, false, "G2: resolution door refuses, never throws");
+    assert.equal(validateWaiver(waiverRecord(), escapeAtCycle1(), id.opts).ok, false, "G2: waiver door refuses, never throws");
+  }
+});
+
+test("gr-i cycle-3 G3 (BLOCKER) docs/11 §14.12.3 reported-never-silent: a Proxy whose getOwnPropertyDescriptor trap THROWS on an UNRECOGNIZED enumerated key is a BLOCKING unreadable option — the T2 doctrine does not care about the key's name", () => {
+  // AUDIT FINDING G3 (terra-v3-A BLOCKER, reproduced against dist at
+  // 1a12264): descriptor-read failures faulted ONLY recognized keys;
+  // an enumerated unknown key ('extra') whose gOPD trap threw vanished
+  // silently and boundaryVerdict([],EP,opts) closed CLEAN. Fix: ANY
+  // enumerated own key whose descriptor read threw (recognized or
+  // not, string or symbol) is ONE blocking optionFaults entry; the
+  // unrecognized-IGNORED rule survives ONLY for descriptor reads that
+  // SUCCEEDED (readable-but-irrelevant unknowns stay harmless).
+  const mkProxy = () => new Proxy({ extra: 123 }, { getOwnPropertyDescriptor() { throw new Error("bad"); } }) as unknown as Parameters<typeof boundaryVerdict>[2];
+  {
+    const v: ReturnType<typeof boundaryVerdict> = boundaryVerdict([], EP, mkProxy()); // never throws
+    assert.equal(v.needsOwner, true, "G3: an uninspectable enumerated key blocks");
+    assert.equal(v.cleanCloseAllowed, false, "G3: never silently clean");
+    const g3 = v.integrityFaults.filter((f) => /cycle-3 G3/.test(f.reason));
+    assert.equal(g3.length, 1, "G3: exactly ONE blocking fault");
+    assert.match(g3[0]!.reason, /fold option "extra" is unreadable/, "G3: the fault names the unknown key");
+  }
+  {
+    const fold = foldEscapeStates([], EP, mkProxy()); // never throws
+    assert.equal(fold.integrityFaults.filter((f) => /cycle-3 G3/.test(f.reason)).length, 1, "G3 fold: one fault");
+    assert.equal(escapeObligationPending([], EP, mkProxy()), true, "G3 obligation: same gate blocks");
+  }
+  // NON-VACUITY: a NORMAL object with an unknown enumerable key stays
+  // harmless (readable-but-irrelevant options are still ignored).
+  {
+    assert.equal(boundaryVerdict([], EP, {}).cleanCloseAllowed, true, "G3 non-vacuity: empty baseline clean");
+    const v = boundaryVerdict([], EP, { extra: 123 } as unknown as Parameters<typeof boundaryVerdict>[2]);
+    assert.equal(v.cleanCloseAllowed, true, "G3 non-vacuity: a readable unknown option is harmless");
+    assert.equal(v.integrityFaults.length, 0, "G3 non-vacuity: zero faults for a readable unknown key");
+  }
 });
