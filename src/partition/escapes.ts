@@ -1184,12 +1184,26 @@ export function authorityRecompute(
 ): RecomputeResult {
   const before = foldEscapeStates(prefix, episodeId, { trustActDigests: true });
   const invalidIds: string[] = [];
+  const checkerFaults: { recordId: string; reason: string }[] = [];
   for (const r of prefix) {
     if (raw_episode_of(r) !== episodeId) continue;
     const privileged = PRIVILEGED_ESCAPE_KINDS.includes(r.kind) || isPrivilegedConsumptionAct(r);
-    if (privileged && args.isInvalid(r)) invalidIds.push(r.id);
+    if (!privileged) continue;
+    try {
+      if (args.isInvalid(r)) invalidIds.push(r.id);
+    } catch {
+      // An unavailable check proves neither validity nor forgery. Keep
+      // scanning so an earlier or later proven fault is still reported;
+      // block clean closure instead of treating the unknown as valid.
+      checkerFaults.push({ recordId: String(r.id), reason: "authority invalidity checker failed; validity is unknown (§14.12.3)" });
+    }
   }
-  const after = foldEscapeStates(prefix, episodeId, { invalidIds: new Set(invalidIds) });
+  const folded = foldEscapeStates(prefix, episodeId, { invalidIds: new Set(invalidIds) });
+  const after: EscapeFold = checkerFaults.length === 0 ? folded : {
+    ...folded,
+    errors: [...folded.errors, ...checkerFaults.map((f) => `record "${f.recordId}": ${f.reason}`)],
+    integrityFaults: [...folded.integrityFaults, ...checkerFaults],
+  };
   const reopened: string[] = [];
   for (const b of before.escapes) {
     const a = after.escapes.find((e) => e.escapeId === b.escapeId);

@@ -682,3 +682,21 @@ test('audit-4c2 F7 docs/11:11033 one act one record: the mint door refuses a SEC
   const wrec = waiverRecord();
   assert.equal(foldEscapeStates([...escapeAtCycle1(), a1, wrec], EP).escapes[0]!.state, 'waived');
 });
+
+test("gr-i §14.12.3 checker failure does not suppress proven authority faults", () => {
+  const rec = resolutionRecord();
+  const act = resolutionAct(rec, ACT_R1);
+  const result = authorityRecompute([...escapeAtCycle1(), rec, act], EP, {
+    isInvalid: (r) => {
+      if (r.id === rec.id) return true;
+      throw new Error("checker unavailable");
+    },
+  });
+  assert.deepEqual(result.invalidRecordIds, [rec.id]);
+  assert.deepEqual(result.faultReport?.invalidRecordIds, [rec.id]);
+  assert.deepEqual(result.reopened, [ESC1]);
+  assert.ok(result.after.integrityFaults.some((f) => f.recordId === act.id && f.reason.includes("checker failed")));
+  const unknownOnly = authorityRecompute([...escapeAtCycle1(), rec, act], EP, { isInvalid: () => { throw new Error("unavailable"); } });
+  assert.equal(unknownOnly.faultReport, null); // an error is not proof of forgery
+  assert.ok(unknownOnly.after.integrityFaults.length > 0); // unknown cannot close clean
+});
