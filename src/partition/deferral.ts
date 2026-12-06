@@ -25,6 +25,21 @@
  * producer additionally binds the view to the episode being drained
  * (`input.episodeId`), so foreign-episode lineage never reaches an
  * outcome (F1, audit of daee2af).
+ * VIEW CONTRACT — WHOLE VIEW, not per-chain (cycle-3 audit of
+ * d1fdae8, F2 pin): the one-episode rule is applied to the ENTIRE
+ * supplied view, so a view carrying UNRELATED chains from different
+ * episodes refuses too (availability cost accepted: the check is
+ * cheap and fail-closed; producers hand ONE episode's slice). If
+ * broader views ever become a use case, scope the rule to the
+ * submission's members explicitly — do not let it erode silently.
+ * API COMPAT (cycle-3 audit of d1fdae8, F3 correction): adding the
+ * required `episodeId` to `DeferralChainEntry` and `TailCitation` IS
+ * a breaking change for external TypeScript callers (they must
+ * supply it) and for runtime-built plain-object views (missing/blank
+ * episodeIds now refuse with `invalid-episode`, not admit — the
+ * `undefined === undefined` bypass is closed). Within this repo the
+ * only callers are updated; treat this module's signature as 2-field
+ * required from here on.
  * Replay determinism: the tail is derived from the records ALONE
  * (schema:11152 "replay recomputes the tail deterministically
  * (whichever record landed is the tail)").
@@ -102,12 +117,23 @@ export type TailCitationFailure =
    * non-deferral record, or a duplicate dropped by filtering, is the
    * log owner's global screen, not this module's) */
   | "duplicate-entry-id"
+  /** cycle-3 audit (of d1fdae8, F1): an ENTRY carries no usable
+   * episodeId (missing / non-string / blank) or the CITATION does —
+   * the view or request is malformed. The TYPE requires the field
+   * but types do not police plain JS objects at runtime, so the
+   * validators check it (fail closed; `mixed-episode` may only be
+   * reported over fully-episode-bearing views — report and
+   * enforcement agree) */
+  | "invalid-episode"
   /** cycle-3 audit (of daee2af, F1): the view spans TWO OR MORE
    * episodes — the schema's one-episode-per-chain rule is broken
    * (a splice or a mis-sliced prefix). Episode isolation is enforced
    * HERE, not assumed from the producer's slicing: no tail is
    * derived and no citation adjudicated over a mixed-episode view
-   * (fail closed) */
+   * (fail closed). The rule is WHOLE-VIEW by contract (cycle-3
+   * audit F2 pin): a view carrying unrelated chains from different
+   * episodes refuses too — producers hand ONE episode's slice, and
+   * strictness is the safe direction */
   | "mixed-episode";
 
 export type TailCitationResult =
@@ -117,22 +143,31 @@ export type TailCitationResult =
 /** Report form for externally-supplied views (the
  * `validatePrefixIntegrity` precedent in authorize.ts): every
  * duplicated id with its entry count, in FIRST-APPEARANCE order of
- * the id, PLUS the one-episode rule — `ok` means the view's id set
- * is unique across ALL submissions AND the view stays inside ONE
- * episode. Callers owning an S5 read can screen a prefix slice
- * before handing it to the citable entry points. */
+ * the id; PLUS the episode rules — `ok` means the view's id set is
+ * unique across ALL submissions, EVERY entry carries a usable
+ * (non-empty string) episodeId, AND the view stays inside ONE
+ * episode. Kept in lockstep with the entry points' checks (an
+ * unusable episodeId is reported as such, never miscounted as a
+ * second episode — cycle-3 audit of d1fdae8, F1). Callers owning an
+ * S5 read can screen a prefix slice before handing it to the citable
+ * entry points. */
 export function validateDeferralViewIntegrity(
   entries: readonly DeferralChainEntry[],
 ): { ok: true } | { ok: false; errors: string[] } {
   const counts = new Map<string, number>();
   const episodes = new Set<string>();
+  let invalidEpisodes = 0;
   for (const e of entries) {
     counts.set(e.id, (counts.get(e.id) ?? 0) + 1);
-    episodes.add(e.episodeId);
+    if (isUsableEpisode(e.episodeId)) episodes.add(e.episodeId);
+    else invalidEpisodes++;
   }
   const errors: string[] = [];
   for (const [id, n] of counts) {
     if (n > 1) errors.push(`deferral id "${id}" appears ${n} times in the view (one record, one id)`);
+  }
+  if (invalidEpisodes > 0) {
+    errors.push(`${invalidEpisodes} entr${invalidEpisodes === 1 ? "y has" : "ies have"} no usable episodeId (non-empty string required)`);
   }
   if (episodes.size > 1) {
     errors.push(`the view spans ${episodes.size} episodes (${[...episodes].join(", ")}) — one deferral chain lives in ONE episode`);
@@ -156,14 +191,35 @@ function hasDuplicateEntryIds(entries: readonly DeferralChainEntry[]): boolean {
  * episode — the schema's one-episode-per-chain rule, enforced here
  * rather than assumed from the producer's slicing. A cross-episode
  * splice of SAME-submission records would otherwise derive a tail
- * from foreign-episode lineage. */
+ * from foreign-episode lineage.
+ * (Cycle-3 audit of d1fdae8, F1): the FIRST-entry check uses an
+ * explicit index, NOT `undefined` as a sentinel — a missing
+ * episodeId used to poison the comparison (the sentinel swallowed
+ * the first entry and a chain starting with an episode-less record
+ * sailed through). Call `hasInvalidEpisode` FIRST: this function
+ * assumes every entry carries a real string episodeId. */
 function spansMultipleEpisodes(entries: readonly DeferralChainEntry[]): boolean {
-  let episode: string | undefined;
-  for (const e of entries) {
-    if (episode === undefined) episode = e.episodeId;
-    else if (e.episodeId !== episode) return true;
+  for (let i = 1; i < entries.length; i++) {
+    if (entries[i]!.episodeId !== entries[0]!.episodeId) return true;
   }
   return false;
+}
+
+/** Cycle-3 audit (of d1fdae8, F1): episode fields are CHECKED at
+ * runtime, not just typed — the `episodeId` on entries (and on a
+ * citation) must be a non-empty string before any episode logic
+ * runs. `undefined === undefined` passing the citation bind and an
+ * absent field aliasing the "first entry" sentinel are both closed
+ * here. */
+function isUsableEpisode(value: string | undefined): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+/** Report-form counterpart of hasInvalidEpisode (kept in lockstep —
+ * validateDeferralViewIntegrity flags what the entry points refuse
+ * so the two never disagree). */
+function hasInvalidEpisode(entries: readonly DeferralChainEntry[]): boolean {
+  return entries.some((e) => !isUsableEpisode(e.episodeId));
 }
 
 /**
@@ -179,7 +235,7 @@ export function resolveChain(
   entries: readonly DeferralChainEntry[],
   submissionId: string,
   originalReceiptId?: string,
-): { ok: true; chain: DeferralChainEntry[]; tail: DeferralChainEntry } | { ok: false; reason: "chain-broken" | "deferral-branch" | "chain-receipt-mismatch" | "duplicate-entry-id" | "mixed-episode" } {
+): { ok: true; chain: DeferralChainEntry[]; tail: DeferralChainEntry } | { ok: false; reason: "chain-broken" | "deferral-branch" | "chain-receipt-mismatch" | "duplicate-entry-id" | "mixed-episode" | "invalid-episode" } {
   // Cycle-2 audit (P-M): the WHOLE view's ids must be unique — a
   // duplicate anywhere forks the view (S5's unique-id invariant
   // WITHIN this view; an ID also used by a non-deferral record is
@@ -188,6 +244,11 @@ export function resolveChain(
   // full view, not just this submission's filtered members.
   if (hasDuplicateEntryIds(entries)) {
     return { ok: false, reason: "duplicate-entry-id" };
+  }
+  // Cycle-3 audit of d1fdae8 (F1): every entry's episodeId is a
+  // real string BEFORE episode logic — malformed views refuse.
+  if (hasInvalidEpisode(entries)) {
+    return { ok: false, reason: "invalid-episode" };
   }
   // Cycle-3 audit (F1): one episode per chain — a mixed-episode
   // view is a splice, never a log prefix.
@@ -268,6 +329,16 @@ export function validateActiveTailCitation(
   // foreign record admits). Screen the view first, in every case.
   if (hasDuplicateEntryIds(entries)) {
     return { ok: false, reason: "duplicate-entry-id" };
+  }
+  // Cycle-3 audit of d1fdae8 (F1): the citation AND every entry
+  // carry a usable episodeId before episode logic runs (types do
+  // not police plain JS objects — `undefined === undefined` used to
+  // pass the citation bind).
+  if (!isUsableEpisode(citation.episodeId)) {
+    return { ok: false, reason: "invalid-episode" };
+  }
+  if (hasInvalidEpisode(entries)) {
+    return { ok: false, reason: "invalid-episode" };
   }
   // Cycle-3 audit (F1): the view is one episode (schema's rule,
   // enforced not assumed), and the CITING terminal record lives in

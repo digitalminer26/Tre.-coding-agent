@@ -460,6 +460,71 @@ test("def-cycle3 F1/F2 (audit of daee2af): the ONE-EPISODE rule is ENFORCED, not
   assert.deepEqual(res, { status: "tail-invalid", reason: "mixed-episode" }, "no refusal record on foreign-episode lineage");
 });
 
+test("def-cycle3 d1f audit F1: episode fields are CHECKED at runtime — malformed views refuse, never sail through on `undefined === undefined`", () => {
+  // The TYPE requires episodeId, but types do not police plain JS
+  // objects. Pre-fix (d1fdae8): a one-entry view and a citation both
+  // MISSING episodeId admitted (undefined === undefined), and the
+  // first-entry sentinel in spansMultipleEpisodes swallowed an
+  // episode-less head, so [no-episode, ep] resolved a tail.
+  const noEp: Omit<DeferralChainEntry, "episodeId"> = { id: D1, receiptId: "rcpt-1", submissionId: "sub-1", deferralOf: null };
+  const asEntry = (v: unknown) => v as DeferralChainEntry;
+
+  // Citation missing / blank episodeId ⇒ invalid-episode (was admit).
+  const view = chainOf({ id: D1, deferralOf: null });
+  assert.deepEqual(
+    validateActiveTailCitation({ submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D1 } as unknown as Parameters<typeof validateActiveTailCitation>[0], view),
+    { ok: false, reason: "invalid-episode" },
+    "a citation with no episodeId never compares undefined === undefined",
+  );
+  assert.deepEqual(
+    validateActiveTailCitation({ episodeId: "", submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D1 }, view),
+    { ok: false, reason: "invalid-episode" },
+    "a blank episodeId is not a real episode",
+  );
+  // Entry missing / blank episodeId ⇒ invalid-episode in BOTH entry
+  // points (was: single-entry admit; head-less sentinel bypass).
+  const headless = [asEntry(noEp), ...chainOf({ id: D2, deferralOf: D1 })];
+  assert.deepEqual(
+    validateActiveTailCitation({ episodeId: "ep-1", submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D2 }, headless),
+    { ok: false, reason: "invalid-episode" },
+  );
+  assert.deepEqual(resolveChain(headless, "sub-1"), { ok: false, reason: "invalid-episode" }, "the sentinel-swallowed head no longer resolves a tail");
+  const blanked = chainOf({ id: D1, deferralOf: null }).map((e, i) => (i === 0 ? { ...e, episodeId: "" } : e));
+  assert.deepEqual(resolveChain(blanked, "sub-1"), { ok: false, reason: "invalid-episode" });
+  // Report/enforcement AGREE (pre-fix the report could cry "2
+  // episodes (, ep)" while resolveChain admitted the same view).
+  assert.equal(validateDeferralViewIntegrity(headless).ok, false, "the report flags what the entry points refuse");
+  assert.match((validateDeferralViewIntegrity(headless) as { errors: string[] }).errors.join(" "), /episodeId/);
+  assert.equal(validateDeferralViewIntegrity(view).ok, true, "a clean view still reports ok");
+  // Positive controls: full-shape citation and view still admit.
+  assert.equal(validateActiveTailCitation({ episodeId: "ep-1", submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D1 }, view).ok, true);
+});
+
+test("def-cycle3 d1f audit F2 (pin): the one-episode rule is WHOLE-VIEW — unrelated chains from different episodes refuse too", () => {
+  // Not a bug fix, a CONTRACT PIN: sub-A's clean chain in ep-1 and
+  // sub-B's clean chain in ep-2 are individually valid, but the
+  // VIEW spans two episodes and refuses wholesale. Availability cost
+  // accepted (fail-closed, cheap, producers hand one episode's
+  // slice); a per-chain scoping change must edit this test on
+  // purpose, never by accident.
+  const twoSubs = [
+    ...chainOf({ id: D1, deferralOf: null }, { id: D2, deferralOf: D1 }),
+    ...chainOf({ id: U("defB1"), deferralOf: null, submissionId: "sub-B", episodeId: "ep-2" }),
+  ];
+  assert.deepEqual(resolveChain(twoSubs, "sub-1"), { ok: false, reason: "mixed-episode" }, "sub-1's clean chain refuses because the VIEW is mixed");
+  assert.deepEqual(resolveChain(twoSubs, "sub-B"), { ok: false, reason: "mixed-episode" });
+  assert.deepEqual(
+    validateActiveTailCitation({ episodeId: "ep-1", submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D2 }, twoSubs),
+    { ok: false, reason: "mixed-episode" },
+  );
+  assert.equal(validateDeferralViewIntegrity(twoSubs).ok, false);
+  // Per-episode slices of the SAME data admit — the contract is
+  // "hand one episode's slice", exactly as documented.
+  const ep1Slice = twoSubs.filter((e) => e.episodeId === "ep-1");
+  assert.equal(resolveChain(ep1Slice, "sub-1").ok, true);
+  assert.equal(validateActiveTailCitation({ episodeId: "ep-1", submissionId: "sub-1", receiptId: "rcpt-1", viaDeferralId: D2 }, ep1Slice).ok, true);
+});
+
 /* ================= C4-F1: the drain producer + class vectors ========== */
 
 function drainInput(dirUnused: string, over: Partial<DeferralRefusalDrainInput> = {}): DeferralRefusalDrainInput {
