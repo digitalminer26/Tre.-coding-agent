@@ -605,17 +605,26 @@ function pairEscapeActs(prefix: readonly EscapePrefixRecord[], opts: EscapeFoldO
   const byRecord = new Map<string, string>();
   const byAct = new Map<string, string>();
   const conflicted = new Set<string>(); // sticky (F3)
-  const seenActIds = new Set<string>(); // F3: one record, one id
+  const idCounts = new Map<string, number>();
+  for (const r of prefix) idCounts.set(r.id, (idCounts.get(r.id) ?? 0) + 1);
   const records = new Map<string, EscapePrefixRecord>();
   for (const r of prefix) {
     if (PRIVILEGED_ESCAPE_KINDS.includes(r.kind) && typeof r.id === "string") {
-      if (records.has(r.id)) {
-        // a duplicate privileged-record id is itself a conflict —
-        // its (future) pairs are blocked forever (F3, one id one
-        // record); the FIRST copy stays the pairing candidate.
-        errors.push(`privileged record id "${r.id}" appears twice (one record, one id) — its consumption is conflicted forever`);
+      const previous = records.get(r.id);
+      if (previous === undefined && prefix.some((x) => x.id === r.id && !PRIVILEGED_ESCAPE_KINDS.includes(x.kind))) {
         conflicted.add(r.id);
-        conflicts.push({ recordId: r.id, reason: "duplicate privileged-record id in the prefix (one record, one id) — consumption conflicted forever" });
+        errors.push(`privileged record id "${r.id}" collides with another record`);
+        conflicts.push({ recordId: r.id, reason: "privileged record id collides with another record" });
+      }
+      if (previous !== undefined) {
+        // §14.10.3: identical privileged-record redelivery is idempotent.
+        let identical = false;
+        try { identical = digestOf(previous) === digestOf(r); } catch { /* malformed */ }
+        if (!identical) {
+          errors.push(`privileged record id "${r.id}" appears twice with different contents`);
+          conflicted.add(r.id);
+          conflicts.push({ recordId: r.id, reason: "divergent privileged records share an id" });
+        }
         continue;
       }
       records.set(r.id, r);
@@ -624,11 +633,11 @@ function pairEscapeActs(prefix: readonly EscapePrefixRecord[], opts: EscapeFoldO
   for (const act of prefix) {
     if (!isPrivilegedConsumptionAct(act)) continue;
     const actId = act.id;
-    if (seenActIds.has(actId)) {
-      errors.push(`owner-act id "${actId}" appears twice (one record, one id) — the second copy never pairs (audit-4c F3)`);
+    if ((idCounts.get(actId) ?? 0) > 1) {
+      errors.push(`owner-act id "${actId}" appears twice (one record, one id) — neither copy pairs`);
+      conflicts.push({ recordId: actId, reason: "duplicate owner-act id in the prefix" });
       continue;
     }
-    seenActIds.add(actId);
     // F1a (fail closed): a digest that fails re-derivation disproves
     // the permission — the act pairs with NOTHING.
     if (opts.trustActDigests !== true && !ownerActDigestValid(act)) {

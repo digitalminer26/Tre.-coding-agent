@@ -521,3 +521,52 @@ test("builders: escape event, resolution record+act, waiver record+act round-tri
   );
   assert.equal(roundUncleanForever([...prefix, wvAct], EP, 2), true, "the waived escape's own round stays unclean forever");
 });
+
+test('audit F1a §14.10.3: digest mismatch never consumes', () => {
+  const r = waiverRecord(); const a = waiverAct(r, ACT_W1);
+  const f = foldEscapeStates([...escapeAtCycle1(), r, { ...a, payloadDigest: '0'.repeat(64) }], EP);
+  assert.equal(f.escapes[0]!.state, 'open');
+});
+
+test('audit F1b §14.7 and §14.10.3 R6: identity and character-device assurance', () => {
+  const r = waiverRecord(); const a = waiverAct(r, ACT_W1); const p = [...escapeAtCycle1(), r, a];
+  assert.equal(foldEscapeStates(p, EP).ownerIdentityVerified, false);
+  const good = { ownerIdentity: { authority: TTY, channelIsCharacterDevice: true } };
+  assert.equal(foldEscapeStates(p, EP, good).ownerIdentityVerified, true);
+  assert.equal(foldEscapeStates(p, EP, good).escapes[0]!.state, 'waived');
+  assert.equal(foldEscapeStates(p, EP, { ownerIdentity: { authority: 'tty:/dev/other', channelIsCharacterDevice: true } }).escapes[0]!.state, 'open');
+  assert.equal(foldEscapeStates([...escapeAtCycle1(), r, {...a, channel: 'tty:/dev/other'}], EP, good).escapes[0]!.state, 'open');
+  assert.equal(foldEscapeStates(p, EP, { ownerIdentity: { authority: TTY, channelIsCharacterDevice: false } }).escapes[0]!.state, 'open');
+});
+
+test('audit F2 §14.14.4: act before record consumes; dangling act leaves open', () => {
+  const r = waiverRecord(); const a = waiverAct(r, ACT_W1);
+  assert.equal(foldEscapeStates([...escapeAtCycle1(), a, r], EP).escapes[0]!.state, 'waived');
+  assert.equal(foldEscapeStates([...escapeAtCycle1(), a], EP).escapes[0]!.state, 'open');
+});
+
+test('audit F3 §14.10.3: triple claim conflict remains sticky', () => {
+  const r = waiverRecord(); const p = [...escapeAtCycle1(), r, waiverAct(r, ACT_W1), waiverAct(r, ACT_R1), waiverAct(r, ACT_R2)];
+  const f = foldEscapeStates(p, EP); assert.equal(f.escapes[0]!.state, 'open'); assert.ok(f.integrityFaults.length);
+});
+
+test('audit duplicate act id §14.10.3: neither copy authorizes consumption', () => {
+  const r = waiverRecord(); const a = waiverAct(r, ACT_W1);
+  const f = foldEscapeStates([...escapeAtCycle1(), r, a, {...a}], EP);
+  assert.equal(f.escapes[0]!.state, 'open'); assert.ok(f.integrityFaults.length);
+});
+
+test('audit §14.10.3: identical record redelivery idempotent; divergent id refused', () => {
+  const r = waiverRecord(); const a = waiverAct(r, ACT_W1);
+  assert.equal(foldEscapeStates([...escapeAtCycle1(), r, {...r}, a], EP).escapes[0]!.state, 'waived');
+  assert.equal(foldEscapeStates([...escapeAtCycle1(), r, {...r, authority: 'tty:/dev/other'}, a], EP).escapes[0]!.state, 'open');
+});
+
+test('audit F4 §14.14.4: malformed escape blocks clean closure not append', () => {
+  const v = boundaryVerdict([{...escapeAtCycle1()[0]!, paths: []}], EP);
+  assert.equal(v.needsOwner, true); assert.equal(v.cleanCloseAllowed, false); assert.equal(v.appendable, true); assert.ok(v.integrityFaults.length);
+});
+
+test('audit F5 §14.10.3: undefined payload digest validation never throws', () => {
+  const r = waiverRecord(); assert.equal(ownerActDigestValid({...waiverAct(r, ACT_W1), payload: undefined}), false);
+});
