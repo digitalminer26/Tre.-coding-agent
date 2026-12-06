@@ -332,12 +332,13 @@ export function validateResolution(
   // per §14.10.3") — a bare earlier ACT never consumes, so the
   // valid act-before-record ordering folds and validates alike.
   const pairing = pairEscapeActs(prefix, opts);
-  const idx = prefix.findIndex((p) => p.kind === "scope-escape-resolution" && p.id === r.id);
-  const upto = idx === -1 ? prefix : prefix.slice(0, idx);
+  const readable = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
+  const idx = readable.findIndex((p) => p.kind === "scope-escape-resolution" && p.id === r.id);
+  const upto = idx === -1 ? readable : readable.slice(0, idx);
   const res = r as unknown as EscapePrefixRecord & { id: string; episodeId: string };
   const match = matchOpenEscape(upto, res, pairing);
   if (match === null) {
-    const raw = prefix.find((p) => p.kind === "scope-escape" && p.id === res.escapeId);
+    const raw = readable.find((p) => p.kind === "scope-escape" && p.id === res.escapeId);
     if (raw === undefined) {
       errors.push(`escapeId "${String(res.escapeId)}" names no scope-escape record in the prefix before this line (docs/11:11020)`);
     } else {
@@ -423,12 +424,13 @@ export function validateWaiver(
   // escape is consumed at a line only by a complete §14.10.3
   // act/effect pair — a bare earlier act never consumes.
   const pairing = pairEscapeActs(prefix, opts);
-  const idx = prefix.findIndex((p) => p.kind === "scope-escape-waiver" && p.id === r.id);
-  const upto = idx === -1 ? prefix : prefix.slice(0, idx);
+  const readable = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
+  const idx = readable.findIndex((p) => p.kind === "scope-escape-waiver" && p.id === r.id);
+  const upto = idx === -1 ? readable : readable.slice(0, idx);
   const wv = r as unknown as EscapePrefixRecord & { id: string; episodeId: string };
   const match = matchOpenEscape(upto, wv, pairing);
   if (match === null) {
-    const raw = prefix.find((p) => p.kind === "scope-escape" && p.id === wv.escapeId);
+    const raw = readable.find((p) => p.kind === "scope-escape" && p.id === wv.escapeId);
     if (raw === undefined) {
       errors.push(`escapeId "${String(wv.escapeId)}" names no scope-escape record in the prefix before this line (waiver matching: exists-and-unresolved)`);
     } else {
@@ -608,7 +610,8 @@ interface ActPairing {
   readonly conflicts: readonly { readonly recordId: string; readonly reason: string }[];
 }
 
-function pairEscapeActs(prefix: readonly EscapePrefixRecord[], opts: EscapeFoldOptions = {}): ActPairing {
+function pairEscapeActs(prefixIn: readonly EscapePrefixRecord[], opts: EscapeFoldOptions = {}): ActPairing {
+  const prefix = readablePrefix(prefixIn); // audit-4c4: never dereference a non-record entry
   const errors: string[] = [];
   const conflicts: { recordId: string; reason: string }[] = [];
   const byRecord = new Map<string, string>();
@@ -806,6 +809,34 @@ function raw_episode_of(r: EscapePrefixRecord): string {
 }
 
 /**
+ * audit-4c4 (never-throw posture, same doctrine as audit-4c F5:
+ * "the fold REPORTS, it never crashes on hostile input"): a
+ * caller-supplied prefix array may hold entries that are NOT record
+ * views at all — `null`, `undefined` (the shape-door validators
+ * already refuse a non-object RECORD via `validateEscapeRecord`/
+ * `validateResolution`/`validateWaiver`, but the fold's path
+ * helpers — `raw_episode_of`, the pairing id counter, the
+ * `findIndex`/`some`/`find` predicates, and every builder's
+ * freshness scan — dereferenced them and threw `TypeError`). A
+ * non-object entry is not a record of any kind: it carries no id,
+ * no kind, no obligation, so it is DROPPED (never dereferenced)
+ * before any path reads it, and reported (never silently) where
+ * the surface has an errors channel. Boundary-blocking semantics
+ * are unchanged: a dropped entry is not a record the log holds as
+ * an escape fact, so it is reported, not faulted — the obligation
+ * and fault rules fire on records, exactly as before.
+ */
+function isRecordView(r: unknown): r is EscapePrefixRecord {
+  return r !== null && typeof r === "object" && !Array.isArray(r);
+}
+
+/** Drop non-record entries (null/undefined/primitive/array holes)
+ * so no path helper ever dereferences hostile input (audit-4c4). */
+function readablePrefix(prefix: readonly EscapePrefixRecord[]): EscapePrefixRecord[] {
+  return prefix.filter(isRecordView);
+}
+
+/**
  * THE THREE-STATE FOLD (replay-derived, §14.14.4 v7): scan the
  * episode's records in append order; `scope-escape` opens an entry,
  * a `scope-escape-resolution`/`scope-escape-waiver` record consumes
@@ -825,9 +856,13 @@ export function foldEscapeStates(
   opts: EscapeFoldOptions = {},
 ): EscapeFold {
   const invalid = opts.invalidIds ?? new Set<string>();
-  const live = prefix.filter((r) => !invalid.has(r.id) && raw_episode_of(r) === episodeId);
+  const readable = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
+  const live = readable.filter((r) => !invalid.has(r.id) && raw_episode_of(r) === episodeId);
   const pairing = pairEscapeActs(live, opts);
   const errors: string[] = [...pairing.errors];
+  if (readable.length < prefix.length) {
+    errors.push(`prefix holds ${prefix.length - readable.length} non-record entr${prefix.length - readable.length === 1 ? "y" : "ies"} (null/undefined/primitive) — dropped, never dereferenced, REPORTED not silently (audit-4c4 never-throw posture)`);
+  }
   // audit-4c F4 rule (c): sticky act-pairing conflicts are BLOCKING
   // integrity faults.
   const integrityFaults: { recordId: string; reason: string }[] = [...pairing.conflicts];
@@ -848,7 +883,7 @@ export function foldEscapeStates(
   // a fault: nothing vanished.
   if (invalid.size > 0) {
     const reportedSkip = new Set<string>();
-    for (const r of prefix) {
+    for (const r of readable) {
       if (raw_episode_of(r) !== episodeId || !invalid.has(r.id) || reportedSkip.has(r.id)) continue;
       reportedSkip.add(r.id);
       integrityFaults.push({
@@ -1045,7 +1080,9 @@ export function roundUncleanForever(
   episodeId: string,
   cycle: number,
 ): boolean {
-  return prefix.some(
+  // audit-4c4: readablePrefix — a non-record entry is not an escape
+  // event (reported, never dereferenced, never thrown).
+  return readablePrefix(prefix).some(
     (r) => r.kind === "scope-escape" && raw_episode_of(r) === episodeId && r.cycle === cycle,
   );
 }
@@ -1095,7 +1132,7 @@ export function validateEscapeActConsumption(
   prefix: readonly EscapePrefixRecord[],
   episodeId: string,
 ): { ok: boolean; errors: string[] } {
-  const live = prefix.filter((r) => raw_episode_of(r) === episodeId);
+  const live = readablePrefix(prefix).filter((r) => raw_episode_of(r) === episodeId); // audit-4c4
   const pairing = pairEscapeActs(live);
   const errors: string[] = [...pairing.errors];
   const consumedRecords = new Set(pairing.byRecord.keys());
@@ -1185,7 +1222,8 @@ export function authorityRecompute(
   const before = foldEscapeStates(prefix, episodeId, { trustActDigests: true });
   const invalidIds: string[] = [];
   const checkerFaults: { recordId: string; reason: string }[] = [];
-  for (const r of prefix) {
+  const readable = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
+  for (const r of readable) {
     if (raw_episode_of(r) !== episodeId) continue;
     const privileged = PRIVILEGED_ESCAPE_KINDS.includes(r.kind) || isPrivilegedConsumptionAct(r);
     if (!privileged) continue;
@@ -1255,7 +1293,7 @@ export function buildEscapeEvent(
   if (!isUlid(env.id)) throw new EscapeArgsError("bad-envelope", `id "${env.id}" is not a conforming ULID`);
   if (!Number.isFinite(env.ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number");
   if (env.episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required");
-  if (prefix.some((r) => r.id === env.id)) throw new EscapeArgsError("duplicate-record-id", `id "${env.id}" already exists in the prefix`);
+  if (readablePrefix(prefix).some((r) => r.id === env.id)) throw new EscapeArgsError("duplicate-record-id", `id "${env.id}" already exists in the prefix`); // audit-4c4
   if (!Number.isInteger(fields.cycle) || fields.cycle < 0) throw new EscapeArgsError("bad-field", "cycle must be a non-negative integer");
   if (fields.taskId === "" || fields.authId === "" || fields.evidenceRef === "") throw new EscapeArgsError("bad-field", "taskId/authId/evidenceRef are required non-empty strings");
   if (fields.paths.length === 0 || !fields.paths.every((p) => typeof p === "string" && p !== "")) throw new EscapeArgsError("bad-field", "paths must be a non-empty array of non-empty strings");
@@ -1321,8 +1359,9 @@ export function constructResolutionAct(
   effectRecordIds: readonly string[];
 } {
   requireFreshAct(env, prefix);
+  const readable = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
   if (resolutionRecordId === "") throw new EscapeArgsError("bad-field", "resolutionRecordId is required (the act's single effect)");
-  const eff = prefix.find((r) => r.id === resolutionRecordId);
+  const eff = readable.find((r) => r.id === resolutionRecordId);
   if (eff !== undefined && (eff.kind !== "scope-escape-resolution" || eff.episodeId !== env.episodeId)) {
     throw new EscapeArgsError("bad-field", `effect record "${resolutionRecordId}" exists but is not a scope-escape-resolution of this episode`);
   }
@@ -1336,14 +1375,14 @@ export function constructResolutionAct(
   // the legitimate act-before-record flow let a caller mint TWO acts
   // for one pending record; appending both then poisoned the record
   // with a sticky F3 conflict (escape recomputed OPEN forever).
-  if (prefix.some((r) => isPrivilegedConsumptionAct(r) && Array.isArray(r.effectRecordIds) && r.effectRecordIds[0] === resolutionRecordId)) {
+  if (readable.some((r) => isPrivilegedConsumptionAct(r) && Array.isArray(r.effectRecordIds) && r.effectRecordIds[0] === resolutionRecordId)) {
     throw new EscapeArgsError("escape-consumed", `the resolution record "${resolutionRecordId}" already has its consuming act (one act, one record)`);
   }
   if (!isEscapeDecision(fields.decision)) throw new EscapeArgsError("bad-field", `decision "${fields.decision}" is not in the closed enum`);
-  const epPrefix = prefix.filter((r) => raw_episode_of(r) === env.episodeId);
+  const epPrefix = readable.filter((r) => raw_episode_of(r) === env.episodeId);
   const open = openEscapeAt(epPrefix, fields.escapeId, pairEscapeActs(epPrefix));
   if (open === null) {
-    const raw = prefix.find((r) => r.kind === "scope-escape" && r.id === fields.escapeId);
+    const raw = readable.find((r) => r.kind === "scope-escape" && r.id === fields.escapeId);
     throw new EscapeArgsError(raw === undefined ? "escape-unknown" : "escape-consumed", raw === undefined ? `escapeId "${fields.escapeId}" names no scope-escape record in the prefix` : `escapeId "${fields.escapeId}" is already consumed (one act, one record)`);
   }
   if (fields.taskId !== open.taskId) throw new EscapeArgsError("bad-field", `taskId "${fields.taskId}" != the escape's "${String(open.taskId)}"`);
@@ -1400,20 +1439,21 @@ export function constructWaiverAct(
   effectRecordIds: readonly string[];
 } {
   requireFreshAct(env, prefix);
+  const readable = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
   if (waiverRecordId === "") throw new EscapeArgsError("bad-field", "waiverRecordId is required (the act's single effect)");
-  const eff = prefix.find((r) => r.id === waiverRecordId);
+  const eff = readable.find((r) => r.id === waiverRecordId);
   if (eff !== undefined && (eff.kind !== "scope-escape-waiver" || eff.episodeId !== env.episodeId)) {
     throw new EscapeArgsError("bad-field", `effect record "${waiverRecordId}" exists but is not a scope-escape-waiver of this episode`);
   }
   // audit-4c2 F7 (see constructResolutionAct): a prior act's claim
   // binds even when the effect record is not yet appended.
-  if (prefix.some((r) => isPrivilegedConsumptionAct(r) && Array.isArray(r.effectRecordIds) && r.effectRecordIds[0] === waiverRecordId)) {
+  if (readable.some((r) => isPrivilegedConsumptionAct(r) && Array.isArray(r.effectRecordIds) && r.effectRecordIds[0] === waiverRecordId)) {
     throw new EscapeArgsError("escape-consumed", `the waiver record "${waiverRecordId}" already has its consuming act (one act, one record)`);
   }
-  const epPrefix = prefix.filter((r) => raw_episode_of(r) === env.episodeId);
+  const epPrefix = readable.filter((r) => raw_episode_of(r) === env.episodeId);
   const open = openEscapeAt(epPrefix, escapeId, pairEscapeActs(epPrefix));
   if (open === null) {
-    const raw = prefix.find((r) => r.kind === "scope-escape" && r.id === escapeId);
+    const raw = readable.find((r) => r.kind === "scope-escape" && r.id === escapeId);
     throw new EscapeArgsError(raw === undefined ? "escape-unknown" : "escape-consumed", raw === undefined ? `escapeId "${escapeId}" names no scope-escape record in the prefix` : `escapeId "${escapeId}" is already consumed (one act, one record)`);
   }
   const payload: EscapeWaiverActPayload = { escapeId };
@@ -1456,7 +1496,7 @@ export function buildResolutionRecord(
   if (!isUlid(env.id)) throw new EscapeArgsError("bad-envelope", `id "${env.id}" is not a conforming ULID`);
   if (!Number.isFinite(env.ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number");
   if (env.episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required");
-  if (prefix.some((r) => r.id === env.id)) throw new EscapeArgsError("duplicate-record-id", `id "${env.id}" already exists in the prefix`);
+  if (readablePrefix(prefix).some((r) => r.id === env.id)) throw new EscapeArgsError("duplicate-record-id", `id "${env.id}" already exists in the prefix`); // audit-4c4
   const rec = {
     kind: "scope-escape-resolution" as const,
     schema: ENVELOPE_SCHEMA,
@@ -1494,7 +1534,7 @@ export function buildWaiverRecord(
   if (!isUlid(env.id)) throw new EscapeArgsError("bad-envelope", `id "${env.id}" is not a conforming ULID`);
   if (!Number.isFinite(env.ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number");
   if (env.episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required");
-  if (prefix.some((r) => r.id === env.id)) throw new EscapeArgsError("duplicate-record-id", `id "${env.id}" already exists in the prefix`);
+  if (readablePrefix(prefix).some((r) => r.id === env.id)) throw new EscapeArgsError("duplicate-record-id", `id "${env.id}" already exists in the prefix`); // audit-4c4
   const rec = {
     kind: "scope-escape-waiver" as const,
     schema: ENVELOPE_SCHEMA,
@@ -1514,5 +1554,5 @@ function requireFreshAct(env: OwnerActEnv, prefix: readonly EscapePrefixRecord[]
   if (!Number.isFinite(env.ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number");
   if (env.episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required");
   if (env.channel === "" || !env.channel.startsWith("tty:")) throw new EscapeArgsError("bad-envelope", `channel "${env.channel}" is not a tty: confirmation channel`);
-  if (prefix.some((r) => r.id === env.id)) throw new EscapeArgsError("duplicate-record-id", `act id "${env.id}" already exists in the prefix`);
+  if (readablePrefix(prefix).some((r) => r.id === env.id)) throw new EscapeArgsError("duplicate-record-id", `act id "${env.id}" already exists in the prefix`); // audit-4c4
 }

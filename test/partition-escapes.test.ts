@@ -30,6 +30,7 @@ import {
   validateWaiver,
   foldEscapeStates,
   boundaryNeedsOwner,
+  escapeObligationPending,
   boundaryVerdict,
   roundUncleanForever,
   validateEscapeActConsumption,
@@ -699,4 +700,61 @@ test("gr-i §14.12.3 checker failure does not suppress proven authority faults",
   const unknownOnly = authorityRecompute([...escapeAtCycle1(), rec, act], EP, { isInvalid: () => { throw new Error("unavailable"); } });
   assert.equal(unknownOnly.faultReport, null); // an error is not proof of forgery
   assert.ok(unknownOnly.after.integrityFaults.length > 0); // unknown cannot close clean
+});
+
+test("gr-i audit-4c4 non-object prefix entries never throw — dropped, reported, obligation unchanged", () => {
+  // Never-throw posture (audit-4c F5 doctrine: the fold REPORTS, it
+  // never crashes on hostile input). The shape-door validators
+  // refuse a non-object RECORD, but HEAD's PATH helpers
+  // (raw_episode_of, the pairing id counter, the find/some
+  // predicates, the builders' freshness scans) dereferenced
+  // null/undefined ARRAY ENTRIES and threw TypeError out of every
+  // public prefix-accepting surface. A non-object entry carries no
+  // id, no kind, no obligation: it is dropped (never dereferenced)
+  // and reported, never silently — and it changes no blocking
+  // semantic (the drop is an error report, not an integrity fault:
+  // a non-record entry is not an escape fact the log holds).
+  const hostile: readonly unknown[] = [null, undefined, "a string", [1], true];
+  const prefix = [...escapeAtCycle1(), ...(hostile as unknown as EscapePrefixRecord[])];
+  // Every public entry point survives the hostile prefix.
+  const fold = foldEscapeStates(prefix, EP);
+  assert.equal(fold.escapes.length, 1); // the real escape still folds
+  assert.equal(fold.open[0]!.escapeId, ESC1); // its obligation stands
+  assert.equal(fold.integrityFaults.length, 0); // the drop is an error, not a fault
+  assert.ok(fold.errors.some((e) => /non-record entr/.test(e)), fold.errors.join("|")); // REPORTED, never silently
+  assert.equal(boundaryVerdict(prefix, EP).needsOwner, true); // open escape still blocks
+  assert.equal(escapeObligationPending([null as unknown as EscapePrefixRecord], EP), false); // nothing of the episode -> nothing blocks
+  assert.equal(roundUncleanForever(hostile as unknown as EscapePrefixRecord[], EP, 1), false); // no escape event -> not unclean
+  // Its error channel is pairing truth, not drop truth: a clean
+  // prefix with dropped entries still reports ok (the drop report
+  // lives on the fold's errors).
+  assert.equal(validateEscapeActConsumption(prefix, EP).ok, true); // reported, not thrown
+  const res = authorityRecompute(prefix, EP, { isInvalid: () => false });
+  assert.equal(res.disprovenAuthority, false);
+  assert.equal(res.reopened.length, 0);
+  // The validators keep their own never-throw contract over a
+  // hostile prefix (audit-4c4): a valid record against a prefix
+  // holding non-object entries matches as if they were not there.
+  const rec = resolutionRecord();
+  const act = resolutionAct(rec, ACT_R1);
+  const withHostile = [...escapeAtCycle1(), act, null as unknown as EscapePrefixRecord];
+  assert.equal(validateResolution(rec, withHostile).ok, true, validateResolution(rec, withHostile).errors.join("|"));
+  const wrec = waiverRecord();
+  const wact = waiverAct(wrec, ACT_W1);
+  assert.equal(validateWaiver(wrec, [...escapeAtCycle1(), wact, undefined as unknown as EscapePrefixRecord]).ok, true);
+  // The builders' freshness scans survive too (audit-4c4).
+  const minted = buildEscapeEvent(
+    { id: ulid("E5C9"), ts: 300, episodeId: EP },
+    { cycle: 2, taskId: TASK_A, authId: AUTH_A, paths: ["../out/y.ts"], evidenceRef: "diff:cycle2" },
+    [null as unknown as EscapePrefixRecord, undefined as unknown as EscapePrefixRecord],
+  );
+  assert.equal(minted.cycle, 2);
+  assert.throws(
+    () => buildEscapeEvent(
+      { id: ESC1, ts: 301, episodeId: EP },
+      { cycle: 2, taskId: TASK_A, authId: AUTH_A, paths: ["../out/z.ts"], evidenceRef: "e" },
+      [null as unknown as EscapePrefixRecord, ...escapeAtCycle1()],
+    ),
+    (e: unknown) => e instanceof EscapeArgsError && e.code === "duplicate-record-id",
+  );
 });
