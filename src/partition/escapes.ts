@@ -594,32 +594,88 @@ export interface InternalEscapeFoldOptions extends EscapeFoldOptions {
 }
 
 /** Coerce supplied checker-fault entries into blocking integrity
- * faults (audit-5c4 F-V3). Fail closed on every malformation: a
- * non-object entry or a missing/empty recordId becomes a fault
- * citing the malformed entry, never a silent drop. An absent or
- * EMPTY array means "the checker reported no unavailable records"
- * — same as absent (the invalidIds posture: a handoff that names
- * nothing removes no assurance). */
+ * faults (audit-5c4 F-V3; hardened by audit-5c4 R2 per docs/11
+ * §14.12.3 posture — an unreadable unknown-validity handoff is a
+ * blocking fault, never a silent drop). ABSENT means ONLY
+ * `undefined` or an actual Array of length 0 ("the checker reported
+ * no unavailable records" — the invalidIds posture: a handoff that
+ * names nothing removes no assurance). Fail closed on every other
+ * malformation:
+ *  - any SUPPLIED NON-ARRAY value (null, an object, a string, …) ⇒
+ *    ONE blocking fault (recordId "") citing the malformed handoff;
+ *  - each SPARSE SLOT (i in range but `!(i in supplied)` — holes
+ *    forEach/for-of skip) ⇒ a blocking fault naming the slot index;
+ *  - a non-object entry or a missing/empty recordId ⇒ the existing
+ *    per-entry fault citing the entry. */
 function foldCheckerFaults(
-  supplied: readonly { recordId: string; reason: string }[] | undefined,
+  supplied: unknown,
 ): { faults: { recordId: string; reason: string }[]; note: string | null } {
-  if (supplied === undefined || !Array.isArray(supplied) || supplied.length === 0) {
-    return { faults: [], note: null };
+  if (supplied === undefined) return { faults: [], note: null };
+  if (!Array.isArray(supplied)) {
+    return {
+      faults: [{
+        recordId: "",
+        reason: `checkerFaults is a ${supplied === null ? "null" : typeof supplied}, not an array — a malformed unknown-validity handoff is a BLOCKING fault, never silently treated as absent (audit-5c4 R2; docs/11 §14.12.3 posture)`,
+      }],
+      note: "checkerFaults supplied non-array — refused fail closed (audit-5c4 R2)",
+    };
   }
+  if (supplied.length === 0) return { faults: [], note: null };
   const faults: { recordId: string; reason: string }[] = [];
   let note: string | null = null;
-  supplied.forEach((entry, i) => {
-    if (entry === null || typeof entry !== "object" || typeof entry.recordId !== "string" || entry.recordId === "") {
+  for (let i = 0; i < supplied.length; i++) {
+    if (!(i in supplied)) {
+      // sparse hole: forEach AND for-of both skip it — the indexed
+      // `in` test is the only way a hole reaches a fault (R2).
+      faults.push({
+        recordId: "",
+        reason: `checkerFaults slot #${i} is a sparse hole (in range, never assigned) — a missing handoff entry is a BLOCKING fault, never a silent drop (audit-5c4 R2; docs/11 §14.12.3 posture)`,
+      });
+      note = `checkerFaults slot #${i} is a sparse hole — reported fail closed (audit-5c4 R2)`;
+      continue;
+    }
+    const entry: unknown = supplied[i];
+    if (entry === null || typeof entry !== "object" || typeof (entry as { recordId?: unknown }).recordId !== "string" || (entry as { recordId: string }).recordId === "") {
       faults.push({ recordId: "", reason: `checkerFaults entry #${i} is malformed (audit-5c4 F-V3 — an unreadable unknown-validity handoff is a blocking fault, never a silent drop)` });
       note = `checkerFaults entry #${i} malformed — reported fail closed (audit-5c4 F-V3)`;
-      return;
+      continue;
     }
+    const e = entry as { recordId: string; reason?: unknown };
     faults.push({
-      recordId: entry.recordId,
-      reason: `${typeof entry.reason === "string" && entry.reason !== "" ? entry.reason : "authority invalidity checker failed; validity is unknown (§14.12.3)"} (checker-unavailable handoff, audit-5c4 F-V3 — unknown validity is never permission to close clean)`,
+      recordId: e.recordId,
+      reason: `${typeof e.reason === "string" && e.reason !== "" ? e.reason : "authority invalidity checker failed; validity is unknown (§14.12.3)"} (checker-unavailable handoff, audit-5c4 F-V3 — unknown validity is never permission to close clean)`,
     });
-  });
+  }
   return { faults, note };
+}
+
+/**
+ * audit-5c4 R3 (docs/11:11016 + §14.10.3 R6; fail-closed, reported,
+ * NEVER thrown — the module posture): a SUPPLIED ownerIdentity is
+ * usable assurance only when well-formed: a non-null non-array
+ * OBJECT with a string `authority` and `channelIsCharacterDevice`
+ * STRICTLY true. Anything else (null, a primitive, an array, `{}`,
+ * a non-string authority, channelIsCharacterDevice not true) is
+ * SUPPLIED-BUT-MALFORMED: it can verify nothing, so it yields a
+ * BLOCKING integrity fault naming the malformed option AND
+ * `ownerIdentityVerified: false` — never a crash (HEAD's pairing
+ * dereferenced `opts.ownerIdentity.authority` and threw
+ * TypeError on a null identity, R3).
+ */
+export function ownerIdentityAssuranceCheck(v: unknown): { valid: boolean; fault: { recordId: string; reason: string } | null } {
+  if (v === undefined) return { valid: false, fault: null }; // absent: no assurance, no fault (the F-V1 unassured-consumption gate owns that case)
+  const wellFormed =
+    v !== null && typeof v === "object" && !Array.isArray(v) &&
+    typeof (v as { authority?: unknown }).authority === "string" &&
+    (v as { channelIsCharacterDevice?: unknown }).channelIsCharacterDevice === true;
+  if (wellFormed) return { valid: true, fault: null };
+  return {
+    valid: false,
+    fault: {
+      recordId: "",
+      reason: `supplied ownerIdentity is malformed (a well-formed OwnerIdentity is a non-null object with a string authority and channelIsCharacterDevice === true) — it can carry NO assurance and must not crash the pairing: BLOCKING fault, fail closed, reported (audit-5c4 R3; docs/11:11016; §14.12.3 posture)`,
+    },
+  };
 }
 
 /** The record kinds whose invalidity the disproven-authority rule
@@ -789,7 +845,16 @@ function pairEscapeActs(prefixIn: readonly EscapePrefixRecord[], opts: InternalE
     // any violation refuses the pair (reported). These refusals are
     // NOT sticky conflicts: a later act from the real owner may
     // still form the pair (the refusal refuses only ITS pair).
+    // audit-5c4 R3: a SUPPLIED-BUT-MALFORMED identity (null, {}, 42,
+    // a non-string authority, channelIsCharacterDevice !== true)
+    // can verify nothing — refuse the pair (fail closed, reported),
+    // NEVER dereference it (HEAD threw TypeError on null). The fold
+    // adds the blocking malformed-identity fault (R3(a)).
     if (opts.ownerIdentity !== undefined) {
+      if (!ownerIdentityAssuranceCheck(opts.ownerIdentity).valid) {
+        errors.push(`act "${actId}" / record "${rec.id}": the supplied ownerIdentity is malformed — no assurance to pair against, consumption refused fail closed (audit-5c4 R3; docs/11:11016); the fold reports the malformed identity as a BLOCKING integrity fault`);
+        continue;
+      }
       const oi = opts.ownerIdentity;
       if (rec.authority !== oi.authority) {
         errors.push(`act "${actId}" / record "${rec.id}": record authority "${String(rec.authority)}" !== the episode owner authority "${oi.authority}" (§14.14.4, docs/11:11016 — the authority is the episode owner's) — consumption refused (audit-4c F1b)`);
@@ -906,7 +971,33 @@ function readablePrefix(prefix: readonly EscapePrefixRecord[]): EscapePrefixReco
 }
 
 /**
- * THE THREE-STATE FOLD (replay-derived, §14.14.4 v7): scan the
+ * THE PUBLIC FOLD (audit-5c4 R1): signature is the PUBLIC
+ * {@link EscapeFoldOptions} — the .d.ts exposes NO digest-trust
+ * parameter (only {@link authorityRecompute}'s internal before-fold
+ * may trust digests, and it calls the NON-exported
+ * foldEscapeStatesInternal directly). The flag is stripped
+ * UNCONDITIONALLY at this runtime boundary via
+ * {@link verdictFoldOptions}, so a caller who stuffs
+ * `{trustActDigests:true}` in at runtime (JS does not enforce
+ * types) still gets the fail-closed re-derivation pairing: a
+ * digest-mismatched (self-disproven, §14.10.3, records.ts:750) act
+ * NEVER consumes through ANY exported surface. R3(c): a null/
+ * undefined primitive opts is normalized to {} (no-throw posture).
+ */
+export function foldEscapeStates(
+  prefix: readonly EscapePrefixRecord[],
+  episodeId: string,
+  opts: EscapeFoldOptions = {},
+): EscapeFold {
+  return foldEscapeStatesInternal(prefix, episodeId, verdictFoldOptions(opts));
+}
+
+/**
+ * THE THREE-STATE FOLD (replay-derived, §14.14.4 v7): NON-EXPORTED
+ * (audit-5c4 R1) — the implementation body; ONLY
+ * {@link foldEscapeStates} (flag stripped) and
+ * {@link authorityRecompute}'s "before" fold (the sole legal
+ * trusted caller) reach it. Scan the
  * episode's records in append order; `scope-escape` opens an entry,
  * a `scope-escape-resolution`/`scope-escape-waiver` record consumes
  * an OPEN entry ONLY when it passes the shape+matching door AND is
@@ -916,16 +1007,19 @@ function readablePrefix(prefix: readonly EscapePrefixRecord[]): EscapePrefixReco
  * audit-4c F4: the fold also collects {@link EscapeFold.integrityFaults}
  * (malformed escape/privileged records + sticky pairing conflicts)
  * — reported, never thrown; the blocking rule is stated on the
- * field. audit-5c4 F-V2: the signature takes the INTERNAL options
- * shape — {@link EscapeFoldOptions} no longer carries
- * `trustActDigests`, and the verdict APIs force the flag off on
- * their internal call. audit-5c4 F-V3: {@link
+ * field. audit-5c4 F-V2/R1: the signature takes the INTERNAL
+ * options shape — {@link EscapeFoldOptions} no longer carries
+ * `trustActDigests`, every PUBLIC entry forces the flag off, and
+ * ONLY authorityRecompute's before-fold reaches this body with the
+ * flag. audit-5c4 R3: a SUPPLIED-BUT-MALFORMED ownerIdentity is a
+ * BLOCKING integrity fault and verified=false (never a crash).
+ * audit-5c4 F-V3: {@link
  * EscapeFoldOptions.checkerFaults} entries are turned into
  * BLOCKING integrity faults (unknown validity is never permission
  * to close clean). Deterministic, pure, no clock — the same prefix
  * always folds to the same states.
  */
-export function foldEscapeStates(
+function foldEscapeStatesInternal(
   prefix: readonly EscapePrefixRecord[],
   episodeId: string,
   opts: InternalEscapeFoldOptions = {},
@@ -950,6 +1044,16 @@ export function foldEscapeStates(
   const checkerHandoff = foldCheckerFaults(opts.checkerFaults);
   integrityFaults.push(...checkerHandoff.faults);
   if (checkerHandoff.note !== null) errors.push(checkerHandoff.note);
+  // audit-5c4 R3(a): a SUPPLIED-BUT-MALFORMED ownerIdentity carries
+  // NO assurance — block with a reported integrity fault (never a
+  // crash: HEAD's pairing dereferenced it and threw on null), and
+  // force verified=false below. Absent (undefined) is NOT a fault —
+  // the F-V1 unassured-consumption gate owns that case.
+  const identityAssurance = ownerIdentityAssuranceCheck(opts.ownerIdentity);
+  if (identityAssurance.fault !== null) {
+    integrityFaults.push(identityAssurance.fault);
+    errors.push("supplied ownerIdentity is malformed — BLOCKING fault, fail closed (audit-5c4 R3)");
+  }
   // audit-4c3 P7 rule (d) (fail-closed; docs/11:11043–11049 + the
   // §14.12.3 posture): every invalidIds entry that ACTUALLY removed
   // a record of this episode from the fold is an integrity fault,
@@ -1072,7 +1176,7 @@ export function foldEscapeStates(
     open: entries.filter((e) => e.state === "open"),
     errors,
     integrityFaults,
-    ownerIdentityVerified: opts.ownerIdentity !== undefined,
+    ownerIdentityVerified: identityAssurance.valid,
   };
 }
 
@@ -1087,8 +1191,11 @@ export function foldEscapeStates(
  * folding. The digest re-derivation gate (§14.10.3, records.ts:750)
  * is unconditional on every authoritative path.
  */
-function verdictFoldOptions(opts: EscapeFoldOptions): InternalEscapeFoldOptions {
-  const o: Record<string, unknown> = { ...opts };
+function verdictFoldOptions(opts: EscapeFoldOptions | undefined | null): InternalEscapeFoldOptions {
+  // audit-5c4 R3(c): an explicit null/undefined/primitive opts (a JS
+  // caller ignoring types) normalizes to {} — never a throw (the
+  // module's reported-not-thrown posture).
+  const o: Record<string, unknown> = { ...(opts && typeof opts === "object" ? opts : {}) };
   delete o.trustActDigests;
   return o as InternalEscapeFoldOptions;
 }
@@ -1108,8 +1215,12 @@ function verdictFoldOptions(opts: EscapeFoldOptions): InternalEscapeFoldOptions 
  * F1b), so the gate never fires.
  */
 function consumptionIdentityUnassured(fold: EscapeFold, opts: EscapeFoldOptions): boolean {
+  // audit-5c4 R3(c): primitive/null opts (a JS caller ignoring types)
+  // normalize to {} — no identity object exists, so a consumption is
+  // unassured (fail closed), and nothing dereferences a primitive.
+  const o: EscapeFoldOptions = opts && typeof opts === "object" ? opts : {};
   return (
-    opts.ownerIdentity === undefined &&
+    o.ownerIdentity === undefined &&
     fold.escapes.some((e) => e.state === "resolved" || e.state === "waived")
   );
 }
@@ -1409,7 +1520,11 @@ export function authorityRecompute(
   episodeId: string,
   args: RecomputeArgs,
 ): RecomputeResult {
-  const before = foldEscapeStates(prefix, episodeId, { trustActDigests: true });
+  // audit-5c4 R1: the ONLY legal trusted-digest fold — the state as
+  // it stood when the boundaries were evaluated. Calls the
+  // NON-exported implementation directly; every exported surface
+  // strips the flag.
+  const before = foldEscapeStatesInternal(prefix, episodeId, { trustActDigests: true });
   const invalidIds: string[] = [];
   const checkerFaults: { recordId: string; reason: string }[] = [];
   const readable = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry

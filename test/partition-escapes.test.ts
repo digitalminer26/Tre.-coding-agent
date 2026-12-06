@@ -839,10 +839,18 @@ test("gr-i audit-5c4 F-V2 §14.10.3 records.ts:750: {trustActDigests:true} throu
   // the intake doors strip the flag too (defense in depth)
   assert.equal(validateWaiver(wv, prefix, bypass).ok, true, "matching itself is unaffected");
   assert.equal(foldEscapeStates(prefix, EP).escapes[0]!.state, "open", "default fold: open");
+  // audit-5c4 R1: the PUBLIC fold strips the flag at its runtime
+  // boundary too — stuffing it (bypass) never consumes through ANY
+  // exported surface (HEAD's exported signature still accepted the
+  // internal shape and folded 'waived').
+  assert.equal(foldEscapeStates(prefix, EP, bypass).escapes[0]!.state, "open", "public fold: the stuffed flag is stripped, never trusted");
   // the INTERNAL before-fold keeps its documented trust (the ONLY
   // legal use — authorityRecompute's before state): the same
-  // prefix folds to waived when the fold is entered internally.
-  assert.equal(foldEscapeStates(prefix, EP, { trustActDigests: true }).escapes[0]!.state, "waived");
+  // prefix folds to waived through that internal call (observable
+  // on result.before), while the after fold stays fail-closed.
+  const rc = authorityRecompute(prefix, EP, { isInvalid: () => false });
+  assert.equal(rc.before.escapes[0]!.state, "waived", "before-fold (internal, trusted) folds the pre-discovery state");
+  assert.equal(rc.after.escapes[0]!.state, "open", "after fold re-derives untrusted: the mismatched act never consumes");
 });
 
 test("gr-i audit-5c4 F-V3 §14.12.3: a throwing checker hands off 'checker-unavailable' (never a disproven-authority claim), and a verdict fed the handoff blocks", () => {
@@ -963,4 +971,80 @@ test("gr-i audit-5c4 probe: escapeObligationPending === boundaryNeedsOwner === !
       assert.equal(pending, false, "other episodes unaffected");
     }
   }
+});
+
+test("gr-i audit-5c4 R2 docs/11 §14.12.3 posture: a malformed checkerFaults handoff is a BLOCKING fault, never a silent drop", () => {
+  // CONFIRMED DEFECT (reviewer repro against dist at 6223ad5):
+  // boundaryVerdict([],EP,{checkerFaults:null /* or an object, or a
+  // sparse array hole */}) returned cleanCloseAllowed=true —
+  // foldCheckerFaults treated any non-array as ABSENT and forEach
+  // skipped sparse slots. Absent now means ONLY undefined or an
+  // actual empty array; everything else fails closed as a reported
+  // blocking fault (an unreadable unknown-validity handoff is never
+  // permission to close clean).
+  const malformations: [string, unknown][] = [
+    ["null", null],
+    ["object", { recordId: "x", reason: "down" }],
+    ["string", "checker died"],
+    ["sparse-hole", new Array(1)],
+    ["hole-among-valid", [ { recordId: WVR1, reason: "down" }, , 1 ] as unknown[]],
+  ];
+  for (const [name, checkerFaults] of malformations) {
+    const v = boundaryVerdict([], EP, { checkerFaults } as unknown as Parameters<typeof boundaryVerdict>[2]);
+    assert.equal(v.needsOwner, true, `${name}: a malformed handoff blocks`);
+    assert.equal(v.cleanCloseAllowed, false, `${name}: never closes clean`);
+    assert.ok(v.integrityFaults.length >= 1, `${name}: the malformation is a REPORTED fault`);
+    assert.match(v.blockingReasons.join("\n"), /audit-5c4 R2/, `${name}: cites the R2 hardening`);
+    assert.equal(boundaryNeedsOwner([], EP, { checkerFaults } as never), true, `${name}: same gate`);
+  }
+  // undefined and a REAL empty array remain non-absent-but-harmless:
+  // "the checker reported no unavailable records" (invalidIds
+  // posture — a handoff that names nothing removes no assurance).
+  assert.equal(boundaryVerdict([], EP, { checkerFaults: [] }).cleanCloseAllowed, true, "empty array: no unavailable records");
+  const wv = waiverRecord();
+  const resolvedPrefix = [...escapeAtCycle1(), wv, waiverAct(wv, ACT_W1)];
+  assert.equal(boundaryVerdict(resolvedPrefix, EP, { ...OI, checkerFaults: [] }).cleanCloseAllowed, true, "empty handoff does not block a clean episode");
+});
+
+test("gr-i audit-5c4 R3 docs/11:11016 + §14.10.3 R6: a malformed supplied ownerIdentity blocks with a fault, never throws, and ownerIdentityVerified reports assurance not presence", () => {
+  // CONFIRMED DEFECTS (reviewer repros against dist at 6223ad5):
+  //  - boundaryVerdict([],EP,{ownerIdentity:null}).ownerIdentityVerified
+  //    was true (presence, not assurance);
+  //  - boundaryVerdict([],EP,null) threw a TypeError;
+  //  - pairing dereferenced opts.ownerIdentity.authority and threw
+  //    on a null identity supplied with a valid pair.
+  const wv = waiverRecord();
+  const resolvedPrefix = [...escapeAtCycle1(), wv, waiverAct(wv, ACT_W1)];
+  const badIdentities: [string, unknown][] = [
+    ["null", null],
+    ["number", 42],
+    ["empty-object", {}],
+    ["array", []],
+    ["no-authority", { channelIsCharacterDevice: true }],
+    ["channel-false", { authority: TTY, channelIsCharacterDevice: false }],
+  ];
+  for (const [name, ownerIdentity] of badIdentities) {
+    const v: ReturnType<typeof boundaryVerdict> = boundaryVerdict(resolvedPrefix, EP, { ownerIdentity } as never); // never throws (R3)
+    assert.equal(v.ownerIdentityVerified, false, `${name}: presence is not assurance`);
+    assert.equal(v.needsOwner, true, `${name}: malformed identity verifies nothing`);
+    assert.equal(v.cleanCloseAllowed, false, `${name}: blocked fail closed`);
+    assert.match(v.blockingReasons.join("\n"), /malformed/, `${name}: the fault cites the malformation`);
+    assert.equal(boundaryNeedsOwner(resolvedPrefix, EP, { ownerIdentity } as never), true, `${name}: same gate`);
+  }
+  // opts primitive normalization (R3c): null/undefined/42 behave
+  // like {} — an empty episode still closes clean, nothing throws.
+  for (const opts of [null, undefined, 42, "x"]) {
+    const v: ReturnType<typeof boundaryVerdict> = boundaryVerdict([], EP, opts as never); // never throws (R3c)
+    assert.equal(v.cleanCloseAllowed, true, `opts ${String(opts)}: behaves like {}`);
+  }
+  // A WELL-FORMED identity still lifts clean (the F-V1 lifting
+  // semantics stand) and reports verified=true.
+  const good = boundaryVerdict(resolvedPrefix, EP, OI);
+  assert.equal(good.ownerIdentityVerified, true, "well-formed identity: positive assurance");
+  assert.equal(good.cleanCloseAllowed, true);
+  // No-consumption documented choice (R3b): an episode with no
+  // consumption reports verified = well-formed-identity-supplied;
+  // absent identity => verified false (no assurance exists).
+  assert.equal(boundaryVerdict(escapeAtCycle1(), EP).ownerIdentityVerified, false, "no identity supplied: unverified");
+  assert.equal(boundaryVerdict(escapeAtCycle1(), EP, OI).ownerIdentityVerified, true, "well-formed supplied: reported verified");
 });
