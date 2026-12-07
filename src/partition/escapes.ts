@@ -1915,6 +1915,91 @@ function getField(obj: unknown, key: string | symbol): unknown {
   }
 }
 
+/* ===== cycle-21 terra audit (MAJOR): guarded builder carriers ======
+ * The five mint-door builders documented `EscapeArgsError` as their
+ * ONLY throw, but read the caller carriers `env`/`fields` (and some
+ * prefix FIELDS — `r.id` in find(), `eff.kind`, `r.effectRecordIds`,
+ * `isPrivilegedConsumptionAct`) DIRECTLY: a throwing getter escaped
+ * as a raw arbitrary value (`buildEscapeEvent({get id(){throw
+ * Symbol("hostile")}}, {}, [])` threw the Symbol itself), and a
+ * stateful getter could pass a check on read #1 and differ on read
+ * #2 (the check and the minted record saw different values). Fix:
+ *  (1) snapshotCarrier — EVERY carrier field read EXACTLY ONCE under
+ *      getField, so a check and the minted result see the SAME
+ *      value, and a trap yields the sentinel instead of escaping;
+ *  (2) demand — unreadable ⇒ EscapeArgsError refusal (fail closed;
+ *      an unreadable required field is a refusal, never a mint);
+ *  (3) refuseRawTrap — the backstop: any non-EscapeArgsError value
+ *      escaping ANY line of a builder (a trap the snapshot could not
+ *      pre-empt: a later element of `paths`, a digestOf walking a
+ *      hostile note object) is converted to the documented refusal.
+ *      The hostile value is NEVER interpolated (its String() may
+ *      itself throw or weigh megabytes — cycles 17/18 doctrine). */
+type CarrierSnap = Record<string, unknown>;
+
+/** Read each named field of a caller carrier exactly once. */
+function snapshotCarrier(obj: unknown, keys: readonly string[]): CarrierSnap {
+  const src = (obj === null || obj === undefined ? {} : obj) as object;
+  const snap: CarrierSnap = {};
+  for (const k of keys) snap[k] = getField(src, k);
+  return snap;
+}
+
+/** Read a snapped carrier field as the required string/number it is;
+ * unreadable ⇒ the documented builder refusal. Callers narrow or
+ * cast the returned value to the field's declared type. */
+function demand(snap: CarrierSnap, key: string, zone: string, code: EscapeArgsErrorCode): unknown {
+  const v = snap[key];
+  if (v === UNREADABLE_FIELD) {
+    throw new EscapeArgsError(code, `${zone}.${key} is unreadable (throwing getter) — the builder refuses to mint on a carrier field it cannot read (cycle-21 audit, docs/11 §14.12.3 posture)`);
+  }
+  return v;
+}
+
+/** Backstop for every exported builder body: EscapeArgsError passes
+ * through; ANY other thrown value (a raw getter trap) becomes the
+ * documented refusal. */
+function mintDoorGuard<T>(builder: string, body: () => T): T {
+  try {
+    return body();
+  } catch (e) {
+    if (e instanceof EscapeArgsError) throw e;
+    throw new EscapeArgsError("prefix-unscannable", `${builder}: a caller-controlled carrier (envelope/fields/prefix) threw a raw non-refusal value (throwing getter / hostile member) — the builder refuses to mint and reports instead (cycle-21 audit, docs/11 §14.12.3 posture)`);
+  }
+}
+
+/** Guarded `r.id === id` for builder prefix scans (cycle-21): an
+ * unreadable id on a prefix record makes the match UNKNOWABLE — the
+ * builder refuses rather than silently skipping the candidate
+ * (fail closed, same doctrine as duplicateIdSeen's unreadable-id). */
+function idEqGuarded(r: unknown, id: string, builder: string): boolean {
+  const v = getField(r, "id");
+  if (v === UNREADABLE_FIELD) throw new EscapeArgsError("prefix-unscannable", `${builder}: a prefix record's id is unreadable (throwing getter) — the scan's verdict is unknowable and the builder refuses (cycle-21 audit)`);
+  return v === id;
+}
+
+/** Guarded kind read for builder predicates (cycle-21). */
+function kindEqGuarded(r: unknown, kind: string, builder: string): boolean {
+  const v = getField(r, "kind");
+  if (v === UNREADABLE_FIELD) throw new EscapeArgsError("prefix-unscannable", `${builder}: a prefix record's kind is unreadable (throwing getter) — the scan's verdict is unknowable and the builder refuses (cycle-21 audit)`);
+  return v === kind;
+}
+
+/** Guarded privileged-consumption probe for builder calls (cycle-21):
+ * unreadable kind/op/effectRecordIds ⇒ unknowable ⇒ refuse. Unlike
+ * the fold's isPrivilegedConsumptionAct (which runs under the fold's
+ * own refusal wrapper), the builder must fail CLOSED: a skipped
+ * consumed-check is the double-spend the door exists to catch. */
+function privConsumptionActGuarded(r: unknown, builder: string): boolean {
+  if (!kindEqGuarded(r, "owner-act", builder)) return false;
+  const op = getField(r, "op");
+  if (op === UNREADABLE_FIELD) throw new EscapeArgsError("prefix-unscannable", `${builder}: a prefix record's op is unreadable (throwing getter) — the scan's verdict is unknowable and the builder refuses (cycle-21 audit)`);
+  if (op !== "scope-escape-resolution" && op !== "scope-escape-waiver") return false;
+  const effIds = getField(r, "effectRecordIds");
+  if (effIds === UNREADABLE_FIELD) throw new EscapeArgsError("prefix-unscannable", `${builder}: a consuming act's effectRecordIds are unreadable (throwing getter) — the scan's verdict is unknowable and the builder refuses (cycle-21 audit)`);
+  return Array.isArray(effIds);
+}
+
 /** Guarded `id` read (cycle-2 T4): a non-string/unreadable id
  * degrades to "" (never a throw, never a fabricated id). */
 function safeId(r: unknown): string {
@@ -3828,35 +3913,52 @@ export function buildEscapeEvent(
   paths: readonly string[];
   evidenceRef: string;
 } {
-  if (!isUlid(env.id)) throw new EscapeArgsError("bad-envelope", `id "${env.id}" is not a conforming ULID`);
-  if (!Number.isFinite(env.ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number");
-  if (env.episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required");
+  return mintDoorGuard("buildEscapeEvent", () => {
+  // cycle-21 audit: one-touch guarded snapshots of BOTH carriers —
+  // every field read exactly once (a stateful getter cannot pass a
+  // check on read #1 and change the minted record on read #2), each
+  // field read under getField (a trap is a refusal, never a raw
+  // escape).
+  const E = snapshotCarrier(env, ["id", "ts", "episodeId"]);
+  const F = snapshotCarrier(fields, ["cycle", "taskId", "authId", "paths", "evidenceRef"]);
+  const id = demand(E, "id", "envelope", "bad-envelope") as string;
+  const ts = demand(E, "ts", "envelope", "bad-envelope") as number;
+  const episodeId = demand(E, "episodeId", "envelope", "bad-envelope") as string;
+  if (!isUlid(id)) throw new EscapeArgsError("bad-envelope", `id "${id}" is not a conforming ULID`);
+  if (!Number.isFinite(ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number");
+  if (episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required");
   const readablePrefixView = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
   // audit-4c4 container-trap: an unscannable prefix answers NOTHING
   // about id freshness — the builder refuses (throws EscapeArgsError,
   // its documented refusal path) and mints nothing on evidence it
   // could not read: fail closed, reported, never a raw trap escape.
   if (readablePrefixView.faulted) throw new EscapeArgsError("prefix-unscannable", `prefix container is unscannable (a hostile length/filter/indexed-read/iterator trap threw) — the builder refuses to mint on evidence it cannot read (audit-4c4 container-trap; docs/11 §14.12.3 posture)`);
-  const dup = duplicateIdSeen(readablePrefixView.records, env.id);
-  if (dup !== "fresh") throw new EscapeArgsError("duplicate-record-id", dup === "duplicate" ? `id "${env.id}" already exists in the prefix` : `a prefix record's id is unreadable (throwing getter) — freshness of "${env.id}" cannot be proven; the builder refuses (cycle-14 audit, docs/11 §14.12.3)`); // audit-4c4 + cycle-14
-  if (!Number.isInteger(fields.cycle) || fields.cycle < 0) throw new EscapeArgsError("bad-field", "cycle must be a non-negative integer");
-  if (fields.taskId === "" || fields.authId === "" || fields.evidenceRef === "") throw new EscapeArgsError("bad-field", "taskId/authId/evidenceRef are required non-empty strings");
-  if (fields.paths.length === 0 || !fields.paths.every((p) => typeof p === "string" && p !== "")) throw new EscapeArgsError("bad-field", "paths must be a non-empty array of non-empty strings");
+  const dup = duplicateIdSeen(readablePrefixView.records, id);
+  if (dup !== "fresh") throw new EscapeArgsError("duplicate-record-id", dup === "duplicate" ? `id "${id}" already exists in the prefix` : `a prefix record's id is unreadable (throwing getter) — freshness of "${id}" cannot be proven; the builder refuses (cycle-14 audit, docs/11 §14.12.3)`); // audit-4c4 + cycle-14
+  const cycle = demand(F, "cycle", "fields", "bad-field");
+  const taskId = demand(F, "taskId", "fields", "bad-field");
+  const authId = demand(F, "authId", "fields", "bad-field");
+  const evidenceRef = demand(F, "evidenceRef", "fields", "bad-field");
+  const paths = demand(F, "paths", "fields", "bad-field");
+  if (!Number.isInteger(cycle) || (cycle as number) < 0) throw new EscapeArgsError("bad-field", "cycle must be a non-negative integer");
+  if (taskId === "" || authId === "" || evidenceRef === "") throw new EscapeArgsError("bad-field", "taskId/authId/evidenceRef are required non-empty strings");
+  if (!Array.isArray(paths) || paths.length === 0 || !paths.every((p) => typeof p === "string" && p !== "")) throw new EscapeArgsError("bad-field", "paths must be a non-empty array of non-empty strings");
   const rec = {
     kind: "scope-escape" as const,
     schema: ENVELOPE_SCHEMA,
-    id: env.id,
-    ts: env.ts,
-    episodeId: env.episodeId,
-    cycle: fields.cycle,
-    taskId: fields.taskId,
-    authId: fields.authId,
-    paths: fields.paths,
-    evidenceRef: fields.evidenceRef,
+    id,
+    ts,
+    episodeId,
+    cycle: cycle as number,
+    taskId: taskId as string,
+    authId: authId as string,
+    paths: paths as readonly string[],
+    evidenceRef: evidenceRef as string,
   };
   const v = validateEscapeRecord(rec);
   if (!v.ok) throw new EscapeArgsError("bad-field", v.errors.join("; "));
   return rec;
+  });
 }
 
 /** The closed ACT payload of `scope-escape-resolution`
@@ -3903,6 +4005,15 @@ export function constructResolutionAct(
   sessionRef: string | null;
   effectRecordIds: readonly string[];
 } {
+  // cycle-21 audit: guarded one-touch snapshots of both carriers.
+  return mintDoorGuard("constructResolutionAct", () => {
+  const E = snapshotCarrier(env, ["id", "ts", "episodeId", "channel", "sessionRef"]);
+  const F = snapshotCarrier(fields, ["escapeId", "taskId", "decision", "authId", "note"]);
+  const id = demand(E, "id", "envelope", "bad-envelope") as string;
+  const ts = demand(E, "ts", "envelope", "bad-envelope") as number;
+  const episodeId = demand(E, "episodeId", "envelope", "bad-envelope") as string;
+  const channel = demand(E, "channel", "envelope", "bad-envelope") as string;
+  const sessionRef = demand(E, "sessionRef", "envelope", "bad-envelope");
   // cycle-8 terra audit finding 2: ONE touch of the carrier for
   // this pass — scanned here, handed to requireFreshAct AND used
   // for every lookup below (previously the carrier was read twice:
@@ -3910,16 +4021,18 @@ export function constructResolutionAct(
   // getter that passes the first read and throws on the second
   // escaped the first door and escalated the second).
   const readable = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
-  requireFreshAct(env, prefix, readable);
+  requireFreshAct(E, prefix, readable);
   // audit-4c4 container-trap: unscannable prefix ⇒ the escape's
   // openness is unknowable ⇒ mint nothing (fail closed, documented
   // throw path — never a misleading "escape-unknown" on a carrier
   // the module could not read).
   if (readable.faulted) throw new EscapeArgsError("prefix-unscannable", `prefix container is unscannable (a hostile length/filter/indexed-read/iterator trap threw) — the act builder refuses to mint on evidence it cannot read (audit-4c4 container-trap; docs/11 §14.12.3 posture)`);
   if (resolutionRecordId === "") throw new EscapeArgsError("bad-field", "resolutionRecordId is required (the act's single effect)");
-  const eff = readable.records.find((r) => r.id === resolutionRecordId);
-  if (eff !== undefined && (eff.kind !== "scope-escape-resolution" || eff.episodeId !== env.episodeId)) {
-    throw new EscapeArgsError("bad-field", `effect record "${resolutionRecordId}" exists but is not a scope-escape-resolution of this episode`);
+  const eff = readable.records.find((r) => idEqGuarded(r, resolutionRecordId, "constructResolutionAct"));
+  if (eff !== undefined) {
+    if (!kindEqGuarded(eff, "scope-escape-resolution", "constructResolutionAct") || raw_episode_of(eff) !== episodeId) {
+      throw new EscapeArgsError("bad-field", `effect record "${resolutionRecordId}" exists but is not a scope-escape-resolution of this episode`);
+    }
   }
   // audit-4c2 F7 (docs/11:11033 "consumed one-for-one per §14.10.3
   // (one act, one record)"; §14.10.3 effect binding): the claim check
@@ -3931,38 +4044,44 @@ export function constructResolutionAct(
   // the legitimate act-before-record flow let a caller mint TWO acts
   // for one pending record; appending both then poisoned the record
   // with a sticky F3 conflict (escape recomputed OPEN forever).
-  if (readable.records.some((r) => isPrivilegedConsumptionAct(r) && Array.isArray(r.effectRecordIds) && r.effectRecordIds[0] === resolutionRecordId)) {
+  if (readable.records.some((r) => privConsumptionActGuarded(r, "constructResolutionAct") && Array.isArray(getField(r, "effectRecordIds")) && (getField(r, "effectRecordIds") as readonly unknown[])[0] === resolutionRecordId)) {
     throw new EscapeArgsError("escape-consumed", `the resolution record "${resolutionRecordId}" already has its consuming act (one act, one record)`);
   }
-  if (!isEscapeDecision(fields.decision)) throw new EscapeArgsError("bad-field", `decision "${fields.decision}" is not in the closed enum`);
-  const epPrefix = readable.records.filter((r) => raw_episode_of(r) === env.episodeId);
-  const open = openEscapeAt(epPrefix, fields.escapeId, pairEscapeActs(epPrefix));
+  const escapeId = demand(F, "escapeId", "fields", "bad-field") as string;
+  const fTaskId = demand(F, "taskId", "fields", "bad-field") as string;
+  const decision = demand(F, "decision", "fields", "bad-field");
+  const fAuthId = demand(F, "authId", "fields", "bad-field") as string;
+  const note = demand(F, "note", "fields", "bad-field");
+  if (!isEscapeDecision(decision)) throw new EscapeArgsError("bad-field", `decision "${typeof decision === "string" ? decision : String(typeof decision)}" is not in the closed enum`);
+  const epPrefix = readable.records.filter((r) => raw_episode_of(r) === episodeId);
+  const open = openEscapeAt(epPrefix, escapeId, pairEscapeActs(epPrefix));
   if (open === null) {
-    const raw = readable.records.find((r) => r.kind === "scope-escape" && r.id === fields.escapeId);
-    throw new EscapeArgsError(raw === undefined ? "escape-unknown" : "escape-consumed", raw === undefined ? `escapeId "${fields.escapeId}" names no scope-escape record in the prefix` : `escapeId "${fields.escapeId}" is already consumed (one act, one record)`);
+    const raw = readable.records.find((r) => kindEqGuarded(r, "scope-escape", "constructResolutionAct") && idEqGuarded(r, escapeId, "constructResolutionAct"));
+    throw new EscapeArgsError(raw === undefined ? "escape-unknown" : "escape-consumed", raw === undefined ? `escapeId "${escapeId}" names no scope-escape record in the prefix` : `escapeId "${escapeId}" is already consumed (one act, one record)`);
   }
-  if (fields.taskId !== open.taskId) throw new EscapeArgsError("bad-field", `taskId "${fields.taskId}" != the escape's "${String(open.taskId)}"`);
-  if (fields.authId !== open.authId) throw new EscapeArgsError("bad-field", `authId "${fields.authId}" != the escape's "${String(open.authId)}"`);
+  if (fTaskId !== open.taskId) throw new EscapeArgsError("bad-field", `taskId "${String(fTaskId)}" != the escape's "${String(open.taskId)}"`);
+  if (fAuthId !== open.authId) throw new EscapeArgsError("bad-field", `authId "${String(fAuthId)}" != the escape's "${String(open.authId)}"`);
   const payload: EscapeResolutionActPayload = {
-    escapeId: fields.escapeId,
-    taskId: fields.taskId,
-    decision: fields.decision,
-    authId: fields.authId,
-    noteDigest: digestOf(fields.note),
+    escapeId,
+    taskId: fTaskId,
+    decision: decision as string,
+    authId: fAuthId,
+    noteDigest: digestOf(note as string),
   };
   return {
     kind: "owner-act",
     schema: ENVELOPE_SCHEMA,
-    id: env.id,
-    ts: env.ts,
-    episodeId: env.episodeId,
+    id,
+    ts,
+    episodeId,
     op: "scope-escape-resolution",
     payload,
     payloadDigest: ownerActPayloadDigest("scope-escape-resolution", payload),
-    channel: env.channel,
-    sessionRef: env.sessionRef,
+    channel,
+    sessionRef: sessionRef as string | null,
     effectRecordIds: Object.freeze([resolutionRecordId]),
   };
+  });
 }
 
 /** The closed ACT payload of `scope-escape-waiver` (schema:3727:
@@ -3994,6 +4113,14 @@ export function constructWaiverAct(
   sessionRef: string | null;
   effectRecordIds: readonly string[];
 } {
+  // cycle-21 audit: guarded one-touch snapshot of the carrier.
+  return mintDoorGuard("constructWaiverAct", () => {
+  const E = snapshotCarrier(env, ["id", "ts", "episodeId", "channel", "sessionRef"]);
+  const id = demand(E, "id", "envelope", "bad-envelope") as string;
+  const ts = demand(E, "ts", "envelope", "bad-envelope") as number;
+  const episodeId = demand(E, "episodeId", "envelope", "bad-envelope") as string;
+  const channel = demand(E, "channel", "envelope", "bad-envelope") as string;
+  const sessionRef = demand(E, "sessionRef", "envelope", "bad-envelope");
   // cycle-8 terra audit finding 2: ONE touch of the carrier for
   // this pass — scanned here, handed to requireFreshAct AND used
   // for every lookup below (previously the carrier was read twice:
@@ -4001,42 +4128,45 @@ export function constructWaiverAct(
   // getter that passes the first read and throws on the second
   // escaped the first door and escalated the second).
   const readable = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
-  requireFreshAct(env, prefix, readable);
+  requireFreshAct(E, prefix, readable);
   // audit-4c4 container-trap: unscannable prefix ⇒ the escape's
   // openness is unknowable ⇒ mint nothing (fail closed, documented
   // throw path — never a misleading "escape-unknown" on a carrier
   // the module could not read).
   if (readable.faulted) throw new EscapeArgsError("prefix-unscannable", `prefix container is unscannable (a hostile length/filter/indexed-read/iterator trap threw) — the act builder refuses to mint on evidence it cannot read (audit-4c4 container-trap; docs/11 §14.12.3 posture)`);
   if (waiverRecordId === "") throw new EscapeArgsError("bad-field", "waiverRecordId is required (the act's single effect)");
-  const eff = readable.records.find((r) => r.id === waiverRecordId);
-  if (eff !== undefined && (eff.kind !== "scope-escape-waiver" || eff.episodeId !== env.episodeId)) {
-    throw new EscapeArgsError("bad-field", `effect record "${waiverRecordId}" exists but is not a scope-escape-waiver of this episode`);
+  const eff = readable.records.find((r) => idEqGuarded(r, waiverRecordId, "constructWaiverAct"));
+  if (eff !== undefined) {
+    if (!kindEqGuarded(eff, "scope-escape-waiver", "constructWaiverAct") || raw_episode_of(eff) !== episodeId) {
+      throw new EscapeArgsError("bad-field", `effect record "${waiverRecordId}" exists but is not a scope-escape-waiver of this episode`);
+    }
   }
   // audit-4c2 F7 (see constructResolutionAct): a prior act's claim
   // binds even when the effect record is not yet appended.
-  if (readable.records.some((r) => isPrivilegedConsumptionAct(r) && Array.isArray(r.effectRecordIds) && r.effectRecordIds[0] === waiverRecordId)) {
+  if (readable.records.some((r) => privConsumptionActGuarded(r, "constructWaiverAct") && Array.isArray(getField(r, "effectRecordIds")) && (getField(r, "effectRecordIds") as readonly unknown[])[0] === waiverRecordId)) {
     throw new EscapeArgsError("escape-consumed", `the waiver record "${waiverRecordId}" already has its consuming act (one act, one record)`);
   }
-  const epPrefix = readable.records.filter((r) => raw_episode_of(r) === env.episodeId);
+  const epPrefix = readable.records.filter((r) => raw_episode_of(r) === episodeId);
   const open = openEscapeAt(epPrefix, escapeId, pairEscapeActs(epPrefix));
   if (open === null) {
-    const raw = readable.records.find((r) => r.kind === "scope-escape" && r.id === escapeId);
+    const raw = readable.records.find((r) => kindEqGuarded(r, "scope-escape", "constructWaiverAct") && idEqGuarded(r, escapeId, "constructWaiverAct"));
     throw new EscapeArgsError(raw === undefined ? "escape-unknown" : "escape-consumed", raw === undefined ? `escapeId "${escapeId}" names no scope-escape record in the prefix` : `escapeId "${escapeId}" is already consumed (one act, one record)`);
   }
   const payload: EscapeWaiverActPayload = { escapeId };
   return {
     kind: "owner-act",
     schema: ENVELOPE_SCHEMA,
-    id: env.id,
-    ts: env.ts,
-    episodeId: env.episodeId,
+    id,
+    ts,
+    episodeId,
     op: "scope-escape-waiver",
     payload,
     payloadDigest: ownerActPayloadDigest("scope-escape-waiver", payload),
-    channel: env.channel,
-    sessionRef: env.sessionRef,
+    channel,
+    sessionRef: sessionRef as string | null,
     effectRecordIds: Object.freeze([waiverRecordId]),
   };
+  });
 }
 
 /** Build the `scope-escape-resolution` RECORD (no digest fields —
@@ -4060,34 +4190,42 @@ export function buildResolutionRecord(
   authority: string;
   note: string;
 } {
-  if (!isUlid(env.id)) throw new EscapeArgsError("bad-envelope", `id "${env.id}" is not a conforming ULID`);
-  if (!Number.isFinite(env.ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number");
-  if (env.episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required");
+  // cycle-21 audit: guarded one-touch snapshots of both carriers.
+  return mintDoorGuard("buildResolutionRecord", () => {
+  const E = snapshotCarrier(env, ["id", "ts", "episodeId"]);
+  const F = snapshotCarrier(fields, ["escapeId", "taskId", "decision", "authId", "authority", "note"]);
+  const id = demand(E, "id", "envelope", "bad-envelope") as string;
+  const ts = demand(E, "ts", "envelope", "bad-envelope") as number;
+  const episodeId = demand(E, "episodeId", "envelope", "bad-envelope") as string;
+  if (!isUlid(id)) throw new EscapeArgsError("bad-envelope", `id "${id}" is not a conforming ULID`);
+  if (!Number.isFinite(ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number");
+  if (episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required");
   const readablePrefixView = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
   // audit-4c4 container-trap: an unscannable prefix answers NOTHING
   // about id freshness — the builder refuses (throws EscapeArgsError,
   // its documented refusal path) and mints nothing on evidence it
   // could not read: fail closed, reported, never a raw trap escape.
   if (readablePrefixView.faulted) throw new EscapeArgsError("prefix-unscannable", `prefix container is unscannable (a hostile length/filter/indexed-read/iterator trap threw) — the builder refuses to mint on evidence it cannot read (audit-4c4 container-trap; docs/11 §14.12.3 posture)`);
-  const dup = duplicateIdSeen(readablePrefixView.records, env.id);
-  if (dup !== "fresh") throw new EscapeArgsError("duplicate-record-id", dup === "duplicate" ? `id "${env.id}" already exists in the prefix` : `a prefix record's id is unreadable (throwing getter) — freshness of "${env.id}" cannot be proven; the builder refuses (cycle-14 audit, docs/11 §14.12.3)`); // audit-4c4 + cycle-14
+  const dup = duplicateIdSeen(readablePrefixView.records, id);
+  if (dup !== "fresh") throw new EscapeArgsError("duplicate-record-id", dup === "duplicate" ? `id "${id}" already exists in the prefix` : `a prefix record's id is unreadable (throwing getter) — freshness of "${id}" cannot be proven; the builder refuses (cycle-14 audit, docs/11 §14.12.3)`); // audit-4c4 + cycle-14
   const rec = {
     kind: "scope-escape-resolution" as const,
     schema: ENVELOPE_SCHEMA,
-    id: env.id,
-    ts: env.ts,
-    episodeId: env.episodeId,
-    escapeId: fields.escapeId,
-    taskId: fields.taskId,
-    decision: fields.decision,
-    authId: fields.authId,
-    authority: fields.authority,
-    note: fields.note,
+    id,
+    ts,
+    episodeId,
+    escapeId: demand(F, "escapeId", "fields", "bad-field") as string,
+    taskId: demand(F, "taskId", "fields", "bad-field") as string,
+    decision: demand(F, "decision", "fields", "bad-field") as string,
+    authId: demand(F, "authId", "fields", "bad-field") as string,
+    authority: demand(F, "authority", "fields", "bad-field") as string,
+    note: demand(F, "note", "fields", "bad-field") as string,
   };
   // audit-4c4 container-trap: the self-validation extends the SANITIZED view (spreading the raw carrier re-fires its traps); the container-fault refusal above already covers an unscannable scan.
   const v = validateResolution(rec, [...readablePrefixView.records, rec]);
   if (!v.ok) throw new EscapeArgsError("bad-field", v.errors.join("; "));
   return rec;
+  });
 }
 
 /** Build the `scope-escape-waiver` ACT RECORD (fields
@@ -4106,37 +4244,52 @@ export function buildWaiverRecord(
   escapeId: string;
   authority: string;
 } {
-  if (!isUlid(env.id)) throw new EscapeArgsError("bad-envelope", `id "${env.id}" is not a conforming ULID`);
-  if (!Number.isFinite(env.ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number");
-  if (env.episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required");
+  // cycle-21 audit: guarded one-touch snapshots of both carriers.
+  return mintDoorGuard("buildWaiverRecord", () => {
+  const E = snapshotCarrier(env, ["id", "ts", "episodeId"]);
+  const F = snapshotCarrier(fields, ["escapeId", "authority"]);
+  const id = demand(E, "id", "envelope", "bad-envelope") as string;
+  const ts = demand(E, "ts", "envelope", "bad-envelope") as number;
+  const episodeId = demand(E, "episodeId", "envelope", "bad-envelope") as string;
+  if (!isUlid(id)) throw new EscapeArgsError("bad-envelope", `id "${id}" is not a conforming ULID`);
+  if (!Number.isFinite(ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number");
+  if (episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required");
   const readablePrefixView = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
   // audit-4c4 container-trap: an unscannable prefix answers NOTHING
   // about id freshness — the builder refuses (throws EscapeArgsError,
   // its documented refusal path) and mints nothing on evidence it
   // could not read: fail closed, reported, never a raw trap escape.
   if (readablePrefixView.faulted) throw new EscapeArgsError("prefix-unscannable", `prefix container is unscannable (a hostile length/filter/indexed-read/iterator trap threw) — the builder refuses to mint on evidence it cannot read (audit-4c4 container-trap; docs/11 §14.12.3 posture)`);
-  const dup = duplicateIdSeen(readablePrefixView.records, env.id);
-  if (dup !== "fresh") throw new EscapeArgsError("duplicate-record-id", dup === "duplicate" ? `id "${env.id}" already exists in the prefix` : `a prefix record's id is unreadable (throwing getter) — freshness of "${env.id}" cannot be proven; the builder refuses (cycle-14 audit, docs/11 §14.12.3)`); // audit-4c4 + cycle-14
+  const dup = duplicateIdSeen(readablePrefixView.records, id);
+  if (dup !== "fresh") throw new EscapeArgsError("duplicate-record-id", dup === "duplicate" ? `id "${id}" already exists in the prefix` : `a prefix record's id is unreadable (throwing getter) — freshness of "${id}" cannot be proven; the builder refuses (cycle-14 audit, docs/11 §14.12.3)`); // audit-4c4 + cycle-14
   const rec = {
     kind: "scope-escape-waiver" as const,
     schema: ENVELOPE_SCHEMA,
-    id: env.id,
-    ts: env.ts,
-    episodeId: env.episodeId,
-    escapeId: fields.escapeId,
-    authority: fields.authority,
+    id,
+    ts,
+    episodeId,
+    escapeId: demand(F, "escapeId", "fields", "bad-field") as string,
+    authority: demand(F, "authority", "fields", "bad-field") as string,
   };
   // audit-4c4 container-trap: same sanitized self-validation as the resolution builder.
   const v = validateWaiver(rec, [...readablePrefixView.records, rec]);
   if (!v.ok) throw new EscapeArgsError("bad-field", v.errors.join("; "));
   return rec;
+  });
 }
 
-function requireFreshAct(env: OwnerActEnv, prefix: readonly EscapePrefixRecord[], scanIn?: ContainerScan): void {
-  if (!isUlid(env.id)) throw new EscapeArgsError("bad-envelope", `act id "${env.id}" is not a conforming ULID`);
-  if (!Number.isFinite(env.ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number");
-  if (env.episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required");
-  if (env.channel === "" || !env.channel.startsWith("tty:")) throw new EscapeArgsError("bad-envelope", `channel "${env.channel}" is not a tty: confirmation channel`);
+function requireFreshAct(envSnap: CarrierSnap, prefix: readonly EscapePrefixRecord[], scanIn?: ContainerScan): void {
+  // cycle-21 audit: the caller passes a ONE-TOUCH snapshot of the
+  // envelope (see constructResolutionAct / constructWaiverAct) —
+  // requireFreshAct never re-reads the live carrier.
+  const id = demand(envSnap, "id", "envelope", "bad-envelope") as string;
+  const ts = demand(envSnap, "ts", "envelope", "bad-envelope") as number;
+  const episodeId = demand(envSnap, "episodeId", "envelope", "bad-envelope") as string;
+  const channel = demand(envSnap, "channel", "envelope", "bad-envelope") as string;
+  if (!isUlid(id)) throw new EscapeArgsError("bad-envelope", `act id "${id}" is not a conforming ULID`);
+  if (!Number.isFinite(ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number");
+  if (episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required");
+  if (channel === "" || typeof channel !== "string" || !channel.startsWith("tty:")) throw new EscapeArgsError("bad-envelope", `channel "${typeof channel === "string" ? channel : String(typeof channel)}" is not a tty: confirmation channel`);
   // cycle-8 terra audit finding 2: the act builder hands in the
   // pass's scan so the carrier is touched ONCE (the envelope checks
   // above never touch the carrier).
@@ -4145,6 +4298,6 @@ function requireFreshAct(env: OwnerActEnv, prefix: readonly EscapePrefixRecord[]
   // unknowable ⇒ the act builder refuses (documented throw path),
   // mints nothing, and the trap never escapes raw (fail closed).
   if (readablePrefixView.faulted) throw new EscapeArgsError("prefix-unscannable", `prefix container is unscannable (a hostile length/filter/indexed-read/iterator trap threw) — the act builder refuses to mint on evidence it cannot read (audit-4c4 container-trap; docs/11 §14.12.3 posture)`);
-  const dup = duplicateIdSeen(readablePrefixView.records, env.id);
-  if (dup !== "fresh") throw new EscapeArgsError("duplicate-record-id", dup === "duplicate" ? `act id "${env.id}" already exists in the prefix` : `a prefix record's id is unreadable (throwing getter) — freshness of act id "${env.id}" cannot be proven; the act builder refuses (cycle-14 audit, docs/11 §14.12.3)`); // audit-4c4 + cycle-14
+  const dup = duplicateIdSeen(readablePrefixView.records, id);
+  if (dup !== "fresh") throw new EscapeArgsError("duplicate-record-id", dup === "duplicate" ? `act id "${id}" already exists in the prefix` : `a prefix record's id is unreadable (throwing getter) — freshness of act id "${id}" cannot be proven; the act builder refuses (cycle-14 audit, docs/11 §14.12.3)`); // audit-4c4 + cycle-14
 }

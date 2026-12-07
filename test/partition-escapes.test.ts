@@ -3176,3 +3176,91 @@ test("gr-i cycle-14: a throwing `id` GETTER on a prefix record never escapes raw
   const built = buildEscapeEvent({ id: ulid("E5D9"), ts: 407, episodeId: EP }, { cycle: 5, taskId: TASK_A, authId: AUTH_A, paths: ["p"], evidenceRef: "e" }, escapeAtCycle1());
   assert.equal(built.id, ulid("E5D9"), "clean prefix: the door is unaffected");
 });
+
+test("gr-i cycle-21: a throwing getter on the CALLER carriers (env/fields) never escapes raw from any of the five mint doors — every builder refuses with EscapeArgsError, snapshots read each field exactly ONCE (a stateful getter cannot pass a check and then change the minted record), and a raw trap ANYWHERE in a body is backstopped into the documented refusal", () => {
+  // Reproduced pre-fix (cycle-21 terra, MAJOR): the mint doors
+  // documented EscapeArgsError as their only throw but read env.*
+  // and fields.* DIRECTLY — `buildEscapeEvent({get id(){throw
+  // Symbol.for("hostile")}}, {}, [])` threw the raw Symbol, and a
+  // stateful getter passing check #1 could swap the value minted at
+  // read #2. Fix: snapshotCarrier (one guarded read per field) +
+  // demand (unreadable ⇒ refusal) + mintDoorGuard backstop.
+  const RAW = Symbol.for("hostile");
+  const trapAll = (keys: readonly string[], trap: string) => {
+    const o: Record<string, unknown> = { channel: TTY, sessionRef: null };
+    for (const k of keys) o[k] = k === trap ? undefined : k === "ts" ? 1 : k === "paths" ? ["p"] : k;
+    return new Proxy(o, { get(t, p) { if (p === trap) throw RAW; return t[p as string]; } });
+  };
+  const isEArefusal = (e: unknown) => e instanceof EscapeArgsError;
+  const goodF = { cycle: 2, taskId: TASK_A, authId: AUTH_A, paths: ["p"], evidenceRef: "e" };
+  const goodEnv = (u: string) => ({ id: ulid(u), ts: 500, episodeId: EP });
+
+  // (1) ONE throwing getter per env field, per builder — the
+  //     auditor's repro shape: refuse with EscapeArgsError, never
+  //     the raw value. (channel/sessionRef live in the proxy
+  //     TARGET — spreading a trapping proxy would itself fire the
+  //     trap outside the builder.)
+  for (const trap of ["id", "ts", "episodeId"] as const) {
+    const env = trapAll(["id", "ts", "episodeId"], trap);
+    assert.throws(() => buildEscapeEvent(env as never, goodF, []), isEArefusal, `buildEscapeEvent traps on env.${trap}`);
+    assert.throws(() => buildResolutionRecord(env as never, { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, authority: TTY, note: "n" }, []), isEArefusal, `buildResolutionRecord traps on env.${trap}`);
+    assert.throws(() => buildWaiverRecord(env as never, { escapeId: ESC1, authority: TTY }, []), isEArefusal, `buildWaiverRecord traps on env.${trap}`);
+    assert.throws(() => constructResolutionAct(env as never, RES1, { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, note: "n" }, []), isEArefusal, `constructResolutionAct traps on env.${trap}`);
+    assert.throws(() => constructWaiverAct(env as never, WVR1, ESC1, []), isEArefusal, `constructWaiverAct traps on env.${trap}`);
+  }
+  // (2) throwing getters on the fields carrier (buildEscapeEvent).
+  for (const trap of ["cycle", "taskId", "authId", "paths", "evidenceRef"] as const) {
+    const f = trapAll(["cycle", "taskId", "authId", "paths", "evidenceRef"], trap);
+    assert.throws(() => buildEscapeEvent(goodEnv("E5E1"), f as never, []), isEArefusal, `buildEscapeEvent traps on fields.${trap}`);
+  }
+  // (3) ONE-READ contract: every carrier field of the envelope is
+  //     read EXACTLY once by buildEscapeEvent (pre-fix the id was
+  //     read at the ULID check, the dup scan, and the mint = 3 reads).
+  let reads: Record<string, number> = {};
+  const counting = new Proxy({ id: ulid("E5E2"), ts: 1, episodeId: EP } as Record<string, unknown>, {
+    get(t, p) { reads[p as string] = (reads[p as string] ?? 0) + 1; return t[p as string]; },
+  });
+  const built = buildEscapeEvent(counting as never, goodF, []);
+  assert.equal(built.id, ulid("E5E2"), "clean mint still works through the counting proxy");
+  assert.deepEqual(reads, { id: 1, ts: 1, episodeId: 1 }, "each envelope field read exactly once");
+  // (4) STATEFUL getter: id reads a conforming ULID on touch #1 and
+  //     a different string afterwards — the minted record carries
+  //     the FIRST value (check and mint see the same read), and the
+  //     builder touched the live carrier once.
+  let n = 0;
+  const stateful = new Proxy({} as Record<string, unknown>, {
+    get(_t, p) {
+      if (p === "id") { n++; return n === 1 ? ulid("E5E3") : "SWAPPED-AFTER-CHECK"; }
+      if (p === "ts") return 2;
+      if (p === "episodeId") return EP;
+      return undefined;
+    },
+  });
+  const swapped = buildEscapeEvent(stateful as never, goodF, []);
+  assert.equal(swapped.id, ulid("E5E3"), "the minted id is the value the CHECK saw (one-touch snapshot)");
+  assert.equal(n, 1, "the stateful id getter was touched exactly once");
+  // (5) BACKSTOP: a trap the snapshot cannot pre-empt — digestOf
+  //     walking a hostile note OBJECT during constructResolutionAct
+  //     — is converted from a raw CanonError into the documented
+  //     refusal (the hostile value is never interpolated).
+  const prefix0 = escapeAtCycle1();
+  const hostileNote = { get a() { throw RAW; } };
+  assert.throws(
+    () => constructResolutionAct({ id: ulid("AC91"), ts: 601, episodeId: EP, channel: TTY, sessionRef: null }, RES1, { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, note: hostileNote as unknown as string }, prefix0),
+    (e: unknown) => e instanceof EscapeArgsError && e.code === "prefix-unscannable" && /raw non-refusal/.test((e as Error).message),
+    "a trap inside digestOf(note) is backstopped into EscapeArgsError",
+  );
+  // (6) Guarded prefix-field reads: an owner-act prefix record whose
+  //     `op` getter throws makes the consumed-check UNKNOWABLE —
+  //     constructWaiverAct refuses rather than skipping the
+  //     candidate (a skipped consumed-check is the double-spend).
+  const hostileOp = { id: ulid("AC99"), ts: 590, episodeId: EP, kind: "owner-act", get op() { throw RAW; }, effectRecordIds: [WVR1], payload: {}, payloadDigest: "x".repeat(64), channel: TTY, sessionRef: null };
+  assert.throws(
+    () => constructWaiverAct({ id: ulid("AC92"), ts: 602, episodeId: EP, channel: TTY, sessionRef: null }, WVR1, ESC1, [...prefix0, hostileOp as unknown as EscapePrefixRecord]),
+    (e: unknown) => e instanceof EscapeArgsError && e.code === "prefix-unscannable" && /op is unreadable/.test((e as Error).message),
+    "an unreadable op on a candidate consuming act refuses the waiver act",
+  );
+  // Non-vacuity: clean doors still mint (the guard is transparent).
+  const esc = buildEscapeEvent({ id: ulid("E5E9"), ts: 610, episodeId: EP }, goodF, prefix0);
+  assert.equal(esc.kind, "scope-escape");
+});

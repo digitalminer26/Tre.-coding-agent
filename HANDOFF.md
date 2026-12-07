@@ -152,9 +152,36 @@
   zero descriptor calls.)
 - **Gate numbers:** targeted trio at this commit: **148/148**; full
   suite + tsc verified pre-commit by the git-commit gate.
-- **Convergence status (Hong: "run 3 cycles" on this HEAD):**
-  cycles 19–21 dispatched on this HEAD; step 5 closes on CLEAN×2
-  byte-identical, and Hong asked for 3 rounds regardless.
+- **Cycle-21 (fresh-context terra, `~/.tre/cyc10/cycle-21.txt`):
+  FINDINGS — 1 MAJOR:** the five mint-door builders
+  (`buildEscapeEvent` / `constructResolutionAct` /
+  `constructWaiverAct` / `buildResolutionRecord` /
+  `buildWaiverRecord`) documented `EscapeArgsError` as their only
+  throw but read the CALLER carriers `env`/`fields` (and some
+  prefix FIELDS — `r.id` in `find()`, `eff.kind`,
+  `r.effectRecordIds`, `isPrivilegedConsumptionAct`) DIRECTLY:
+  `buildEscapeEvent({get id(){throw Symbol("hostile")}}, {}, [])`
+  threw the raw Symbol; a stateful getter could pass a check on
+  read #1 and swap the minted value at read #2. Fixed (this
+  commit): `snapshotCarrier` (every carrier field read EXACTLY
+  ONCE under `getField` — check and mint see the same value),
+  `demand` (unreadable required field ⇒ documented refusal, fail
+  closed), guarded prefix-scan field readers (`idEqGuarded`,
+  `kindEqGuarded`, `privConsumptionActGuarded` — an unreadable id/
+  op/effectRecordIds makes the scan's verdict UNKNOWABLE ⇒ refuse,
+  never skip), and the `mintDoorGuard` backstop (any non-
+  EscapeArgsError escaping any line of a builder — e.g. a hostile
+  `note` object walked by `digestOf` — becomes the documented
+  refusal; the hostile value is never interpolated, cycles-17/18
+  doctrine). Regression test (gr-i cycle-21): per-field traps
+  across all five builders, one-read-per-field counting proxy,
+  stateful getter pins the minted record to the CHECK's value,
+  digestOf(note) backstop, unreadable-op consumed-check refusal,
+  clean-door non-vacuity.
+- **Convergence status:** cycles 19+20 CLEAN on `710ea29` closed
+  the first CLEAN×2, but cycle-21 (same HEAD, Hong's 3-cycle ask)
+  surfaced the builder-carrier MAJOR — the streak restarts on THIS
+  HEAD; cycle-22 dispatched, CLEAN×2 byte-identical required.
 - **NEXT (step 6):** `escape-gate.ts` — GR-e/f dispatch gating behind
   `TaskDeltaIfc` with scripted fakes; connect
   `canonicalizePartitionInput` + concurrency/time limits at that
