@@ -298,39 +298,62 @@ test("canonValue: bigint within ±(2^53−1); outside refused; −0n → 0", () 
   assert.throws(() => canonicalValue(2n ** 53n), (e: unknown) => e instanceof CanonError && e.code === "number-range");
 });
 
-test("cycle-17 terra: an out-of-range huge bigint refuses with BOUNDED work — no decimal expansion, no megabyte message", () => {
-  // Pre-fix (cycle-17 repro, MAJOR): the number-range refusal
-  // interpolated the bigint — decimal conversion of 2^4,000,000 took
-  // ~119 ms and built a 1,204,185-character message (superlinear
-  // work + unbounded allocation, defeat of the bounded-work doctrine
-  // for an API-accepted input). Post-fix the refusal cites O(1)
-  // facts only (bit count + sign); radix-2 digit count is linear in
-  // the value's own size (unlike decimal), and the message stays a
-  // constant size regardless of magnitude.
+test("cycle-17/18 terra: an out-of-range huge bigint refuses with O(1) work — NO value conversion, no digit-derived field, bounded message", () => {
+  // The refusal path went through TWO bounded-work failures the
+  // auditor caught: v1 interpolated the decimal form (1,204,185-char
+  // message, ~119 ms for 2^4M); v2 computed mag.toString(2).length —
+  // still an O(bits) string allocation (auditor instrumented
+  // BigInt.prototype.toString and saw the 8,000,001-char radix-2
+  // build). v3's contract is what this test pins, in the auditor's
+  // own style: (a) refuse with a CONSTANT-SHAPE message derived from
+  // sign + bound-comparison only (no digit count of any radix),
+  // (b) ZERO calls to BigInt.prototype.toString during the refusal,
+  // (c) refusal time magnitude-independent.
+  const orig = BigInt.prototype.toString;
+  const calls: Array<[number | undefined, number]> = [];
+  (BigInt.prototype as { toString(radix?: number): string }).toString = function (radix?: number) {
+    const s = orig.call(this, radix);
+    calls.push([radix, s.length]);
+    return s;
+  };
   const probe = (bits: number) => {
+    calls.length = 0;
     const t = performance.now();
     try { canonicalValue(1n << BigInt(bits)); throw new Error("must refuse"); }
     catch (e) {
       const dur = performance.now() - t;
       assert.ok(e instanceof CanonError && e.code === "number-range", "still a number-range refusal");
-      return { dur, len: (e as CanonError).message.length, message: (e as CanonError).message };
+      return { dur, len: (e as CanonError).message.length, message: (e as CanonError).message, conversions: calls.length };
     }
   };
-  const small = probe(1024);
-  const huge = probe(4_000_000);
-  assert.ok(huge.len < 4096, `message stays bounded (got ${huge.len} chars for 2^4M — pre-fix was 1,204,185)`);
-  assert.match(huge.message ?? "", /4000001-bit non-negative bigint/, "the refusal identifies the magnitude by bit count");
-  // Non-vacuity: the SMALL refusal carries the SAME bounded shape —
-  // a decimal-interpolating implementation fails the huge bound, not
-  // the small one; the ratio pins the scaling.
-  assert.ok(huge.len < small.len + 64, "message length is magnitude-independent");
-  assert.ok(huge.dur < 10 * (small.dur + 1) + 50, `refusal time does not scale with magnitude (small ${small.dur.toFixed(1)} ms, huge ${huge.dur.toFixed(1)} ms — pre-fix was 0 vs 119 ms)`);
-  // Negative side carries the sign, still bounded.
-  try { canonicalValue(-(2n ** 3_000_000n)); } catch (e) {
-    assert.match((e as CanonError).message, /3000001-bit negative bigint/);
+  try {
+    const small = probe(1024);
+    const huge = probe(8_000_000);
+    // (b) THE load-bearing assertion: the refusal converts nothing.
+    assert.equal(huge.conversions, 0, `refusal must not call BigInt#toString at all (v2 built an ${"8,000,001"}-char radix-2 string here)`);
+    assert.equal(small.conversions, 0, "same on the small side (non-vacuity: the probe itself would record any conversion)");
+    // (a) constant-shape message, magnitude-independent.
+    assert.ok(huge.len < 256, `message is a fixed shape (got ${huge.len}; pre-fix v1: 1,204,185)`);
+    assert.match(huge.message, /too-large non-negative bigint/, "refusal names the direction, not the value");
+    assert.ok(huge.len === small.len, "message length identical across magnitudes");
+    // (c) time does not scale with magnitude (pre-fix v1: 0 vs 119 ms).
+    assert.ok(huge.dur < 10 * (small.dur + 1) + 50, `refusal time bounded (small ${small.dur.toFixed(1)} ms, huge ${huge.dur.toFixed(1)} ms)`);
+    // Negative side: too-small, still zero conversions.
+    calls.length = 0;
+    try { canonicalValue(-(2n ** 7_000_000n)); throw new Error("must refuse"); }
+    catch (e) {
+      assert.match((e as CanonError).message, /too-small negative bigint/);
+      assert.equal(calls.length, 0, "negative refusal converts nothing either");
+    }
+    // In-domain bigints still serialize exactly — the acceptance path
+    // converts once and is bounded by the domain (≤16 decimal digits).
+    calls.length = 0;
+    assert.equal(canonicalValue(9007199254740991n), "9007199254740991");
+    assert.equal(canonicalValue(-0n), "0");
+    assert.equal(calls.length, 1, "acceptance path converts once for the in-domain value (−0n takes the constant-\"0\" branch — no conversion)");
+  } finally {
+    (BigInt.prototype as { toString(radix?: number): string }).toString = orig;
   }
-  // In-domain bigints still serialize exactly (no behavior change):
-  assert.equal(canonicalValue(9007199254740991n), "9007199254740991");
 });
 
 test("canonValue agrees with canonicalize on the overlap (decoded documents)", () => {

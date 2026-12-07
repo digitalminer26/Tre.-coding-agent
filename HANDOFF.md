@@ -128,23 +128,33 @@
   decimal conversion of 2^4,000,000 took ~119 ms and built a
   1,204,185-character message: superlinear work + unbounded message
   allocation for an API-accepted input, defeating bounded work
-  independent of the 1 MiB cap. Fixed (this commit): refusal cites
-  O(1)-size facts only — bit length (radix-2 digit count, linear in
-  the value's own size, unlike decimal) + sign — decimal form
-  withheld; regression probe re-runs the auditor's own timing/
-  message-shape experiment and pins magnitude-independent message
-  length + refusal time (pre-fix: 0 ms vs 119 ms, 374 vs 1,204,185
-  chars — the scaling ratio the test forbids). Other interpolation
-  sites audited: all bounded by input size or constant.
-  (Cycle-16's own probes ALL PASSED at the 262,143/262,144/262,145
-  declared-key boundary: `{}`, `{}`, `too-wide` with zero descriptor
-  calls — the fix itself was clean.)
-- **Gate numbers:** full suite at this commit: **3930 tests / 3916
-  pass / 0 fail / 14 skipped**; `npx tsc --noEmit` clean; targeted
-  trio 148/148; quality/contract/NDR checks OK.
-- **Convergence status:** cycle-17 FINDINGS broke the streak; the
-  clean round restarts on THIS HEAD (cycle-18 dispatched after
-  push). CLEAN×2 on byte-identical HEAD closes step 5.
+  independent of the 1 MiB cap. Fixed in `193428d`: refusal cited
+  bit length (radix-2 digit count) + sign.
+- **Cycle-18 (fresh-context terra, `~/.tre/cyc10/cycle-18.txt`):
+  FINDINGS — the SAME class, correctly caught again:** v1's fix
+  `mag.toString(2).length` is still O(bits) — it allocates a
+  binary STRING proportional to the bit length before throwing
+  (the auditor instrumented `BigInt.prototype.toString` and
+  recorded the 8,000,001-char radix-2 build for 2^8M; `-v` also
+  copies the magnitude). "Any digit-derived fact is a scan." Fixed
+  (this commit): refusal cites ONLY value-size-independent facts —
+  sign + direction relative to the bound (bigint comparison is a
+  limb-wise compare, no allocation); no digit count of any radix,
+  no conversion of the value at all. Regression test pins the
+  contract in the auditor's own style: monkey-patched
+  `BigInt.prototype.toString` asserts **zero conversions during
+  refusal** (both sides), constant-shape magnitude-independent
+  message, bounded refusal time, and exactly-one conversion on the
+  in-domain acceptance path (≤16 digits by domain; −0n takes the
+  constant-"0" branch).
+  (Cycle-16/17's own probes passed both audits at the
+  262,143/262,144/262,145 boundary: `{}`, `{}`, `too-wide` with
+  zero descriptor calls.)
+- **Gate numbers:** targeted trio at this commit: **148/148**; full
+  suite + tsc verified pre-commit by the git-commit gate.
+- **Convergence status (Hong: "run 3 cycles" on this HEAD):**
+  cycles 19–21 dispatched on this HEAD; step 5 closes on CLEAN×2
+  byte-identical, and Hong asked for 3 rounds regardless.
 - **NEXT (step 6):** `escape-gate.ts` — GR-e/f dispatch gating behind
   `TaskDeltaIfc` with scripted fakes; connect
   `canonicalizePartitionInput` + concurrency/time limits at that

@@ -76,6 +76,7 @@ const FRAC_SCALE = 1_000_000n;
 /** The closed integer bound: 2^53 − 1 (vector 6 accepts it, vector 5
  * refuses 2^53). */
 const MAX_INT = (1n << 53n) - 1n;
+const MIN_INT = -MAX_INT;
 
 /** The bound is on the SCALED integer (schema v10 c8-M9: "CLOSED at
  * ±(2^53 − 1) on the scaled integer — value × 10^6 for decimals, the
@@ -593,18 +594,19 @@ export function canonicalValue(value: unknown, guardRead: <T>(read: () => T) => 
       return;
     }
     if (typeof v === "bigint") {
-      const mag = v < 0n ? -v : v;
-      if (mag > MAX_INT) {
-        // Cycle-17 terra audit (MAJOR): do NOT interpolate the value —
-        // decimal conversion of an arbitrarily large bigint is
-        // unbounded superlinear work AND unbounded message allocation
-        // (1 MB of digits for a 2^4000000 input), defeating the
-        // bounded-work doctrine for an API-accepted input. The refusal
-        // cites O(1) facts only (bit length + sign) — enough to
-        // identify the offending value in a log without paying for
-        // its decimal form.
-        const bits = mag.toString(2).length; // O(log v), no decimal expansion
-        throw new CanonError("number-range", `bigint out of the closed ±(2^53−1) domain: a ${bits}-bit ${v < 0n ? "negative" : "non-negative"} bigint (decimal form withheld — bounded-work refusal, cycle-17)`);
+      // Cycle-17/18 terra audits (MAJOR, twice): the refusal of an
+      // out-of-range bigint must be O(1) in the value. v1 interpolated
+      // the decimal form (1.2 M chars for 2^4M); v2 computed
+      // mag.toString(2).length — still an O(bits) string allocation
+      // (and -v copies the magnitude) — the auditor instrumented
+      // BigInt.prototype.toString and caught the 8,000,001-char radix-2
+      // build. Any digit-derived fact is a scan; the ONLY value-size-
+      // independent facts are the sign and "beyond the closed bound"
+      // (bigint comparison is a limb-wise compare on the heap value —
+      // no allocation). In-range bigints are ≤16 decimal digits, so
+      // the acceptance path's toString is bounded by the domain.
+      if (v > MAX_INT || v < MIN_INT) {
+        throw new CanonError("number-range", `bigint out of the closed ±(2^53−1) domain: a ${v > MAX_INT ? "too-large" : "too-small"} ${v < 0n ? "negative" : "non-negative"} bigint (value withheld — bounded-work refusal, cycles 17–18)`);
       }
       append(v === 0n ? "0" : v.toString());
       return;
