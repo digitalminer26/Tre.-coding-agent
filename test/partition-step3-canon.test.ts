@@ -298,6 +298,41 @@ test("canonValue: bigint within ±(2^53−1); outside refused; −0n → 0", () 
   assert.throws(() => canonicalValue(2n ** 53n), (e: unknown) => e instanceof CanonError && e.code === "number-range");
 });
 
+test("cycle-17 terra: an out-of-range huge bigint refuses with BOUNDED work — no decimal expansion, no megabyte message", () => {
+  // Pre-fix (cycle-17 repro, MAJOR): the number-range refusal
+  // interpolated the bigint — decimal conversion of 2^4,000,000 took
+  // ~119 ms and built a 1,204,185-character message (superlinear
+  // work + unbounded allocation, defeat of the bounded-work doctrine
+  // for an API-accepted input). Post-fix the refusal cites O(1)
+  // facts only (bit count + sign); radix-2 digit count is linear in
+  // the value's own size (unlike decimal), and the message stays a
+  // constant size regardless of magnitude.
+  const probe = (bits: number) => {
+    const t = performance.now();
+    try { canonicalValue(1n << BigInt(bits)); throw new Error("must refuse"); }
+    catch (e) {
+      const dur = performance.now() - t;
+      assert.ok(e instanceof CanonError && e.code === "number-range", "still a number-range refusal");
+      return { dur, len: (e as CanonError).message.length, message: (e as CanonError).message };
+    }
+  };
+  const small = probe(1024);
+  const huge = probe(4_000_000);
+  assert.ok(huge.len < 4096, `message stays bounded (got ${huge.len} chars for 2^4M — pre-fix was 1,204,185)`);
+  assert.match(huge.message ?? "", /4000001-bit non-negative bigint/, "the refusal identifies the magnitude by bit count");
+  // Non-vacuity: the SMALL refusal carries the SAME bounded shape —
+  // a decimal-interpolating implementation fails the huge bound, not
+  // the small one; the ratio pins the scaling.
+  assert.ok(huge.len < small.len + 64, "message length is magnitude-independent");
+  assert.ok(huge.dur < 10 * (small.dur + 1) + 50, `refusal time does not scale with magnitude (small ${small.dur.toFixed(1)} ms, huge ${huge.dur.toFixed(1)} ms — pre-fix was 0 vs 119 ms)`);
+  // Negative side carries the sign, still bounded.
+  try { canonicalValue(-(2n ** 3_000_000n)); } catch (e) {
+    assert.match((e as CanonError).message, /3000001-bit negative bigint/);
+  }
+  // In-domain bigints still serialize exactly (no behavior change):
+  assert.equal(canonicalValue(9007199254740991n), "9007199254740991");
+});
+
 test("canonValue agrees with canonicalize on the overlap (decoded documents)", () => {
   const v = { a: [1, "x", { b: true }], c: null };
   assert.equal(canonicalValue(v), CANON(JSON.stringify(v)));

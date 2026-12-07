@@ -1,4 +1,4 @@
-## 2026-12-07 — G5 STEPS 3–5 COMPLETE — step 3 `canon.ts`+`snapshot.ts` (audit rounds R1–R13 through `fec830f`), step 4 `authorize.ts` (`a6efd6c`, 5-round adversarial audit) + step-4 hardening chain through `1c7a6fa`, step 5 `escapes.ts` (`70e20ae`) with escape-fold audit cycles 1–16 (`75ac9a6`→`49d2a4d`→`6ab0316`→cycle-16 fix, this HEAD; cycle-13 CLEAN on `68e2a01`, cycle-14/15/16 FINDINGS→fixes `49d2a4d`/`6ab0316`/this commit); NEXT = cycle-17 convergence audit on THIS HEAD (CLEAN×2 on byte-identical HEAD closes step 5), then step 6 (`escape-gate.ts`)
+## 2026-12-07 — G5 STEPS 3–5 COMPLETE — step 3 `canon.ts`+`snapshot.ts` (audit rounds R1–R13 through `fec830f`), step 4 `authorize.ts` (`a6efd6c`, 5-round adversarial audit) + step-4 hardening chain through `1c7a6fa`, step 5 `escapes.ts` (`70e20ae`) with escape-fold audit cycles 1–17 (`75ac9a6`→`49d2a4d`→`6ab0316`→cycle-16 fix→cycle-17 fix, this HEAD; cycle-13 CLEAN on `68e2a01`, cycle-14/15/16/17 FINDINGS→fixes `49d2a4d`/`6ab0316`/cycle-16 commit/this commit); NEXT = cycle-18 convergence audit on THIS HEAD (CLEAN×2 on byte-identical HEAD closes step 5), then step 6 (`escape-gate.ts`)
 
 - **Step 3 (`b9ea735` → `fec830f`, audit rounds R9–R13 + round-3 fixes):**
   `src/partition/canon.ts` (tre-canonical-json/1 canonicalizer + digest,
@@ -121,11 +121,29 @@
   pinned MAX_DEPTH-analogue POLICY for above-cap declared-wide
   (unread `too-wide`, zero traps — live counter), and the exact
   enumerable-set byte bound.
-- **Gate numbers:** full suite at this commit: **3929 tests / 3915
+- **Cycle-17 (fresh-context terra, `~/.tre/cyc10/cycle-17.txt`):
+  FINDINGS — 1 MAJOR in `canon.ts` (PRE-EXISTING path the diff
+  reopened to scrutiny, not a cycle-16 regression):** the out-of-
+  range bigint `number-range` refusal INTERPOLATED the value —
+  decimal conversion of 2^4,000,000 took ~119 ms and built a
+  1,204,185-character message: superlinear work + unbounded message
+  allocation for an API-accepted input, defeating bounded work
+  independent of the 1 MiB cap. Fixed (this commit): refusal cites
+  O(1)-size facts only — bit length (radix-2 digit count, linear in
+  the value's own size, unlike decimal) + sign — decimal form
+  withheld; regression probe re-runs the auditor's own timing/
+  message-shape experiment and pins magnitude-independent message
+  length + refusal time (pre-fix: 0 ms vs 119 ms, 374 vs 1,204,185
+  chars — the scaling ratio the test forbids). Other interpolation
+  sites audited: all bounded by input size or constant.
+  (Cycle-16's own probes ALL PASSED at the 262,143/262,144/262,145
+  declared-key boundary: `{}`, `{}`, `too-wide` with zero descriptor
+  calls — the fix itself was clean.)
+- **Gate numbers:** full suite at this commit: **3930 tests / 3916
   pass / 0 fail / 14 skipped**; `npx tsc --noEmit` clean; targeted
-  trio 147/147; quality/contract/NDR checks OK.
-- **Convergence status:** cycle-16 FINDINGS broke the streak; the
-  clean round restarts on THIS HEAD (cycle-17 dispatched after
+  trio 148/148; quality/contract/NDR checks OK.
+- **Convergence status:** cycle-17 FINDINGS broke the streak; the
+  clean round restarts on THIS HEAD (cycle-18 dispatched after
   push). CLEAN×2 on byte-identical HEAD closes step 5.
 - **NEXT (step 6):** `escape-gate.ts` — GR-e/f dispatch gating behind
   `TaskDeltaIfc` with scripted fakes; connect

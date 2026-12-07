@@ -595,7 +595,16 @@ export function canonicalValue(value: unknown, guardRead: <T>(read: () => T) => 
     if (typeof v === "bigint") {
       const mag = v < 0n ? -v : v;
       if (mag > MAX_INT) {
-        throw new CanonError("number-range", `bigint out of the closed ±(2^53−1) domain: ${v}`);
+        // Cycle-17 terra audit (MAJOR): do NOT interpolate the value —
+        // decimal conversion of an arbitrarily large bigint is
+        // unbounded superlinear work AND unbounded message allocation
+        // (1 MB of digits for a 2^4000000 input), defeating the
+        // bounded-work doctrine for an API-accepted input. The refusal
+        // cites O(1) facts only (bit length + sign) — enough to
+        // identify the offending value in a log without paying for
+        // its decimal form.
+        const bits = mag.toString(2).length; // O(log v), no decimal expansion
+        throw new CanonError("number-range", `bigint out of the closed ±(2^53−1) domain: a ${bits}-bit ${v < 0n ? "negative" : "non-negative"} bigint (decimal form withheld — bounded-work refusal, cycle-17)`);
       }
       append(v === 0n ? "0" : v.toString());
       return;
