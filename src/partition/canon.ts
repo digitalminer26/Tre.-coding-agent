@@ -650,18 +650,23 @@ export function canonicalValue(value: unknown, guardRead: <T>(read: () => T) => 
         // output must round-trip through canonicalize — a surrogate
         // key escaped that check and produced bytes its own parser
         // refused with `lone-surrogate`).
-        if (/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(k)) {
-          throw new CanonError("lone-surrogate", "unpaired surrogate in object key");
-        }
-        // Cycle-11 audit (MAJOR, same doctrine as the string-value
-        // branch): the per-key lower-bound check below only fires
-        // AFTER this key's O(k) surrogate scan + NFC; one giant key
-        // did unbounded work before the cap. O(1) pre-check first —
-        // NFC output bytes >= ceil(units/2), so a key whose half
-        // length alone exhausts the remaining budget is provably
-        // over-cap with zero character work.
+        // Cycle-11/12 terra audit (MAJOR): BOTH character-level scans
+        // for this key (the lone-surrogate regex and NFC) are O(k)
+        // and must run AFTER the O(1) lower-bound pre-check — a key
+        // whose half-length alone exhausts the remaining budget is
+        // provably over-cap with zero character work (regex included:
+        // cycle-11 moved NFC but left the regex ahead of the check;
+        // cycle-12 pinned that with a RegExp.prototype.test probe).
         if (Math.ceil(k.length / 2) > CANON_MAX_BYTES - bytes) {
           throw new CanonError("over-cap", "canonical object keys exceed the byte limit");
+        }
+        // G5P-R0 (pre-cycle audit F4) fix: keys are checked for lone surrogates BEFORE NFC
+        // normalization, exactly like string VALUES (canonValue's own
+        // output must round-trip through canonicalize — a surrogate
+        // key escaped that check and produced bytes its own parser
+        // refused with `lone-surrogate`).
+        if (/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(k)) {
+          throw new CanonError("lone-surrogate", "unpaired surrogate in object key");
         }
         const nfc = k.normalize("NFC");
         keyLowerBound += Buffer.byteLength(nfc, "utf8");

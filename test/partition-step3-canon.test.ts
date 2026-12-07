@@ -512,11 +512,19 @@ test("cycle-11 terra: a far-over-cap string/key refuses with ZERO character work
     scannedLength = this.length;
     return (original as (f?: string) => string).apply(this, args as []);
   };
+  const origTest = RegExp.prototype.test;
+  let regexScanned: number[] = [];
+  (RegExp.prototype as unknown as { test: (s: string) => boolean }).test = function (s: string) {
+    if (typeof s === "string" && s.length > CANON_MAX_BYTES) regexScanned.push(s.length);
+    return origTest.call(this, s);
+  };
   try {
     assert.throws(() => canonicalValue("x".repeat(20 * CANON_MAX_BYTES)), (e: unknown) => e instanceof CanonError && e.code === "over-cap");
     assert.equal(normalizeCalls, 0, "over-cap string must refuse before ANY NFC normalization");
+    assert.deepEqual(regexScanned, [], "over-cap string must refuse before ANY surrogate regex scan (cycle-12)");
     assert.throws(() => canonicalValue({ ["k".repeat(3 * CANON_MAX_BYTES)]: 1 }), (e: unknown) => e instanceof CanonError && e.code === "over-cap");
     assert.equal(normalizeCalls, 0, "over-cap object key must refuse before ANY NFC normalization");
+    assert.deepEqual(regexScanned, [], "over-cap object key must refuse before ANY surrogate regex scan (cycle-12 pin: NFC moved but the regex ran ahead of the check)");
     // Non-vacuity: an under-cap string STILL normalizes (the counter
     // is live and the fix does not refuse everything pre-emptively).
     assert.equal(canonicalValue("e\u0301"), '"é"');
@@ -524,6 +532,7 @@ test("cycle-11 terra: a far-over-cap string/key refuses with ZERO character work
     assert.equal(scannedLength, 2);
   } finally {
     String.prototype.normalize = original;
+    RegExp.prototype.test = origTest;
   }
 });
 
