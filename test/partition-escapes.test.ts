@@ -243,6 +243,42 @@ test("gr-i-own-round-forever-unclean: resolution lifts later blocking, never rew
   assert.equal(roundUncleanForever(escapeAtCycle1(), EP, 1), true, "even while open the own round is unclean");
 });
 
+test("gr-i cycle-10 terra: roundUncleanForever never throws on a hostile record getter and an unreadable field never 'proves' a clean own-round (fail-closed TRUE)", () => {
+  // Pre-fix (cfcc415): the predicate dereferenced r.kind / r.cycle
+  // directly — a throwing getter escaped the API as a thrown value
+  // (never-throw violation) and an unreadable episodeId silently
+  // degraded to non-match (fail-open absence claim).
+  for (const field of ["kind", "episodeId", "cycle"] as const) {
+    const rec: Record<string, unknown> = { id: "r1", kind: "scope-escape", episodeId: EP };
+    Object.defineProperty(rec, field, { get() { throw Symbol("x"); } });
+    // A throwing getter on ANY scanned field: no throw out, and the
+    // candidate cannot be dismissed -> conservative TRUE.
+    assert.equal(
+      roundUncleanForever([rec] as unknown as EscapePrefixRecord[], EP, 1),
+      true,
+      `throwing ${field} getter: never throws, reports the conservative TRUE`,
+    );
+  }
+  // A non-matching kind with an unreadable cycle: still not a
+  // scope-escape event for this episode/cycle -> false is provable.
+  const other: Record<string, unknown> = { id: "r2", kind: "audit-finding", episodeId: EP };
+  Object.defineProperty(other, "cycle", { get() { throw new Error("nope"); } });
+  assert.equal(
+    roundUncleanForever([other] as unknown as EscapePrefixRecord[], EP, 1),
+    false,
+    "a proven non-escape record is unaffected by its unreadable cycle",
+  );
+  // An escape record whose cycle is unreadable: cannot disprove the
+  // event for the queried cycle -> conservative TRUE.
+  const esc: Record<string, unknown> = { ...escapeAtCycle1()[0] };
+  Object.defineProperty(esc, "cycle", { get() { throw new Error("nope"); } });
+  assert.equal(
+    roundUncleanForever([esc] as unknown as EscapePrefixRecord[], EP, 1),
+    true,
+    "unreadable cycle on a scope-escape candidate is never absence evidence",
+  );
+});
+
 /* ================= resolution matching (intake refusal) ============= */
 
 test("gr-i-resolution-mismatch-refused-at-intake: every clause mismatch is a named refusal", () => {

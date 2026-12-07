@@ -3183,9 +3183,26 @@ export function roundUncleanForever(
   // the conservative TRUE (fail closed, mirroring the obligation
   // gate's refusal path; docs/11 §14.12.3 posture).
   if (scan.faulted) return true;
-  return scan.records.some(
-    (r) => r.kind === "scope-escape" && raw_episode_of(r) === episodeId && r.cycle === cycle,
-  );
+  // cycle-10 terra audit (MAJOR): the old predicate dereferenced
+  // `r.kind`/`r.cycle` directly — a hostile getter on EITHER field
+  // escaped the API as a thrown value (never-throw violation) while
+  // an unreadable `episodeId` silently degraded to a NON-match
+  // (fail-open: absence of the escape event was "proven" by an
+  // unreadable field). Every field read is now guarded, and an
+  // UNREADABLE field on a candidate is never evidence of absence:
+  // the reported fact is the conservative TRUE (this round stays
+  // unclean) — docs/11 §14.12.3 fail-closed + reported-never-silent.
+  return scan.records.some((r) => {
+    const kind = getField(r, "kind");
+    if (kind === UNREADABLE_FIELD) return true; // cannot disprove an escape event
+    if (kind !== "scope-escape") return false;
+    const ep = getField(r, "episodeId");
+    if (ep === UNREADABLE_FIELD) return true;
+    if (ep !== episodeId) return false;
+    const cy = getField(r, "cycle");
+    if (cy === UNREADABLE_FIELD) return true;
+    return cy === cycle;
+  });
 }
 
 /* ===================== consumption one-for-one ====================== */
