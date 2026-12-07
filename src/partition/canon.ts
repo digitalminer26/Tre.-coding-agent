@@ -89,7 +89,8 @@ const MAX_SCALED = MAX_INT;
 /** Recursion bound (fail-closed screen; the contract's records nest
  * far shallower — a deeper document is malformed, never recursed
  * into a stack overflow). */
-const MAX_DEPTH = 256;
+export const CANON_MAX_DEPTH = 256;
+const MAX_DEPTH = CANON_MAX_DEPTH;
 
 /* ============================== errors =============================== */
 
@@ -531,23 +532,37 @@ export function canonicalize(source: string): string {
  * (a JS object CAN hold both NFC-distinct spellings of one key —
  * they collide here exactly like vector 8).
  */
-export function canonicalValue(value: unknown): string {
+export function canonicalValue(value: unknown, guardRead: <T>(read: () => T) => T = (read) => read()): string {
   const parts: string[] = [];
+  let bytes = 0;
+  const append = (part: string): void => {
+    bytes += Buffer.byteLength(part, "utf8");
+    if (bytes > CANON_MAX_BYTES) {
+      throw new CanonError("over-cap", `canonical bytes exceed the ${CANON_MAX_BYTES} byte limit`);
+    }
+    parts.push(part);
+  };
   const walk = (v: unknown, depth: number): void => {
     if (depth > MAX_DEPTH) throw new CanonError("too-deep", `value deeper than ${MAX_DEPTH}`);
     if (v === null) {
-      parts.push("null");
+      append("null");
       return;
     }
     if (typeof v === "boolean") {
-      parts.push(v ? "true" : "false");
+      append(v ? "true" : "false");
       return;
     }
     if (typeof v === "string") {
       if (/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(v)) {
         throw new CanonError("lone-surrogate", "unpaired surrogate in string");
       }
-      parts.push(escapeString(v.normalize("NFC")));
+      const normalized = v.normalize("NFC");
+      // Escaping cannot shrink UTF-8 bytes; reject before building a
+      // potentially much larger escaped representation.
+      if (Buffer.byteLength(normalized, "utf8") + 2 > CANON_MAX_BYTES - bytes) {
+        throw new CanonError("over-cap", "canonical string exceeds the byte limit");
+      }
+      append(escapeString(normalized));
       return;
     }
     if (typeof v === "bigint") {
@@ -555,44 +570,66 @@ export function canonicalValue(value: unknown): string {
       if (mag > MAX_INT) {
         throw new CanonError("number-range", `bigint out of the closed ±(2^53−1) domain: ${v}`);
       }
-      parts.push(v === 0n ? "0" : v.toString());
+      append(v === 0n ? "0" : v.toString());
       return;
     }
     if (typeof v === "number") {
       if (!Number.isFinite(v)) throw new CanonError("non-finite", `non-finite number: ${String(v)}`);
       if (v === 0) {
-        parts.push("0"); // -0 normalizes to 0
+        append("0"); // -0 normalizes to 0
         return;
       }
       const token = String(v); // shortest round-trip form
       if (!NUMBER_FORM.test(token)) refuseNumber(token, -1);
-      parts.push(canonicalNumberToken(token));
+      append(canonicalNumberToken(token));
       return;
     }
-    if (Array.isArray(v)) {
-      for (let i = 0; i < v.length; i++) {
-        if (!Object.hasOwn(v, i)) {
+    if (guardRead(() => Array.isArray(v))) {
+      // Capture the length once; every caller-controlled operation passes
+      // through guardRead so a caller can distinguish traps from refusals.
+      const array = v as unknown[];
+      const length = guardRead(() => {
+        const value: unknown = array.length;
+        // A proxy can return arbitrary values for length. Reject them
+        // without coercion: conversion hooks are caller-controlled and
+        // cannot be evidence of a canonicalization mismatch.
+        if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 0xffff_ffff) {
+          throw new TypeError("unreadable array length");
+        }
+        return value;
+      });
+      // Every element needs at least one byte and each adjacent pair
+      // needs a comma, in addition to the brackets. This bound rejects
+      // impossible arrays without touching any indexed properties.
+      const minimumBytes = length === 0 ? 2 : 2 * length + 1;
+      if (minimumBytes > CANON_MAX_BYTES - bytes) {
+        throw new CanonError("over-cap", `canonical array exceeds the ${CANON_MAX_BYTES} byte limit`);
+      }
+      append("[");
+      for (let i = 0; i < length; i++) {
+        if (!guardRead(() => Object.hasOwn(array, i))) {
           throw new CanonError("sparse-array", `sparse array (missing index ${i})`);
         }
+        if (i > 0) append(",");
+        walk(guardRead(() => array[i]), depth + 1);
       }
-      parts.push("[");
-      v.forEach((el, i) => {
-        if (i > 0) parts.push(",");
-        walk(el, depth + 1);
-      });
-      parts.push("]");
+      append("]");
       return;
     }
     if (typeof v === "object") {
-      const proto = Object.getPrototypeOf(v);
+      const proto = guardRead(() => Object.getPrototypeOf(v));
       if (proto !== Object.prototype && proto !== null) {
-        throw new CanonError(
-          "unsupported-type",
-          `non-plain object (${proto?.constructor?.name ?? "?"})`,
-        );
+        throw new CanonError("unsupported-type", "non-plain object");
       }
       const obj = v as Record<string, unknown>;
-      const keys = Object.keys(obj);
+      const keys = guardRead(() => Object.keys(obj));
+      // Every member needs at least an empty quoted key, colon and
+      // one-byte value, plus commas and braces. Refuse before sorting.
+      const minimumBytes = keys.length === 0 ? 2 : 5 * keys.length + 1;
+      if (minimumBytes > CANON_MAX_BYTES - bytes) {
+        throw new CanonError("over-cap", "canonical object exceeds the byte limit");
+      }
+      let keyLowerBound = minimumBytes;
       const seen = new Map<string, string>(); // NFC key -> raw key
       for (const k of keys) {
         // G5P-R0 (pre-cycle audit F4) fix: keys are checked for lone surrogates BEFORE NFC
@@ -604,6 +641,10 @@ export function canonicalValue(value: unknown): string {
           throw new CanonError("lone-surrogate", "unpaired surrogate in object key");
         }
         const nfc = k.normalize("NFC");
+        keyLowerBound += Buffer.byteLength(nfc, "utf8");
+        if (keyLowerBound > CANON_MAX_BYTES - bytes) {
+          throw new CanonError("over-cap", "canonical object keys exceed the byte limit");
+        }
         const other = seen.get(nfc);
         if (other !== undefined) {
           throw new CanonError(
@@ -614,25 +655,20 @@ export function canonicalValue(value: unknown): string {
         seen.set(nfc, k);
       }
       const sorted = [...seen.keys()].sort(utf8Less);
-      parts.push("{");
+      append("{");
       sorted.forEach((nfc, i) => {
-        if (i > 0) parts.push(",");
-        parts.push(escapeString(nfc));
-        parts.push(":");
-        walk(obj[seen.get(nfc)!], depth + 1);
+        if (i > 0) append(",");
+        append(escapeString(nfc));
+        append(":");
+        walk(guardRead(() => obj[seen.get(nfc)!]), depth + 1);
       });
-      parts.push("}");
+      append("}");
       return;
     }
     throw new CanonError("unsupported-type", `unsupported value type: ${typeof v}`);
   };
   walk(value, 0);
-  const canonical = parts.join("");
-  const bytes = Buffer.byteLength(canonical, "utf8");
-  if (bytes > CANON_MAX_BYTES) {
-    throw new CanonError("over-cap", `canonical bytes ${bytes} exceed the 1 MiB limit`);
-  }
-  return canonical;
+  return parts.join("");
 }
 
 /* ========================== verify (bytes) =========================== */

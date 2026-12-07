@@ -101,8 +101,8 @@
  * filesystem truth and lives at the append door / G3, never in the
  * pure fold. Ids and timestamps arrive in args (supervisor-minted).
  */
-import { digestOf } from "./canon.js";
-import { ownerActPayloadDigest } from "./authorize.js";
+import { digestOf, CanonError, canonicalValue, sha256Hex } from "./canon.js";
+import { ownerActPayloadDigest, OWNER_ACT_DIGEST_VERSION } from "./authorize.js";
 import type { AuthorizePrefixRecord } from "./authorize.js";
 import { ENVELOPE_SCHEMA, ESCAPE_DECISION_CLOSED_SET, isUlid, isSha256Hex } from "../findings/records.js";
 
@@ -163,7 +163,8 @@ export type EscapeArgsErrorCode =
   | "duplicate-record-id"
   | "escape-unknown"
   | "escape-consumed"
-  | "bad-field";
+  | "bad-field"
+  | "prefix-unscannable";
 
 /** Caller/args faults, thrown from the builders BEFORE any result
  * (the `AuthorizationArgsError`/`WaveStartArgsError` precedent): a
@@ -452,8 +453,34 @@ function validateResolutionInner(
   // object carries at runtime. cycle-4 B2-fix: the pairing uses the
   // SAME single sanitized snapshot the identity check consumed (no
   // second pass, no raw re-read).
-  const pairing = pairEscapeActs(prefix, sanitizedOpts);
-  const readable = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
+  // cycle-8 terra audit finding 3: ONE touch of the carrier per
+  // pass — the scan is taken HERE and handed to the pairing (which
+  // returns it on `pairing.scan`), not re-run inside it. The scan
+  // outcome is RETURNED, never read from module state — no global
+  // flag to reset, no cross-scan leak.
+  // cycle-9 terra audit finding 4 (why NO cross-call memo is sound
+  // here): an intake door's contract is FRESHNESS — the caller may
+  // mutate the prefix array between calls (`readonly` is a
+  // compile-time fiction), so every call re-derives the scan AND
+  // the pairing: O(n) per call is the price of the contract, and
+  // any memo across calls could answer from a view the caller has
+  // since rewritten (the exact class of bug findings 1-2 removed).
+  // The pairing/index objects are module-private and the scan's
+  // `records` array is freshly built per call, so no internal
+  // mutable state is reachable from outside this module. The
+  // quadratic path this cycle fixed is the FOLD (one scan+pairing
+  // per fold, O(log n) per record thereafter), not this door.
+  const scan = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
+  const pairing = pairEscapeActs(prefix, sanitizedOpts, scan);
+  // audit-4c4 container-trap (terra F4 repro): the door answers
+  // NOTHING about a prefix it cannot scan — ok:false, cited, fail
+  // closed (a matching assertion derived from a partial scan would
+  // license intake on untrusted evidence; the enclosing wrapper's
+  // laundering rule also refuses this call's window).
+  if (scan.faulted || pairing.scan.faulted) {
+    return { ok: false, errors: [`matching REFUSED — ${containerFault().reason} (audit-4c4 container-trap; the resolution intake door asserts nothing on an unscannable prefix)`] };
+  }
+  const readable = scan.records;
   const idx = readable.findIndex((p) => p.kind === "scope-escape-resolution" && p.id === r.id);
   const upto = idx === -1 ? readable : readable.slice(0, idx);
   const res = r as unknown as EscapePrefixRecord & { id: string; episodeId: string };
@@ -619,8 +646,20 @@ function validateWaiverInner(
   // intake door NEVER trusts digests, whatever the caller's opts
   // object carries at runtime. cycle-4 B2-fix: the SAME single
   // sanitized snapshot serves pairing (no second pass).
-  const pairing = pairEscapeActs(prefix, sanitizedOpts);
-  const readable = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
+  // cycle-8 terra audit finding 3: ONE touch per pass (see the
+  // resolution door) — scan taken here, handed to the pairing; the
+  // returned scan outcome survives on `pairing.scan`. cycle-9
+  // finding 4 applies identically: no cross-call memo is sound under
+  // this door's freshness contract (see the resolution door).
+  const scan = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
+  const pairing = pairEscapeActs(prefix, sanitizedOpts, scan);
+  // audit-4c4 container-trap (terra F4 repro): identical rule to the
+  // resolution door — the MORE privileged act's door asserts nothing
+  // on a prefix it cannot scan: ok:false, cited, fail closed.
+  if (scan.faulted || pairing.scan.faulted) {
+    return { ok: false, errors: [`matching REFUSED — ${containerFault().reason} (audit-4c4 container-trap; the waiver intake door asserts nothing on an unscannable prefix)`] };
+  }
+  const readable = scan.records;
   const idx = readable.findIndex((p) => p.kind === "scope-escape-waiver" && p.id === r.id);
   const upto = idx === -1 ? readable : readable.slice(0, idx);
   const wv = r as unknown as EscapePrefixRecord & { id: string; episodeId: string };
@@ -1066,6 +1105,21 @@ export const PRIVILEGED_ESCAPE_KINDS: readonly string[] = Object.freeze([
   "scope-escape-waiver",
 ]);
 
+// O(1) membership companion (cycle-7): the array stays the exported
+// contract; hot loops query this Set instead of `Array.includes`.
+const PRIVILEGED_ESCAPE_KIND_SET: ReadonlySet<string> = new Set(PRIVILEGED_ESCAPE_KINDS);
+
+/** cycle-7 F5: the kind→verdict mapping DERIVED from
+ * PRIVILEGED_ESCAPE_KINDS (index 0 = resolution consumes via
+ * "resolve", index 1 = waiver via "waive") — the per-record fast
+ * doors never hardcode which kind is which. */
+const PRIVILEGED_KIND_VERDICT: readonly ["resolve", "waive"] = (() => {
+  if (PRIVILEGED_ESCAPE_KINDS[0] !== "scope-escape-resolution" || PRIVILEGED_ESCAPE_KINDS[1] !== "scope-escape-waiver") {
+    throw new Error("cycle-7 F5 derivation: PRIVILEGED_ESCAPE_KINDS must be [resolution, waiver]");
+  }
+  return ["resolve", "waive"];
+})();
+
 function isPrivilegedConsumptionAct(r: EscapePrefixRecord): boolean {
   return r.kind === "owner-act" && (r.op === "scope-escape-resolution" || r.op === "scope-escape-waiver");
 }
@@ -1114,10 +1168,44 @@ interface ActPairing {
   /** sticky F3 conflicts (record id + why) — BLOCKING integrity
    * faults (audit-4c F4 rule (c)) */
   readonly conflicts: readonly { readonly recordId: string; readonly reason: string }[];
+  /** cycle-8 terra audit finding 3: the carrier-scan outcome is
+   * carried on the RETURNED pairing (never module state) — a
+   * caller holding the pairing can tell a complete pairing from
+   * one built on a partial/empty scan. `records` is the safe view
+   * the pairing actually walked. */
+  readonly scan: ContainerScan;
 }
 
-function pairEscapeActs(prefixIn: readonly EscapePrefixRecord[], opts: InternalEscapeFoldOptions = {}): ActPairing {
-  const prefix = readablePrefix(prefixIn); // audit-4c4: never dereference a non-record entry
+/**
+ * cycle-9 terra audit FIX (finding 1 BLOCKER): the pairing is a pure
+ * function of the RECORD FIELDS pairEscapeActs reads — and a
+ * caller-owned record can mutate those fields in place between calls
+ * (audit doctrine: the carrier AND ITS ELEMENTS may be stateful;
+ * only the raw CONTAINER gets the one-touch contract, never the
+ * pairing answer). A WeakMap memo keyed on the container revalidated
+ * element REFERENCES, which an in-place field mutation cannot be
+ * detected by: REPRO (transcripted twice) — mutate one act's
+ * `effectRecordIds` in place and a second door call on the SAME
+ * array returned the stale ok:true pairing where a fresh-array call
+ * returned ok:false. Container identity is NOT a sound cache key for
+ * a field-derived pairing, so the memo is REMOVED: the pairing is
+ * recomputed per door call exactly as HEAD did. The fold's
+ * quadratic-fold fix keeps the linear win WITHOUT a memo: the
+ * hoisted {@link buildFoldDoorContext} pairs ONCE over the fold's
+ * own fresh `live` array, and no per-record door call consults any
+ * module-state cache.
+ *
+ * cycle-8 terra audit finding 3 (unchanged): the caller may hand in
+ * its scan so the hostile carrier is touched at most once per pass;
+ * the outcome rides the RETURNED pairing (`scan`), never module
+ * state.
+ */
+function pairEscapeActs(prefixIn: readonly EscapePrefixRecord[], opts: InternalEscapeFoldOptions = {}, scanIn?: ContainerScan): ActPairing {
+  const scan = scanIn ?? readablePrefix(prefixIn); // audit-4c4: never dereference a non-record entry
+  return pairEscapeActsInner(prefixIn, opts, scan);
+}
+function pairEscapeActsInner(prefixIn: readonly EscapePrefixRecord[], opts: InternalEscapeFoldOptions, scan: ContainerScan): ActPairing {
+  const prefix = scan.records;
   const errors: string[] = [];
   const conflicts: { recordId: string; reason: string }[] = [];
   const byRecord = new Map<string, string>();
@@ -1126,18 +1214,24 @@ function pairEscapeActs(prefixIn: readonly EscapePrefixRecord[], opts: InternalE
   const idCounts = new Map<string, number>();
   for (const r of prefix) idCounts.set(r.id, (idCounts.get(r.id) ?? 0) + 1);
   const records = new Map<string, EscapePrefixRecord>();
+  // O(1) collision probe: ids held by NON-privileged records (was an
+  // O(n) `prefix.some` per privileged record — quadratic, cycle-7).
+  const nonPrivilegedIds = new Set<string>();
   for (const r of prefix) {
-    if (PRIVILEGED_ESCAPE_KINDS.includes(r.kind) && typeof r.id === "string") {
+    if (!PRIVILEGED_ESCAPE_KIND_SET.has(r.kind) && typeof r.id === "string") nonPrivilegedIds.add(r.id);
+  }
+  for (const r of prefix) {
+    if (PRIVILEGED_ESCAPE_KIND_SET.has(r.kind) && typeof r.id === "string") {
       const previous = records.get(r.id);
-      if (previous === undefined && prefix.some((x) => x.id === r.id && !PRIVILEGED_ESCAPE_KINDS.includes(x.kind))) {
+      if (previous === undefined && nonPrivilegedIds.has(r.id)) {
         conflicted.add(r.id);
         errors.push(`privileged record id "${r.id}" collides with another record`);
         conflicts.push({ recordId: r.id, reason: "privileged record id collides with another record" });
       }
       if (previous !== undefined) {
         // §14.10.3: identical privileged-record redelivery is idempotent.
-        let identical = false;
-        try { identical = digestOf(previous) === digestOf(r); } catch { /* malformed */ }
+        const previousDigest = digestOfCaller(previous);
+        const identical = previousDigest !== null && previousDigest === digestOfCaller(r);
         if (!identical) {
           errors.push(`privileged record id "${r.id}" appears twice with different contents`);
           conflicted.add(r.id);
@@ -1158,7 +1252,7 @@ function pairEscapeActs(prefixIn: readonly EscapePrefixRecord[], opts: InternalE
     }
     // F1a (fail closed): a digest that fails re-derivation disproves
     // the permission — the act pairs with NOTHING.
-    if (opts.trustActDigests !== true && !ownerActDigestValid(act)) {
+    if (opts.trustActDigests !== true && !ownerActDigestValidOrThrow(act)) {
       errors.push(`act "${actId}": payloadDigest does not re-derive from {op,payload} (digest-mismatched — §14.10.3, records.ts:750) — never pairs, consumption refused (audit-4c F1a)`);
       continue;
     }
@@ -1197,12 +1291,8 @@ function pairEscapeActs(prefixIn: readonly EscapePrefixRecord[], opts: InternalE
         // mismatch: refuse the PAIR (the fold's shape door then
         // reports the record as a blocking integrity fault, rule
         // (b)), never let a CanonError escape pairEscapeActs.
-        let derived: string | null = null;
-        try {
-          derived = typeof rec.note === "string" ? digestOf(rec.note) : null;
-        } catch {
-          derived = null;
-        }
+        const noteValue = guardDerivationRead(() => rec.note);
+        const derived: string | null = typeof noteValue === "string" ? canonOrUnknown(() => digestOf(noteValue), null) : null;
         if (derived === null) mismatch = `record "${rec.id}" carries no canonical string note to bind (noteDigest "${String(p.noteDigest)}" binds bytes the record does not have — schema:3721; the record's shape-door failure is reported by the fold)`;
         else if (p.noteDigest !== derived) mismatch = `noteDigest does not re-derive as digestOf(record.note) — the note's bytes are not bound (schema:3721)`;
       } else {
@@ -1286,7 +1376,7 @@ function pairEscapeActs(prefixIn: readonly EscapePrefixRecord[], opts: InternalE
     byRecord.set(rec.id, actId);
     byAct.set(actId, rec.id);
   }
-  return { byRecord, byAct, errors, conflicts };
+  return { byRecord, byAct, errors, conflicts, scan };
 }
 
 /** Find the escape an escapeId names, OPEN at the current replay
@@ -1313,10 +1403,107 @@ function matchOpenEscape(
  * [escape, act, record] was rejected (the act poisoned its own
  * record's matching). An UNPAIRED record (or bare act) still never
  * consumes — the fail-closed half is unchanged. */
+/**
+ * Audit #5 (openness index): `openEscapeAt`'s scan over `upto` ran
+ * once per intake-door call inside the fold loop — O(|upto|) per
+ * record, quadratic per fold. The consumption OPENNESS a pairing
+ * implies is a function of the pairing's own walked records, so
+ * derive it ONCE per pairing (O(n)) and answer each query in
+ * O(log k): for every escapeId, the positions of its `scope-escape`
+ * records and the earliest line at which a complete §14.10.3 pair
+ * consumes it (both members in `upto`, the effect record FIRST
+ * occurrence — the same first-occurrence rule the legacy loop's
+ * lazily built `effById` map applied). Keyed on the pairing object
+ * itself (WeakMap); `upto` is position-aligned with the pairing's
+ * scan whenever the slice prefix spot-check passes, else the legacy
+ * loop below answers (fail toward the original scan, never toward
+ * a different answer). */
+interface OpennessIndex {
+  records: readonly EscapePrefixRecord[];
+  /** escapeId → ascending positions of its scope-escape records */
+  escPos: Map<string, number[]>;
+  /** escapeId → earliest line (prefix length) at which a complete pair consumes it */
+  consumedFrom: Map<string, number>;
+}
+// cycle-9 terra audit FIX: the openness index is built ONCE per
+// pairing by its owner (the fold's hoisted door context) — no
+// module-state WeakMap: the pairing object is rebuilt per door call
+// (finding 1 removed the pairing memo), so a memo keyed on it could
+// only ever serve a view the caller may have mutated in place.
+function buildOpennessIndex(pairing: ActPairing): OpennessIndex {
+  const records = pairing.scan.records;
+  const escPos = new Map<string, number[]>();
+  const privPos = new Map<string, number>();
+  const privRec = new Map<string, EscapePrefixRecord>();
+  for (let i = 0; i < records.length; i++) {
+    const r = records[i];
+    if (r === undefined) continue;
+    if (r.kind === "scope-escape" && typeof r.id === "string") {
+      let a = escPos.get(r.id);
+      if (a === undefined) { a = []; escPos.set(r.id, a); }
+      a.push(i);
+    } else if (PRIVILEGED_ESCAPE_KIND_SET.has(r.kind) && typeof r.id === "string" && !privPos.has(r.id)) {
+      privPos.set(r.id, i);
+      privRec.set(r.id, r);
+    }
+  }
+  const consumedFrom = new Map<string, number>();
+  for (let i = 0; i < records.length; i++) {
+    const r = records[i];
+    if (r === undefined || !isPrivilegedConsumptionAct(r)) continue;
+    const recId = pairing.byAct.get(r.id);
+    if (recId === undefined) continue;
+    const ePos = privPos.get(recId);
+    if (ePos === undefined) continue;
+    const eff = privRec.get(recId);
+    // A failed read cannot be treated as an absent consumption: that
+    // would incorrectly reopen an escape. Propagate it to the door's
+    // refusal boundary (or the fold's blocking refusal).
+    const eid = eff === undefined ? undefined : getField(eff, "escapeId");
+    if (eid === UNREADABLE_FIELD) throw new Error("unreadable paired escapeId");
+    if (typeof eid !== "string" || eid === "") continue;
+    const from = Math.max(i, ePos) + 1;
+    const prior = consumedFrom.get(eid);
+    if (prior === undefined || from < prior) consumedFrom.set(eid, from);
+  }
+  return { records, escPos, consumedFrom };
+}
+
 function openEscapeAt(upto: readonly EscapePrefixRecord[], escapeId: string | undefined, pairing: ActPairing): EscapePrefixRecord | null {
   if (typeof escapeId !== "string" || escapeId === "") return null;
+  const L = upto.length;
+  // cycle-9 terra audit FIX: built per call (no WeakMap) — the
+  // pairing is recomputed per door call, so an index cached on it
+  // would only ever serve a caller-mutable view (finding 1).
+  const index = buildOpennessIndex(pairing);
+  // Position-alignment spot check: `upto` is a slice of the same
+  // screened container the pairing walked, so shared first/last
+  // elements prove the slice is position-aligned. Any mismatch
+  // falls through to the legacy loop — never trusted.
+  if (L <= index.records.length && (L === 0 || (upto[0] === index.records[0] && upto[L - 1] === index.records[L - 1]))) {
+    const positions = index.escPos.get(escapeId);
+    if (positions === undefined || positions.length === 0) return null;
+    // last escape position strictly inside `upto` (binary search)
+    let lo = 0;
+    let hi = positions.length - 1;
+    let pos = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const p = positions[mid];
+      if (p !== undefined && p < L) { pos = p; lo = mid + 1; } else { hi = mid - 1; }
+    }
+    if (pos === -1) return null;
+    const cf = index.consumedFrom.get(escapeId);
+    if (cf !== undefined && L >= cf) return null;
+    return index.records[pos] ?? null;
+  }
   let esc: EscapePrefixRecord | null = null;
   let consumed = false;
+  // O(1) effect-record lookup: privileged id -> FIRST occurrence
+  // inside `upto`, built ONCE per call (lazily — only when a paired
+  // act exists). This replaces the inner `upto.find(...)` that ran
+  // per paired act: O(|upto|) per act, quadratic per call (cycle-7).
+  let effById: Map<string, EscapePrefixRecord> | null = null;
   for (const r of upto) {
     if (r.kind === "scope-escape" && r.id === escapeId) {
       esc = r;
@@ -1326,12 +1513,214 @@ function openEscapeAt(upto: readonly EscapePrefixRecord[], escapeId: string | un
       // different escape consumes nothing here)
       const recId = pairing.byAct.get(r.id);
       if (recId !== undefined) {
-        const effRec = upto.find((x) => x.id === recId && PRIVILEGED_ESCAPE_KINDS.includes(x.kind));
+        if (effById === null) {
+          effById = new Map();
+          for (const x of upto) {
+            if (typeof x.id === "string" && PRIVILEGED_ESCAPE_KIND_SET.has(x.kind) && !effById.has(x.id)) effById.set(x.id, x);
+          }
+        }
+        const effRec = effById.get(recId);
         if (effRec !== undefined && effRec.escapeId === escapeId) consumed = true;
       }
     }
   }
   return esc !== null && !consumed ? esc : null;
+}
+
+/* ============ cycle-9 terra audit: hoisted fold door context ======== */
+
+/**
+ * The loop-invariant inputs of the two intake doors, computed ONCE
+ * per fold (cycle-9 terra audit, quadratic-fold fix): inside the
+ * state loop the per-record door call re-sanitized the options,
+ * re-scanned `live`, re-found the record's own position, and
+ * re-sliced `upto` — O(n) work per record, O(n²) per fold. The door
+ * verdict is a function of (the record's kind+id+fields, the
+ * sanitized options carrier state, and the pairing/openness view of
+ * `live`) — all loop-invariant — so the hoisted context answers
+ * each door query against the shared {@link OpennessIndex} in
+ * O(log n) with BYTE-IDENTICAL verdict semantics: every refusal
+ * message is reproduced from the door's own template (carrier
+ * refusal before identity refusal before matching; the resolution
+ * and waiver variants differ exactly as the doors' do), and the
+ * openness query replays the index fast path the legacy door calls
+ * always took (the fresh scan of the plain `live` array is
+ * element-for-element identical to the pairing's scan, so the
+ * alignment spot check in {@link openEscapeAt} could only pass).
+ *
+ * cycle-9 FIX (finding 3 MAJOR): `live` is a fresh plain ARRAY, but
+ * its ELEMENTS are caller-owned and may hold stateful getters that
+ * pass the scan's early reads and throw on a LATER one (the exact
+ * trap the legacy doors catch — cycle-2 T4: the door never throws).
+ * A build failure reaches the enclosing fold's blocking refusal;
+ * per-record matching has its own door-style refusal boundary.
+ *
+ * cycle-9 FIX (finding 1 BLOCKER): the hoisted context is sound
+ * because it is built ONCE, immediately, over the fold's own fresh
+ * array — no module-state cache, no reuse across calls, nothing for
+ * an in-place caller mutation to serve stale.
+ */
+interface FoldDoorContext {
+  readonly readable: readonly EscapePrefixRecord[];
+  readonly pairing: ActPairing;
+  readonly index: OpennessIndex;
+  /** id -> FIRST index of a `scope-escape-resolution` record in the
+   * readable scan — the door's `findIndex` position semantics. */
+  readonly resFirstIdx: Map<string, number>;
+  /** id -> FIRST index of a `scope-escape-waiver` record. */
+  readonly waivFirstIdx: Map<string, number>;
+  /** The carrier-refusal faults (the doors' reentrancy/"ownerIdentity"
+   * filter over the sanitized optionFaults) or null — a non-null
+   * value refuses EVERY record with the door's carrier message. */
+  readonly carrierFaults: readonly { readonly recordId: string; readonly reason: string }[] | null;
+  /** The stored IDENTITY_FAILURE fault of the sanitized options or
+   * null — non-null refuses EVERY record with the door's identity
+   * message (the same stored fact the legacy per-record door read). */
+  readonly identityFault: { recordId: string; reason: string } | null;
+}
+
+/** Build the hoisted door context over `live` (cycle-9). Returns
+ * `undefined` (the caller keeps the legacy per-record path) when
+ * ANY hoisting precondition fails — a faulted scan of `live`, a
+ * faulted pairing scan. A throwing getter mid-build propagates to
+ * the shared fold refusal boundary: retrying a stateful getter could
+ * conceal the failure and grant permission on an untrusted view. */
+function buildFoldDoorContext(
+  live: readonly EscapePrefixRecord[],
+  opts: InternalEscapeFoldOptions,
+): FoldDoorContext | undefined {
+  // A transient getter failure cannot safely be retried: a later
+  // read might succeed and hide the earlier failure. The enclosing
+  // fold boundary discards the replay and reports a blocking fault.
+  return buildFoldDoorContextInner(live, opts);
+}
+
+function buildFoldDoorContextInner(
+  live: readonly EscapePrefixRecord[],
+  opts: InternalEscapeFoldOptions,
+): FoldDoorContext | undefined {
+  const scan = readablePrefix(live); // `live` is a fresh plain array (filter output) — never hostile
+  if (scan.faulted) return undefined;
+  const sanitizedOpts = verdictFoldOptions(opts); // the fold's opts are an already-sanitized snapshot: guard returns it untouched
+  const doorOptionFaults = (Array.isArray(sanitizedOpts.optionFaults) ? sanitizedOpts.optionFaults : [])
+    .filter((f) => /cycle-3 B2 reentrancy/.test(f.reason) || f.reason.includes('"ownerIdentity"'));
+  const identityFault = (sanitizedOpts as Record<symbol, { fault: { recordId: string; reason: string } | null } | undefined>)[IDENTITY_FAILURE]?.fault ?? null;
+  const pairing = pairEscapeActs(live, sanitizedOpts, scan);
+  if (pairing.scan.faulted) return undefined;
+  const index = buildOpennessIndex(pairing);
+  const resFirstIdx = new Map<string, number>();
+  const waivFirstIdx = new Map<string, number>();
+  for (let i = 0; i < scan.records.length; i++) {
+    const p = scan.records[i];
+    if (p === undefined || typeof p.id !== "string") continue;
+    // A record whose shape passed reaches its door with a conforming
+    // ULID id, so string-keyed first-occurrence capture reproduces
+    // the door's `findIndex((p) => p.kind === K && p.id === r.id)`.
+    if (p.kind === "scope-escape-resolution") {
+      if (!resFirstIdx.has(p.id)) resFirstIdx.set(p.id, i);
+    } else if (p.kind === "scope-escape-waiver") {
+      if (!waivFirstIdx.has(p.id)) waivFirstIdx.set(p.id, i);
+    }
+  }
+  return {
+    readable: scan.records,
+    pairing,
+    index,
+    resFirstIdx,
+    waivFirstIdx,
+    carrierFaults: doorOptionFaults.length > 0 ? doorOptionFaults : null,
+    identityFault,
+  };
+}
+
+/** cycle-9 FIX (finding 3): a stateful getter may throw on a LATER
+ * read of a record that passed the scan and the earlier reads — the
+ * legacy doors catch exactly that (cycle-2 T4 "the door never
+ * throws"). The hoisted path reproduces the SAME catch: the door's
+ * own UNREADABLE-field refusal message, never an exception out of
+ * the fold. */
+function foldDoorMatch(ctx: FoldDoorContext, r: EscapePrefixRecord): { ok: boolean; errors: string[] } {
+  try {
+    return foldDoorMatchInner(ctx, r);
+  } catch {
+    // The matching result is unknowable, not an ordinary mismatch.
+    // Let the enclosing fold discard its partial replay.
+    throw new Error("unreadable field during fold door matching");
+  }
+}
+
+/** Guarded kind probe: `r.kind` itself may be the throwing getter. */
+function isResolutionKindView(r: EscapePrefixRecord): boolean {
+  return getField(r, "kind") === "scope-escape-resolution";
+}
+
+function foldDoorMatchInner(ctx: FoldDoorContext, r: EscapePrefixRecord): { ok: boolean; errors: string[] } {
+  const isRes = r.kind === "scope-escape-resolution";
+  if (ctx.carrierFaults !== null) {
+    return {
+      ok: false,
+      errors: ctx.carrierFaults.map((f) => `supplied options carrier is REFUSED — the ${isRes ? "resolution" : "waiver"} intake door takes no pairing assertion from a carrier the gate itself refuses: ${f.reason} (cycle-4 B2-fix; docs/11 §14.12.3 posture, :11016 positive assurance)`),
+    };
+  }
+  if (ctx.identityFault !== null) {
+    return {
+      ok: false,
+      errors: [
+        `supplied opts.ownerIdentity is malformed — the ${isRes ? "resolution" : "waiver"} intake door CANNOT assert an owner-matched pairing (§14.7) against an identity that carries NO assurance: refused fail closed, reported (audit-5c5 doors-R3; docs/11:11016; the fold refuses the same handoff with a BLOCKING integrity fault — audit-5c4 R3) [${ctx.identityFault.reason}]`,
+      ],
+    };
+  }
+  // Matching (the doors' `upto` = everything strictly before the
+  // record's own first occurrence in the readable scan).
+  const found = typeof r.id === "string" ? (isRes ? ctx.resFirstIdx.get(r.id) : ctx.waivFirstIdx.get(r.id)) : undefined;
+  const L = found === undefined ? ctx.readable.length : found;
+  const escapeId = r.escapeId;
+  let match: EscapePrefixRecord | null = null;
+  if (typeof escapeId === "string" && escapeId !== "") {
+    const positions = ctx.index.escPos.get(escapeId);
+    if (positions !== undefined && positions.length > 0) {
+      let lo = 0;
+      let hi = positions.length - 1;
+      let pos = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const p = positions[mid];
+        if (p !== undefined && p < L) { pos = p; lo = mid + 1; } else { hi = mid - 1; }
+      }
+      if (pos !== -1) {
+        const cf = ctx.index.consumedFrom.get(escapeId);
+        if (cf === undefined || L < cf) match = ctx.index.records[pos] ?? null;
+      }
+    }
+  }
+  if (match === null) {
+    const errors: string[] = [];
+    const rawPositions = typeof escapeId === "string" ? ctx.index.escPos.get(escapeId) : undefined;
+    if (rawPositions === undefined || rawPositions.length === 0) {
+      errors.push(isRes
+        ? `escapeId "${String(escapeId)}" names no scope-escape record in the prefix before this line (docs/11:11020)`
+        : `escapeId "${String(escapeId)}" names no scope-escape record in the prefix before this line (waiver matching: exists-and-unresolved)`);
+    } else {
+      errors.push(`escapeId "${String(escapeId)}" is not open at this line (a consumed escape cannot be consumed twice — one act, one record, §14.10.3)`);
+    }
+    return { ok: false, errors };
+  }
+  const errors: string[] = [];
+  if (raw_episode_of(match) !== r.episodeId) {
+    errors.push(isRes
+      ? `episodeId "${r.episodeId}" does not match the escape's episode "${raw_episode_of(match)}" (episode-global means WITHIN the episode's log)`
+      : `episodeId "${r.episodeId}" does not match the escape's episode "${raw_episode_of(match)}"`);
+    return { ok: errors.length === 0, errors };
+  }
+  if (isRes) {
+    if (r.taskId !== match.taskId) {
+      errors.push(`taskId "${String(r.taskId)}" != the escape record's taskId "${String(match.taskId)}" (matching validation, docs/11:11021)`);
+    }
+    if (r.authId !== match.authId) {
+      errors.push(`authId "${String(r.authId)}" != the escape record's authId "${String(match.authId)}" (matching validation, docs/11:11021)`);
+    }
+  }
+  return { ok: errors.length === 0, errors };
 }
 
 function raw_episode_of(r: EscapePrefixRecord): string {
@@ -1364,9 +1753,112 @@ function isRecordView(r: unknown): r is EscapePrefixRecord {
 }
 
 /** Drop non-record entries (null/undefined/primitive/array holes)
- * so no path helper ever dereferences hostile input (audit-4c4). */
-function readablePrefix(prefix: readonly EscapePrefixRecord[]): EscapePrefixRecord[] {
-  return prefix.filter(isRecordView);
+ * so no path helper ever dereferences hostile input (audit-4c4).
+ *
+ * cycle-7 terra F4: the CONTAINER itself may be hostile — a Proxy
+ * whose `filter` (or `length`, or element read) throws. Reproduced
+ * pre-fix across foldEscapeStates / boundaryVerdict /
+ * escapeObligationPending / boundaryNeedsOwner / authorityRecompute:
+ * the ONE `prefix.filter(isRecordView)` call escalated into an
+ * exception out of every exported surface. A method on a
+ * caller-supplied container is NEVER called any more: the scan is a
+ * guarded index walk. A container that cannot be walked yields []
+ * AND counts as a gate refusal (GATE_REFUSALS++), so every gated
+ * call's laundering rule turns the unreadable prefix into a
+ * BLOCKING result — an unscannable prefix is never evidence of a
+ * clean one. The scan outcome ({@link ContainerScan}) is RETURNED,
+ * never stored in module state: surfaces with their own fault
+ * channel (round-forever report, the consumption validator, the
+ * build doors) consume the returned value. */
+export interface ContainerScan {
+  /** SAFE view: entries confirmed record-shaped up to the fault
+   * (empty for a fully unreadable carrier — EMPTY IS NEVER CLAIMED
+   * COMPLETE while `faulted` is true). */
+  readonly records: EscapePrefixRecord[];
+  /** TRUE iff the carrier could not be fully scanned: a non-array,
+   * a throwing length/filter/indexed-read getter, OR a length that
+   * is not a valid array length (cycle-8 terra audit finding 1: an
+   * array proxy may return NaN/-1/undefined/"0" from `length`
+   * WITHOUT throwing — trusting it scanned zero entries and read
+   * the prefix as clean). */
+  readonly faulted: boolean;
+  /** RAW entry count a successful stage observed (-1: never —
+   * untrusted or absent). Callers needing the original count read
+   * THIS instead of re-touching the hostile carrier: a stateful
+   * length getter may throw on a SECOND read, and the doctrine is
+   * that a carrier which failed once is never re-touched for a
+   * decision. */
+  readonly rawLength: number;
+}
+function readablePrefix(prefix: readonly EscapePrefixRecord[]): ContainerScan {
+  const out: EscapePrefixRecord[] = [];
+  try {
+    if (!Array.isArray(prefix)) {
+      // not even an array (a Proxy, a Set-shaped decoy, a getter
+      // trap) — unscannable, fail closed like the depth refusal.
+      GATE_REFUSALS++;
+      return { records: out, faulted: true, rawLength: -1 };
+    }
+    const n = prefix.length; // ONE guarded read; a throw lands below
+    // cycle-8 terra audit finding 1: a Proxy `get` trap may RETURN
+    // a non-number length without throwing. ANY length outside the
+    // integer range [0, 2^32-1] (NaN, -1, 1.5, undefined, "0",
+    // Infinity, ...) means the observed count cannot be trusted —
+    // a zero-iteration loop over an untrusted count is indistingui-
+    // shable from a clean scan, so the scan is refused, not trusted.
+    if (!Number.isInteger(n) || n < 0 || n > 4294967295) {
+      GATE_REFUSALS++; // laundering-rule evidence for enclosing calls
+      return { records: out, faulted: true, rawLength: -1 };
+    }
+    // cycle-8 audit follow-up (MEDIUM fix): a valid-range length is
+    // still a HOSTILE COUNT — an array Proxy may report 2^32-1 over
+    // an empty target and pay out a throwing (or simply enormous)
+    // read at any index, so the integer check alone turns the scan
+    // into a synchronous multi-billion-iteration walk that hangs
+    // the process fail-open-by-exhaustion. The walk is CAPPED: a
+    // prefix larger than MAX_SCANNABLE_LENGTH is never fully
+    // scanned through a hostile carrier — the scan is refused as
+    // over-cap (fail closed, cited), never attempted. A real
+    // prefix of that size cannot exist in this system (a ledger
+    // window is bounded far below it); the cap only bites carriers
+    // whose length is a lie.
+    if (n > MAX_SCANNABLE_LENGTH) {
+      GATE_REFUSALS++;
+      return { records: out, faulted: true, rawLength: -1 };
+    }
+    for (let i = 0; i < n; i++) {
+      const r = prefix[i];
+      if (isRecordView(r)) out.push(r);
+    }
+    return { records: out, faulted: false, rawLength: n };
+  } catch {
+    GATE_REFUSALS++; // laundering-rule evidence for every enclosing call
+    return { records: out, faulted: true, rawLength: -1 };
+  }
+}
+
+/** The scan cap (cycle-8 audit follow-up): the largest raw entry
+ * count {@link readablePrefix} will walk. Generously above any real
+ * ledger window, far below anything a hostile Proxy can claim to
+ * hang a caller (2^32-1). Over-cap is a REFUSAL (faulted scan),
+ * never a partial walk presented as complete. */
+const MAX_SCANNABLE_LENGTH = 1 << 20; // 1,048,576
+
+/** The BLOCKING fault an unscannable prefix CONTAINER produces
+ * (audit-4c4 container-trap, terra F4 repro): distinct from the
+ * depth fault and the membership fault, cited by every surface that
+ * refuses on it. */
+const CONTAINER_FAULT: { recordId: string; reason: string } = Object.freeze({
+  recordId: "",
+  reason: `the prefix CONTAINER itself is unscannable (a hostile length/filter/indexed-read/Symbol.iterator trap threw when the module read the caller's prefix) — an unscannable prefix is NEVER evidence of a clean one: every pairing decision of the pass is discarded (all discovered escapes retained OPEN, nothing consumed), reported fail closed, never a crash (audit-4c4 container-trap; the cycle-2 T1/X1 membership-fault doctrine; docs/11 §14.12.3 posture)`,
+});
+function containerFault(): { recordId: string; reason: string } {
+  return CONTAINER_FAULT;
+}
+/** TRUE iff a fault set already cites the container trap (the dedupe
+ * anchor, mirroring {@link citesDepthFault}). */
+function citesContainerFault(faults: readonly { reason: string }[]): boolean {
+  return faults.some((f) => /audit-4c4 container-trap/.test(f.reason));
 }
 
 /* ============ guarded FIELD reads (cycle-2 T3/T4) ================== */
@@ -1377,6 +1869,35 @@ function readablePrefix(prefix: readonly EscapePrefixRecord[]): EscapePrefixReco
  * only a THROWN read maps to this sentinel, so guards never invent
  * values nor swallow them silently. */
 const UNREADABLE_FIELD: unique symbol = Symbol("escapes:unreadable-field");
+// Monotonic evidence: a guarded read failure must remain visible to
+// an enclosing fold even if a subsequent read of the getter succeeds.
+let unreadableFieldReads = 0;
+/** Thrown when a digest/field derivation fails for a reason other than
+ * a canonicalizer refusal: the failure is a hostile getter, not
+ * evidence the bytes differ. Propagates to the fold boundary, which
+ * records an incomplete replay (unknown validity, never a proof). */
+class UnknownDerivation extends Error {}
+
+/** The canonicalizer performs the single authoritative traversal. Guard
+ * each operation on caller-owned data so even a thrown CanonError from a
+ * getter is unknown, never confused with a canonicalizer refusal. */
+function guardDerivationRead<T>(read: () => T): T {
+  try { return read(); }
+  catch { throw new UnknownDerivation("unreadable value during canonical derivation"); }
+}
+function canonOrUnknown<T>(fn: () => T, fallback: T): T {
+  try { return fn(); }
+  catch (e) {
+    if (e instanceof CanonError) return fallback;
+    throw new UnknownDerivation("unreadable value during canonical derivation");
+  }
+}
+function digestOfCaller(v: unknown): string | null {
+  return canonOrUnknown(() => sha256Hex(canonicalValue(v, guardDerivationRead)), null);
+}
+function ownerActDigestOfCaller(op: string, payload: unknown): string | null {
+  return canonOrUnknown(() => sha256Hex(`${OWNER_ACT_DIGEST_VERSION}\n${op}\n${canonicalValue(payload, guardDerivationRead)}`), null);
+}
 
 /** Read ONE property of a hostile object under guard (cycle-2 T4;
  * the {@link readablePrefix} posture extended from ENTRIES to
@@ -1389,6 +1910,7 @@ function getField(obj: unknown, key: string | symbol): unknown {
   try {
     return (obj as Record<string, unknown>)[key as string];
   } catch {
+    unreadableFieldReads++;
     return UNREADABLE_FIELD;
   }
 }
@@ -1445,6 +1967,16 @@ export function foldEscapeStates(
   prefix: readonly EscapePrefixRecord[],
   episodeId: string,
   opts: EscapeFoldOptions = {},
+  // cycle-8 terra audit finding 2 (audit-cycle follow-up, HIGH fix):
+  // the public fold takes NO scan handoff. A caller-supplied
+  // ContainerScan was forgeable at runtime (JS does not enforce
+  // types): `{records:[],faulted:false,rawLength:0}` turned an
+  // unscannable carrier into a "clean" fold and hid the fail-closed
+  // container fault — the same stuffed-flag class verdictFoldOptions
+  // exists to strip. The scan-injection seam lives ONLY on the
+  // non-exported {@link foldEscapeStatesInternal}; an enclosing pass
+  // (authorityRecompute) hands its scan there directly. The public
+  // fold ALWAYS scans the carrier itself.
 ): EscapeFold {
   // cycle-3 B2(b): recursion-depth bound. A fresh-wrapper option
   // getter that calls the verdict API per level cannot be caught by
@@ -1463,16 +1995,18 @@ export function foldEscapeStates(
   const refusalsAtEntry = GATE_REFUSALS;
   if (!enterGate()) return blockingFold();
   try {
+    // cycle-8 follow-up (HIGH fix): NO scan handoff here — the
+    // public fold always derives its own scan (a forged
+    // ContainerScan is impossible because none is accepted).
     const fold = foldEscapeStatesInternal(prefix, episodeId, verdictFoldOptions(opts));
-    if (GATE_REFUSALS > refusalsAtEntry && !citesDepthFault(fold.integrityFaults)) {
-      return {
-        ...fold,
-        errors: Object.freeze([...fold.errors, "fold refused: depth-bound evidence from this fold's own option evaluation — nested gate frames past the bound were refused and their blocking results discarded (cycle-3 B2 laundering rule; audit-4c F4)"]),
-        integrityFaults: Object.freeze([...fold.integrityFaults, depthFault()]),
-        ownerIdentityVerified: false,
-      };
-    }
-    return fold;
+    // audit-4c4 container-trap: a fold whose own scan already cited
+    // the container fault is fully blocking on its own — the depth
+    // decoration would misattribute the refusal (the container trap,
+    // not the depth bound, produced it), so the laundering append
+    // skips when EITHER fault is already cited (the shared rule,
+    // cycle-8 audit follow-up — authorityRecompute's after-fold now
+    // applies the IDENTICAL decoration).
+    return decorateFoldLaundering(fold, refusalsAtEntry);
   } finally {
     GATE_DEPTH--;
   }
@@ -1505,10 +2039,59 @@ export function foldEscapeStates(
  * to close clean). Deterministic, pure, no clock — the same prefix
  * always folds to the same states.
  */
+// Private identity marker: callers cannot forge a successful fold into a
+// traversal refusal, and recompute can propagate the refusal without
+// depending on diagnostic text or re-reading hostile records.
+const traversalRefusals = new WeakSet<EscapeFold>();
+const TRAVERSAL_REFUSAL_ID = "fold-traversal-refusal";
+
 function foldEscapeStatesInternal(
   prefix: readonly EscapePrefixRecord[],
   episodeId: string,
   opts: InternalEscapeFoldOptions = {},
+  scanIn?: ContainerScan,
+): EscapeFold {
+  const unreadableAtEntry = unreadableFieldReads;
+  try {
+    const fold = foldEscapeStatesUnchecked(prefix, episodeId, opts, scanIn);
+    if (unreadableFieldReads !== unreadableAtEntry) {
+      const reason = "fold observed an unreadable field; replay is incomplete and authority validity is unknown";
+      const sentinel: EscapeStateEntry = { escapeId: "unreadable-fold-record", episodeId,
+        cycle: 0, taskId: "", authId: "", state: "open", resolvedBy: null, waivedBy: null, line: 0 };
+      const refused: EscapeFold = { ...fold, escapes: [sentinel], open: [sentinel], errors: [...fold.errors, reason],
+        integrityFaults: [...fold.integrityFaults, { recordId: "", reason }], ownerIdentityVerified: false };
+      traversalRefusals.add(refused);
+      return refused;
+    }
+    return fold;
+  } catch (e) {
+    void e; // any throw (UnknownDerivation or a getter) is an incomplete replay
+    // A field may pass screening and throw on a later read. Discard
+    // *all* partial state: no consumed escape may survive an aborted
+    // replay. Do not re-read the hostile carrier on the refusal path.
+    const sentinel: EscapeStateEntry = {
+      escapeId: "unreadable-fold-record", episodeId, cycle: 0, taskId: "", authId: "",
+      state: "open", resolvedBy: null, waivedBy: null, line: 0,
+    };
+    const reason = "fold traversal failed on an unreadable field or operation — replay refused, all partial state discarded (fail closed)";
+    const refused: EscapeFold = { escapes: [sentinel], open: [sentinel], errors: [reason],
+      integrityFaults: [{ recordId: "", reason }], ownerIdentityVerified: false };
+    traversalRefusals.add(refused);
+    return refused;
+  }
+}
+
+function foldEscapeStatesUnchecked(
+  prefix: readonly EscapePrefixRecord[],
+  episodeId: string,
+  opts: InternalEscapeFoldOptions = {},
+  // cycle-8 terra audit finding 2: the SCAN OUTCOME TRAVELS WITH
+  // THE CALLER — an enclosing pass (authorityRecompute) scans the
+  // carrier ONCE and hands the scan to every helper that needs it.
+  // A helper never re-touches a carrier an earlier scan of the same
+  // pass already read (a stateful trap may pass the second read),
+  // and no scan outcome is stored in module state.
+  scanIn?: ContainerScan,
 ): EscapeFold {
   // cycle-2 X1: `invalidIds` arrives at the public surface through
   // plain JS objects (types unenforced) — a non-Set supply used to
@@ -1524,7 +2107,18 @@ function foldEscapeStatesInternal(
   // read is the audit-4c F4 rule-(a) definition, never silent). Every
   // downstream traversal (pairing, shape doors, state loop, the
   // P7 report) then reads only screened records.
-  const readable = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
+  // cycle-8 terra audit findings 2+3: the scan outcome is RETURNED
+  // (no module flag to snapshot/reset) and TRAVELS WITH THE PASS —
+  // an enclosing pass may hand in its own scan so the hostile
+  // carrier is touched at most once per pass. While `faulted`
+  // stands the raw carrier is NEVER re-touched by this pass:
+  // `readable` is the partial safe scan (or empty) and `rawLength`
+  // holds the raw entry count a successful stage observed (-1:
+  // never — the carrier itself or its length refused).
+  const scan = scanIn ?? readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
+  const readable = scan.records;
+  const containerFaulted = scan.faulted;
+  const containerRawLength = scan.rawLength;
   const screened: EscapePrefixRecord[] = [];
   const fieldFaults: { recordId: string; reason: string }[] = [];
   for (const r of readable) {
@@ -1623,13 +2217,38 @@ function foldEscapeStatesInternal(
   }
   const live = screened.filter((r) => membership.get(r) !== true && raw_episode_of(r) === episodeId);
   const pairing = pairEscapeActs(live, opts);
+  // cycle-9 terra audit (quadratic-fold fix): hoist the loop-invariant
+  // door inputs ONCE (see {@link buildFoldDoorContext}); `undefined`
+  // keeps the legacy per-record door call below. The build reuses the
+  // SAME sanitized-option semantics the doors apply (trustActDigests
+  // stripped, stored IDENTITY_FAILURE consulted, container-trap
+  // refusal), so the hoisted verdict and the door verdict agree
+  // byte-for-byte whenever the context exists.
+  const doorCtx = buildFoldDoorContext(live, opts);
   const errors: string[] = [...pairing.errors];
-  if (readable.length < prefix.length) {
-    errors.push(`prefix holds ${prefix.length - readable.length} non-record entr${prefix.length - readable.length === 1 ? "y" : "ies"} (null/undefined/primitive) — dropped, never dereferenced, REPORTED not silently (audit-4c4 never-throw posture)`);
+  // audit-4c4 container-trap: the lost-entry count NEVER re-reads
+  // the raw carrier (a stateful length getter may throw on a
+  // SECOND read): the count comes from the snapshot the successful
+  // stage of the scan froze. -1 (never observed) means the scan
+  // could not even count — the container fault below reports it.
+  if (containerRawLength >= 0 && readable.length < containerRawLength) {
+    errors.push(`prefix holds ${containerRawLength - readable.length} non-record entr${containerRawLength - readable.length === 1 ? "y" : "ies"} (null/undefined/primitive) — dropped, never dereferenced, REPORTED not silently (audit-4c4 never-throw posture)`);
   }
   // audit-4c F4 rule (c): sticky act-pairing conflicts are BLOCKING
   // integrity faults.
   const integrityFaults: { recordId: string; reason: string }[] = [...pairing.conflicts];
+  // audit-4c4 container-trap (terra F4 repro): the CONTAINER read
+  // itself (length / filter / indexed read / Symbol.iterator) threw
+  // — the prefix is UNSCANNABLE, so NO pairing decision of this
+  // pass is trustworthy. Same discipline as the membership-fault
+  // rule (cycle-2 T1/X1): decisions are discarded (no consumption
+  // below — see the retention clause), every discovered escape
+  // stays OPEN, and the fault is BLOCKING, reported, never a crash
+  // and never a clean fold.
+  if (containerFaulted) {
+    integrityFaults.push(containerFault());
+    errors.push("the prefix CONTAINER itself is unscannable (a hostile length/filter/indexed-read/iterator trap threw) — all pairing decisions discarded, discovered escapes retained OPEN, nothing consumed, reported fail closed (audit-4c4 container-trap; cycle-2 T1/X1 membership-fault doctrine; docs/11 §14.12.3 posture)");
+  }
   // cycle-2 X1: the malformed invalidIds handoff is itself a BLOCKING
   // fault (a proven-invalid list the fold cannot read is never
   // permission to close clean).
@@ -1728,18 +2347,22 @@ function foldEscapeStatesInternal(
       resolvedBy: next.resolvedBy !== undefined ? next.resolvedBy : e.resolvedBy,
       waivedBy: next.waivedBy !== undefined ? next.waivedBy : e.waivedBy,
     };
-    entries[entries.findIndex((x) => x.escapeId === e.escapeId)] = updated;
+    // O(1): every entry records its own line at creation, and exactly
+    // one entry exists per escapeId, so `e.line` IS the slot to update
+    // (was an O(n) findIndex per consumption — quadratic fold, cycle-7).
+    entries[e.line] = updated;
     byEscape.set(e.escapeId, updated);
     return updated;
   };
   const seenPrivileged = new Map<string, EscapePrefixRecord>();
   for (const r of live) {
-    if (PRIVILEGED_ESCAPE_KINDS.includes(r.kind)) {
+    if (PRIVILEGED_ESCAPE_KIND_SET.has(r.kind)) {
       const previous = seenPrivileged.get(r.id);
       if (previous !== undefined) {
         // §14.10.3: identical redelivery is a no-op by record id,
         // including the fold's diagnostics, not a second consumption.
-        try { if (digestOf(previous) === digestOf(r)) continue; } catch { /* malformed */ }
+        const previousDigest = digestOfCaller(previous);
+        if (previousDigest !== null && previousDigest === digestOfCaller(r)) continue;
       } else {
         seenPrivileged.set(r.id, r);
       }
@@ -1785,22 +2408,60 @@ function foldEscapeStatesInternal(
         integrityFaults.push({ recordId: String(r.id ?? ""), reason: `malformed ${r.kind} record (shape door: ${shapeErrors.join("; ")})` });
         continue;
       }
-      const target = r.escapeId !== undefined ? byEscape.get(r.escapeId) : undefined;
+      // cycle-9 terra audit F3: the STATE LOOP's own escapeId reads are
+      // guarded too — HEAD read `r.escapeId` raw here (three times), so
+      // a throwing getter escalated OUT of the fold as an uncaught
+      // exception instead of a reported refusal. This particular loop
+      // lookup reads the field once; other traversal reads can still
+      // fail and are caught by the enclosing fold boundary. A record
+      // whose escapeId THROWS is unreadable: refused fail-closed, and —
+      // like a malformed shape — a BLOCKING integrity fault (an
+      // unreadable privileged record is exactly what the audit-4c F4
+      // predicate exists to catch; a record the log cannot read must
+      // never vanish from the obligation predicate).
+      let escapeIdField: unknown;
+      try {
+        escapeIdField = (r as { escapeId?: unknown }).escapeId;
+      } catch {
+        // Do not continue replay after a transiently unreadable field:
+        // the enclosing boundary records a durable incomplete replay.
+        throw new Error("unreadable escapeId during fold");
+      }
+      const target = escapeIdField !== undefined ? byEscape.get(escapeIdField as string) : undefined;
       if (target === undefined) {
-        errors.push(`${r.kind} "${r.id}": escapeId "${String(r.escapeId)}" names no open escape of this episode at this line — refused, no state change (docs/11:11021)`);
+        errors.push(`${r.kind} "${r.id}": escapeId "${String(escapeIdField)}" names no open escape of this episode at this line — refused, no state change (docs/11:11021)`);
         continue;
       }
       if (target.state !== "open") {
-        errors.push(`${r.kind} "${r.id}": escape "${String(r.escapeId)}" is already "${target.state}" — refused (a consumed escape cannot be consumed twice)`);
+        errors.push(`${r.kind} "${r.id}": escape "${String(escapeIdField)}" is already "${target.state}" — refused (a consumed escape cannot be consumed twice)`);
         continue;
       }
       if (!pairing.byRecord.has(r.id)) {
         errors.push(`${r.kind} "${r.id}": no consuming §14.10.3 owner act (consumption is one-for-one — an unpaired record never consumes, docs/11:11021)`);
         continue;
       }
-      const door = r.kind === "scope-escape-resolution" ? validateResolution(r, live, opts) : validateWaiver(r, live, opts);
+      // cycle-9 terra audit (quadratic-fold fix): the loop-invariant
+      // door inputs (sanitized opts, scan/pairing, the openness
+      // index) are hoisted ONCE per fold — see
+      // {@link buildFoldDoorContext}. `doorCtx === undefined` IS the
+      // legacy per-record path; the hoisted context answers each
+      // door in O(log n) against the shared index with byte-identical
+      // verdict semantics (the container-trap/identity/reentry
+      // refusals below ride on the SAME scan/pairing the doors
+      // consult, so the audit-4c4 gate can never disagree).
+      const door = doorCtx !== undefined
+        ? foldDoorMatch(doorCtx, r)
+        : (r.kind === "scope-escape-resolution" ? validateResolution(r, live, opts) : validateWaiver(r, live, opts));
       if (!door.ok) {
         errors.push(`${r.kind} "${r.id}": refused at matching (${door.errors.join("; ")}) — no state change (mismatches are refused at intake)`);
+        continue;
+      }
+      // audit-4c4 container-trap: an UNSCANNABLE prefix means the
+      // pairing that would license this consumption is untrusted —
+      // no state change (the escape is RETAINED OPEN, reported by
+      // the container fault above; cycle-2 T1/X1 discard-all doctrine).
+      if (containerFaulted) {
+        errors.push(`${r.kind} "${r.id}": consumption REFUSED — the prefix container is unscannable this pass, so the pairing licensing it proves nothing; escape retained OPEN (audit-4c4 container-trap)`);
         continue;
       }
       setState(target, r.kind === "scope-escape-resolution" ? { state: "resolved", resolvedBy: r.id } : { state: "waived", waivedBy: r.id });
@@ -1812,13 +2473,20 @@ function foldEscapeStatesInternal(
   // already reached integrityFaults through the optionFaults channel
   // (cycle-2 X2 injection), so nothing here double-pushes the fault.
   const optsReentry = (opts as Record<symbol, unknown>)[OPTS_REENTRY] === true;
-  return {
+  const result: EscapeFold = {
     escapes: entries,
     open: entries.filter((e) => e.state === "open"),
     errors,
     integrityFaults,
-    ownerIdentityVerified: identityAssurance.valid && !optsReentry,
+    // An unreadable record or unscannable container cannot support
+    // positive assurance, even if the identity itself was valid.
+    ownerIdentityVerified: identityAssurance.valid && !optsReentry && !containerFaulted && fieldFaults.length === 0,
   };
+  // A screened-out record makes replay incomplete just like a late
+  // traversal exception. Preserve that fact for internal recompute;
+  // an accessor may work on the next read and must not launder it.
+  if (fieldFaults.length > 0) traversalRefusals.add(result);
+  return result;
 }
 
 /* ===================== obligation predicates ========================= */
@@ -1923,6 +2591,20 @@ const REENTRY_FAULT: { recordId: string; reason: string } = Object.freeze({
  * bound never reports clean on the truncated subtree's behalf). */
 let GATE_REFUSALS = 0;
 
+// cycle-7 terra F1: the refusal scan (openScanEntries) runs on the
+// ENTRY-refusal path where the depth counter has ALREADY been
+// released — a hostile getter reached during the scan could re-enter
+// the exported APIs at the same depth and be admitted again (the
+// bound caps the STACK, not the WORK: 500 getter reads × full scans
+// measured at a nominal bound of 64). While a refusal scan is
+// ACTIVE, every gate entry is refused O(1) (and counted for the
+// laundering rule): the scan does ZERO further work on re-entry, so
+// a getter cannot make the module do unbounded work at the bound.
+// Nested refusal scans return the unscannable sentinel (never an
+// empty open list — an empty list downstream reads as "nothing
+// open", which is fail-OPEN).
+let REFUSAL_SCAN_ACTIVE = false;
+
 /** The blocking fault an over-depth call returns (cycle-3 B2(b)). */
 const DEPTH_FAULT: { recordId: string; reason: string } = Object.freeze({
   recordId: "", reason: `verdict API recursion depth exceeded the bound (MAX_GATE_DEPTH=${MAX_GATE_DEPTH}) — unbounded nesting through option getters is adversarial and is BOUNDED fail closed: this call returns a BLOCKING verdict WITHOUT doing the work, reported, and the stack limit is never reached (no RangeError is generated inside the module) (cycle-3 B2 depth; docs/11 §14.12.3 posture)` });
@@ -1945,6 +2627,15 @@ function citesDepthFault(faults: readonly { reason: string }[]): boolean {
  * exceeded (the counter was incremented and released here — the
  * caller returns the blocking verdict untouched by the work). */
 function enterGate(): boolean {
+  if (REFUSAL_SCAN_ACTIVE) {
+    // cycle-7 terra F1: during a refusal scan the gate is CLOSED —
+    // re-entrant work would be refused anyway (stack bound), so it
+    // is refused here at O(1) WITHOUT touching the counter, and the
+    // evidence still counts for every enclosing call's laundering
+    // rule. This caps the WORK at the bound, not just the stack.
+    GATE_REFUSALS++;
+    return false;
+  }
   GATE_DEPTH++;
   if (GATE_DEPTH > MAX_GATE_DEPTH) {
     GATE_DEPTH--;
@@ -1979,6 +2670,27 @@ function blockingFold(): EscapeFold {
     integrityFaults: [f],
     ownerIdentityVerified: false,
   };
+}
+
+/** The fold laundering rule (cycle-3 B2(b)), SHARED by
+ * {@link foldEscapeStates} and authorityRecompute's after-fold
+ * (cycle-8 audit follow-up: routing the after-fold through the
+ * internal implementation must keep the SAME decoration, or a
+ * refusal inside its window escapes unreported and the truncated
+ * fold reads as complete). A refusal inside the fold's own window
+ * (snapshot BEFORE the call) decorates the fold BLOCKING, cited
+ * exactly once — skipped when EITHER fault is already cited (the
+ * container trap owns its own attribution, audit-4c4). */
+function decorateFoldLaundering(fold: EscapeFold, refusalsAtEntry: number): EscapeFold {
+  if (GATE_REFUSALS > refusalsAtEntry && !citesDepthFault(fold.integrityFaults) && !citesContainerFault(fold.integrityFaults)) {
+    return {
+      ...fold,
+      errors: Object.freeze([...fold.errors, "fold refused: depth-bound evidence from this fold's own option evaluation — nested gate frames past the bound were refused and their blocking results discarded (cycle-3 B2 laundering rule; audit-4c F4)"]),
+      integrityFaults: Object.freeze([...fold.integrityFaults, depthFault()]),
+      ownerIdentityVerified: false,
+    };
+  }
+  return fold;
 }
 
 /** Fully-formed BLOCKING door result for an over-depth intake door
@@ -2417,7 +3129,11 @@ export function boundaryVerdict(
   // ONCE (citesDepthFault dedupes — the innermost completing frame
   // is the one that appends; every frame above it just sees the
   // fault riding along and does not double-cite).
-  if (GATE_REFUSALS > refusalsAtEntry && !citesDepthFault(fold.integrityFaults)) {
+  // audit-4c4 container-trap: a fold that already cites the
+  // container fault blocks on its own (fault + reasons below), and
+  // the depth decoration would misattribute the refusal — skip the
+  // append when EITHER fault is already cited.
+  if (GATE_REFUSALS > refusalsAtEntry && !citesDepthFault(fold.integrityFaults) && !citesContainerFault(fold.integrityFaults)) {
     blockingReasons.push(`depth-bound evidence from this call's own option evaluation: ${depthFault().reason} (audit-4c F4 — an integrity fault is never permission to close clean)`);
     return {
       needsOwner: true,
@@ -2460,7 +3176,14 @@ export function roundUncleanForever(
 ): boolean {
   // audit-4c4: readablePrefix — a non-record entry is not an escape
   // event (reported, never dereferenced, never thrown).
-  return readablePrefix(prefix).some(
+  const scan = readablePrefix(prefix);
+  // audit-4c4 container-trap: an UNSCANNABLE prefix is never
+  // evidence of a clean own-round — a partial/empty scan cannot
+  // prove the absence of the escape event, so the fact reported is
+  // the conservative TRUE (fail closed, mirroring the obligation
+  // gate's refusal path; docs/11 §14.12.3 posture).
+  if (scan.faulted) return true;
+  return scan.records.some(
     (r) => r.kind === "scope-escape" && raw_episode_of(r) === episodeId && r.cycle === cycle,
   );
 }
@@ -2477,21 +3200,40 @@ export function roundUncleanForever(
  * evidence; the digest is the self-disprovable half).
  */
 export function ownerActDigestValid(act: EscapePrefixRecord): boolean {
+  try {
+    return ownerActDigestValidOrThrow(act);
+  } catch {
+    return false; // exported contract: false on ANY failure (documented above)
+  }
+}
+
+/** Internal tri-state path: a canonicalizer refusal or malformed
+ * digest is a mismatch (false); an unreadable getter THROWS
+ * {@link UnknownDerivation} so the fold boundary records an
+ * incomplete replay instead of a proven digest mismatch. */
+function ownerActDigestValidOrThrow(act: EscapePrefixRecord): boolean {
   // cycle-2 T4 (audit v2-b finding 4): the FIELD READS THEMSELVES are
   // inside the guard — a hostile `act` with a throwing `kind`/`op`/
   // `payloadDigest` getter must return false (the extreme mismatch),
   // never throw out of the documented false-on-mismatch contract.
-  try {
-    if (act.kind !== "owner-act" || typeof act.op !== "string") return false;
-    if (typeof act.payloadDigest !== "string" || !isSha256Hex(act.payloadDigest)) return false;
+  {
+    const kind = getField(act, "kind");
+    if (kind === UNREADABLE_FIELD) throw new UnknownDerivation("unreadable kind");
+    if (kind !== "owner-act") return false;
+    const op = getField(act, "op");
+    if (op === UNREADABLE_FIELD) throw new UnknownDerivation("unreadable op");
+    if (typeof op !== "string") return false;
+    const digest = getField(act, "payloadDigest");
+    if (digest === UNREADABLE_FIELD) throw new UnknownDerivation("unreadable payloadDigest");
+    if (typeof digest !== "string" || !isSha256Hex(digest)) return false;
+    const payload = getField(act, "payload");
+    if (payload === UNREADABLE_FIELD) throw new UnknownDerivation("unreadable payload");
     // audit-4c F5: the contract above promises FALSE ON ANY MISMATCH —
     // a payload the canonicalizer REFUSES (undefined, a bare NaN, a
     // lone surrogate, depth beyond the cap — `tre-canonical-json/1`
     // throws CanonError) is the extreme mismatch and must return
     // false, not throw. HEAD called the canonicalizer bare and threw.
-    return ownerActPayloadDigest(act.op, act.payload) === act.payloadDigest;
-  } catch {
-    return false;
+    return ownerActDigestOfCaller(op, payload) === digest;
   }
 }
 
@@ -2514,12 +3256,36 @@ export function validateEscapeActConsumption(
   prefix: readonly EscapePrefixRecord[],
   episodeId: string,
 ): { ok: boolean; errors: string[] } {
-  const live = readablePrefix(prefix).filter((r) => raw_episode_of(r) === episodeId); // audit-4c4
+  // Never throws (documented reported-not-thrown contract): an
+  // unreadable field during pairing is UNKNOWN, reported as ok:false.
+  const unreadableAtEntry = unreadableFieldReads;
+  try {
+    const result = validateEscapeActConsumptionInner(prefix, episodeId);
+    if (unreadableFieldReads === unreadableAtEntry) return result;
+  } catch {
+    // Any exception from caller-controlled data leaves the scan incomplete.
+  }
+  return { ok: false, errors: ["consumption check REFUSED — a record or operation was unreadable; validity is unknown and no consumption is asserted (fail closed)"] };
+}
+
+function validateEscapeActConsumptionInner(
+  prefix: readonly EscapePrefixRecord[],
+  episodeId: string,
+): { ok: boolean; errors: string[] } {
+  const scan = readablePrefix(prefix); // audit-4c4
+  // audit-4c4 container-trap: an unscannable prefix answers NOTHING
+  // about one-for-one consumption: ok:false, cited, fail closed (a
+  // pairing derived from a partial scan is not evidence of a
+  // complete one).
+  if (scan.faulted) {
+    return { ok: false, errors: [`consumption check REFUSED — ${containerFault().reason} (audit-4c4 container-trap; validateEscapeActConsumption asserts nothing on an unscannable prefix)`] };
+  }
+  const live = scan.records.filter((r) => raw_episode_of(r) === episodeId);
   const pairing = pairEscapeActs(live);
   const errors: string[] = [...pairing.errors];
   const consumedRecords = new Set(pairing.byRecord.keys());
   for (const r of live) {
-    if (PRIVILEGED_ESCAPE_KINDS.includes(r.kind)) {
+    if (PRIVILEGED_ESCAPE_KIND_SET.has(r.kind)) {
       if (!consumedRecords.has(r.id)) {
         errors.push(`${r.kind} record "${r.id}" has NO consuming §14.10.3 owner act (one act, one record — docs/11:11021)`);
       }
@@ -2537,7 +3303,7 @@ export function validateEscapeActConsumption(
         errors.push(`owner-act "${act.id}" (op ${String(act.op)}) consumes no record in the prefix (an act with no record leaves an unconsumed authorization dangling, docs/11:11023)`);
       }
     }
-    if (!ownerActDigestValid(act)) {
+    if (!ownerActDigestValidOrThrow(act)) {
       errors.push(`owner-act "${act.id}": payloadDigest does not re-derive from {op,payload} (digest-mismatched — §14.10.3) → proven invalid; run authorityRecompute`);
     }
   }
@@ -2648,35 +3414,136 @@ export function authorityRecompute(
   const refusalsAtEntry = GATE_REFUSALS;
   if (!enterGate()) return blockedRecompute(episodeId, prefix);
   try {
+  // cycle-8 terra audit finding 2: the recompute is ONE pass over
+  // the carrier — the carrier is scanned EXACTLY ONCE here and the
+  // outcome travels into both folds, the privilege scan, and the
+  // conservative rebuild below. No module-level flag is consulted:
+  // a stateful trap that passes a first read and throws on a
+  // second can no longer flip one leg of this comparison, and a
+  // faulted scan is carried (not re-probed) by every consumer.
+  const scan = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
   // audit-5c4 R1: the ONLY legal trusted-digest fold — the state as
   // it stood when the boundaries were evaluated. Calls the
   // NON-exported implementation directly; every exported surface
   // strips the flag.
-  const before = foldEscapeStatesInternal(prefix, episodeId, { trustActDigests: true });
+  const before = foldEscapeStatesInternal(prefix, episodeId, { trustActDigests: true }, scan);
   const invalidIds: string[] = [];
   const checkerFaults: { recordId: string; reason: string }[] = [];
-  const readable = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
-  for (const r of readable) {
-    if (raw_episode_of(r) !== episodeId) continue;
-    const privileged = PRIVILEGED_ESCAPE_KINDS.includes(r.kind) || isPrivilegedConsumptionAct(r);
+  const beforeTraversalRefused = traversalRefusals.has(before);
+  if (beforeTraversalRefused) {
+    checkerFaults.push({ recordId: TRAVERSAL_REFUSAL_ID, reason: "before-fold traversal refused; authority validity and replay state are unknown" });
+  }
+  // audit-4c4 container-trap: a carrier that died MID-SCAN leaves
+  // privileged records UNCHECKED — never silently absent. The gap
+  // rides the F-V3 unknown-validity channel (an unscanned record is
+  // neither proven valid nor proven forged); the after-fold's own
+  // container fault additionally triggers the conservative rebuild
+  // below, so no fold-derived claim rides on the partial scan.
+  if (scan.faulted) {
+    checkerFaults.push({ recordId: "", reason: "the prefix CONTAINER was unscannable during the recompute scan — privileged records the scan never reached are unverified (audit-4c4 container-trap; validity unknown, §14.12.3 posture)" });
+  }
+  for (const r of scan.records) {
+    // Snapshot each classification field once; a failed classification
+    // is unknown, not proof that the record is outside the episode or
+    // non-privileged. Never retry a transiently unreadable getter.
+    const episode = getField(r, "episodeId");
+    if (episode === UNREADABLE_FIELD) {
+      checkerFaults.push({ recordId: safeId(r), reason: "unreadable episodeId during authority classification; validity unknown" });
+      continue;
+    }
+    if (episode !== episodeId) continue;
+    const kind = getField(r, "kind");
+    if (kind === UNREADABLE_FIELD) {
+      checkerFaults.push({ recordId: safeId(r), reason: "unreadable kind during authority classification; validity unknown" });
+      continue;
+    }
+    let privileged = typeof kind === "string" && PRIVILEGED_ESCAPE_KIND_SET.has(kind);
+    if (kind === "owner-act") {
+      const op = getField(r, "op");
+      if (op === UNREADABLE_FIELD) {
+        checkerFaults.push({ recordId: safeId(r), reason: "unreadable owner-act op during authority classification; validity unknown" });
+        continue;
+      }
+      privileged = op === "scope-escape-resolution" || op === "scope-escape-waiver";
+    }
     if (!privileged) continue;
+    // cycle-7 terra F3 (tainted verdict): snapshot the refusal counter
+    // around EACH predicate call. A `true` returned from a window
+    // that itself contained discarded depth refusals is a completed
+    // CALL but not a completed PROOF — faultReport is reserved for
+    // proven invalidity (docs/11:11043), so a tainted true is
+    // downgraded to unknown validity on the F-V3 channel (the same
+    // channel a throwing check rides). A clean-window true stays
+    // proven. (A tainted FALSE taints nothing: it grants no
+    // permission, and the enclosing window's own sentinel still
+    // blocks close.)
+    const refusalsBeforeCheck = GATE_REFUSALS;
+    let invalid = false;
     try {
-      if (args.isInvalid(r)) invalidIds.push(r.id);
+      invalid = args.isInvalid(r);
     } catch {
       // An unavailable check proves neither validity nor forgery. Keep
       // scanning so an earlier or later proven fault is still reported;
       // block clean closure instead of treating the unknown as valid.
-      checkerFaults.push({ recordId: String(r.id), reason: "authority invalidity checker failed; validity is unknown (§14.12.3)" });
+      checkerFaults.push({ recordId: safeId(r), reason: "authority invalidity checker failed; validity is unknown (§14.12.3)" });
+      continue;
     }
+    if (GATE_REFUSALS > refusalsBeforeCheck) {
+      if (invalid) {
+        checkerFaults.push({ recordId: safeId(r), reason: "authority invalidity checker returned INVALID from a window containing discarded depth refusals — the verdict is a completed call, not a completed proof; validity is unknown (cycle-7 terra F3)" });
+      }
+      continue;
+    }
+    if (invalid) invalidIds.push(safeId(r));
   }
-  const after = foldEscapeStates(prefix, episodeId, {
-    invalidIds: new Set(invalidIds),
-    // audit-5c4 F-V3: the checker-unavailable entries flow through
-    // the fold's blocking channel (they land in after.integrityFaults
-    // via opts.checkerFaults), so `after` — and any verdict fed the
-    // same handoff — blocks on unknown validity.
-    checkerFaults,
-  });
+  // cycle-8 follow-up (HIGH fix): the after-fold calls the
+  // NON-exported implementation with the SAME single scan — the
+  // public fold no longer accepts a scan handoff at all (a
+  // runtime-forged ContainerScan must have no path into a fold),
+  // and this pass already holds its own scan from the one touch
+  // above. Options are a fresh literal: no digest-trust flag exists
+  // to strip (verdictFoldOptions' only duty). BUT THE GATE STILL
+  // OWNS THIS CALL: at HEAD the after-fold's nested enterGate frame
+  // was itself the depth overflow that an enclosing cascade (or a
+  // recompute reached one frame under the bound) relied on to make
+  // THIS fold refuse — silently dropping that entry let a
+  // past-bound recompute complete the after-fold clean instead of
+  // rebuilding conservatively (cycle-6 audit-B1 regressions the
+  // follow-up audit caught). So: enterGate() around the internal
+  // call + the public fold's exact laundering rule.
+  const afterRefusalsAtEntry = GATE_REFUSALS;
+  const afterEntered = enterGate();
+  const afterRaw = afterEntered
+    ? foldEscapeStatesInternal(prefix, episodeId, {
+        invalidIds: new Set(invalidIds),
+        checkerFaults,
+      }, scan)
+    : blockingFold();
+  const afterTraversalRefused = traversalRefusals.has(afterRaw);
+  const after = afterEntered ? decorateFoldLaundering(afterRaw, afterRefusalsAtEntry) : afterRaw;
+  if (afterEntered) GATE_DEPTH--;
+  if (beforeTraversalRefused || afterTraversalRefused) {
+    // An incomplete replay proves neither reopening nor forgery. Keep
+    // independently proven invalid IDs, carry unknown validity forward,
+    // and do not retry the hostile records to construct an after-state.
+    const faults = [...checkerFaults];
+    if (afterTraversalRefused) faults.push({ recordId: TRAVERSAL_REFUSAL_ID, reason: "after-fold traversal refused; replay state is unknown" });
+    const reason = "recompute refused: a fold traversal failed; authority validity and replay state are unknown";
+    const blockedAfter: EscapeFold = {
+      escapes: afterTraversalRefused ? after.escapes : before.escapes,
+      open: afterTraversalRefused ? after.open : before.open,
+      errors: [...after.errors, reason],
+      integrityFaults: [...after.integrityFaults, { recordId: TRAVERSAL_REFUSAL_ID, reason }],
+      ownerIdentityVerified: false,
+    };
+    const proven = invalidIds.length > 0;
+    return {
+      before, after: blockedAfter, invalidRecordIds: invalidIds, reopened: [],
+      disprovenAuthority: proven,
+      faultReport: proven ? { faultKind: "disproven-authority", episodeId, invalidRecordIds: invalidIds, reopenedEscapeIds: [] } : null,
+      unknownValidity: { faultKind: "checker-unavailable", episodeId, checkedRecordIds: faults.map((f) => f.recordId) },
+    };
+  }
   const reopened: string[] = [];
   for (const b of before.escapes) {
     const a = after.escapes.find((e) => e.escapeId === b.escapeId);
@@ -2706,7 +3573,12 @@ export function authorityRecompute(
   // the conservative all-open scan, nothing disproven, validity
   // unknown.
   if (GATE_REFUSALS > refusalsAtEntry) {
-    const afterRefused = after.integrityFaults.some((f) => /cycle-3 B2 depth/.test(f.reason));
+    // audit-4c4 container-trap: an unscannable prefix ALSO refuses
+    // the after-fold (GATE_REFUSALS++ inside readablePrefix and the
+    // container fault cited in after.integrityFaults) — the same
+    // conservative rebuild as a depth truncation: a refused fold
+    // proves nothing and the reopened comparison is folded-derived.
+    const afterRefused = after.integrityFaults.some((f) => /cycle-3 B2 depth|audit-4c4 container-trap/.test(f.reason));
     if (afterRefused) {
       // cycle-6 double-check F1: the TRUNCATED after-fold proves
       // nothing — so nothing fold-derived (the reopened comparison)
@@ -2721,7 +3593,7 @@ export function authorityRecompute(
       // PROVEN invalidity — which invalidIds is — so the proven
       // claim rides the faultReport/disprovenAuthority channels with
       // the fold-derived reopenedEscapeIds held at [].
-      const openScan = openScanEntries(episodeId, prefix);
+      const openScan = openScanEntries(episodeId, scan);
       const proven = invalidIds.length > 0;
       return {
         before,
@@ -2772,34 +3644,88 @@ const DEPTH_REFUSAL_CHECK_ID = "depth-refusal(cycle-6 audit-B1)";
  * from the readable prefix WITHOUT running the fold's pairing
  * work). Shared by the over-depth recompute refusal and the
  * truncated-after laundering rebuild. */
-function openScanEntries(episodeId: string, prefix: readonly EscapePrefixRecord[]): {
+function openScanEntries(episodeId: string, scanIn: ContainerScan): {
   escapeId: string; episodeId: string; cycle: number; taskId: string; authId: string;
   state: "open"; resolvedBy: null; waivedBy: null; line: number;
 }[] {
-  // cycle-6 double-check F2: the NEVER-THROW contract applies to the
-  // REFUSAL path itself — this scan runs on hostile prefixes, so
-  // every field read is GUARDED (cycle-2 T4 doctrine: an unreadable
-  // field degrades to "", never a throw). An unguarded `r.kind`/
-  // `r.id` here threw out of the conservative refusal and defeated
-  // the entire point of the refusal (reproduced: an escape event
-  // with a throwing `id` getter escalated the over-depth refusal
-  // into an exception, losing both the blocking result and the
-  // F-V3 unknown-validity handoff). A degraded (unreadable) entry
-  // is still reported OPEN — an entry this conservative scan cannot
-  // fully read is the LEAST assumable state.
-  return readablePrefix(prefix)
-    .filter((r) => raw_episode_of(r) === episodeId && safeKind(r) === "scope-escape")
-    .map((r, line) => ({
-      escapeId: safeId(r),
-      episodeId,
-      cycle: (() => { const c = getField(r, "cycle"); return typeof c === "number" && Number.isFinite(c) ? c : 0; })(),
-      taskId: typeof getField(r, "taskId") === "string" ? String(getField(r, "taskId")) : "",
-      authId: typeof getField(r, "authId") === "string" ? String(getField(r, "authId")) : "",
-      state: "open" as const,
-      resolvedBy: null,
-      waivedBy: null,
-      line,
-    }));
+  // cycle-7 terra F1: a refusal scan already ACTIVE (a hostile
+  // getter re-entered the API and a nested blockedRecompute
+  // reached this scan) — return the unscannable sentinel and do
+  // ZERO work: the closed-gate rule means no nested scan may touch
+  // the caller's records. The sentinel is reported OPEN: an
+  // unscannable entry is the LEAST assumable state, never an empty
+  // list (empty reads downstream as "nothing open" — fail-open).
+  if (REFUSAL_SCAN_ACTIVE) {
+    return [{
+      escapeId: DEPTH_REFUSAL_CHECK_ID, episodeId, cycle: 0, taskId: "", authId: "",
+      state: "open" as const, resolvedBy: null, waivedBy: null, line: 0,
+    }];
+  }
+  REFUSAL_SCAN_ACTIVE = true;
+  try {
+    // cycle-6 double-check F2: the NEVER-THROW contract applies to the
+    // REFUSAL path itself — this scan runs on hostile prefixes, so
+    // every field read is GUARDED (cycle-2 T4 doctrine: an unreadable
+    // field degrades to "", never a throw). An unguarded `r.kind`/
+    // `r.id` here threw out of the conservative refusal and defeated
+    // the entire point of the refusal (reproduced: an escape event
+    // with a throwing `id` getter escalated the over-depth refusal
+    // into an exception, losing both the blocking result and the
+    // F-V3 unknown-validity handoff). A degraded (unreadable) entry
+    // is still reported OPEN — an entry this conservative scan cannot
+    // fully read is the LEAST assumable state.
+    // audit-4c4 container-trap: an unscannable carrier yields a
+    // PARTIAL (possibly empty) safe scan — and empty reads
+    // downstream as "nothing open" (fail-open), the one state this
+    // scan's own contract forbids. The sentinel stands in for the
+    // whole unscannable prefix: LEAST assumable, never empty.
+    // cycle-8 terra audit finding 2: the caller's scan travels in
+    // (`scanIn`) — this refusal scan does NOT re-touch a carrier
+    // the calling pass already read (a one-shot trap passes the
+    // second read; the doctrine is one touch per pass).
+    const scan = scanIn;
+    if (scan.faulted) {
+      return [{
+        escapeId: DEPTH_REFUSAL_CHECK_ID, episodeId, cycle: 0, taskId: "", authId: "",
+        state: "open" as const, resolvedBy: null, waivedBy: null, line: 0,
+      }];
+    }
+    return scan.records
+      .filter((r) => raw_episode_of(r) === episodeId && safeKind(r) === "scope-escape")
+      .map((r, line) => {
+        // cycle-7 terra F2: EACH field is read EXACTLY ONCE — a
+        // stateful getter can return a string to the typeof screen
+        // and a throwing-toString object to a SECOND read (the
+        // double read `typeof getField(...) === "string" ?
+        // String(getField(...))` reproduced a throw out of the very
+        // refusal path F2 protects).
+        const taskId = getField(r, "taskId");
+        const authId = getField(r, "authId");
+        const cycle = getField(r, "cycle");
+        return {
+          escapeId: safeId(r),
+          episodeId,
+          cycle: typeof cycle === "number" && Number.isFinite(cycle) ? cycle : 0,
+          taskId: typeof taskId === "string" ? taskId : "",
+          authId: typeof authId === "string" ? authId : "",
+          state: "open" as const,
+          resolvedBy: null,
+          waivedBy: null,
+          line,
+        };
+      });
+  } catch {
+    // belt AND braces: even the scan scaffolding (readablePrefix's
+    // array-method calls on a hostile Proxy ARRAY) must never
+    // escalate a refusal into an exception. Unscannable ⇒ the
+    // sentinel, never empty, never a throw.
+    return [{
+      escapeId: DEPTH_REFUSAL_CHECK_ID, episodeId, cycle: 0, taskId: "", authId: "",
+      state: "open" as const, resolvedBy: null, waivedBy: null, line: 0,
+    }];
+  } finally {
+    REFUSAL_SCAN_ACTIVE = false;
+  }
 }
 
 /** The over-depth authorityRecompute refusal (cycle-6 audit-B1):
@@ -2812,8 +3738,10 @@ function blockedRecompute(episodeId: string, prefix: readonly EscapePrefixRecord
   // Conservative after-state: every escape event of the episode is
   // reported OPEN (an unscanned prefix can never be claimed
   // consumed), built from the readable prefix WITHOUT running the
-  // fold's pairing work.
-  const openEntries = openScanEntries(episodeId, prefix);
+  // fold's pairing work. This refusal path is the pass's ONLY
+  // touch of the carrier (cycle-8 finding 2): the scan outcome
+  // travels into the refusal scan.
+  const openEntries = openScanEntries(episodeId, readablePrefix(prefix));
   return {
     before: refused,
     after: {
@@ -2868,7 +3796,13 @@ export function buildEscapeEvent(
   if (!isUlid(env.id)) throw new EscapeArgsError("bad-envelope", `id "${env.id}" is not a conforming ULID`);
   if (!Number.isFinite(env.ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number");
   if (env.episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required");
-  if (readablePrefix(prefix).some((r) => r.id === env.id)) throw new EscapeArgsError("duplicate-record-id", `id "${env.id}" already exists in the prefix`); // audit-4c4
+  const readablePrefixView = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
+  // audit-4c4 container-trap: an unscannable prefix answers NOTHING
+  // about id freshness — the builder refuses (throws EscapeArgsError,
+  // its documented refusal path) and mints nothing on evidence it
+  // could not read: fail closed, reported, never a raw trap escape.
+  if (readablePrefixView.faulted) throw new EscapeArgsError("prefix-unscannable", `prefix container is unscannable (a hostile length/filter/indexed-read/iterator trap threw) — the builder refuses to mint on evidence it cannot read (audit-4c4 container-trap; docs/11 §14.12.3 posture)`);
+  if (readablePrefixView.records.some((r) => r.id === env.id)) throw new EscapeArgsError("duplicate-record-id", `id "${env.id}" already exists in the prefix`); // audit-4c4
   if (!Number.isInteger(fields.cycle) || fields.cycle < 0) throw new EscapeArgsError("bad-field", "cycle must be a non-negative integer");
   if (fields.taskId === "" || fields.authId === "" || fields.evidenceRef === "") throw new EscapeArgsError("bad-field", "taskId/authId/evidenceRef are required non-empty strings");
   if (fields.paths.length === 0 || !fields.paths.every((p) => typeof p === "string" && p !== "")) throw new EscapeArgsError("bad-field", "paths must be a non-empty array of non-empty strings");
@@ -2933,10 +3867,21 @@ export function constructResolutionAct(
   sessionRef: string | null;
   effectRecordIds: readonly string[];
 } {
-  requireFreshAct(env, prefix);
+  // cycle-8 terra audit finding 2: ONE touch of the carrier for
+  // this pass — scanned here, handed to requireFreshAct AND used
+  // for every lookup below (previously the carrier was read twice:
+  // once inside requireFreshAct, once here; a stateful length
+  // getter that passes the first read and throws on the second
+  // escaped the first door and escalated the second).
   const readable = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
+  requireFreshAct(env, prefix, readable);
+  // audit-4c4 container-trap: unscannable prefix ⇒ the escape's
+  // openness is unknowable ⇒ mint nothing (fail closed, documented
+  // throw path — never a misleading "escape-unknown" on a carrier
+  // the module could not read).
+  if (readable.faulted) throw new EscapeArgsError("prefix-unscannable", `prefix container is unscannable (a hostile length/filter/indexed-read/iterator trap threw) — the act builder refuses to mint on evidence it cannot read (audit-4c4 container-trap; docs/11 §14.12.3 posture)`);
   if (resolutionRecordId === "") throw new EscapeArgsError("bad-field", "resolutionRecordId is required (the act's single effect)");
-  const eff = readable.find((r) => r.id === resolutionRecordId);
+  const eff = readable.records.find((r) => r.id === resolutionRecordId);
   if (eff !== undefined && (eff.kind !== "scope-escape-resolution" || eff.episodeId !== env.episodeId)) {
     throw new EscapeArgsError("bad-field", `effect record "${resolutionRecordId}" exists but is not a scope-escape-resolution of this episode`);
   }
@@ -2950,14 +3895,14 @@ export function constructResolutionAct(
   // the legitimate act-before-record flow let a caller mint TWO acts
   // for one pending record; appending both then poisoned the record
   // with a sticky F3 conflict (escape recomputed OPEN forever).
-  if (readable.some((r) => isPrivilegedConsumptionAct(r) && Array.isArray(r.effectRecordIds) && r.effectRecordIds[0] === resolutionRecordId)) {
+  if (readable.records.some((r) => isPrivilegedConsumptionAct(r) && Array.isArray(r.effectRecordIds) && r.effectRecordIds[0] === resolutionRecordId)) {
     throw new EscapeArgsError("escape-consumed", `the resolution record "${resolutionRecordId}" already has its consuming act (one act, one record)`);
   }
   if (!isEscapeDecision(fields.decision)) throw new EscapeArgsError("bad-field", `decision "${fields.decision}" is not in the closed enum`);
-  const epPrefix = readable.filter((r) => raw_episode_of(r) === env.episodeId);
+  const epPrefix = readable.records.filter((r) => raw_episode_of(r) === env.episodeId);
   const open = openEscapeAt(epPrefix, fields.escapeId, pairEscapeActs(epPrefix));
   if (open === null) {
-    const raw = readable.find((r) => r.kind === "scope-escape" && r.id === fields.escapeId);
+    const raw = readable.records.find((r) => r.kind === "scope-escape" && r.id === fields.escapeId);
     throw new EscapeArgsError(raw === undefined ? "escape-unknown" : "escape-consumed", raw === undefined ? `escapeId "${fields.escapeId}" names no scope-escape record in the prefix` : `escapeId "${fields.escapeId}" is already consumed (one act, one record)`);
   }
   if (fields.taskId !== open.taskId) throw new EscapeArgsError("bad-field", `taskId "${fields.taskId}" != the escape's "${String(open.taskId)}"`);
@@ -3013,22 +3958,33 @@ export function constructWaiverAct(
   sessionRef: string | null;
   effectRecordIds: readonly string[];
 } {
-  requireFreshAct(env, prefix);
+  // cycle-8 terra audit finding 2: ONE touch of the carrier for
+  // this pass — scanned here, handed to requireFreshAct AND used
+  // for every lookup below (previously the carrier was read twice:
+  // once inside requireFreshAct, once here; a stateful length
+  // getter that passes the first read and throws on the second
+  // escaped the first door and escalated the second).
   const readable = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
+  requireFreshAct(env, prefix, readable);
+  // audit-4c4 container-trap: unscannable prefix ⇒ the escape's
+  // openness is unknowable ⇒ mint nothing (fail closed, documented
+  // throw path — never a misleading "escape-unknown" on a carrier
+  // the module could not read).
+  if (readable.faulted) throw new EscapeArgsError("prefix-unscannable", `prefix container is unscannable (a hostile length/filter/indexed-read/iterator trap threw) — the act builder refuses to mint on evidence it cannot read (audit-4c4 container-trap; docs/11 §14.12.3 posture)`);
   if (waiverRecordId === "") throw new EscapeArgsError("bad-field", "waiverRecordId is required (the act's single effect)");
-  const eff = readable.find((r) => r.id === waiverRecordId);
+  const eff = readable.records.find((r) => r.id === waiverRecordId);
   if (eff !== undefined && (eff.kind !== "scope-escape-waiver" || eff.episodeId !== env.episodeId)) {
     throw new EscapeArgsError("bad-field", `effect record "${waiverRecordId}" exists but is not a scope-escape-waiver of this episode`);
   }
   // audit-4c2 F7 (see constructResolutionAct): a prior act's claim
   // binds even when the effect record is not yet appended.
-  if (readable.some((r) => isPrivilegedConsumptionAct(r) && Array.isArray(r.effectRecordIds) && r.effectRecordIds[0] === waiverRecordId)) {
+  if (readable.records.some((r) => isPrivilegedConsumptionAct(r) && Array.isArray(r.effectRecordIds) && r.effectRecordIds[0] === waiverRecordId)) {
     throw new EscapeArgsError("escape-consumed", `the waiver record "${waiverRecordId}" already has its consuming act (one act, one record)`);
   }
-  const epPrefix = readable.filter((r) => raw_episode_of(r) === env.episodeId);
+  const epPrefix = readable.records.filter((r) => raw_episode_of(r) === env.episodeId);
   const open = openEscapeAt(epPrefix, escapeId, pairEscapeActs(epPrefix));
   if (open === null) {
-    const raw = readable.find((r) => r.kind === "scope-escape" && r.id === escapeId);
+    const raw = readable.records.find((r) => r.kind === "scope-escape" && r.id === escapeId);
     throw new EscapeArgsError(raw === undefined ? "escape-unknown" : "escape-consumed", raw === undefined ? `escapeId "${escapeId}" names no scope-escape record in the prefix` : `escapeId "${escapeId}" is already consumed (one act, one record)`);
   }
   const payload: EscapeWaiverActPayload = { escapeId };
@@ -3071,7 +4027,13 @@ export function buildResolutionRecord(
   if (!isUlid(env.id)) throw new EscapeArgsError("bad-envelope", `id "${env.id}" is not a conforming ULID`);
   if (!Number.isFinite(env.ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number");
   if (env.episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required");
-  if (readablePrefix(prefix).some((r) => r.id === env.id)) throw new EscapeArgsError("duplicate-record-id", `id "${env.id}" already exists in the prefix`); // audit-4c4
+  const readablePrefixView = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
+  // audit-4c4 container-trap: an unscannable prefix answers NOTHING
+  // about id freshness — the builder refuses (throws EscapeArgsError,
+  // its documented refusal path) and mints nothing on evidence it
+  // could not read: fail closed, reported, never a raw trap escape.
+  if (readablePrefixView.faulted) throw new EscapeArgsError("prefix-unscannable", `prefix container is unscannable (a hostile length/filter/indexed-read/iterator trap threw) — the builder refuses to mint on evidence it cannot read (audit-4c4 container-trap; docs/11 §14.12.3 posture)`);
+  if (readablePrefixView.records.some((r) => r.id === env.id)) throw new EscapeArgsError("duplicate-record-id", `id "${env.id}" already exists in the prefix`); // audit-4c4
   const rec = {
     kind: "scope-escape-resolution" as const,
     schema: ENVELOPE_SCHEMA,
@@ -3085,7 +4047,8 @@ export function buildResolutionRecord(
     authority: fields.authority,
     note: fields.note,
   };
-  const v = validateResolution(rec, [...prefix, rec]);
+  // audit-4c4 container-trap: the self-validation extends the SANITIZED view (spreading the raw carrier re-fires its traps); the container-fault refusal above already covers an unscannable scan.
+  const v = validateResolution(rec, [...readablePrefixView.records, rec]);
   if (!v.ok) throw new EscapeArgsError("bad-field", v.errors.join("; "));
   return rec;
 }
@@ -3109,7 +4072,13 @@ export function buildWaiverRecord(
   if (!isUlid(env.id)) throw new EscapeArgsError("bad-envelope", `id "${env.id}" is not a conforming ULID`);
   if (!Number.isFinite(env.ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number");
   if (env.episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required");
-  if (readablePrefix(prefix).some((r) => r.id === env.id)) throw new EscapeArgsError("duplicate-record-id", `id "${env.id}" already exists in the prefix`); // audit-4c4
+  const readablePrefixView = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
+  // audit-4c4 container-trap: an unscannable prefix answers NOTHING
+  // about id freshness — the builder refuses (throws EscapeArgsError,
+  // its documented refusal path) and mints nothing on evidence it
+  // could not read: fail closed, reported, never a raw trap escape.
+  if (readablePrefixView.faulted) throw new EscapeArgsError("prefix-unscannable", `prefix container is unscannable (a hostile length/filter/indexed-read/iterator trap threw) — the builder refuses to mint on evidence it cannot read (audit-4c4 container-trap; docs/11 §14.12.3 posture)`);
+  if (readablePrefixView.records.some((r) => r.id === env.id)) throw new EscapeArgsError("duplicate-record-id", `id "${env.id}" already exists in the prefix`); // audit-4c4
   const rec = {
     kind: "scope-escape-waiver" as const,
     schema: ENVELOPE_SCHEMA,
@@ -3119,15 +4088,24 @@ export function buildWaiverRecord(
     escapeId: fields.escapeId,
     authority: fields.authority,
   };
-  const v = validateWaiver(rec, [...prefix, rec]);
+  // audit-4c4 container-trap: same sanitized self-validation as the resolution builder.
+  const v = validateWaiver(rec, [...readablePrefixView.records, rec]);
   if (!v.ok) throw new EscapeArgsError("bad-field", v.errors.join("; "));
   return rec;
 }
 
-function requireFreshAct(env: OwnerActEnv, prefix: readonly EscapePrefixRecord[]): void {
+function requireFreshAct(env: OwnerActEnv, prefix: readonly EscapePrefixRecord[], scanIn?: ContainerScan): void {
   if (!isUlid(env.id)) throw new EscapeArgsError("bad-envelope", `act id "${env.id}" is not a conforming ULID`);
   if (!Number.isFinite(env.ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number");
   if (env.episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required");
   if (env.channel === "" || !env.channel.startsWith("tty:")) throw new EscapeArgsError("bad-envelope", `channel "${env.channel}" is not a tty: confirmation channel`);
-  if (readablePrefix(prefix).some((r) => r.id === env.id)) throw new EscapeArgsError("duplicate-record-id", `act id "${env.id}" already exists in the prefix`); // audit-4c4
+  // cycle-8 terra audit finding 2: the act builder hands in the
+  // pass's scan so the carrier is touched ONCE (the envelope checks
+  // above never touch the carrier).
+  const readablePrefixView = scanIn ?? readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
+  // audit-4c4 container-trap: unscannable prefix ⇒ id freshness is
+  // unknowable ⇒ the act builder refuses (documented throw path),
+  // mints nothing, and the trap never escapes raw (fail closed).
+  if (readablePrefixView.faulted) throw new EscapeArgsError("prefix-unscannable", `prefix container is unscannable (a hostile length/filter/indexed-read/iterator trap threw) — the act builder refuses to mint on evidence it cannot read (audit-4c4 container-trap; docs/11 §14.12.3 posture)`);
+  if (readablePrefixView.records.some((r) => r.id === env.id)) throw new EscapeArgsError("duplicate-record-id", `act id "${env.id}" already exists in the prefix`); // audit-4c4
 }

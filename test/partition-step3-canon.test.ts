@@ -481,3 +481,62 @@ test("G5P-R9-3: the declared out-of-domain set is refused fail-closed; the close
   // throw class that could escape a caller's malformed-args funnel.
   assert.throws(() => canonicalValue(0.0000005), CanonError);
 });
+
+test("canonicalValue traverses array indices rather than caller-supplied forEach", () => {
+  const values = [1, 2];
+  Object.defineProperty(values, "forEach", { get() { throw new Error("must not call forEach"); } });
+  assert.equal(canonicalValue(values), "[1,2]");
+  assert.equal(digestOf(values), digestOf([1, 2]));
+});
+
+test("canonicalValue enforces the UTF-8 byte cap incrementally at its exact boundary", () => {
+  assert.equal(Buffer.byteLength(canonicalValue("x".repeat(CANON_MAX_BYTES - 2))), CANON_MAX_BYTES);
+  assert.throws(() => canonicalValue("x".repeat(CANON_MAX_BYTES - 1)), (e: unknown) => e instanceof CanonError && e.code === "over-cap");
+  const fits = "é".repeat((CANON_MAX_BYTES - 2) / 2);
+  assert.equal(Buffer.byteLength(canonicalValue(fits)), CANON_MAX_BYTES);
+  assert.throws(() => canonicalValue(fits + "é"), (e: unknown) => e instanceof CanonError && e.code === "over-cap");
+  assert.throws(() => canonicalValue(["x".repeat(CANON_MAX_BYTES - 4), 0]), (e: unknown) => e instanceof CanonError && e.code === "over-cap");
+});
+
+test("oversized proxy array is refused before any index operation", () => {
+  let touched = 0;
+  const array = new Proxy([], {
+    get(target, key, receiver) {
+      if (key === "length") return 1_100_000;
+      touched++;
+      return Reflect.get(target, key, receiver);
+    },
+    getOwnPropertyDescriptor(target, key) {
+      touched++;
+      return Reflect.getOwnPropertyDescriptor(target, key);
+    },
+  });
+  assert.throws(() => canonicalValue(array), (e: unknown) => e instanceof CanonError && e.code === "over-cap");
+  assert.equal(touched, 0);
+});
+
+test("incremental cap stops reading later object properties", () => {
+  let read = false;
+  const value = { a: "x".repeat(CANON_MAX_BYTES), get z() { read = true; return 1; } };
+  assert.throws(() => canonicalValue(value), (e: unknown) => e instanceof CanonError && e.code === "over-cap");
+  assert.equal(read, false);
+});
+
+test("canonical object minimum bound refuses excess keys before reading values", () => {
+  let valueReads = 0;
+  const count = Math.floor((CANON_MAX_BYTES - 1) / 5) + 1;
+  const value: Record<string, unknown> = {};
+  for (let i = 0; i < count; i++) Object.defineProperty(value, String(i), {
+    enumerable: true, get() { valueReads++; return 0; },
+  });
+  assert.throws(() => canonicalValue(value), (e: unknown) => e instanceof CanonError && e.code === "over-cap");
+  assert.equal(valueReads, 0);
+});
+
+test("canonical object key bounds preserve normalization and exact boundaries", () => {
+  const key = "x".repeat(CANON_MAX_BYTES - 6);
+  const value = { [key]: 0 };
+  assert.equal(Buffer.byteLength(canonicalValue(value)), CANON_MAX_BYTES);
+  assert.throws(() => canonicalValue({ [key + "x"]: 0 }), (e: unknown) => e instanceof CanonError && e.code === "over-cap");
+  assert.equal(canonicalValue({ "e\u0301": "e\u0301" }), '{"é":"é"}');
+});

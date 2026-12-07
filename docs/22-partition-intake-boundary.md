@@ -1,0 +1,9 @@
+# Partition record intake resource boundary
+
+`canonicalValue` and the partition replay APIs operate on in-memory values. Their canonical-output cap is not a CPU or memory limit for arbitrary objects, getters, proxies, or already allocated strings. Never pass untrusted executable JavaScript objects to these APIs in the main process. A synchronous getter can block indefinitely; isolation with externally enforced resource limits is required for that threat model.
+
+`canonicalizePartitionInput` in `src/partition/intake.ts` provides an opt-in raw-byte boundary for a **single** untrusted UTF-8 JSON record. It counts incoming bytes before decoding or parsing, refuses input over 1 MiB, copies accepted chunks, and rejects malformed UTF-8. The transport must itself use bounded chunks and stop reading on rejection; a producer can allocate a huge chunk before yielding it. A byte limit also does not bound total ledger length, concurrent requests, time spent waiting for chunks, or behavior of an untrusted async iterator: callers must enforce those separately.
+
+The raw input limit is a policy separate from the 1 MiB canonical-output limit: whitespace or JSON escape spellings can make an otherwise canonicalizable document exceed the input limit. `canonicalize(string)` retains its original contract and is not a substitute for a bounded byte-stream intake.
+
+As of this change, no production caller of `src/partition/escapes.ts` or `src/partition/canon.ts` was found outside `src/partition`; the byte intake is **not wired to a production ledger or transport**. Future integration must connect the boundary before parsing or constructing untrusted records, and apply its limit per record as well as aggregate/rate limits. Do not claim existing ingress is protected by this helper until that integration is made and tested.

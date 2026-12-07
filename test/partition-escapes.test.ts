@@ -47,7 +47,7 @@ import {
   EscapeArgsError,
   type EscapePrefixRecord,
 } from "../src/partition/escapes.js";
-import { digestOf } from "../src/partition/canon.js";
+import { digestOf, CanonError } from "../src/partition/canon.js";
 import { ownerActPayloadDigest } from "../src/partition/authorize.js";
 import { ENVELOPE_SCHEMA, ESCAPE_DECISION_CLOSED_SET } from "../src/findings/records.js";
 
@@ -2286,4 +2286,815 @@ test("gr-i over-depth refusal NEVER throws on hostile record fields (cycle-6 dou
   })();
   assert.notEqual(cleanDeep?.unknownValidity, null, "non-vacuity: the benign over-depth refusal also carries the F-V3 handoff");
   assert.ok(cleanDeep?.after.open.some((e) => e.escapeId === ESC1 && e.state === "open"), "non-vacuity: the benign refusal still reports ESC1 OPEN — the F2 guard did not degrade the scan for readable records");
+});
+
+/* ================= audit-4c4 container-trap ========================= */
+
+test("gr-i audit-4c4 container-trap: an UNSCANNABLE prefix carrier (throwing length) fails CLOSED on every surface — fold BLOCKING with the container fault cited + identity forced unverified, verdict blocks, round-forever reports the conservative TRUE, both intake doors refuse with a citation, consumption asserts nothing, every builder throws EscapeArgsError(\"prefix-unscannable\") and mints nothing, recompute rebuilds conservatively with the sentinel OPEN and the unscanned-record gap on the F-V3 channel — and a clean prefix is unaffected (non-vacuity)", () => {
+  // Reproduced pre-fix (audit-4c4 terra F4): the container READ
+  // itself (length / filter / indexed read / Symbol.iterator) on a
+  // hostile Proxy threw out of every prefix-accepting surface, and
+  // the first-generation safe scan answered an unscannable carrier
+  // with a silent empty list — the LEAST assumable input produced
+  // the MOST assumable output ("nothing open"). The doctrine now:
+  // an unscannable prefix is never evidence of a clean one; every
+  // surface refuses, cites, and reports (fold/doors/verdict) or
+  // throws ONLY through the documented EscapeArgsError door.
+  const throwingLength = new Proxy([...escapeAtCycle1()], {
+    get(t, k, r) {
+      if (k === "length") throw new Error("length trap");
+      return Reflect.get(t, k, r);
+    },
+  }) as unknown as readonly EscapePrefixRecord[];
+
+  // fold: BLOCKING, container fault cited, nothing consumed.
+  const fold = foldEscapeStates(throwingLength, EP);
+  assert.equal(fold.ownerIdentityVerified, false, "an unscannable prefix carries NO identity assurance");
+  assert.ok(fold.integrityFaults.some((f) => /audit-4c4 container-trap/.test(f.reason)), fold.integrityFaults.map((f) => f.reason).join("|"));
+  assert.ok(fold.errors.some((e) => /unscannable/.test(e)), fold.errors.join("|"));
+
+  // verdict: blocks, cites the fault, identity unverified.
+  const v = boundaryVerdict(throwingLength, EP, OI);
+  assert.equal(v.needsOwner, true);
+  assert.equal(v.cleanCloseAllowed, false);
+  assert.equal(v.ownerIdentityVerified, false);
+  assert.ok(v.integrityFaults.some((f) => /audit-4c4 container-trap/.test(f.reason)));
+
+  // obligation predicate: fail closed (a refused scan never says "no obligation").
+  assert.equal(escapeObligationPending(throwingLength, EP), true);
+
+  // own-round fact: the conservative TRUE — a partial scan cannot
+  // prove the absence of the escape event.
+  assert.equal(roundUncleanForever(throwingLength, EP, 1), true);
+
+  // intake doors: ok:false, cited, no permission.
+  const res = validateResolution(resolutionRecord(), throwingLength, OI);
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.some((e) => /matching REFUSED/.test(e)), res.errors.join("|"));
+  const wv = validateWaiver(waiverRecord(), throwingLength, OI);
+  assert.equal(wv.ok, false);
+  assert.ok(wv.errors.some((e) => /matching REFUSED/.test(e)), wv.errors.join("|"));
+
+  // consumption one-for-one: asserts nothing.
+  const cons = validateEscapeActConsumption(throwingLength, EP);
+  assert.equal(cons.ok, false);
+  assert.ok(cons.errors.some((e) => /consumption check REFUSED/.test(e)), cons.errors.join("|"));
+
+  // builders: the ONLY throw is the documented EscapeArgsError door
+  // with its own code — mint nothing on evidence it cannot read.
+  const refuse = (fn: () => unknown) =>
+    assert.throws(fn, (e: unknown) => e instanceof EscapeArgsError && e.code === "prefix-unscannable", `expected prefix-unscannable from ${fn}`);
+  refuse(() => buildEscapeEvent({ id: ulid("E5C4"), ts: 300, episodeId: EP }, { cycle: 2, taskId: TASK_A, authId: AUTH_A, paths: ["p"], evidenceRef: "e" }, throwingLength));
+  refuse(() => buildResolutionRecord({ id: ulid("R354"), ts: 301, episodeId: EP }, { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, authority: TTY, note: "n" }, throwingLength));
+  refuse(() => buildWaiverRecord({ id: ulid("W4V4"), ts: 302, episodeId: EP }, { escapeId: ESC1, authority: TTY }, throwingLength));
+  refuse(() => constructResolutionAct({ id: ulid("AC74"), ts: 303, episodeId: EP, channel: TTY, sessionRef: null }, RES1, { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, note: "n" }, throwingLength));
+  refuse(() => constructWaiverAct({ id: ulid("ACW4"), ts: 304, episodeId: EP, channel: TTY, sessionRef: null }, WVR1, ESC1, throwingLength));
+
+  // recompute: the partial scan is never claimed — the after-state
+  // is rebuilt conservatively (sentinel OPEN, never empty), nothing
+  // proven, and the unscanned-record gap rides F-V3.
+  const rc = authorityRecompute(throwingLength, EP, { isInvalid: () => false });
+  assert.equal(rc.disprovenAuthority, false, "a refused scan proves nothing");
+  assert.equal(rc.faultReport, null);
+  assert.notEqual(rc.unknownValidity, null, "unscanned privileged records are UNKNOWN validity, never silently absent");
+  assert.ok(rc.after.open.length >= 1, "the conservative rebuild is never empty — empty reads as nothing-open");
+  assert.ok(rc.after.open.every((e) => e.state === "open"));
+
+  // mid-scan trap: entries scanned BEFORE the throw are RETAINED
+  // OPEN (a partially-read escape is the least assumable state),
+  // and the fault is cited — the pairing that would consume is
+  // discarded.
+  const midScanTrap = new Proxy([...escapeAtCycle1(), resolutionRecord(), resolutionAct(resolutionRecord(), ACT_R1)], {
+    get(t, k, r) {
+      if (k === "2") throw new Error("indexed-read trap");
+      return Reflect.get(t, k, r);
+    },
+  }) as unknown as readonly EscapePrefixRecord[];
+  const mid = foldEscapeStates(midScanTrap, EP);
+  assert.ok(mid.open.some((e) => e.escapeId === ESC1 && e.state === "open"), "the partially-scanned escape is RETAINED OPEN — never consumed on a discarded pairing");
+  assert.ok(mid.integrityFaults.some((f) => /audit-4c4 container-trap/.test(f.reason)));
+
+  // NON-VACUITY: the identical records on a PLAIN array behave
+  // normally — consumption happens, no container fault anywhere.
+  const clean = [...escapeAtCycle1(), resolutionRecord(), resolutionAct(resolutionRecord(), ACT_R1)];
+  const cleanFold = foldEscapeStates(clean, EP);
+  assert.deepEqual(cleanFold.escapes.map((e) => e.state), ["resolved"]);
+  assert.equal(cleanFold.integrityFaults.length, 0);
+  assert.equal(roundUncleanForever(clean, EP, 2), false); // no cycle-2 escape -> genuinely not unclean
+  assert.equal(validateEscapeActConsumption(clean, EP).ok, true);
+});
+
+test("gr-i cycle-8 terra audit findings 1+2+3: a NON-THROWING hostile length (NaN/-1/1.5/\"0\"/undefined/Infinity) is a FAULTED scan on every surface (a zero-iteration loop over an untrusted count is never a clean scan), and the ONE-TOUCH doctrine holds — a stateful carrier is scanned EXACTLY ONCE per pass (authorityRecompute folds both legs off the returned ContainerScan; the scan outcome rides pairEscapeActs' RETURNED pairing and openScanEntries' parameter, never module state) — the second read a stateful trap would fail never happens (non-vacuity: the same records as a plain array fold clean)", () => {
+  // ---- finding 1: a Proxy length that RETURNS garbage without
+  // throwing. Reproduced pre-fix: `prefix.length` answered NaN and
+  // the guarded walk iterated zero times over an untrusted count —
+  // indistinguishable from a clean empty prefix (fail-open). The
+  // scan now validates the length is an integer in [0, 2^32-1]
+  // BEFORE walking, so every such carrier is a faulted scan.
+  const liarLength = (value: unknown): readonly EscapePrefixRecord[] =>
+    new Proxy(escapeAtCycle1(), {
+      get(t, k, r) {
+        if (k === "length") return value;
+        return Reflect.get(t, k, r);
+      },
+    }) as unknown as readonly EscapePrefixRecord[];
+  for (const [label, value] of [
+    ["NaN", NaN], ["-1", -1], ["1.5", 1.5], ["\"0\"", "0"], ["undefined", undefined], ["Infinity", Infinity],
+  ] as const) {
+    const carrier = liarLength(value);
+    const fold = foldEscapeStates(carrier, EP);
+    assert.ok(fold.integrityFaults.some((f) => /audit-4c4 container-trap/.test(f.reason)), `${label}: fold cites the container fault — an untrusted length is NEVER a clean scan`);
+    assert.ok(fold.errors.some((e) => /unscannable/.test(e)), `${label}: fold errors`);
+    assert.equal(fold.ownerIdentityVerified, false, `${label}: an untrusted carrier carries no identity assurance`);
+    const v = boundaryVerdict(carrier, EP, OI);
+    assert.equal(v.cleanCloseAllowed, false, `${label}: verdict blocks`);
+    assert.equal(escapeObligationPending(carrier, EP), true, `${label}: obligation fails closed`);
+    assert.equal(roundUncleanForever(carrier, EP, 1), true, `${label}: conservative TRUE`);
+    const cons = validateEscapeActConsumption(carrier, EP);
+    assert.equal(cons.ok, false, `${label}: consumption asserts nothing`);
+    assert.ok(cons.errors.some((e) => /consumption check REFUSED/.test(e)), `${label}: consumption cited`);
+    const res = validateResolution(resolutionRecord(), carrier, OI);
+    assert.equal(res.ok, false, `${label}: resolution door refuses`);
+    const rc = authorityRecompute(carrier, EP, { isInvalid: () => false });
+    assert.notEqual(rc.unknownValidity, null, `${label}: unscanned records ride F-V3`);
+    assert.ok(rc.after.open.every((e) => e.state === "open"), `${label}: rebuild never claims consumption on an untrusted count`);
+    assert.throws(() => buildEscapeEvent({ id: ulid("E5C8"), ts: 310, episodeId: EP }, { cycle: 2, taskId: TASK_A, authId: AUTH_A, paths: ["p"], evidenceRef: "e" }, carrier), (e: unknown) => e instanceof EscapeArgsError && e.code === "prefix-unscannable", `${label}: builder refuses to mint`);
+  }
+
+  // ---- findings 2+3: ONE TOUCH per pass. A carrier that COUNTS
+  // its own `length` reads. Pre-fix, authorityRecompute scanned the
+  // raw carrier THREE times (before-fold, the privilege scan, the
+  // after-fold) and the act builders TWICE (requireFreshAct, then
+  // the openness lookups) — a stateful getter that passes the first
+  // read and poisons the second could flip one leg of the fold
+  // comparison while the module-level fault flag decided the other.
+  // Post-fix every surface walks ONE returned scan.
+  const counting = (recs: readonly EscapePrefixRecord[]) => {
+    const state = { lengthReads: 0 };
+    const carrier = new Proxy(recs.slice(), {
+      get(t, k, r) {
+        if (k === "length") { state.lengthReads++; return Reflect.get(t, k, r); }
+        return Reflect.get(t, k, r);
+      },
+    }) as unknown as readonly EscapePrefixRecord[];
+    return { carrier, state };
+  };
+  const consumed = [...escapeAtCycle1(), resolutionRecord(), resolutionAct(resolutionRecord(), ACT_R1)];
+  {
+    const { carrier, state } = counting(consumed);
+    const rc = authorityRecompute(carrier, EP, { isInvalid: () => false });
+    assert.equal(state.lengthReads, 1, "authorityRecompute touches the carrier ONCE (both folds + the privilege scan run off the returned scan)");
+    assert.deepEqual(rc.after.escapes.map((e) => e.state), ["resolved"], "the single-touch recompute still folds correctly");
+    assert.equal(rc.unknownValidity, null, "a complete single scan yields no phantom F-V3 gap");
+  }
+  {
+    const { carrier, state } = counting(consumed);
+    const fold = foldEscapeStates(carrier, EP);
+    assert.equal(state.lengthReads, 1, "foldEscapeStates: ONE length read (pairing runs off the screened view, not a raw re-scan)");
+    assert.deepEqual(fold.escapes.map((e) => e.state), ["resolved"]);
+  }
+  {
+    const { carrier, state } = counting(consumed);
+    validateEscapeActConsumption(carrier, EP);
+    assert.equal(state.lengthReads, 1, "validateEscapeActConsumption: ONE touch");
+  }
+  {
+    const { carrier, state } = counting(escapeAtCycle1());
+    constructResolutionAct({ id: ulid("AC81"), ts: 311, episodeId: EP, channel: TTY, sessionRef: null }, RES1, { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, note: "n" }, carrier);
+    assert.equal(state.lengthReads, 1, "constructResolutionAct: ONE touch (requireFreshAct and the openness lookups share the pass's scan)");
+  }
+  {
+    const { carrier, state } = counting(escapeAtCycle1());
+    constructWaiverAct({ id: ulid("AC82"), ts: 312, episodeId: EP, channel: TTY, sessionRef: null }, WVR1, ESC1, carrier);
+    assert.equal(state.lengthReads, 1, "constructWaiverAct: ONE touch");
+  }
+  // ---- the stateful trap itself: correct length FIRST, throws on
+  // the SECOND read. Pre-fix this poisoned the recompute's later
+  // scans (module flag + re-touch); post-fix the pass completes on
+  // its single successful read — no fault, no throw, correct state.
+  {
+    let reads = 0;
+    const stateful = new Proxy(consumed.slice(), {
+      get(t, k, r) {
+        if (k === "length") {
+          reads++;
+          if (reads > 1) throw new Error("second length read trap");
+          return Reflect.get(t, k, r);
+        }
+        return Reflect.get(t, k, r);
+      },
+    }) as unknown as readonly EscapePrefixRecord[];
+    const rc = authorityRecompute(stateful, EP, { isInvalid: () => false });
+    assert.equal(reads, 1, "the stateful trap's SECOND read never happens");
+    assert.equal(rc.unknownValidity, null, "one successful read is the pass's whole truth — no phantom fault, no re-probe");
+    assert.deepEqual(rc.after.escapes.map((e) => e.state), ["resolved"]);
+  }
+
+  // NON-VACUITY: the identical records as a PLAIN array behave the
+  // same as the counted-proxy results above.
+  const plain = foldEscapeStates(consumed, EP);
+  assert.deepEqual(plain.escapes.map((e) => e.state), ["resolved"]);
+  assert.equal(plain.integrityFaults.length, 0);
+});
+
+test("gr-i cycle-8 audit follow-up: the PUBLIC fold accepts NO scan handoff (a runtime-forged ContainerScan is impossible by construction, not by validation), and a valid-RANGE but over-cap length (e.g. 2^32-1 over an empty Proxy target) is an instant REFUSAL — never a multi-billion-iteration synchronous walk (fail-open by exhaustion)", () => {
+  // ---- HIGH fix: scanIn was removed from foldEscapeStates' public
+  // signature. Reproduced pre-fix: `foldEscapeStates(hostile, ep,
+  // {}, {records:[],faulted:false,rawLength:0})` was DYNAMICALLY
+  // accepted (JS ignores the missing parameter's type) and the
+  // forged scan replaced the real one — the throwing carrier folded
+  // CLEAN with zero integrity faults. Post-fix the exported fold
+  // ignores/exposes no fourth parameter: the scan always comes from
+  // the module's own readablePrefix.
+  const liar = new Proxy(escapeAtCycle1(), {
+    get(t, k, r) {
+      if (k === "length") throw new Error("hostile length");
+      return Reflect.get(t, k, r);
+    },
+  }) as unknown as readonly EscapePrefixRecord[];
+  const forged = { records: [], faulted: false, rawLength: 0 };
+  const viaApply = (foldEscapeStates as unknown as (...a: unknown[]) => ReturnType<typeof foldEscapeStates>)(liar, EP, {}, forged);
+  assert.ok(viaApply.integrityFaults.some((f) => /audit-4c4 container-trap/.test(f.reason)), "a forged scan argument changes NOTHING — the public fold derives its own scan");
+  assert.equal(viaApply.ownerIdentityVerified, false, "and the refusal keeps its teeth");
+  assert.equal(typeof (foldEscapeStates as unknown as { length: number }).length, "number", "the fold has a fixed arity (the scan seam exists only on the non-exported implementation)");
+
+  // ---- MEDIUM fix: the walk is CAPPED. Reproduced pre-fix: a
+  // Proxy reporting length 2^32-1 over an EMPTY target passes the
+  // integer-range check and the guarded walk spins synchronously
+  // toward 4.29 BILLION indexed reads (measured: 100k reads before
+  // an injected trap threw) — a caller-denial of service THROUGH
+  // the fail-closed machinery. Post-fix an over-cap length is
+  // refused before index 0.
+  const huge = new Proxy([], {
+    get(t, k, r) {
+      if (k === "length") return 4294967295;
+      if (k === "100000") throw new Error("walk stop");
+      return Reflect.get(t, k, r);
+    },
+  }) as unknown as readonly EscapePrefixRecord[];
+  let indexed = 0;
+  const counted = new Proxy(huge, {
+    get(t, k, r) {
+      if (/^\d+$/.test(String(k))) indexed++;
+      return Reflect.get(t, k, r);
+    },
+  }) as unknown as readonly EscapePrefixRecord[];
+  const started = Date.now();
+  const fold = foldEscapeStates(counted, EP);
+  assert.ok(Date.now() - started < 1000, "the over-cap refusal returns immediately (no walk attempted)");
+  assert.equal(indexed, 0, "ZERO indexed reads — the cap refuses before index 0");
+  assert.ok(fold.integrityFaults.some((f) => /audit-4c4 container-trap/.test(f.reason)), "the over-cap carrier cites the container fault");
+  const v = boundaryVerdict(counted, EP, OI);
+  assert.equal(v.cleanCloseAllowed, false, "verdict blocks on the over-cap carrier");
+  // NON-VACUITY: a plain large-ish prefix (well under the cap)
+  // still scans clean.
+  const many = Array.from({ length: 5000 }, (_, i) => ({ ...escapeAtCycle1()[0]!, id: i % 2 === 0 ? `esc-${i}` : ESC1, escapeId: `esc-${i}` } as EscapePrefixRecord));
+  const big = foldEscapeStates(many, EP);
+  assert.equal(big.integrityFaults.filter((f) => /audit-4c4 container-trap/.test(f.reason)).length, 0, "a real prefix under the cap never sees the refusal");
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// cycle-9 terra audit (quadratic-fold fix) — findings 1-5 test coverage:
+// door never-throws under stateful getters, hoisted/legacy verdict parity,
+// and the freshness contract that killed the pairing/digest memos.
+// ───────────────────────────────────────────────────────────────────────────
+
+const c9prefix = (): { prefix: EscapePrefixRecord[]; rec: EscapePrefixRecord } => {
+  const rec = resolutionRecord();
+  const prefix: EscapePrefixRecord[] = [...escapeAtCycle1(), rec, resolutionAct(rec, ACT_R1)];
+  return { prefix, rec };
+};
+
+test("cycle-9 F3: the resolution door NEVER throws on a stateful throwing escapeId getter at ANY throw schedule (the cycle-2 T4 'door never throws' contract rides the hoist unchanged)", () => {
+  // This exercises the exported door only, not the fold's hoisted
+  // context. The tested thresholds must all produce a door result.
+  const { prefix, rec } = c9prefix();
+  for (let K = 0; K <= 10; K++) {
+    let n = 0;
+    const hostile = { ...rec } as EscapePrefixRecord;
+    Object.defineProperty(hostile, "escapeId", {
+      get() {
+        n++;
+        if (n > K) throw new Error(`gotcha at read ${n}`);
+        return ESC1;
+      },
+    });
+    let d: { ok: boolean; errors: string[] } | undefined;
+    try {
+      d = validateResolution(hostile, prefix, OI);
+    } catch (e) {
+      assert.fail(`door THREW at throw-after-${K} (read ${n}): ${(e as Error).message} — the door must report, never crash (cycle-2 T4)`);
+    }
+    assert.notEqual(d, undefined);
+    assert.ok(Array.isArray(d.errors), `K=${K}: errors channel present`);
+  }
+});
+
+test("cycle-9 F3/F5: fold with a throwing escapeId getter — fail-closed STATE verdict (escape stays OPEN), the throw is REPORTED, and the unreadable privileged record is a BLOCKING integrity fault (never silent)", () => {
+  // K=6 is the first read count the legacy fold reported without
+  // throwing (HEAD: pairing/shape consumed reads 1-5). Post-fix the
+  // fold's own escapeId read is guarded; at this count the record is refused, the
+  // escape stays open (HEAD's verdict), and cycle-9 F3 upgrades the
+  // silent-throw window to a cited blocking fault (audit-4c F4
+  // posture: a record the log holds and cannot read must never
+  // vanish from the obligation predicate).
+  const { prefix } = c9prefix();
+  const K = 6;
+  const idx = prefix.findIndex((p) => p.kind === "scope-escape-resolution");
+  let n = 0;
+  const hostile = { ...prefix[idx]! } as EscapePrefixRecord;
+  Object.defineProperty(hostile, "escapeId", {
+    get() {
+      n++;
+      if (n > K) throw new Error("gotcha");
+      return ESC1;
+    },
+  });
+  const next = prefix.slice();
+  next[idx] = hostile;
+  let f: ReturnType<typeof foldEscapeStates>;
+  try {
+    f = foldEscapeStates(next, EP, OI);
+  } catch (e) {
+    assert.fail(`fold threw at throw-after-${K}: ${(e as Error).message}`);
+  }
+  assert.ok(f.open.length > 0, "an unreadable resolution leaves a blocking open sentinel");
+  assert.ok(!f.escapes.some((e) => e.state === "resolved"), "aborted replay must not claim a consumption");
+  assert.ok(f.errors.some((e) => /fold traversal failed/.test(e)), "the unreadable replay is reported");
+  assert.ok(f.integrityFaults.length > 0, "an unreadable privileged record is a blocking fault");
+});
+
+test("cycle-9 F1/F5: NO memo staleness — each door call re-derives from the caller's CURRENT array (`readonly` is a compile-time fiction): splice the escape out between calls and the verdict flips, restore flips it back", () => {
+  // Findings 1-2 removed the pairing + digest WeakMap memos: an
+  // answer cached across calls could serve a prefix view the caller
+  // has since rewritten. This is the executable freshness contract.
+  const { prefix, rec } = c9prefix();
+  const first = validateResolution(rec, prefix, OI);
+  assert.equal(first.ok, true, "clean prefix: the resolution passes its door");
+  const removed = prefix.filter((p) => !(p.kind === "scope-escape" && p.id === ESC1));
+  assert.ok(removed.length < prefix.length, "the escape event is really gone from the caller's array");
+  const second = validateResolution(rec, removed, OI);
+  assert.equal(second.ok, false, "freshness: the second call sees the mutation and refuses — no memo served a stale pairing/openness view");
+  const third = validateResolution(rec, prefix, OI);
+  assert.equal(third.ok, true, "freshness: restoring the array restores the verdict — the door is pure in (record, current prefix, opts), no residue between calls");
+});
+
+test("cycle-9 F5: clean-path verdicts unchanged by the hoist — fold resolves with zero errors/faults, doors ok", () => {
+  const { prefix, rec } = c9prefix();
+  const f = foldEscapeStates(prefix, EP, OI);
+  assert.equal(f.escapes.find((e) => e.escapeId === ESC1)?.state, "resolved");
+  assert.equal(f.errors.length, 0, `clean fold reports no errors, got: ${f.errors.join(" | ")}`);
+  assert.equal(f.integrityFaults.length, 0);
+  assert.equal(validateResolution(rec, prefix, OI).ok, true);
+  const wv = waiverRecord();
+  const wprefix: EscapePrefixRecord[] = [...escapeAtCycle1(), wv, waiverAct(wv, ACT_W1)];
+  assert.equal(validateWaiver(wv, wprefix, OI).ok, true, "the waiver door rides the same hoisted machinery");
+});
+
+test("cycle-9 F5: a one-shot getter is excluded with a blocking fault and leaves the escape open", () => {
+  // The first field-screening read throws: the record is excluded
+  // before the hoisted context is built. This does not test fallback.
+  const { prefix } = c9prefix();
+  const idx = prefix.findIndex((p) => p.kind === "scope-escape-resolution");
+  let n = 0;
+  const hostile = { ...prefix[idx]! } as EscapePrefixRecord;
+  Object.defineProperty(hostile, "kind", {
+    get() {
+      n++;
+      if (n === 1) throw new Error("one-shot kind");
+      return "scope-escape-resolution";
+    },
+  });
+  const next = prefix.slice();
+  next[idx] = hostile;
+  let f: ReturnType<typeof foldEscapeStates>;
+  try {
+    f = foldEscapeStates(next, EP, OI);
+  } catch (e) {
+    assert.fail(`fold threw on a one-shot getter: ${(e as Error).message}`);
+  }
+  assert.ok(f.open.length > 0, "incomplete replay returns a blocking open sentinel");
+  assert.ok(!f.escapes.some((e) => e.state === "resolved"));
+  assert.ok(f.integrityFaults.length > 0, "exclusion is a BLOCKING fault, never silent (cycle-2 T4 doctrine)");
+});
+
+test("fold refuses late throwing record getters without leaking partial consumption", () => {
+  for (const key of ["kind", "id", "escapeId", "episodeId"] as const) {
+    for (let threshold = 0; threshold <= 20; threshold++) {
+      const { prefix, rec } = c9prefix();
+      const hostile = { ...rec };
+      const value = rec[key];
+      let reads = 0;
+      let threw = false;
+      Object.defineProperty(hostile, key, { enumerable: true, get() {
+        if (++reads > threshold) { threw = true; throw new Error("late getter"); }
+        return value;
+      } });
+      prefix[1] = hostile;
+      const result = foldEscapeStates(prefix, EP, OI);
+      if (threw) {
+        assert.ok(result.integrityFaults.length || result.open.length,
+          `${key} threshold ${threshold}: a failed read must not yield a clean close`);
+        assert.ok(!result.escapes.some((entry) => entry.state === "resolved"),
+          `${key} threshold ${threshold}: aborted replay must not consume`);
+      }
+    }
+  }
+});
+
+test("digest rederivation observes mutation of the same payload", () => {
+  const payload = { escapeId: ESC1 };
+  const first = ownerActPayloadDigest("scope-escape-waiver", payload);
+  payload.escapeId = ESC2;
+  assert.notEqual(ownerActPayloadDigest("scope-escape-waiver", payload), first);
+  assert.equal(ownerActPayloadDigest("scope-escape-waiver", payload),
+    ownerActPayloadDigest("scope-escape-waiver", { escapeId: ESC2 }));
+});
+
+test("recompute preserves transient before-fold traversal refusal as unknown validity", () => {
+  const { prefix, rec } = c9prefix();
+  let reads = 0;
+  let threw = false;
+  const hostile = { ...rec };
+  Object.defineProperty(hostile, "id", { enumerable: true, get() {
+    if (++reads === 2) { threw = true; throw new Error("once"); }
+    return RES1;
+  } });
+  prefix[1] = hostile;
+  const result = authorityRecompute(prefix, EP, { isInvalid: () => false });
+  assert.ok(threw);
+  assert.ok(result.before.integrityFaults.some((f) => f.reason.includes("fold traversal failed")));
+  assert.ok(result.after.integrityFaults.length > 0, "before refusal must block after even when later reads succeed");
+  assert.ok(result.unknownValidity?.checkedRecordIds.includes("fold-traversal-refusal"));
+  assert.deepEqual(result.reopened, []);
+  assert.equal(result.disprovenAuthority, false);
+  assert.equal(result.faultReport, null);
+});
+
+test("recompute does not throw on persistent classification getters and carries unknown validity", () => {
+  for (const key of ["kind", "episodeId", "op"] as const) {
+    const record: EscapePrefixRecord = { kind: "owner-act", id: ACT_R1, ts: 201, episodeId: EP, op: "scope-escape-resolution" };
+    Object.defineProperty(record, key, { get() { throw new Error("unreadable"); } });
+    const result = authorityRecompute([record], EP, { isInvalid: () => false });
+    assert.ok(result.unknownValidity, `${key} must be unknown, not silently skipped`);
+    assert.ok(result.after.integrityFaults.length, `${key} must block`);
+    assert.equal(result.faultReport, null);
+  }
+});
+
+test("recompute carries an after-fold traversal refusal without inventing a disproven authority", () => {
+  const { prefix, rec } = c9prefix();
+  let poison = false;
+  let poisonedReads = 0;
+  const hostile = { ...rec };
+  Object.defineProperty(hostile, "id", { enumerable: true, get() {
+    if (poison && ++poisonedReads > 1) throw new Error("after fold");
+    return RES1;
+  } });
+  prefix[1] = hostile;
+  const result = authorityRecompute(prefix, EP, { isInvalid: (r) => {
+    if (r === hostile) poison = true;
+    return false;
+  } });
+  assert.ok(result.after.integrityFaults.length);
+  assert.ok(result.unknownValidity?.checkedRecordIds.includes("fold-traversal-refusal"));
+  assert.deepEqual(result.reopened, []);
+  assert.equal(result.disprovenAuthority, false);
+});
+
+test("recompute retains a transient first-screening field failure", () => {
+  const { prefix, rec } = c9prefix();
+  let reads = 0;
+  const hostile = { ...rec };
+  Object.defineProperty(hostile, "id", { enumerable: true, get() {
+    if (++reads === 1) throw new Error("first screening read");
+    return RES1;
+  } });
+  prefix[1] = hostile;
+  const result = authorityRecompute(prefix, EP, { isInvalid: () => false });
+  assert.ok(result.before.integrityFaults.some((f) => f.reason.includes("unreadable field")));
+  assert.ok(result.after.integrityFaults.length > 0);
+  assert.ok(result.unknownValidity?.checkedRecordIds.includes("fold-traversal-refusal"));
+  assert.equal(result.after.ownerIdentityVerified, false);
+  assert.deepEqual(result.reopened, []);
+  assert.equal(result.faultReport, null);
+});
+
+test("recompute retains a transient after-screening failure and proven invalidity", () => {
+  const { prefix, rec } = c9prefix();
+  let armed = false;
+  let threw = false;
+  const hostile = { ...rec };
+  Object.defineProperty(hostile, "id", { enumerable: true, get() {
+    if (armed && !threw) { threw = true; throw new Error("after screening"); }
+    return RES1;
+  } });
+  prefix[1] = hostile;
+  const result = authorityRecompute(prefix, EP, { isInvalid: (r) => {
+    if (r === hostile) { armed = true; return false; }
+    return r.id === ACT_R1;
+  } });
+  assert.ok(threw);
+  assert.ok(result.after.integrityFaults.length > 0);
+  assert.ok(result.unknownValidity?.checkedRecordIds.includes("fold-traversal-refusal"));
+  assert.deepEqual(result.reopened, []);
+  assert.ok(result.invalidRecordIds.includes(ACT_R1));
+  assert.equal(result.disprovenAuthority, true);
+  assert.deepEqual(result.faultReport?.reopenedEscapeIds, []);
+});
+
+test("one-shot resolution escapeId failures never become recompute proof", () => {
+  for (let failureAt = 1; failureAt <= 40; failureAt++) {
+    const { prefix, rec } = c9prefix();
+    let reads = 0;
+    let threw = false;
+    const hostile = { ...rec };
+    Object.defineProperty(hostile, "escapeId", { enumerable: true, get() {
+      if (++reads === failureAt) { threw = true; throw new Error("once"); }
+      return ESC1;
+    } });
+    prefix[1] = hostile;
+    const result = authorityRecompute(prefix, EP, { isInvalid: () => false });
+    if (threw) {
+      assert.ok(result.unknownValidity, `read ${failureAt}: refusal must survive retry`);
+      assert.ok(result.after.integrityFaults.length > 0, `read ${failureAt}: after must block`);
+      assert.equal(result.disprovenAuthority, false, `read ${failureAt}: failed read proves no forgery`);
+      assert.deepEqual(result.reopened, [], `read ${failureAt}: failed replay proves no reopening`);
+      assert.equal(result.faultReport, null);
+    }
+  }
+});
+
+test("one-shot resolution and act field failures never become recompute proof", () => {
+  const fields: Array<["res" | "act", string]> = [
+    ["res", "note"], ["act", "payload"], ["act", "payloadDigest"], ["act", "op"], ["act", "effectRecordIds"],
+  ];
+  for (const [owner, key] of fields) {
+    for (let failureAt = 1; failureAt <= 30; failureAt++) {
+      const { prefix } = c9prefix();
+      const idxAct = prefix.findIndex((p) => p.kind === "owner-act");
+      const idxRes = prefix.findIndex((p) => p.kind === "scope-escape-resolution");
+      const idx = owner === "res" ? idxRes : idxAct;
+      const original = prefix[idx]!;
+      let reads = 0;
+      let threw = false;
+      const hostile = { ...original } as EscapePrefixRecord;
+      const value = (original as unknown as Record<string, unknown>)[key];
+      Object.defineProperty(hostile, key, { enumerable: true, get() {
+        if (++reads === failureAt) { threw = true; throw new Error("once"); }
+        return value;
+      } });
+      prefix[idx] = hostile;
+      const result = authorityRecompute(prefix, EP, { isInvalid: () => false });
+      if (threw) {
+        const tag = `${owner}.${key} read ${failureAt}`;
+        assert.ok(result.unknownValidity, `${tag}: refusal must survive retry`);
+        assert.ok(result.after.integrityFaults.length > 0, `${tag}: after must block`);
+        assert.equal(result.disprovenAuthority, false, `${tag}: failed read proves no forgery`);
+        assert.deepEqual(result.reopened, [], `${tag}: failed replay proves no reopening`);
+        assert.equal(result.faultReport, null, `${tag}: no faultReport`);
+      }
+    }
+  }
+});
+
+test("spoofed CanonError from a hostile getter is UNKNOWN, never a digest mismatch proof (snapshot + instanceof)", () => {
+  const { prefix } = c9prefix();
+  const idx = prefix.findIndex((p) => p.kind === "owner-act");
+  const original = prefix[idx] as unknown as Record<string, unknown>;
+  const stored = original.payload;
+  for (let failureAt = 1; failureAt <= 12; failureAt++) {
+    let reads = 0;
+    const hostile = { ...original } as Record<string, unknown>;
+    Object.defineProperty(hostile, "payload", { enumerable: true, get() {
+      if (++reads === failureAt) throw { name: "CanonError" };
+      return stored;
+    } });
+    const p = prefix.slice();
+    p[idx] = hostile as unknown as EscapePrefixRecord;
+    const result = authorityRecompute(p, EP, { isInvalid: () => false });
+    if (reads >= failureAt) {
+      assert.ok(result.unknownValidity, `read ${failureAt}: spoofed CanonError must be unknown`);
+      assert.equal(result.disprovenAuthority, false, `read ${failureAt}: no forgery proof from a spoof`);
+      assert.deepEqual(result.reopened, [], `read ${failureAt}: no reopening from a spoof`);
+    }
+  }
+});
+
+test("validateEscapeActConsumption never throws on an unreadable act payload — it reports ok:false", () => {
+  const { prefix } = c9prefix();
+  const idx = prefix.findIndex((p) => p.kind === "owner-act");
+  const hostile = { ...(prefix[idx] as unknown as Record<string, unknown>) };
+  Object.defineProperty(hostile, "payload", { enumerable: true, get() { throw new Error("getter"); } });
+  const p = prefix.slice();
+  p[idx] = hostile as unknown as EscapePrefixRecord;
+  let out: { ok: boolean; errors: string[] } | undefined;
+  assert.doesNotThrow(() => { out = validateEscapeActConsumption(p, EP); });
+  assert.equal(out?.ok, false, "unreadable act payload is refused, not asserted clean");
+});
+
+test("nested payload getters: a throw in any act payload field is never a false disproof", () => {
+  for (const field of ["taskId", "decision", "authId", "escapeId", "noteDigest"]) {
+    for (let failureAt = 1; failureAt <= 8; failureAt++) {
+      const { prefix } = c9prefix();
+      const idx = prefix.findIndex((p) => p.kind === "owner-act");
+      const original = prefix[idx] as unknown as { payload: Record<string, unknown> };
+      const payload = { ...original.payload };
+      let reads = 0;
+      Object.defineProperty(payload, field, { enumerable: true, get() {
+        if (++reads === failureAt) throw new Error("once");
+        return original.payload[field];
+      } });
+      const hostile = { ...original, payload } as unknown as EscapePrefixRecord;
+      const p = prefix.slice();
+      p[idx] = hostile;
+      const result = authorityRecompute(p, EP, { isInvalid: () => false });
+      if (reads >= failureAt) {
+        assert.equal(result.disprovenAuthority, false, `${field} read ${failureAt}`);
+        assert.deepEqual(result.reopened, [], `${field} read ${failureAt}`);
+      }
+    }
+  }
+});
+
+test("digest snapshot retains own __proto__ keys including nested keys", () => {
+  const rec = resolutionRecord();
+  const payload = JSON.parse('{"__proto__":{"nested":true},"nested":{"__proto__":"value"}}') as Record<string, unknown>;
+  const act = resolutionAct(rec, ACT_R1, { payload });
+  assert.equal(ownerActDigestValid(act), true, "snapshot must derive the same digest as canonicalizing the original");
+  const tampered = JSON.parse('{"__proto__":{"nested":false},"nested":{"__proto__":"value"}}') as Record<string, unknown>;
+  assert.equal(ownerActDigestValid({ ...act, payload: tampered }), false);
+});
+
+test("consumption validator refuses one-shot field failures without throwing", () => {
+  for (const owner of ["escape", "resolution", "act"] as const) {
+    for (const field of ["id", "kind", "episodeId", ...(owner === "act" ? ["op", "effectRecordIds", "payload", "payloadDigest"] : [])]) {
+      let hits = 0;
+      for (let failureAt = 1; failureAt <= 30; failureAt++) {
+        const { prefix } = c9prefix();
+        const index = owner === "escape" ? 0 : owner === "resolution" ? 1 : 2;
+        const original = prefix[index]!;
+        const value = (original as unknown as Record<string, unknown>)[field];
+        const hostile = { ...original };
+        let reads = 0, hit = false;
+        Object.defineProperty(hostile, field, { enumerable: true, get() {
+          if (++reads === failureAt) { hit = true; throw new Error("one-shot read"); }
+          return value;
+        } });
+        prefix[index] = hostile;
+        const result = validateEscapeActConsumption(prefix, EP);
+        if (hit) {
+          hits++;
+          assert.equal(result.ok, false, `${owner}.${field} read ${failureAt}`);
+          assert.ok(result.errors.length > 0);
+        }
+      }
+      assert.ok(hits > 0, `${owner}.${field} was not exercised`);
+    }
+  }
+});
+
+test("two noncanonical duplicate privileged records are not identical redelivery", () => {
+  const rec = resolutionRecord();
+  const first = { ...rec, extra: NaN } as EscapePrefixRecord;
+  const second = { ...rec, extra: undefined } as EscapePrefixRecord;
+  const result = foldEscapeStates([...escapeAtCycle1(), first, second], EP, OI);
+  assert.ok(result.integrityFaults.some((fault) => /divergent|different contents/.test(fault.reason)), JSON.stringify(result.integrityFaults));
+});
+
+test("act digest validation agrees with canonical depth boundary", () => {
+  const rec = resolutionRecord();
+  const nested = (depth: number): unknown => {
+    let v: unknown = "leaf";
+    for (let i = 0; i < depth; i++) v = { x: v };
+    return v;
+  };
+  for (const depth of [64, 65, 255, 256]) {
+    const payload = nested(depth);
+    const act = { ...resolutionAct(rec, ACT_R1), payload,
+      payloadDigest: ownerActPayloadDigest("scope-escape-resolution", payload) };
+    assert.equal(ownerActDigestValid(act), true, `depth ${depth}`);
+  }
+  const tooDeep = nested(257);
+  assert.throws(() => ownerActPayloadDigest("scope-escape-resolution", tooDeep));
+  assert.equal(ownerActDigestValid({ ...resolutionAct(rec, ACT_R1), payload: tooDeep }), false);
+});
+
+test("act digest and canonicalizer ignore overridden array forEach", () => {
+  const rec = resolutionRecord();
+  const payload = [1, 2];
+  Object.defineProperty(payload, "forEach", { get() { throw new Error("forEach called"); } });
+  const digest = ownerActPayloadDigest("scope-escape-resolution", payload);
+  assert.equal(digest, ownerActPayloadDigest("scope-escape-resolution", [1, 2]));
+  assert.equal(ownerActDigestValid({ ...resolutionAct(rec, ACT_R1), payload, payloadDigest: digest }), true);
+});
+
+test("stateful arrays follow the same captured-length traversal for digest and validation", () => {
+  const make = (): number[] => {
+    let reads = 0;
+    return new Proxy([1, 2], { get(target, key, receiver) {
+      if (key === "length") return ++reads === 1 ? 1 : 2;
+      return Reflect.get(target, key, receiver);
+    } });
+  };
+  const op = "scope-escape-resolution";
+  const digest = ownerActPayloadDigest(op, make());
+  assert.equal(digest, ownerActPayloadDigest(op, [1]));
+  const act = { ...resolutionAct(resolutionRecord(), ACT_R1), payload: make(), payloadDigest: digest };
+  assert.equal(ownerActDigestValid(act), true);
+});
+
+test("array mutation during element access is refused consistently", () => {
+  const make = (): number[] => {
+    const values = [1, 2];
+    Object.defineProperty(values, "0", { get() { values.length = 1; return 1; }, configurable: true });
+    return values;
+  };
+  const op = "scope-escape-resolution";
+  assert.throws(() => ownerActPayloadDigest(op, make()), /sparse array/);
+  const act = { ...resolutionAct(resolutionRecord(), ACT_R1), payload: make() };
+  assert.equal(ownerActDigestValid(act), false);
+});
+
+test("throwing array traps refuse validation rather than escape", () => {
+  for (const trap of ["length", "index", "hasOwn"]) {
+    const payload = new Proxy([1, 2], {
+      get(target, key, receiver) {
+        if ((trap === "length" && key === "length") || (trap === "index" && key === "0")) throw new Error(trap);
+        return Reflect.get(target, key, receiver);
+      },
+      getOwnPropertyDescriptor(target, key) {
+        if (trap === "hasOwn" && key === "0") throw new Error(trap);
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+    });
+    const act = { ...resolutionAct(resolutionRecord(), ACT_R1), payload };
+    assert.doesNotThrow(() => ownerActDigestValid(act));
+    assert.equal(ownerActDigestValid(act), false, trap);
+  }
+});
+
+test("act digest validation shares canonical object getter order", () => {
+  const make = (): Record<string, unknown> => {
+    let reads = 0;
+    const value: Record<string, unknown> = {};
+    Object.defineProperty(value, "z", { enumerable: true, get() { return ++reads; } });
+    Object.defineProperty(value, "a", { enumerable: true, get() { return ++reads; } });
+    return value;
+  };
+  const op = "scope-escape-resolution";
+  const digest = ownerActPayloadDigest(op, make());
+  assert.equal(ownerActDigestValid({ ...resolutionAct(resolutionRecord(), ACT_R1), payload: make(), payloadDigest: digest }), true);
+});
+
+test("array validation does not access the array prototype", () => {
+  const make = (): number[] => new Proxy([1, 2], { getPrototypeOf() { throw new Error("prototype"); } });
+  const op = "scope-escape-resolution";
+  const digest = ownerActPayloadDigest(op, make());
+  assert.equal(ownerActDigestValid({ ...resolutionAct(resolutionRecord(), ACT_R1), payload: make(), payloadDigest: digest }), true);
+});
+
+test("a getter throwing an actual CanonError remains unknown in recompute", () => {
+  const { prefix } = c9prefix();
+  const act = prefix[2]!;
+  const payload = { ...(act.payload as Record<string, unknown>) };
+  let calls = 0;
+  Object.defineProperty(payload, "taskId", { enumerable: true, get() {
+    if (++calls === 2) throw new CanonError("malformed", "hostile getter");
+    return TASK_A;
+  } });
+  prefix[2] = { ...act, payload };
+  const result = authorityRecompute(prefix, EP, { isInvalid: () => false });
+  assert.ok(calls >= 2);
+  assert.ok(result.unknownValidity);
+  assert.equal(result.disprovenAuthority, false);
+  assert.deepEqual(result.reopened, []);
+});
+
+test("invalid proxy array lengths are never coerced and replay remains unknown", () => {
+  for (const value of [
+    { [Symbol.toPrimitive]() { throw new CanonError("malformed", "hostile coercion"); } },
+    { [Symbol.toPrimitive]() { return 0; } },
+    "2", NaN, Infinity, -1, 1.5, 0x1_0000_0000,
+  ]) {
+    let coerced = false;
+    const length = typeof value === "object" && value !== null
+      ? new Proxy(value, { get(target, key, receiver) { if (key === Symbol.toPrimitive) coerced = true; return Reflect.get(target, key, receiver); } })
+      : value;
+    const payload = new Proxy([1, 2], { get(target, key, receiver) {
+      return key === "length" ? length : Reflect.get(target, key, receiver);
+    } });
+    assert.throws(() => ownerActPayloadDigest("scope-escape-resolution", payload), TypeError);
+    assert.equal(coerced, false);
+    const { prefix } = c9prefix();
+    const act = prefix[2]!;
+    // A nested array is reached by digest derivation while retaining the
+    // valid resolution payload shape for the before-fold pairing.
+    const originalPayload = act.payload as Record<string, unknown>;
+    prefix[2] = { ...act, payload: { ...originalPayload, taskId: payload } };
+    const result = authorityRecompute(prefix, EP, { isInvalid: () => false });
+    assert.ok(result.unknownValidity, `invalid length ${typeof value}`);
+    assert.equal(result.disprovenAuthority, false);
+    assert.deepEqual(result.reopened, []);
+  }
 });

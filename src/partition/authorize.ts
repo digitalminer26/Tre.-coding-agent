@@ -767,6 +767,23 @@ export const OWNER_ACT_DIGEST_VERSION = "tre-owner-act/1";
  * — the `canon.ts` canonicalizer underneath (NFC, byte-ordered keys,
  * the closed numeric domain), the op in the domain-separation so two
  * ops with equal payloads never collide.
+ *
+ * cycle-9 terra audit FIX (finding 2 BLOCKER): a WeakMap digest memo
+ * keyed on payload object IDENTITY returns the OLD digest forever
+ * once a caller mutates the payload in place (REPRO transcripted
+ * twice: d(op,p) still equals the pre-mutation digest while
+ * d(op,{...p}) — the true digest of the current content — differs;
+ * the cached value no longer corresponds to p, for the lifetime of
+ * p, and a getter that would now throw skips re-derivation too). The
+ * append-only chain makes mutation *detectable after the fact*,
+ * which is NOT the same as making an identity cache sound HERE: this
+ * function is itself the re-derivation other checks use to disprove
+ * tampering. Identity is not a sound cache key for a content-derived
+ * digest, so the memo is REMOVED — re-derivation per call, exactly
+ * as HEAD. The fold's quadratic-digest cost is removed instead by
+ * the hoisted door context pairing ONCE per fold
+ * ({@link buildFoldDoorContext} in escapes.ts), not by caching
+ * across caller-mutable identities.
  */
 export function ownerActPayloadDigest(op: string, payload: unknown): string {
   return sha256Hex(`${OWNER_ACT_DIGEST_VERSION}\n${op}\n${canonicalValue(payload)}`);
