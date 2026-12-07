@@ -3134,3 +3134,45 @@ test("invalid proxy array lengths are never coerced and replay remains unknown",
     assert.deepEqual(result.reopened, []);
   }
 });
+
+/* ================= cycle-14 terra audit (MAJOR) ===================== */
+
+test("gr-i cycle-14: a throwing `id` GETTER on a prefix record never escapes raw and never launders freshness — every mint door (buildEscapeEvent / buildResolutionRecord / buildWaiverRecord / constructResolutionAct / constructWaiverAct) refuses with EscapeArgsError(\"duplicate-record-id\") citing the unreadable id, while a genuine duplicate keeps its own message and a clean prefix still builds (non-vacuity)", () => {
+  // Reproduced pre-fix (cycle-14 terra, MAJOR): the duplicate-id
+  // scan read `r.id` directly on the safe VIEW — the container was
+  // walked but the FIELD read was unguarded, so a hostile getter
+  // escaped as an arbitrary thrown value (out of the builder's
+  // documented EscapeArgsError posture). A naive guarded read in
+  // turn would degrade the unreadable id to non-collision —
+  // fail-OPEN: "freshness proven" over evidence the module could
+  // not read. The doctrine now: an unreadable id on ANY prefix
+  // record makes the candidate's freshness UNPROVABLE, and the
+  // builder refuses exactly as it would for a duplicate.
+  const hostileId = { get id() { throw new Error("id trap"); } } as unknown as EscapePrefixRecord;
+  const trapDoor = (fn: () => unknown, label: string) =>
+    assert.throws(fn, (e: unknown) => e instanceof EscapeArgsError && e.code === "duplicate-record-id" && /unreadable/.test((e as Error).message), `${label}: must refuse via the documented door citing the unreadable id — never the raw trap`);
+
+  trapDoor(() => buildEscapeEvent({ id: ulid("E5D1"), ts: 400, episodeId: EP }, { cycle: 2, taskId: TASK_A, authId: AUTH_A, paths: ["p"], evidenceRef: "e" }, [hostileId]), "buildEscapeEvent");
+  trapDoor(() => buildResolutionRecord({ id: ulid("R3D1"), ts: 401, episodeId: EP }, { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, authority: TTY, note: "n" }, [hostileId]), "buildResolutionRecord");
+  trapDoor(() => buildWaiverRecord({ id: ulid("W4D1"), ts: 402, episodeId: EP }, { escapeId: ESC1, authority: TTY }, [hostileId]), "buildWaiverRecord");
+  trapDoor(() => constructResolutionAct({ id: ulid("ACD1"), ts: 403, episodeId: EP, channel: TTY, sessionRef: null }, RES1, { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, note: "n" }, [hostileId]), "constructResolutionAct");
+  trapDoor(() => constructWaiverAct({ id: ulid("ACW1"), ts: 404, episodeId: EP, channel: TTY, sessionRef: null }, WVR1, ESC1, [hostileId]), "constructWaiverAct");
+
+  // A throwing getter DEEP in the prefix (position 3) is still
+  // evidence-integrity failure for EVERY candidate: freshness needs
+  // the WHOLE prefix, not just the visible ids.
+  const deep = [...escapeAtCycle1()];
+  deep.splice(3, 0, hostileId);
+  trapDoor(() => buildEscapeEvent({ id: ulid("E5D2"), ts: 405, episodeId: EP }, { cycle: 9, taskId: TASK_A, authId: AUTH_A, paths: ["p"], evidenceRef: "e" }, deep), "mid-prefix hostile id");
+
+  // Non-vacuity 1: a genuine duplicate STILL refuses with the
+  // duplicate message (the unreadable branch did not swallow it).
+  assert.throws(
+    () => buildEscapeEvent({ id: ESC1, ts: 406, episodeId: EP }, { cycle: 2, taskId: TASK_A, authId: AUTH_A, paths: ["p"], evidenceRef: "e" }, escapeAtCycle1()),
+    (e: unknown) => e instanceof EscapeArgsError && e.code === "duplicate-record-id" && /already exists/.test((e as Error).message),
+    "a real duplicate keeps its refusal",
+  );
+  // Non-vacuity 2: a fresh id over a CLEAN prefix still mints.
+  const built = buildEscapeEvent({ id: ulid("E5D9"), ts: 407, episodeId: EP }, { cycle: 5, taskId: TASK_A, authId: AUTH_A, paths: ["p"], evidenceRef: "e" }, escapeAtCycle1());
+  assert.equal(built.id, ulid("E5D9"), "clean prefix: the door is unaffected");
+});

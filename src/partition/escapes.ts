@@ -3794,6 +3794,24 @@ export interface EscapeEventFields {
 /** The envelope+fields of a durable escape event; the builder throws
  * (never mints) on a fresh-id/field violation, then
  * {@link validateEscapeRecord} re-passes over the result. */
+/** Cycle-14 terra audit (MAJOR): the four mint doors' duplicate-id
+ * scan read `r.id` directly on readablePrefix's SAFE view — the
+ * container is walked but the FIELD read was unguarded, so a
+ * throwing `id` getter escaped as an arbitrary thrown value (the
+ * builders' documented refusal is EscapeArgsError, never a raw
+ * trap) and a naive guarded read would degrade an unreadable id to
+ * non-collision (fail-open: freshness "proven" over an unreadable
+ * id). A candidate's unreadable id is NEVER evidence of freshness:
+ * it is reported as a refusal the same way a duplicate is. */
+function duplicateIdSeen(records: readonly EscapePrefixRecord[], id: string): "fresh" | "duplicate" | "unreadable-id" {
+  for (const r of records) {
+    const rid = getField(r, "id");
+    if (rid === UNREADABLE_FIELD) return "unreadable-id";
+    if (rid === id) return "duplicate";
+  }
+  return "fresh";
+}
+
 export function buildEscapeEvent(
   env: EscapeEnv,
   fields: EscapeEventFields,
@@ -3819,7 +3837,8 @@ export function buildEscapeEvent(
   // its documented refusal path) and mints nothing on evidence it
   // could not read: fail closed, reported, never a raw trap escape.
   if (readablePrefixView.faulted) throw new EscapeArgsError("prefix-unscannable", `prefix container is unscannable (a hostile length/filter/indexed-read/iterator trap threw) — the builder refuses to mint on evidence it cannot read (audit-4c4 container-trap; docs/11 §14.12.3 posture)`);
-  if (readablePrefixView.records.some((r) => r.id === env.id)) throw new EscapeArgsError("duplicate-record-id", `id "${env.id}" already exists in the prefix`); // audit-4c4
+  const dup = duplicateIdSeen(readablePrefixView.records, env.id);
+  if (dup !== "fresh") throw new EscapeArgsError("duplicate-record-id", dup === "duplicate" ? `id "${env.id}" already exists in the prefix` : `a prefix record's id is unreadable (throwing getter) — freshness of "${env.id}" cannot be proven; the builder refuses (cycle-14 audit, docs/11 §14.12.3)`); // audit-4c4 + cycle-14
   if (!Number.isInteger(fields.cycle) || fields.cycle < 0) throw new EscapeArgsError("bad-field", "cycle must be a non-negative integer");
   if (fields.taskId === "" || fields.authId === "" || fields.evidenceRef === "") throw new EscapeArgsError("bad-field", "taskId/authId/evidenceRef are required non-empty strings");
   if (fields.paths.length === 0 || !fields.paths.every((p) => typeof p === "string" && p !== "")) throw new EscapeArgsError("bad-field", "paths must be a non-empty array of non-empty strings");
@@ -4050,7 +4069,8 @@ export function buildResolutionRecord(
   // its documented refusal path) and mints nothing on evidence it
   // could not read: fail closed, reported, never a raw trap escape.
   if (readablePrefixView.faulted) throw new EscapeArgsError("prefix-unscannable", `prefix container is unscannable (a hostile length/filter/indexed-read/iterator trap threw) — the builder refuses to mint on evidence it cannot read (audit-4c4 container-trap; docs/11 §14.12.3 posture)`);
-  if (readablePrefixView.records.some((r) => r.id === env.id)) throw new EscapeArgsError("duplicate-record-id", `id "${env.id}" already exists in the prefix`); // audit-4c4
+  const dup = duplicateIdSeen(readablePrefixView.records, env.id);
+  if (dup !== "fresh") throw new EscapeArgsError("duplicate-record-id", dup === "duplicate" ? `id "${env.id}" already exists in the prefix` : `a prefix record's id is unreadable (throwing getter) — freshness of "${env.id}" cannot be proven; the builder refuses (cycle-14 audit, docs/11 §14.12.3)`); // audit-4c4 + cycle-14
   const rec = {
     kind: "scope-escape-resolution" as const,
     schema: ENVELOPE_SCHEMA,
@@ -4095,7 +4115,8 @@ export function buildWaiverRecord(
   // its documented refusal path) and mints nothing on evidence it
   // could not read: fail closed, reported, never a raw trap escape.
   if (readablePrefixView.faulted) throw new EscapeArgsError("prefix-unscannable", `prefix container is unscannable (a hostile length/filter/indexed-read/iterator trap threw) — the builder refuses to mint on evidence it cannot read (audit-4c4 container-trap; docs/11 §14.12.3 posture)`);
-  if (readablePrefixView.records.some((r) => r.id === env.id)) throw new EscapeArgsError("duplicate-record-id", `id "${env.id}" already exists in the prefix`); // audit-4c4
+  const dup = duplicateIdSeen(readablePrefixView.records, env.id);
+  if (dup !== "fresh") throw new EscapeArgsError("duplicate-record-id", dup === "duplicate" ? `id "${env.id}" already exists in the prefix` : `a prefix record's id is unreadable (throwing getter) — freshness of "${env.id}" cannot be proven; the builder refuses (cycle-14 audit, docs/11 §14.12.3)`); // audit-4c4 + cycle-14
   const rec = {
     kind: "scope-escape-waiver" as const,
     schema: ENVELOPE_SCHEMA,
@@ -4124,5 +4145,6 @@ function requireFreshAct(env: OwnerActEnv, prefix: readonly EscapePrefixRecord[]
   // unknowable ⇒ the act builder refuses (documented throw path),
   // mints nothing, and the trap never escapes raw (fail closed).
   if (readablePrefixView.faulted) throw new EscapeArgsError("prefix-unscannable", `prefix container is unscannable (a hostile length/filter/indexed-read/iterator trap threw) — the act builder refuses to mint on evidence it cannot read (audit-4c4 container-trap; docs/11 §14.12.3 posture)`);
-  if (readablePrefixView.records.some((r) => r.id === env.id)) throw new EscapeArgsError("duplicate-record-id", `act id "${env.id}" already exists in the prefix`); // audit-4c4
+  const dup = duplicateIdSeen(readablePrefixView.records, env.id);
+  if (dup !== "fresh") throw new EscapeArgsError("duplicate-record-id", dup === "duplicate" ? `act id "${env.id}" already exists in the prefix` : `a prefix record's id is unreadable (throwing getter) — freshness of act id "${env.id}" cannot be proven; the act builder refuses (cycle-14 audit, docs/11 §14.12.3)`); // audit-4c4 + cycle-14
 }
