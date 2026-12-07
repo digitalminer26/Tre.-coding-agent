@@ -498,6 +498,35 @@ test("canonicalValue enforces the UTF-8 byte cap incrementally at its exact boun
   assert.throws(() => canonicalValue(["x".repeat(CANON_MAX_BYTES - 4), 0]), (e: unknown) => e instanceof CanonError && e.code === "over-cap");
 });
 
+test("cycle-11 terra: a far-over-cap string/key refuses with ZERO character work (no NFC, no surrogate scan before the cap)", () => {
+  // Pre-fix, a 20 MiB string ran the lone-surrogate regex and a full
+  // NFC normalization to completion BEFORE the byte cap fired —
+  // unbounded work the 1 MiB cap was supposed to bound. The O(1)
+  // lower-bound pre-check (NFC output >= ceil(units/2) bytes, +2
+  // quotes) must refuse it while NEVER calling String#normalize.
+  const original = String.prototype.normalize;
+  let normalizeCalls = 0;
+  let scannedLength = -1;
+  (String.prototype as unknown as { normalize: (f?: string) => string }).normalize = function (this: string, ...args: unknown[]) {
+    normalizeCalls++;
+    scannedLength = this.length;
+    return (original as (f?: string) => string).apply(this, args as []);
+  };
+  try {
+    assert.throws(() => canonicalValue("x".repeat(20 * CANON_MAX_BYTES)), (e: unknown) => e instanceof CanonError && e.code === "over-cap");
+    assert.equal(normalizeCalls, 0, "over-cap string must refuse before ANY NFC normalization");
+    assert.throws(() => canonicalValue({ ["k".repeat(3 * CANON_MAX_BYTES)]: 1 }), (e: unknown) => e instanceof CanonError && e.code === "over-cap");
+    assert.equal(normalizeCalls, 0, "over-cap object key must refuse before ANY NFC normalization");
+    // Non-vacuity: an under-cap string STILL normalizes (the counter
+    // is live and the fix does not refuse everything pre-emptively).
+    assert.equal(canonicalValue("e\u0301"), '"é"');
+    assert.equal(normalizeCalls, 1);
+    assert.equal(scannedLength, 2);
+  } finally {
+    String.prototype.normalize = original;
+  }
+});
+
 test("oversized proxy array is refused before any index operation", () => {
   let touched = 0;
   const array = new Proxy([], {

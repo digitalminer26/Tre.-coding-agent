@@ -553,13 +553,26 @@ export function canonicalValue(value: unknown, guardRead: <T>(read: () => T) => 
       return;
     }
     if (typeof v === "string") {
+      // Cycle-11 audit (MAJOR): the surrogate scan and NFC below are
+      // O(length) — on a huge untrusted string they ran to
+      // completion BEFORE the byte-cap check, defeating the "bounded
+      // work before the cap" claim. O(1) pre-check first: NFC never
+      // emits fewer than ceil(units/2) UTF-8 bytes (each composed
+      // pair consumes >=2 input units for >=1 byte out; every other
+      // unit >=1 byte), plus the two quotes — so a string longer
+      // than twice the remaining budget is provably over-cap with
+      // zero character work.
+      const remaining = CANON_MAX_BYTES - bytes;
+      if (Math.ceil(v.length / 2) + 2 > remaining) {
+        throw new CanonError("over-cap", "canonical string exceeds the byte limit");
+      }
       if (/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(v)) {
         throw new CanonError("lone-surrogate", "unpaired surrogate in string");
       }
       const normalized = v.normalize("NFC");
       // Escaping cannot shrink UTF-8 bytes; reject before building a
       // potentially much larger escaped representation.
-      if (Buffer.byteLength(normalized, "utf8") + 2 > CANON_MAX_BYTES - bytes) {
+      if (Buffer.byteLength(normalized, "utf8") + 2 > remaining) {
         throw new CanonError("over-cap", "canonical string exceeds the byte limit");
       }
       append(escapeString(normalized));
@@ -639,6 +652,16 @@ export function canonicalValue(value: unknown, guardRead: <T>(read: () => T) => 
         // refused with `lone-surrogate`).
         if (/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(k)) {
           throw new CanonError("lone-surrogate", "unpaired surrogate in object key");
+        }
+        // Cycle-11 audit (MAJOR, same doctrine as the string-value
+        // branch): the per-key lower-bound check below only fires
+        // AFTER this key's O(k) surrogate scan + NFC; one giant key
+        // did unbounded work before the cap. O(1) pre-check first —
+        // NFC output bytes >= ceil(units/2), so a key whose half
+        // length alone exhausts the remaining budget is provably
+        // over-cap with zero character work.
+        if (Math.ceil(k.length / 2) > CANON_MAX_BYTES - bytes) {
+          throw new CanonError("over-cap", "canonical object keys exceed the byte limit");
         }
         const nfc = k.normalize("NFC");
         keyLowerBound += Buffer.byteLength(nfc, "utf8");
