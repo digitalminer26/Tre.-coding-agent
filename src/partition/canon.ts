@@ -92,6 +92,19 @@ const MAX_SCALED = MAX_INT;
 export const CANON_MAX_DEPTH = 256;
 const MAX_DEPTH = CANON_MAX_DEPTH;
 
+/** Work bound on DECLARED own keys per object (cycle-16 terra
+ * audit): the count-based byte refusal was unsound (non-enumerable
+ * keys contribute zero canonical bytes), so over-cap is decided
+ * exactly over the ENUMERABLE set only, and hostile pre-filter work
+ * is bounded by this constant instead of an attacker-scaled
+ * ownKeys-trap count. It is a documented policy bound (the MAX_DEPTH
+ * analogue): an object declaring more keys than this is refused
+ * unread with ZERO descriptor traps. Chosen as 2^18 = 262,144 —
+ * 1.25× the member ceiling of a 1 MiB canonical document (5 bytes
+ * per member minimum), so it cannot bite any document the canonical
+ * output could ever encode. */
+export const OBJECT_KEY_SCAN_CAP = 262144;
+
 /* ============================== errors =============================== */
 
 export type CanonErrorCode =
@@ -106,6 +119,7 @@ export type CanonErrorCode =
   | "invalid-escape"
   | "lone-surrogate"
   | "over-cap"
+  | "too-wide"
   | "non-finite"
   | "unsupported-type"
   | "sparse-array";
@@ -636,37 +650,40 @@ export function canonicalValue(value: unknown, guardRead: <T>(read: () => T) => 
       }
       const obj = v as Record<string, unknown>;
       // Cycle-15 terra audit (MAJOR): `Object.keys` filters through
-      // a getOwnPropertyDescriptor trap for EVERY reported key — the
-      // minimum-bytes refusal below could be proven over-cap from
-      // the key COUNT alone, yet a hostile ownKeys trap still paid
-      // arbitrarily many descriptor traps before the refusal (the
-      // same pre-cap work doctrine as the cycle-11/12 NFC/regex
-      // fixes, one layer down). `Reflect.ownKeys` is ONE trap call;
-      // the count is checked against the byte budget BEFORE any
-      // per-key descriptor read or filter runs. (Counting non-
-      // string keys too — a stringified numeric key is a member —
-      // so the bound holds even when ownKeys lies upward: the check
-      // only ever refuses earlier.)
+      // a getOwnPropertyDescriptor trap for EVERY reported key — a
+      // hostile ownKeys trap could force arbitrarily many
+      // caller-controlled descriptor operations before any refusal
+      // (pre-cap work doctrine again, one layer under cycle-11/12).
+      // Cycle-16 terra audit (MAJOR): the raw COUNT cannot establish
+      // over-cap — non-enumerable and symbol keys contribute zero
+      // canonical bytes, so refusing on rawKeys > budget/5 rejected
+      // objects whose canonical value (even `{}`) fits. The two
+      // demands reconcile exactly like MAX_DEPTH reconciles "bound
+      // the work" with "don't refuse valid documents": a hard,
+      // DOCUMENTED work bound on declared keys (too-wide, refused
+      // with ZERO descriptor traps), below which the honest
+      // enumerable filter runs and the exact 5n+1 bound over the
+      // ENUMERABLE set decides over-cap. Worst-case per-object work
+      // is OBJECT_KEY_SCAN_CAP descriptor reads — a constant, no
+      // longer attacker-scaled. 2^18 = 262,144 is 1.25× the member
+      // ceiling of a 1 MiB document (5 bytes per member minimum),
+      // so the bound only bites objects far wider than anything the
+      // canonical output could ever encode.
       const rawKeys = guardRead(() => Reflect.ownKeys(obj));
       const keyCount = Array.isArray(rawKeys) ? rawKeys.length : Number.MAX_SAFE_INTEGER;
-      if (!Number.isFinite(keyCount) || keyCount > (CANON_MAX_BYTES - bytes - 1) / 5) {
-        throw new CanonError("over-cap", "canonical object exceeds the byte limit");
+      if (!Number.isFinite(keyCount) || keyCount > OBJECT_KEY_SCAN_CAP) {
+        throw new CanonError("too-wide", `object declares ${keyCount === Number.MAX_SAFE_INTEGER ? "an uncountable" : keyCount} own keys — beyond the ${OBJECT_KEY_SCAN_CAP}-key scan bound (work bound, MAX_DEPTH analogue; declared-wide is refused unread, never walked)`);
       }
       const keys: string[] = [];
       const keySeen = new Set<string>();
-      for (const rk of rawKeys) {
+      for (const rk of rawKeys as readonly (string | symbol)[]) {
         if (typeof rk !== "string") continue; // symbols are not canonical members
-        if (keySeen.has(rk)) continue; // defensive: an ownKeys result is per-spec unique; never trust a repeat into double-counting
+        if (keySeen.has(rk)) continue; // defensive: per-spec ownKeys results are unique; a repeat must never double-count
         keySeen.add(rk);
         keys.push(rk);
       }
-      // Keep the honest count bound after dedupe too (a trap could
-      // pad rawKeys with repeats).
-      if (keys.length > (CANON_MAX_BYTES - bytes - 1) / 5) {
-        throw new CanonError("over-cap", "canonical object exceeds the byte limit");
-      }
-      // Filter to enumerable string keys with a per-key descriptor
-      // walk ONLY now that the count is provably within budget.
+      // Per-key descriptor filter — at most OBJECT_KEY_SCAN_CAP
+      // reads (the bound above), i.e. bounded work per object.
       const enumerable = guardRead(() => {
         const out: string[] = [];
         for (const k of keys) {
@@ -675,9 +692,8 @@ export function canonicalValue(value: unknown, guardRead: <T>(read: () => T) => 
         }
         return out;
       });
-      // Honest lower bound over the ENUMERABLE set (the rawKeys-based
-      // bound above is the pre-trap guard; this one is exact and
-      // never refuses an object whose enumerable members fit).
+      // The exact honest bound: over the ENUMERABLE set only (the
+      // cycle-16 fix — hidden keys never feed a byte refusal).
       const minimumBytes = enumerable.length === 0 ? 2 : 5 * enumerable.length + 1;
       if (minimumBytes > CANON_MAX_BYTES - bytes) {
         throw new CanonError("over-cap", "canonical object exceeds the byte limit");

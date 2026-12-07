@@ -17,6 +17,7 @@ import assert from "node:assert/strict";
 import {
   CANON_VERSION,
   CANON_MAX_BYTES,
+  OBJECT_KEY_SCAN_CAP,
   CanonError,
   canonicalize,
   canonicalValue,
@@ -579,15 +580,17 @@ test("canonical object key bounds preserve normalization and exact boundaries", 
   assert.equal(canonicalValue({ "e\u0301": "e\u0301" }), '{"é":"é"}');
 });
 
-test("cycle-15 terra: an over-cap object KEY COUNT refuses with ZERO per-key descriptor traps (Reflect.ownKeys is one trap; Object.keys pays one per key)", () => {
+test("cycle-15 terra: a declared-wide object refuses with ZERO per-key descriptor traps (Reflect.ownKeys is one trap; Object.keys pays one per key)", () => {
   // Pre-fix (cycle-15 repro): the minimum-bytes refusal needed the
   // key count, but the count arrived via Object.keys — which runs a
   // getOwnPropertyDescriptor trap for EVERY reported key — so a
   // hostile ownKeys trap returning 300k keys forced 300k caller-
   // controlled descriptor operations BEFORE the provable over-cap
   // refusal (same pre-cap work doctrine as cycle-11/12, one layer
-  // down). The fix: Reflect.ownKeys (one trap), count check, only
-  // then a per-key enumerable filter within budget.
+  // down). The fix: Reflect.ownKeys (one trap), scan bound, only
+  // then a per-key enumerable filter within the bound.
+  // (Cycle-16 refined the refusal CODE: a raw declared count is a
+  // WORK bound → "too-wide", never the byte-code "over-cap".)
   let descTraps = 0;
   const build = (n: number) =>
     new Proxy({}, {
@@ -604,18 +607,19 @@ test("cycle-15 terra: an over-cap object KEY COUNT refuses with ZERO per-key des
   assert.equal(canonicalValue(small), '{"a":1}');
   assert.ok(descTraps > 0, "instrumentation is live: a real walk pays descriptor reads");
   descTraps = 0;
-  // 300k keys: 5*300000+1 = 1,500,001 > 1,048,576 — provable from
-  // the count alone; the fix must refuse with ZERO descriptor traps.
-  assert.throws(() => canonicalValue(build(300_000)), (e: unknown) => e instanceof CanonError && e.code === "over-cap");
-  assert.equal(descTraps, 0, "cycle-15: over-cap key count must refuse before ANY per-key descriptor trap");
-  // Even 2^32-1 claimed keys (a total lie over an empty target).
-  const huge = { length: 0 } as unknown; // not an array — ownKeys below lies instead
-  void huge;
+  // 300k keys declared: beyond OBJECT_KEY_SCAN_CAP — refused UNREAD
+  // (cycle-16 doctrine: a raw count cannot prove byte over-cap, since
+  // non-enumerable keys contribute zero canonical bytes, so declared-
+  // wide is a documented work-bound refusal with zero descriptor
+  // traps — never a byte-code refusal of potentially-valid input).
+  assert.throws(() => canonicalValue(build(300_000)), (e: unknown) => e instanceof CanonError && e.code === "too-wide");
+  assert.equal(descTraps, 0, "cycle-15/16: declared-wide must refuse before ANY per-key descriptor trap");
+  // Even 2^20 claimed keys (a total lie over an empty target).
   const liar = new Proxy({}, {
     ownKeys(): string[] { return Array.from({ length: 1 << 20 }, (_, i) => `x${i}`); },
     getOwnPropertyDescriptor() { descTraps++; return { configurable: true, enumerable: true, value: 1 }; },
   });
-  assert.throws(() => canonicalValue(liar), (e: unknown) => e instanceof CanonError && e.code === "over-cap");
+  assert.throws(() => canonicalValue(liar), (e: unknown) => e instanceof CanonError && e.code === "too-wide");
   assert.equal(descTraps, 0, "MAX_SCANNABLE-class lie: still zero descriptor traps before refusal");
   // Non-enumerable filtering is intact: an engine-level nonenum is
   // excluded, an enum member still serializes.
@@ -634,4 +638,58 @@ test("cycle-15 terra: an over-cap object KEY COUNT refuses with ZERO per-key des
   const withSym: Record<string | symbol, unknown> = { a: 1 };
   withSym[Symbol("s")] = 2;
   assert.equal(canonicalValue(withSym), '{"a":1}');
+});
+
+test("cycle-16 terra: a hidden-key-wide object must NOT be refused — over-cap is decided over the ENUMERABLE set only", () => {
+  // Pre-fix (cycle-16 repro, MAJOR): the cycle-15 count guard asked
+  // the raw ownKeys LENGTH, but non-enumerable and symbol keys
+  // contribute ZERO canonical bytes — an object with 209,716 hidden
+  // properties has canonical form `{}` and was refused over-cap,
+  // breaking under-cap compatibility (the pre-Object.keys canonicalizer
+  // accepted it). The fix: declared-wide is a WORK bound ("too-wide"
+  // at OBJECT_KEY_SCAN_CAP, refused unread); byte over-cap is decided
+  // exactly over the enumerable set.
+  const o = {};
+  for (let i = 0; i < Math.ceil(CANON_MAX_BYTES / 5); i++) {
+    Object.defineProperty(o, "x" + i, { value: 1 }); // non-enumerable
+  }
+  assert.equal(Object.keys(o).length, 0, "repro carrier: zero enumerable keys");
+  assert.equal(canonicalValue(o), "{}", "exactly the auditor repro: canonical {} accepted");
+  assert.equal(canonicalValue({}), "{}", "empty object accepts");
+  // Mixed under the scan cap: 200k hidden + 3 real members —
+  // canonical output fits, accepted with the real members only.
+  const mixed = { a: 1, b: 2, c: 3 };
+  for (let i = 0; i < 200_000; i++) Object.defineProperty(mixed, "h" + i, { value: 0 });
+  assert.equal(canonicalValue(mixed), '{"a":1,"b":2,"c":3}', "under-cap hidden mass: real members accepted");
+  // Pinned POLICY (not an oversight): objects declaring MORE than
+  // OBJECT_KEY_SCAN_CAP keys — even all-hidden or all-symbol, whose
+  // canonical form is tiny — are refused unread with "too-wide",
+  // exactly like MAX_DEPTH refuses a 257-deep document whose
+  // canonical bytes would fit. Declared shape bounds work; only
+  // enumerable shape bounds bytes.
+  const symWide = {} as Record<string | symbol, unknown>;
+  for (let i = 0; i < 600_000; i++) Object.defineProperty(symWide, Symbol(String(i)), { value: 1 });
+  assert.throws(() => canonicalValue(symWide), (e: unknown) => e instanceof CanonError && e.code === "too-wide",
+    "symbol-keyed mass beyond the scan bound: documented unread refusal, MAX_DEPTH doctrine");
+  // And the true byte over-cap over ENUMERABLE keys still refuses:
+  // 200k enumerable keys are UNDER the scan cap (the filter runs),
+  // but the accumulated per-key lower bound crosses 1 MiB partway
+  // through — a byte-domain refusal (over-cap), not a work bound.
+  const many = {};
+  for (let i = 0; i < 200_000; i++) (many as Record<string, number>)["k" + i] = 1;
+  assert.throws(() => canonicalValue(many), (e: unknown) => e instanceof CanonError && e.code === "over-cap",
+    "enumerable-wide still refuses over-cap (exact honest bound)");
+  // Boundary of the work bound: exactly OBJECT_KEY_SCAN_CAP declared
+  // keys run the filter (at/under bound); one more refuses unread.
+  const atBound = { z: 1 };
+  for (let i = 0; i < OBJECT_KEY_SCAN_CAP - 1; i++) Object.defineProperty(atBound, "b" + i, { value: 0 });
+  assert.equal(canonicalValue(atBound), '{"z":1}', "at-cap declared-wide: filter runs, canonical accepted");
+  let trapProbe = 0;
+  const overBound = new Proxy({ z: 1 }, {
+    ownKeys() { return ["z", ...Array.from({ length: OBJECT_KEY_SCAN_CAP }, (_, i) => `o${i}`)]; },
+    getOwnPropertyDescriptor(t, k) { trapProbe++; return Reflect.getOwnPropertyDescriptor(t as object, k); },
+    get(t, k, r) { return Reflect.get(t as object, k, r); },
+  });
+  assert.throws(() => canonicalValue(overBound), (e: unknown) => e instanceof CanonError && e.code === "too-wide");
+  assert.equal(trapProbe, 0, "one past the scan bound: refused unread, zero descriptor traps");
 });

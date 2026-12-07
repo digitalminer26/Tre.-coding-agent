@@ -1,4 +1,4 @@
-## 2026-12-07 — G5 STEPS 3–5 COMPLETE — step 3 `canon.ts`+`snapshot.ts` (audit rounds R1–R13 through `fec830f`), step 4 `authorize.ts` (`a6efd6c`, 5-round adversarial audit) + step-4 hardening chain through `1c7a6fa`, step 5 `escapes.ts` (`70e20ae`) with escape-fold audit cycles 1–14 (`75ac9a6`→`49d2a4d`, cycle-13 CLEAN on `68e2a01`), cycle-14 FINDINGS→fix `49d2a4d` (pushed, remote == HEAD); NEXT = cycle-15 convergence audit on `49d2a4d`, then step 6 (`escape-gate.ts`)
+## 2026-12-07 — G5 STEPS 3–5 COMPLETE — step 3 `canon.ts`+`snapshot.ts` (audit rounds R1–R13 through `fec830f`), step 4 `authorize.ts` (`a6efd6c`, 5-round adversarial audit) + step-4 hardening chain through `1c7a6fa`, step 5 `escapes.ts` (`70e20ae`) with escape-fold audit cycles 1–16 (`75ac9a6`→`49d2a4d`→`6ab0316`→cycle-16 fix, this HEAD; cycle-13 CLEAN on `68e2a01`, cycle-14/15/16 FINDINGS→fixes `49d2a4d`/`6ab0316`/this commit); NEXT = cycle-17 convergence audit on THIS HEAD (CLEAN×2 on byte-identical HEAD closes step 5), then step 6 (`escape-gate.ts`)
 
 - **Step 3 (`b9ea735` → `fec830f`, audit rounds R9–R13 + round-3 fixes):**
   `src/partition/canon.ts` (tre-canonical-json/1 canonicalizer + digest,
@@ -84,17 +84,49 @@
   message states why). Regression test traps all five public
   builders + mid-prefix position, keeps the genuine-duplicate
   message and clean-prefix mint (non-vacuity).
-- **Gate numbers:** full suite at `49d2a4d`: **3927 tests / 3913
+- **Cycle-15 (fresh-context terra, `~/.tre/cyc10/cycle-15.txt`):
+  FINDINGS — 1 MAJOR in `canon.ts`:** the object branch's
+  minimum-bytes refusal needed the key count, but the count arrived
+  via `Object.keys` — which runs a getOwnPropertyDescriptor trap for
+  EVERY reported key — so a hostile `ownKeys` trap (300k keys)
+  forced 300k caller-controlled descriptor operations before the
+  provable over-cap refusal (pre-cap work doctrine again, one layer
+  under the cycle-11/12 fix). Fixed in `6ab0316`: `Reflect.ownKeys`
+  (ONE trap) → integer/count + 5n+1 minimum-bytes check against the
+  remaining budget → only then the per-key enumerable filter (≤
+  budget/5 keys). Symbols ignored, NFC-duplicate detection, utf8
+  sort, nonenum exclusion, exact honest enumerable-set bound — all
+  probe-verified intact. Regression test pins ZERO descriptor traps
+  before the count refusal (live counter = non-vacuity).
+- **Cycle-16 (fresh-context terra, `~/.tre/cyc10/cycle-16.txt`):
+  FINDINGS — 1 MAJOR in `canon.ts`:** the cycle-15 count guard was
+  UNSOUND — it refused byte-`over-cap` on the RAW ownKeys length,
+  but non-enumerable/symbol keys contribute ZERO canonical bytes:
+  an object with 209,716 hidden properties (canonical form `{}`)
+  was refused, breaking under-cap compatibility (repro: the auditor
+  ran it against `dist` and got `CanonError over-cap` where the
+  pre-`Object.keys` canonicalizer accepted `{}`). Fixed (this
+  commit): the two demands reconcile exactly like MAX_DEPTH does —
+  declared key count gets a DOCUMENTED WORK BOUND
+  (`OBJECT_KEY_SCAN_CAP` = 2^18 = 262,144, 1.25× the member ceiling
+  of a 1 MiB document; refuse `too-wide` — new CanonErrorCode —
+  UNREAD with zero descriptor traps), and below it the honest
+  enumerable filter runs with the exact 5n+1 bound over the
+  ENUMERABLE set deciding `over-cap`. Worst-case per-object work is
+  now a CONSTANT (scan-cap descriptor reads), no longer
+  attacker-scaled; `{}`, hidden-wide-under-cap, and mixed carriers
+  all canonicalize; enumerable-wide still refuses `over-cap`.
+  Cycle-15 test revised to the new codes; cycle-16 regression pins
+  the auditor repro verbatim (`{}` after 209,716 hidden props), the
+  pinned MAX_DEPTH-analogue POLICY for above-cap declared-wide
+  (unread `too-wide`, zero traps — live counter), and the exact
+  enumerable-set byte bound.
+- **Gate numbers:** full suite at this commit: **3929 tests / 3915
   pass / 0 fail / 14 skipped**; `npx tsc --noEmit` clean; targeted
-  trio 145/145; quality/contract/NDR checks OK. Pushed
-  `68e2a01..49d2a4d`, remote == HEAD.
-- **Convergence status:** cycle-14 FINDINGS broke the CLEAN streak,
-  round restarts on `49d2a4d`: cycle-15 dispatched (fresh-context
-  gpt-6.1-terra, read+bash only, `~/.tre/cyc10/cyc15-prompt.txt`,
-  target `git diff 7588da7..49d2a4d`; retryer `retry15.sh` absorbs
-  provider-side stream aborts — three occurred this afternoon,
-  each dying mid-run with no VERDICT line). CLEAN×2 on
-  byte-identical HEAD closes step 5.
+  trio 147/147; quality/contract/NDR checks OK.
+- **Convergence status:** cycle-16 FINDINGS broke the streak; the
+  clean round restarts on THIS HEAD (cycle-17 dispatched after
+  push). CLEAN×2 on byte-identical HEAD closes step 5.
 - **NEXT (step 6):** `escape-gate.ts` — GR-e/f dispatch gating behind
   `TaskDeltaIfc` with scripted fakes; connect
   `canonicalizePartitionInput` + concurrency/time limits at that
