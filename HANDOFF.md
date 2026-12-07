@@ -1,3 +1,74 @@
+## 2026-12-07 — G5 STEPS 3–5 COMPLETE — step 3 `canon.ts`+`snapshot.ts` (audit rounds R1–R13 through `fec830f`), step 4 `authorize.ts` (`a6efd6c`, 5-round adversarial audit) + step-4 hardening chain through `1c7a6fa`, step 5 `escapes.ts` (`70e20ae`) with escape-fold audit cycles 1–9 (`75ac9a6`→`cfcc415`), cycle-10 FINDINGS→fix `aa8934d` (pushed, remote == HEAD); NEXT = cycle-11 convergence audit on `aa8934d`, then step 6 (`escape-gate.ts`)
+
+- **Step 3 (`b9ea735` → `fec830f`, audit rounds R9–R13 + round-3 fixes):**
+  `src/partition/canon.ts` (tre-canonical-json/1 canonicalizer + digest,
+  §14.12.3 v9 serialization) and `src/partition/snapshot.ts`
+  (GR-e WaveStart snapshot, §14.14.5: positional replay, ts screened
+  with the canonizer itself so 2^53-class values arrive as
+  `WaveStartArgsError`, wire-fault audit-finding-updates are malformed
+  integrity faults never silent no-ops, R13: dropped allow clauses
+  reported on both `intersectAuthority` branches). Tests
+  `test/partition-step3-canon.test.ts` / `-snapshot.test.ts`.
+- **Step 4 (`a6efd6c`):** `src/partition/authorize.ts` — fail-closed
+  audit gates (malformed scope-refs, governing-episode/id checks,
+  prefix-wide unique-id integrity), landed with tests from a 5-round
+  adversarial audit; follow-up hardening chain `daee2af`→`1c7a6fa`
+  (deferral-view episode isolation, cross-submission duplicate-id
+  screening, whitespace-episodeId rejection, runtime episode-field
+  checks — each commit cites its audit finding).
+- **Step 5 (`70e20ae`):** `src/partition/escapes.ts` — the GR-i
+  scope-escape verdict fold (two-shape resolution/waiver intake doors,
+  consumption one-for-one, `authorityRecompute`, boundary verdicts,
+  the own-round rule) behind docs/11 §14.12.3 doctrine
+  (fail-closed / reported-never-silent / never-throw / unknown ≠
+  valid / faultReport reserved for PROVEN invalidity).
+- **Escape-fold audit cycles 1–9 (19 commits `75ac9a6`→`cfcc415`,
+  all 2026-12-06/07):** paired qwen-flash + fresh-context terra
+  one-shot audits per cycle over an R/F/T/G/B/X vector suite
+  (54 named vectors at `4c8cc9c`). Highlights: cycle-1 verdict
+  fail-opens closed (identity-assured consumption, `trustActDigests`
+  stripped from the public surface, F-V3 checker-unavailable channel);
+  cycle-2 hostile-option/invalidIds snapshot hardening (T1–T4,
+  X1–X2); cycle-3 identity assurance stored per pass + revoked-Proxy
+  shape screening (G1–G3); cycle-4 cross-pass durability
+  (`FAILED_IDENTITY_CARRIERS`), reentrancy carried on the outer
+  result, `MAX_GATE_DEPTH=64` + the laundering rule; cycle-6 depth
+  bound + laundering on all intake doors (4c8cc9c) and the
+  proven-invalidity rebuild fix (7588da7); cycle-9 (terra):
+  getter-throw (unknown) vs CanonError-refusal (mismatch) separated
+  at every digest catch site, the unsound digest-keyed identity memo
+  removed, canon.ts work bounded pre-cap, and the documented opt-in
+  bounded byte intake `canonicalizePartitionInput`
+  (`src/partition/intake.ts` + `docs/22-partition-intake-boundary.md`
+  — deliberately NOT wired to production; first real ingress is step
+  6/step 8 and must connect it with concurrency/time limits).
+- **Cycle-10 (fresh-context terra, prompt+verdict
+  `~/.tre/cyc10/cycle-10.txt`): FINDINGS — 1 MAJOR:**
+  `roundUncleanForever` dereferenced `r.kind`/`r.cycle` directly — a
+  hostile getter threw out of the exported API (never-throw) and an
+  unreadable `episodeId` silently degraded to a NON-match (absence
+  "proven" by an unreadable field, fail-open). Fixed in `aa8934d`:
+  every scanned field via `getField`, `UNREADABLE_FIELD` on a
+  candidate is never evidence of absence ⇒ conservative TRUE; proven
+  non-escape records keep `false` (non-vacuity pinned with a new
+  named vector). Cycle-10's other three claim areas (digest split,
+  memo removal, canon bounds/intake) verified clean with probes.
+- **Gate numbers:** full suite at `aa8934d`: **3925 tests / 3911 pass
+  / 0 fail / 14 skipped** (the 14 skips are the known live-LLM /
+  env-gated set); `npx tsc --noEmit` clean; escapes suite 92/92;
+  canon+intake+escapes targeted trio 143. Pushed: `cfcc415..aa8934d`,
+  `git ls-remote` confirms remote == HEAD (earlier today the 20-commit
+  backlog `1c7a6fa..cfcc415` was pushed the same way).
+- **Convergence status:** cycle-10 FINDINGS broke the CLEAN streak on
+  `cfcc415`, so the round restarts on `aa8934d`: cycle-11 dispatched
+  (fresh-context gpt-6.1-terra, read+bash only, `~/.tre/cyc10/`,
+  target `git diff 7588da7..aa8934d`). CLEAN×2 on byte-identical HEAD
+  closes step 5.
+- **NEXT (step 6):** `escape-gate.ts` — GR-e/f dispatch gating behind
+  `TaskDeltaIfc` with scripted fakes; connect
+  `canonicalizePartitionInput` + concurrency/time limits at that
+  first real ingress point (docs/22 §"wiring obligation").
+
 ## 2026-12-04 — G5 IMPLEMENTATION STEPS 1–2 COMPLETE — step 1 `b1bc078` (converged APPROVE, adversarial loop cycles 1–7, pushed); step 2 `groups.ts` (GR-b/c) landed this entry; NEXT = step 3 (`canon.ts` then `snapshot.ts`)
 
 - **What landed (`b1bc078`, 6 files, +2770/−28):** the step 1 seam per the
