@@ -635,16 +635,56 @@ export function canonicalValue(value: unknown, guardRead: <T>(read: () => T) => 
         throw new CanonError("unsupported-type", "non-plain object");
       }
       const obj = v as Record<string, unknown>;
-      const keys = guardRead(() => Object.keys(obj));
-      // Every member needs at least an empty quoted key, colon and
-      // one-byte value, plus commas and braces. Refuse before sorting.
-      const minimumBytes = keys.length === 0 ? 2 : 5 * keys.length + 1;
+      // Cycle-15 terra audit (MAJOR): `Object.keys` filters through
+      // a getOwnPropertyDescriptor trap for EVERY reported key — the
+      // minimum-bytes refusal below could be proven over-cap from
+      // the key COUNT alone, yet a hostile ownKeys trap still paid
+      // arbitrarily many descriptor traps before the refusal (the
+      // same pre-cap work doctrine as the cycle-11/12 NFC/regex
+      // fixes, one layer down). `Reflect.ownKeys` is ONE trap call;
+      // the count is checked against the byte budget BEFORE any
+      // per-key descriptor read or filter runs. (Counting non-
+      // string keys too — a stringified numeric key is a member —
+      // so the bound holds even when ownKeys lies upward: the check
+      // only ever refuses earlier.)
+      const rawKeys = guardRead(() => Reflect.ownKeys(obj));
+      const keyCount = Array.isArray(rawKeys) ? rawKeys.length : Number.MAX_SAFE_INTEGER;
+      if (!Number.isFinite(keyCount) || keyCount > (CANON_MAX_BYTES - bytes - 1) / 5) {
+        throw new CanonError("over-cap", "canonical object exceeds the byte limit");
+      }
+      const keys: string[] = [];
+      const keySeen = new Set<string>();
+      for (const rk of rawKeys) {
+        if (typeof rk !== "string") continue; // symbols are not canonical members
+        if (keySeen.has(rk)) continue; // defensive: an ownKeys result is per-spec unique; never trust a repeat into double-counting
+        keySeen.add(rk);
+        keys.push(rk);
+      }
+      // Keep the honest count bound after dedupe too (a trap could
+      // pad rawKeys with repeats).
+      if (keys.length > (CANON_MAX_BYTES - bytes - 1) / 5) {
+        throw new CanonError("over-cap", "canonical object exceeds the byte limit");
+      }
+      // Filter to enumerable string keys with a per-key descriptor
+      // walk ONLY now that the count is provably within budget.
+      const enumerable = guardRead(() => {
+        const out: string[] = [];
+        for (const k of keys) {
+          const d = Object.getOwnPropertyDescriptor(obj, k);
+          if (d !== undefined && d.enumerable === true) out.push(k);
+        }
+        return out;
+      });
+      // Honest lower bound over the ENUMERABLE set (the rawKeys-based
+      // bound above is the pre-trap guard; this one is exact and
+      // never refuses an object whose enumerable members fit).
+      const minimumBytes = enumerable.length === 0 ? 2 : 5 * enumerable.length + 1;
       if (minimumBytes > CANON_MAX_BYTES - bytes) {
         throw new CanonError("over-cap", "canonical object exceeds the byte limit");
       }
       let keyLowerBound = minimumBytes;
       const seen = new Map<string, string>(); // NFC key -> raw key
-      for (const k of keys) {
+      for (const k of enumerable) {
         // G5P-R0 (pre-cycle audit F4) fix: keys are checked for lone surrogates BEFORE NFC
         // normalization, exactly like string VALUES (canonValue's own
         // output must round-trip through canonicalize — a surrogate

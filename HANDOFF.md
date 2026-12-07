@@ -1,4 +1,4 @@
-## 2026-12-07 — G5 STEPS 3–5 COMPLETE — step 3 `canon.ts`+`snapshot.ts` (audit rounds R1–R13 through `fec830f`), step 4 `authorize.ts` (`a6efd6c`, 5-round adversarial audit) + step-4 hardening chain through `1c7a6fa`, step 5 `escapes.ts` (`70e20ae`) with escape-fold audit cycles 1–9 (`75ac9a6`→`cfcc415`), cycle-10 FINDINGS→fix `aa8934d` (pushed, remote == HEAD); NEXT = cycle-11 convergence audit on `aa8934d`, then step 6 (`escape-gate.ts`)
+## 2026-12-07 — G5 STEPS 3–5 COMPLETE — step 3 `canon.ts`+`snapshot.ts` (audit rounds R1–R13 through `fec830f`), step 4 `authorize.ts` (`a6efd6c`, 5-round adversarial audit) + step-4 hardening chain through `1c7a6fa`, step 5 `escapes.ts` (`70e20ae`) with escape-fold audit cycles 1–14 (`75ac9a6`→`49d2a4d`, cycle-13 CLEAN on `68e2a01`), cycle-14 FINDINGS→fix `49d2a4d` (pushed, remote == HEAD); NEXT = cycle-15 convergence audit on `49d2a4d`, then step 6 (`escape-gate.ts`)
 
 - **Step 3 (`b9ea735` → `fec830f`, audit rounds R9–R13 + round-3 fixes):**
   `src/partition/canon.ts` (tre-canonical-json/1 canonicalizer + digest,
@@ -59,11 +59,42 @@
   canon+intake+escapes targeted trio 143. Pushed: `cfcc415..aa8934d`,
   `git ls-remote` confirms remote == HEAD (earlier today the 20-commit
   backlog `1c7a6fa..cfcc415` was pushed the same way).
-- **Convergence status:** cycle-10 FINDINGS broke the CLEAN streak on
-  `cfcc415`, so the round restarts on `aa8934d`: cycle-11 dispatched
-  (fresh-context gpt-6.1-terra, read+bash only, `~/.tre/cyc10/`,
-  target `git diff 7588da7..aa8934d`). CLEAN×2 on byte-identical HEAD
-  closes step 5.
+- **Cycle-11/12 (FINDINGS each, both on canon work): fixed through
+  `68e2a01`.** Cycle-11: `canonicalValue`'s over-cap pre-check ran
+  AFTER NFC, so a 1 MiB+ string still paid a full normalization scan
+  before refusal (work-boundedness gap, docs/22 pre-cap promise) —
+  moved the half-length check ahead of NFC (`8b1eaea`). Cycle-12:
+  the auditor's `RegExp.prototype.test` probe showed the lone-surrogate
+  regex still ran FIRST on the object-key path — the same pre-cap
+  gap via a second scan (`68e2a01` moved the check ahead of BOTH
+  regex and NFC; test instrumentation monkey-patches
+  `RegExp.prototype.test` alongside `String.prototype.normalize`
+  and asserts zero oversize scans, value AND key paths).
+- **Cycle-13: CLEAN on `68e2a01`** (`~/.tre/cyc10/cycle-13.txt`).
+- **Cycle-14 (second CLEAN attempt on `68e2a01`, verdict
+  `~/.tre/cyc10/cycle-14.txt`): FINDINGS — 1
+  MAJOR:** the four mint doors' duplicate-id scan read `r.id`
+  DIRECTLY on readablePrefix's safe view — container walked, FIELD
+  read unguarded; a throwing `id` getter escaped as an arbitrary
+  thrown value out of `buildEscapeEvent` (documented posture: only
+  EscapeArgsError). Fixed in `49d2a4d`: `duplicateIdSeen()` guarded
+  read where ANY unreadable id makes freshness UNPROVABLE → refusal
+  (a naive guarded read would launder the unreadable id into
+  "fresh" — fail-open; the fix refuses exactly as for a duplicate,
+  message states why). Regression test traps all five public
+  builders + mid-prefix position, keeps the genuine-duplicate
+  message and clean-prefix mint (non-vacuity).
+- **Gate numbers:** full suite at `49d2a4d`: **3927 tests / 3913
+  pass / 0 fail / 14 skipped**; `npx tsc --noEmit` clean; targeted
+  trio 145/145; quality/contract/NDR checks OK. Pushed
+  `68e2a01..49d2a4d`, remote == HEAD.
+- **Convergence status:** cycle-14 FINDINGS broke the CLEAN streak,
+  round restarts on `49d2a4d`: cycle-15 dispatched (fresh-context
+  gpt-6.1-terra, read+bash only, `~/.tre/cyc10/cyc15-prompt.txt`,
+  target `git diff 7588da7..49d2a4d`; retryer `retry15.sh` absorbs
+  provider-side stream aborts — three occurred this afternoon,
+  each dying mid-run with no VERDICT line). CLEAN×2 on
+  byte-identical HEAD closes step 5.
 - **NEXT (step 6):** `escape-gate.ts` — GR-e/f dispatch gating behind
   `TaskDeltaIfc` with scripted fakes; connect
   `canonicalizePartitionInput` + concurrency/time limits at that

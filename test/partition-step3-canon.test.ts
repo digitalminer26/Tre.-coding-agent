@@ -578,3 +578,60 @@ test("canonical object key bounds preserve normalization and exact boundaries", 
   assert.throws(() => canonicalValue({ [key + "x"]: 0 }), (e: unknown) => e instanceof CanonError && e.code === "over-cap");
   assert.equal(canonicalValue({ "e\u0301": "e\u0301" }), '{"é":"é"}');
 });
+
+test("cycle-15 terra: an over-cap object KEY COUNT refuses with ZERO per-key descriptor traps (Reflect.ownKeys is one trap; Object.keys pays one per key)", () => {
+  // Pre-fix (cycle-15 repro): the minimum-bytes refusal needed the
+  // key count, but the count arrived via Object.keys — which runs a
+  // getOwnPropertyDescriptor trap for EVERY reported key — so a
+  // hostile ownKeys trap returning 300k keys forced 300k caller-
+  // controlled descriptor operations BEFORE the provable over-cap
+  // refusal (same pre-cap work doctrine as cycle-11/12, one layer
+  // down). The fix: Reflect.ownKeys (one trap), count check, only
+  // then a per-key enumerable filter within budget.
+  let descTraps = 0;
+  const build = (n: number) =>
+    new Proxy({}, {
+      ownKeys() { return Array.from({ length: n }, (_, i) => `k${i}`); },
+      getOwnPropertyDescriptor() { descTraps++; return { configurable: true, enumerable: true, value: 0 }; },
+    });
+  // Non-vacuity: the trap counter is live — a within-count carrier
+  // DOES pay descriptor traps (the filter walks real keys).
+  const small = new Proxy({ a: 1 }, {
+    ownKeys() { return ["a"]; },
+    getOwnPropertyDescriptor(t, k) { descTraps++; return Reflect.getOwnPropertyDescriptor(t as object, k); },
+    get(t, k, r) { return Reflect.get(t as object, k, r); },
+  });
+  assert.equal(canonicalValue(small), '{"a":1}');
+  assert.ok(descTraps > 0, "instrumentation is live: a real walk pays descriptor reads");
+  descTraps = 0;
+  // 300k keys: 5*300000+1 = 1,500,001 > 1,048,576 — provable from
+  // the count alone; the fix must refuse with ZERO descriptor traps.
+  assert.throws(() => canonicalValue(build(300_000)), (e: unknown) => e instanceof CanonError && e.code === "over-cap");
+  assert.equal(descTraps, 0, "cycle-15: over-cap key count must refuse before ANY per-key descriptor trap");
+  // Even 2^32-1 claimed keys (a total lie over an empty target).
+  const huge = { length: 0 } as unknown; // not an array — ownKeys below lies instead
+  void huge;
+  const liar = new Proxy({}, {
+    ownKeys(): string[] { return Array.from({ length: 1 << 20 }, (_, i) => `x${i}`); },
+    getOwnPropertyDescriptor() { descTraps++; return { configurable: true, enumerable: true, value: 1 }; },
+  });
+  assert.throws(() => canonicalValue(liar), (e: unknown) => e instanceof CanonError && e.code === "over-cap");
+  assert.equal(descTraps, 0, "MAX_SCANNABLE-class lie: still zero descriptor traps before refusal");
+  // Non-enumerable filtering is intact: an engine-level nonenum is
+  // excluded, an enum member still serializes.
+  const mixed = { a: 1 };
+  Object.defineProperty(mixed, "hidden", { value: 2, enumerable: false });
+  assert.equal(canonicalValue(mixed), '{"a":1}');
+  // NFC-duplicate detection survives the restructure (decomposed vs
+  // precomposed arrive as distinct own keys; the NFC map still clashes).
+  assert.throws(
+    () => canonicalValue({ "e\u0301": 1, "\u00E9": 2 }),
+    (e: unknown) => e instanceof CanonError && e.code === "duplicate-key",
+    "NFC duplicate keys still refused after the Reflect.ownKeys restructure",
+  );
+  // Symbol keys remain ignored (Reflect.ownKeys reports them; the
+  // canonical form never has).
+  const withSym: Record<string | symbol, unknown> = { a: 1 };
+  withSym[Symbol("s")] = 2;
+  assert.equal(canonicalValue(withSym), '{"a":1}');
+});
