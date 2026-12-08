@@ -75,7 +75,7 @@
  * in `args` (supervisor-minted); the caller appends the returned
  * record through the S5 writer exactly as `appendWaveStart` does.
  */
-import { canonicalValue, digestExcluding, sha256Hex } from "./canon.js";
+import { canonicalValue, digestExcluding, sha256Hex, safeIsArray, isPlainObjectCarrier } from "./canon.js";
 import {
   canonicalUnion,
   intersectAuthority,
@@ -585,10 +585,14 @@ export function validateDispatchAuthorizationRecord(
   rec: unknown,
 ): { ok: boolean; errors: string[] } {
   const errors: string[] = [];
-  if (rec === null || typeof rec !== "object" || Array.isArray(rec)) {
+  if (!isPlainObjectCarrier(rec)) {
     return { ok: false, errors: ["wire shape: the supplied dispatch-authorization record is not a plain object"] };
   }
   const r = rec as Record<string, unknown>;
+  // cycle-22 fence: isPlainObjectCarrier admits a Proxy whose
+  // getPrototypeOf answers Object.prototype — enumeration and field
+  // reads below run traps too; answer as a reported wire fault.
+  try {
   for (const key of Object.keys(r)) {
     if (!AUTH_WIRE_FIELDS.includes(key)) {
       errors.push(`wire shape: unknown top-level field "${key}" on dispatch-authorization "${String(r.id)}"`);
@@ -603,12 +607,12 @@ export function validateDispatchAuthorizationRecord(
   if (typeof r.groupIndex !== "number" || !Number.isInteger(r.groupIndex) || r.groupIndex < 0) {
     errors.push("groupIndex must be a non-negative integer");
   }
-  if (!Array.isArray(r.retainedFindings) || r.retainedFindings.length === 0) {
+  if (!safeIsArray(r.retainedFindings) || r.retainedFindings.length === 0) {
     errors.push("retainedFindings must be a non-empty array (an empty group is skipped, never authorized)");
   } else if (new Set(r.retainedFindings).size !== r.retainedFindings.length) {
     errors.push("retainedFindings contains duplicate ids");
   }
-  if (!Array.isArray(r.effectiveScope) || r.effectiveScope.length === 0) {
+  if (!safeIsArray(r.effectiveScope) || r.effectiveScope.length === 0) {
     errors.push("effectiveScope must be a non-empty array");
   } else if (!r.effectiveScope.every((p) => typeof p === "string" && p !== "")) {
     errors.push("effectiveScope entries must be non-empty strings");
@@ -619,6 +623,9 @@ export function validateDispatchAuthorizationRecord(
     errors.push(`scopeDigest does not re-derive from the record's own fields (id binding, v6 c4-M5) on "${String(r.id)}"`);
   }
   return { ok: errors.length === 0, errors };
+  } catch {
+    return { ok: false, errors: [...errors, "wire shape: the supplied dispatch-authorization record is an UNREADABLE carrier (a key enumeration or field getter threw — revoked proxy or hostile getter, cycle-22); refused fail closed"] };
+  }
 }
 
 /* ===================== governance over the prefix ===================== */

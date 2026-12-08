@@ -10,11 +10,61 @@
  *
  * CONTRACT-ISLAND POSTURE (G1 precedent, mapping ground rules): this
  * module is pure — no fs, no git, no imports beyond the G1 shipped
- * primitives. It validates and composes PATH STRINGS; every caller
- * (intake's two paths, authorize.ts) owns its own refusal semantics.
+ * primitives (cycle-22 amendment, owner-review 2026-12: `node:util`'s
+ * `types.isProxy` is admitted as the ONE exception — a trap-free,
+ * side-effect-free built-in probe that answers on revoked proxies;
+ * no project-internal cross-module import is taken). It validates and
+ * composes PATH STRINGS; every caller (intake's two paths,
+ * authorize.ts) owns its own refusal semantics.
  */
 
+import { types as utilTypes } from "node:util";
+
 /* ===================== GR-a: scopeRefs closed shape ================== */
+
+/** Proxy detection that never runs a trap (works on revoked proxies). */
+const isProxy = (v: unknown): boolean => utilTypes.isProxy(v);
+
+/** Cycle-22 caller-carrier fence (kept local — the contract island
+ * takes no project-internal cross-module imports; see the island
+ * amendment in the header): `Array.isArray` runs [[IsArray]]
+ * on the carrier and a REVOKED PROXY throws there; an undecidable
+ * array test is conservatively FALSE (the documented non-array
+ * refusal branch), never a raw TypeError escaping this validator. */
+function fenceIsArray(v: unknown): v is readonly unknown[] {
+  try { return Array.isArray(v); } catch { return false; }
+}
+
+/* BELT (docs/22 PTA-1, owner decision 2026-11-30): this fence exceeds
+ * the BINDING posture — under PTA-1 no conforming caller hands this
+ * module an active-adversary carrier (throwing getter / Proxy trap).
+ * Retained as defense-in-depth from cycle-22 round-5; DO NOT EXTEND
+ * the hostile-carrier machinery without an owner decision. Malformed-
+ * data refusals elsewhere in this module are separate contract
+ * behavior (docs/22 "What this does NOT concede").
+ *
+ * Original round-5 rationale: every EXPORTED door of this module is a
+ * documented never-raw-throw contract under hostile input. A caller
+ * carrier (revoked proxy, hostile getter, trap-throwing string proxy)
+ * makes even `entry.indexOf("#")` throw a raw TypeError from inside
+ * these helpers. Each exported helper runs its body inside a fence and
+ * converts ANY trap-throw into this typed module refusal — fail closed
+ * with a named, discriminable error, never an undecidable raw
+ * TypeError from the trap (citation corrected 2026-11-30: docs/11
+ * §14.12.3 defines the canonical value domain and fail-closed verdict
+ * doctrine for record SHAPES — it carries no hostile-input mandate;
+ * the binding trust statement is docs/22 PTA-1. Same named-error
+ * contract shape as snapshot.ts's WaveStartArgsError/
+ * WaveStartAnchorError). */
+export class ScopeCarrierRefusalError extends TypeError {
+  constructor(fn: string) {
+    super(`partition scope: ${fn} refused — the input carrier is unreadable (a field getter or proxy trap threw, cycle-22); refused fail closed`);
+    this.name = "ScopeCarrierRefusalError";
+  }
+}
+function fenceRefuse(fn: string): never {
+  throw new ScopeCarrierRefusalError(fn);
+}
 
 /**
  * A `scopeRefs` entry as it must appear on the wire (§14.14.1):
@@ -96,16 +146,120 @@ export function validateScopeRef(entry: unknown): ScopeRefErrorCode | null {
 export function validateScopeRefs(
   refs: unknown,
 ): { ok: true; refs: readonly string[] } | { ok: false; error: ScopeRefError } {
-  if (!Array.isArray(refs)) {
+  // cycle-22 fence: `Array.isArray` runs [[IsArray]] on the carrier
+  // — a revoked Proxy throws there (raw TypeError escaping this
+  // documented never-throws validator). An undecidable array test is
+  // conservatively NOT-an-array: the not-a-string refusal (the same
+  // branch a decoy object already takes). Kept local — scope.ts is
+  // the contract island (no cross-module imports).
+  if (!fenceIsArray(refs)) {
     return { ok: false, error: { index: -1, entry: refs, code: "not-a-string" } };
   }
-  for (let i = 0; i < refs.length; i++) {
-    const code = validateScopeRef(refs[i]);
-    if (code !== null) {
-      return { ok: false, error: { index: i, entry: refs[i], code } };
-    }
+  // cycle-22 terra round-6 F2 (trust boundary): a Proxy-wrapped array
+  // can answer every channel (ownKeys, descriptors, length, get) with
+  // a consistent lie, so no probe can prove its content — the
+  // hidden-index and forged-length cases are not decidable from
+  // outside the carrier. A scope array is therefore accepted only as
+  // a NATIVE array (a non-proxy array's length is an exact data
+  // property, which the derivation below cross-checks). Proxies are
+  // refused on the container channel, fail closed. util.types.isProxy
+  // answers on REVOKED proxies too (it does not run traps).
+  if (isProxy(refs)) {
+    return { ok: false, error: { index: -1, entry: refs, code: "not-a-string" } };
   }
-  return { ok: true, refs: refs as readonly string[] };
+  // cycle-22 terra audit F4: a hostile ARRAY is a carrier too — the
+  // `length` read and the indexed reads run traps and must not
+  // raw-throw out of this documented never-throws validator. An
+  // undecidable traversal is refused with the entry-level channel
+  // (index -1: the fault is in the container, not an element). The
+  // element is SNAPSHOT-READ inside the fence — never re-read for
+  // the error path (a stateful getter that passed screening and
+  // throws on the second read must not raw-throw from the report).
+  try {
+    // cycle-22 terra round-3 F3 + round-4 F1: the carrier's `length`
+    // is NEVER trusted on its own — a Proxy over a POPULATED array
+    // can forge a plausible low length (0!) and the round-3 fix's
+    // loop shipped ok:true with a truncated/EMPTY snapshot, which
+    // downstream is the LEGAL unscoped marker (wildcard
+    // authorization minted by a lie about length). The length is now
+    // DERIVED, not believed: ownKeys reveals every index the carrier
+    // itself acknowledges (truncation hides nothing — the real
+    // indices 0..n-1 are still OWN properties), and canonical-array
+    // shape (contiguous indices, nothing else) is proven against it.
+    // A claimed length that disagrees with the derived count PROVES
+    // a forged carrier. Any deviation — a lie, a hole, an excess
+    // index — refuses on the container channel (index -1) fail
+    // closed. Element reads stay single-pass: the screened value IS
+    // the returned snapshot (round-2 F2 posture).
+    const keys = Object.keys(refs);
+    const ownIdx: number[] = [];
+    for (const k of keys) {
+      if (!/^(0|[1-9][0-9]*)$/.test(k)) continue;
+      const n = Number(k);
+      if (!Number.isSafeInteger(n)) continue; // beyond 2^53-1: not canonical-array-tractable
+      ownIdx.push(n);
+    }
+    ownIdx.sort((a, b) => a - b);
+    if (ownIdx.length > 0x10_0000) {
+      // An implausible element count refuses before O(n) probing;
+      // no legitimate partition scopeRefs comes near this.
+      return { ok: false, error: { index: -1, entry: refs, code: "not-a-string" } };
+    }
+    for (let i = 0; i < ownIdx.length; i++) {
+      if (ownIdx[i] !== i) {
+        // non-contiguous own indices (a hole, or indices beyond the
+        // claimed length = a length-lie) — never a canonical array.
+        return { ok: false, error: { index: -1, entry: refs, code: "not-a-string" } };
+      }
+    }
+    const len = ownIdx.length;
+    // Cross-check the carrier's claimed length: a REAL array's
+    // length is exact, so a disagreement proves a forged carrier.
+    const claimed = refs.length;
+    if (claimed !== len) {
+      return { ok: false, error: { index: -1, entry: refs, code: "not-a-string" } };
+    }
+    if (keys.length !== len) {
+      // non-index own keys on the container: not a canonical
+      // refs-array shape (scopeRefs entries are positional).
+      return { ok: false, error: { index: -1, entry: refs, code: "not-a-string" } };
+    }
+    // cycle-22 terra round-5 F1: enumeration is not evidence of
+    // CONTENT. Array indices are configurable, so proxy invariants
+    // permit ownKeys to OMIT them (or a getOwnPropertyDescriptor
+    // trap to report them non-enumerable) — the derived count then
+    // agrees with a forged zero length and the round-4 derivation
+    // shipped ok:true with an EMPTY snapshot, which downstream is
+    // the legal unscoped marker (wildcard authorization minted by
+    // hiding entries). The carrier is now ALSO probed one element
+    // PAST the derived length through the get channel: a readable
+    // non-undefined entry there PROVES the enumeration lied about
+    // the content — container refusal, fail closed. (A carrier that
+    // hides consistently in EVERY channel — get included — reads as
+    // the shorter array and the snapshot is exactly what was seen;
+    // that case is undecidable from outside the carrier.)
+    const beyond = refs[len];
+    if (beyond !== undefined) {
+      return { ok: false, error: { index: -1, entry: refs, code: "not-a-string" } };
+    }
+    // cycle-22 terra round-2 F2: an ok:true carries the SNAPSHOT the
+    // screen actually saw — never the live carrier (a stateful getter
+    // flipped `safe` to `../escape` after validation and consumers
+    // took v.refs as the authorized scope). Screening and returned
+    // values are now ONE read: element reads feed both.
+    const snapshot: string[] = [];
+    for (let i = 0; i < len; i++) {
+      const entry: unknown = refs[i];
+      const code = validateScopeRef(entry);
+      if (code !== null) {
+        return { ok: false, error: { index: i, entry, code } };
+      }
+      snapshot.push(entry as string);
+    }
+    return { ok: true, refs: snapshot };
+  } catch {
+    return { ok: false, error: { index: -1, entry: refs, code: "not-a-string" } };
+  }
 }
 
 /* ================= path canonicalization (GR-d) ===================== */
@@ -113,6 +267,16 @@ export function validateScopeRefs(
 /** Split an entry into `path` and optional `anchor` at the FIRST
  * `#` (the anchor is free text — a second `#` belongs to it). */
 export function splitAnchor(entry: string): { path: string; anchor: string | null } {
+  // cycle-22 terra round-5 F3 fence (see fenceRefuse): the entry is
+  // a caller carrier — every string op below runs its traps.
+  try {
+    return splitAnchorInner(entry);
+  } catch {
+    fenceRefuse("splitAnchor");
+  }
+}
+
+function splitAnchorInner(entry: string): { path: string; anchor: string | null } {
   const i = entry.indexOf("#");
   if (i === -1) return { path: entry, anchor: null };
   return { path: entry.slice(0, i), anchor: entry.slice(i + 1) };
@@ -143,7 +307,16 @@ export function splitAnchor(entry: string): { path: string; anchor: string | nul
 // ONE canonical path (the same duplicate-folding canonicalUnion
 // already performs), never into two comparison operands.
 export function canonicalPath(entry: string): string {
-  const { path } = splitAnchor(entry.normalize("NFC"));
+  // cycle-22 terra round-5 F3 fence (see fenceRefuse).
+  try {
+    return canonicalPathInner(entry);
+  } catch {
+    fenceRefuse("canonicalPath");
+  }
+}
+
+function canonicalPathInner(entry: string): string {
+  const { path } = splitAnchorInner(entry.normalize("NFC"));
   const segs: string[] = [];
   for (const seg of path.split("/")) {
     if (seg === "" || seg === ".") continue;
@@ -156,7 +329,12 @@ export function canonicalPath(entry: string): string {
  * documentation and norm linkage, never a below-file license —
  * O-G5-2). */
 export function stripAnchor(entry: string): string {
-  return splitAnchor(entry).path;
+  // cycle-22 terra round-5 F3 fence (see fenceRefuse).
+  try {
+    return splitAnchorInner(entry).path;
+  } catch {
+    fenceRefuse("stripAnchor");
+  }
 }
 
 /**
@@ -167,10 +345,16 @@ export function stripAnchor(entry: string): string {
  * defensive case documented on `canonicalPath`).
  */
 export function pathOverlap(a: string, b: string): boolean {
-  const ca = canonicalPath(a);
-  const cb = canonicalPath(b);
-  if (ca === "" || cb === "") return false;
-  return ca === cb || cb.startsWith(ca + "/") || ca.startsWith(cb + "/");
+  // cycle-22 terra round-5 F3 fence (see fenceRefuse): BOTH operands
+  // are caller carriers.
+  try {
+    const ca = canonicalPathInner(a);
+    const cb = canonicalPathInner(b);
+    if (ca === "" || cb === "") return false;
+    return ca === cb || cb.startsWith(ca + "/") || ca.startsWith(cb + "/");
+  } catch {
+    fenceRefuse("pathOverlap");
+  }
 }
 
 /* ==================== canonical union (GR-c/d) ====================== */
@@ -210,13 +394,24 @@ const utf8Less = (a: string, b: string): number =>
   Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
 
 export function canonicalUnion(memberScopeRefs: readonly (readonly string[])[]): CanonicalUnion {
+  // cycle-22 terra round-5 F3 fence (see fenceRefuse): the outer
+  // array, each per-member refs array, and each entry string are all
+  // caller carriers (some()/for-of/length/.add reads run traps).
+  try {
+    return canonicalUnionInner(memberScopeRefs);
+  } catch {
+    fenceRefuse("canonicalUnion");
+  }
+}
+
+function canonicalUnionInner(memberScopeRefs: readonly (readonly string[])[]): CanonicalUnion {
   if (memberScopeRefs.some((refs) => refs.length === 0)) {
     return { wildcard: true, paths: ["*"] };
   }
   const set = new Set<string>();
   for (const refs of memberScopeRefs) {
     for (const entry of refs) {
-      const c = canonicalPath(entry);
+      const c = canonicalPathInner(entry);
       if (c !== "") set.add(c);
     }
   }
@@ -296,6 +491,21 @@ export type IntersectResult =
  *    never rewrites the scope.
  */
 export function intersectAuthority(
+  scope: CanonicalUnion,
+  authority: EpisodeAuthority,
+): IntersectResult {
+  // cycle-22 terra round-5 F3 fence (see fenceRefuse): `scope` and
+  // `authority` are caller carriers — the allow/deny array reads,
+  // the per-entry string ops, and scope.paths iteration all run
+  // traps below; any throw converts to the typed refusal.
+  try {
+    return intersectAuthorityInner(scope, authority);
+  } catch {
+    fenceRefuse("intersectAuthority");
+  }
+}
+
+function intersectAuthorityInner(
   scope: CanonicalUnion,
   authority: EpisodeAuthority,
 ): IntersectResult {

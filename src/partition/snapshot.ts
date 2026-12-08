@@ -1,3 +1,18 @@
+/* BELT NOTICE (docs/22 PTA-1, owner decision 2026-11-30, cycle-22
+ * round-6): every carrier fence, single-read capture, and typed trap
+ * conversion in this module (marked "cycle-22 fence"/"fence" below) is
+ * BELT — defense-in-depth retained from rounds 2–6, NOT binding
+ * posture. Under PTA-1 the island receives parsed-plain carriers only;
+ * a conforming caller delivers no throwing getter/Proxy trap. Inline
+ * comments citing "docs/11 §14.12.3 posture" are citation-corrected
+ * hereby: §14.12.3 governs the canonical value domain and the
+ * fail-closed verdict doctrine for record SHAPES and history integrity
+ * — it contains no hostile-input mandate. Binding posture for carrier
+ * trust is docs/22 (first paragraphs + PTA-1). DO NOT EXTEND the
+ * hostile-carrier machinery without an owner decision; malformed-data
+ * refusals (wrong type, sparse, non-string, beyond-derived-length)
+ * are separate contract behavior and are NOT belt. */
+
 /**
  * G5 step 3 (second half) — GR-j: the `partition` wave-start snapshot
  * record (docs/11-orchestrator-schema.md §14.14.5, wired per
@@ -78,7 +93,7 @@
  * `appendWaveStart`, and even it reaches the log through the injected
  * `S5LogLike` seam, not through fs.
  */
-import { CanonError, canonicalValueToken, digestOf } from "./canon.js";
+import { CanonError, canonicalValueToken, digestOf, safeIsArray, safeIsInstance, isPlainObjectCarrier, describeThrownValue } from "./canon.js";
 import { buildGroups, type GroupableFinding } from "./groups.js";
 import { validateScopeRef, validateScopeRefs } from "./scope.js";
 import {
@@ -134,9 +149,52 @@ export function prefixUpTo(
   log: readonly PrefixRecord[],
   computedOverRecordId: string,
 ): { ok: true; prefix: readonly PrefixRecord[] } | { ok: false; reason: "anchor-not-found" } {
-  const idx = log.findIndex((r) => r.id === computedOverRecordId);
+  // cycle-22 fence: a log entry is a caller carrier — the `r.id` read
+  // runs traps. cycle-22 terra audit F1: an entry whose id throws can
+  // NEVER BE EXCLUDED as a non-match — it may itself be the anchor —
+  // so a trap ABORTS the scan and the whole fence is refused
+  // (anchor-not-found: an anchor the log cannot prove is no anchor),
+  // fail closed, never a crash, never a silent poisoning of the
+  // prefix (docs/11 §14.12.3 posture).
+  // cycle-22 terra round-3 F2: the OLD two-pass form (scan for the
+  // anchor, then RE-READ log[0..idx] to build the prefix) let a
+  // STATEFUL Proxy answer the second reads differently — the fence
+  // proved the anchor on pass one and shipped a prefix assembled on
+  // pass two (an element could mutate between reads). Single pass:
+  // every element of the carrier is read AT MOST ONCE, collected as
+  // the scan goes, and the prefix IS what was observed. A hole now
+  // refuses immediately (matching the old composed behavior: a hole
+  // at or before the anchor always failed the prefix build anyway).
+  let idx = -1;
+  const own: PrefixRecord[] = [];
+  try {
+    for (let i = 0; i < log.length; i++) {
+      const r = log[i];
+      if (r === undefined || r === null) {
+        // a hole (sparse array / length overstatement) can never
+        // belong to a re-derivable prefix: refuse fail closed.
+        return { ok: false, reason: "anchor-not-found" };
+      }
+      let id: unknown;
+      try {
+        id = r.id;
+      } catch {
+        return { ok: false, reason: "anchor-not-found" };
+      }
+      own.push(r);
+      if (id === computedOverRecordId) { idx = i; break; }
+    }
+  } catch {
+    return { ok: false, reason: "anchor-not-found" };
+  }
   if (idx === -1) return { ok: false, reason: "anchor-not-found" };
-  return { ok: true, prefix: log.slice(0, idx + 1) };
+  // `own` already holds exactly log[0..idx] as observed ONCE. No
+  // second read of the carrier is performed — nothing left to race.
+  try {
+    return { ok: true, prefix: own };
+  } catch {
+    return { ok: false, reason: "anchor-not-found" };
+  }
 }
 
 /**
@@ -153,13 +211,34 @@ export function prefixUpTo(
  */
 export function findDuplicateRecordId(log: readonly PrefixRecord[]): string | null {
   const seen = new Set<string>();
-  for (const r of log) {
-    if (typeof r.id !== "string") continue;
-    if (seen.has(r.id)) return r.id;
-    seen.add(r.id);
+  // cycle-22 terra audit F5: the TRAVERSAL itself (iterator lookup,
+  // length, indexed reads) runs caller traps — an unreadable log is
+  // refused with the same sentinel as an unreadable id: fail closed.
+  try {
+    for (const r of log) {
+      // cycle-22 fence: caller carriers — an unreadable id can prove
+      // nothing either way (it may be a duplicate!), so the log is
+      // REFUSED with a sentinel duplicate rather than skipped: fail
+      // closed, never a crash (docs/11 §14.12.3 posture).
+      let id: unknown;
+      try {
+        id = r.id;
+      } catch {
+        return UNREADABLE_ID_SENTINEL;
+      }
+      if (typeof id !== "string") continue;
+      if (seen.has(id)) return id;
+      seen.add(id);
+    }
+  } catch {
+    return UNREADABLE_ID_SENTINEL;
   }
   return null;
 }
+
+// Sentinel distinct from every ULID-shaped id (spaces never occur in
+// ids); surfaced verbatim in the callers' duplicate-integrity refusal.
+const UNREADABLE_ID_SENTINEL = " unreadable-record-id";
 
 /** Raised when there is no last line to anchor to (an empty prefix) or
  *  the named anchor does not exist — nothing is appended on this path. */
@@ -193,13 +272,19 @@ export type MemberExclusionReason =
  *  cycle-1 F5: a malformed finding is NOT a silent exclusion — see
  *  {@link Membership.malformed}. */
 function isValidScopeRefs(v: unknown): v is readonly string[] {
-  return Array.isArray(v) && v.every((e) => typeof e === "string");
+  return safeIsArray(v) && v.every((e) => typeof e === "string");
 }
 
 export interface Membership {
   /** eligible finding ids, INTAKE order = filing order in the prefix
    *  (the within-group serial order input; groups.ts preserves it) */
   readonly memberIds: readonly string[];
+  /** cycle-22 terra round-7 F1: the SCREENED grouping inputs of each
+   *  member, captured in the same single snapshot pass that validated
+   *  them. buildPartitionRecord groups from THESE, never from a second
+   *  read of the live carrier (a getter that validates narrow and
+   *  groups as `[]` would widen to the wildcard). */
+  readonly memberInputs: readonly GroupableFinding[];
   /** filed findings that did not make the set, in filing order —
    *  ROUTINE, data-only exclusions (non-code-fix routes, closures) */
   readonly excluded: readonly { id: string; reason: "route-not-code-fix" | "closed" }[];
@@ -210,13 +295,13 @@ export interface Membership {
    *  durable log is an INTEGRITY failure — silently dropping it would
    *  delete an obligation from the wave. Consumers (buildPartitionRecord,
    *  recomputeForReplay) refuse the whole snapshot on a non-empty list. */
-  readonly malformed: readonly { id: string; reason: "invalid-scope-refs" | "invalid-affected-norm" | "unknown-update-to" | "ghost-finding-id" | "invalid-route" | "invalid-finding-id" }[];
+  readonly malformed: readonly { id: string; reason: "invalid-scope-refs" | "invalid-affected-norm" | "unknown-update-to" | "ghost-finding-id" | "invalid-route" | "invalid-finding-id" | "unreadable-carrier" }[];
 }
 
 /** R6 shape check: null (pure-code) or {doc:string, anchor:string,…}. */
 function isValidAffectedNorm(v: unknown): boolean {
   if (v === null || v === undefined) return true;
-  if (typeof v !== "object" || Array.isArray(v)) return false;
+  if (!isPlainObjectCarrier(v)) return false;
   const o = v as Record<string, unknown>;
   return typeof o.doc === "string" && typeof o.anchor === "string";
 }
@@ -229,131 +314,150 @@ function isValidAffectedNorm(v: unknown): boolean {
  * their first filing position (transport redelivery posture).
  */
 export function computeMembership(prefix: readonly PrefixRecord[]): Membership {
-  // G5P-R3-F3 fix (audit round-3 F3, symmetry with the F5
-  // malformed-filing policy): a wire-fault `audit-finding-update` is
-  // an INTEGRITY failure, not a silent no-op. The old posture was
-  // "an update for an unknown id is the disposition validator's
-  // problem, inert here" — but a wire-malformed record reaching the
-  // durable log already breached the intake gate, and which half of
-  // the pair faults changes the derivation: an update with an
-  // unknown `to` (not one of the five named closures §14.10.2) is
-  // NOT a closure and was dropped without a trace, while a closure
-  // naming a ghost `findingId` (never filed in the prefix) marked
-  // NOTHING and was equally invisible. Both are now collected on
-  // {@link Membership.malformed} with a dedicated reason, so every
-  // consumer that refuses on malformed (buildPartitionRecord, the
-  // standing-partition retry path, recomputeForReplay) refuses the
-  // snapshot instead of wave-planning over a log the intake gate
-  // would never have admitted. Routine closures over filed findings
-  // are untouched: first-occurrence only, so transport redeliveries
-  // stay inert exactly like duplicate filings.
-  const closed = new Set<string>();
-  // G5P-R7-1 fix (audit round-4 F1): filings and updates are walked
-  // in ONE log-order pass. The old two-pass form built the entire
-  // filedIds set first, so an update PRECEDING its target filing
-  // ([update(f -> accepted-fix), filing(f)]) passed the ghost screen
-  // and silently removed the later filing from the wave — an effect
-  // ordering the schema forbids: an update must reference an
-  // EXISTING finding (docs/11:2815-2817), i.e. filed EARLIER in the
-  // log. Now a target is only "filed" once its filing line has been
-  // passed; an update naming a target not yet filed is malformed
-  // (ghost-finding-id) and never applied as a closure.
-  const filedIds = new Set<string>();
-  const updateMalformed: { id: string; reason: "unknown-update-to" | "ghost-finding-id" }[] = [];
+  // cycle-22 terra round-7 F2: a mid-scan trap must DISCARD NOTHING.
+  // The accumulator is the caller's; every fault found before a trap
+  // stays in it, and the trap adds its own "unreadable-carrier" marker
+  // (never a synthetic invalid-finding-id). Membership is only
+  // trustworthy when the snapshot pass completed, so a trapped scan
+  // reports the partial faults and NO members.
+  const faults: MalformedFault[] = [];
+  let snapped: Snap[];
+  try {
+    snapped = snapshotPrefix(prefix, faults);
+  } catch {
+    faults.push({ id: "", reason: "unreadable-carrier" });
+    return { memberIds: [], excluded: [], malformed: faults, memberInputs: [] };
+  }
+  try {
+    return membershipFromSnapshot(snapped, faults);
+  } catch {
+    faults.push({ id: "", reason: "unreadable-carrier" });
+    return { memberIds: [], excluded: [], malformed: faults, memberInputs: [] };
+  }
+}
+
+type MalformedFault = { id: string; reason: "invalid-scope-refs" | "invalid-affected-norm" | "unknown-update-to" | "ghost-finding-id" | "invalid-route" | "invalid-finding-id" | "unreadable-carrier" };
+
+interface Snap {
+  kind: unknown;
+  id: unknown;
+  findingId: unknown;
+  to: unknown;
+  route: unknown;
+  scopeRefs: unknown;
+  affectedNorm: unknown;
+}
+
+/* One log-order read of every carrier field, each exactly once. Pure
+ * reads: no decision is made here, so a trap cannot leave a decision
+ * half-applied. */
+function snapshotPrefix(prefix: readonly PrefixRecord[], faults: MalformedFault[]): Snap[] {
+  // F2: the update-fault decision needs only the filing ids seen so
+  // far (log order), so it is made AS the snapshot advances. A fault
+  // recorded here is already in `faults` before any later record is
+  // read — a trap on a later carrier cannot erase it.
+  const snap: Snap[] = [];
+  const filedSoFar = new Set<string>();
   const updateBadSeen = new Set<string>();
   for (const r of prefix) {
-    if (r.kind === "audit-finding") {
-      if (typeof r.id === "string" && r.id !== "") filedIds.add(r.id); // G5P-R11-2: an empty id is no identity
+    const kind = r.kind;
+    if (kind === "audit-finding") {
+      const id = r.id;
+      snap.push({ kind, id, findingId: undefined, to: undefined, route: r.route, scopeRefs: r.scopeRefs, affectedNorm: readNormOnce(r.affectedNorm) });
+      if (typeof id === "string" && id !== "") filedSoFar.add(id); // G5P-R11-2
+    } else if (kind === "audit-finding-update") {
+      const id = r.id;
+      const findingId = r.findingId;
+      const to = r.to;
+      snap.push({ kind, id, findingId, to, route: undefined, scopeRefs: undefined, affectedNorm: undefined });
+      const ghost = !(typeof findingId === "string" && filedSoFar.has(findingId));
+      const badTo = !isClosedUpdateTo(to);
+      if (ghost || badTo) {
+        if (typeof id !== "string" || !updateBadSeen.has(id)) {
+          if (typeof id === "string") updateBadSeen.add(id);
+          faults.push({ id: typeof id === "string" ? id : String(id), reason: ghost ? "ghost-finding-id" : "unknown-update-to" });
+        }
+      }
+    } else {
+      snap.push({ kind, id: undefined, findingId: undefined, to: undefined, route: undefined, scopeRefs: undefined, affectedNorm: undefined });
+    }
+  }
+  return snap;
+}
+
+// affectedNorm is read ONCE into a plain {doc, anchor} copy (or the
+// raw invalid value, which the screen rejects).
+function readNormOnce(v: unknown): unknown {
+  if (v === null || v === undefined) return v;
+  if (!isValidAffectedNorm(v)) return v;
+  const o = v as { doc: unknown; anchor: unknown };
+  return { doc: o.doc, anchor: o.anchor };
+}
+
+function membershipFromSnapshot(snap: readonly Snap[], malformed: MalformedFault[]): Membership {
+  // Closures: an update applies only when its target was filed EARLIER
+  // (G5P-R7-1) and its `to` is a closed value. Faults were already
+  // recorded by snapshotPrefix in the same log order.
+  const closed = new Set<string>();
+  const filedIds = new Set<string>();
+  for (const s of snap) {
+    if (s.kind === "audit-finding") {
+      const fid = s.id;
+      if (typeof fid === "string" && fid !== "") filedIds.add(fid);
       continue;
     }
-    if (r.kind !== "audit-finding-update") continue;
-    const ghost = !(typeof r.findingId === "string" && filedIds.has(r.findingId));
-    const badTo = !isClosedUpdateTo(r.to);
-    if (!ghost && !badTo) closed.add(r.findingId as string);
-    if (ghost || badTo) {
-      // wire fault: mark it once (redeliveries of the SAME bad
-      // record must not double-report) with the dedicated reason.
-      if (!updateBadSeen.has(r.id)) {
-        updateBadSeen.add(r.id);
-        updateMalformed.push({
-          id: r.id,
-          reason: ghost ? "ghost-finding-id" : "unknown-update-to",
-        });
-      }
-    }
+    if (s.kind !== "audit-finding-update") continue;
+    const fup = s.findingId;
+    const ghost = !(typeof fup === "string" && filedIds.has(fup));
+    const badTo = !isClosedUpdateTo(s.to);
+    if (!ghost && !badTo) closed.add(fup as string);
   }
 
+  // Pass 2: membership, decided from the same snapshot.
   const memberIds: string[] = [];
+  const memberInputs: GroupableFinding[] = [];
   const excluded: { id: string; reason: "route-not-code-fix" | "closed" }[] = [];
-  const malformed: { id: string; reason: "invalid-scope-refs" | "invalid-affected-norm" | "unknown-update-to" | "ghost-finding-id" | "invalid-route" | "invalid-finding-id" }[] = [];
   const seen = new Set<string>();
-  for (const r of prefix) {
-    if (r.kind !== "audit-finding") continue;
-    // G5P-R11-2 fix (terra audit round-6 F2): a filing whose `id` is
-    // missing, empty, or non-string used to `continue` PAST both
-    // walks — a purported obligation silently evaporated from the
-    // wave and from the closure ledger (an update could never target
-    // it either). A durable filing without a usable id is a wire
-    // fault: malformed (refuse the snapshot), never an exclusion.
-    // Reported under the closest printable identity the record has.
-    if (typeof r.id !== "string" || r.id === "") {
-      malformed.push({
-        id: typeof r.id === "string" ? r.id : String(r.id),
-        reason: "invalid-finding-id",
-      });
+  for (const s of snap) {
+    if (s.kind !== "audit-finding") continue;
+    const fid = s.id;
+    if (typeof fid !== "string" || fid === "") {
+      malformed.push({ id: typeof fid === "string" ? fid : String(fid), reason: "invalid-finding-id" });
       continue;
     }
-    if (seen.has(r.id)) continue; // redelivery: first filing position wins
-    seen.add(r.id);
-    // G5P-R8-1 fix (audit round-5 terra F1): the route is a CLOSED
-    // wire set (code-fix | human-review, records.ts:118, schema 2633).
-    // A route OUTSIDE that set is a wire fault on a durable filing —
-    // the old posture classified it as a routine `route-not-code-fix`
-    // exclusion, so a typo'd ("codef-ix") or missing route silently
-    // dropped a potential obligation out of the wave with no
-    // integrity refusal. Closed-set violation => malformed.
-    if (r.route !== "code-fix") {
-      if (ROUTE_CLOSED_SET.includes(r.route as Route)) {
-        excluded.push({ id: r.id, reason: "route-not-code-fix" });
+    if (seen.has(fid)) continue; // redelivery: first filing position wins
+    seen.add(fid);
+    const froute = s.route;
+    if (froute !== "code-fix") {
+      if (ROUTE_CLOSED_SET.includes(froute as Route)) {
+        excluded.push({ id: fid, reason: "route-not-code-fix" });
         continue;
       }
-      malformed.push({ id: r.id, reason: "invalid-route" });
+      malformed.push({ id: fid, reason: "invalid-route" });
       continue;
     }
-    if (closed.has(r.id)) {
-      excluded.push({ id: r.id, reason: "closed" });
+    if (closed.has(fid)) {
+      excluded.push({ id: fid, reason: "closed" });
       continue;
     }
-    // G5P-R0 (pre-cycle audit F5) fix: malformed shape on an OPEN code-fix filing is an
-    // integrity failure, not an exclusion — collected separately so
-    // consumers refuse the snapshot instead of silently dropping the
-    // obligation out of the wave.
-    // G5P-R0 (pre-cycle audit F5) fix (audit cycle-1): malformed shape on an OPEN code-fix filing is an
-    // integrity failure, not an exclusion — collected separately so
-    // consumers refuse the snapshot instead of silently dropping the
-    // obligation out of the wave.
-    // G5P-R1-4 fix (audit round-1 F4): array-of-strings is NOT the
-    // intake gate — PATH shape is. `["*"]`, `["../x"]`, `["/abs"]`
-    // are wire-valid string arrays whose grouping would widen
-    // authorization (`"*"` is the whole-repository marker §14.14.3
-    // reserves for an unscoped group, never a filing scope). Every
-    // open filing is screened with the intake-equivalent
-    // validateScopeRefs (scope.ts §14.14.1); violations join the
-    // malformed list (integrity, refuse the snapshot), never scope.
-    if (!isValidScopeRefs(r.scopeRefs) || validateScopeRefs(r.scopeRefs).ok === false) {
-      malformed.push({ id: r.id, reason: "invalid-scope-refs" });
+    const vr = validateScopeRefs(s.scopeRefs);
+    if (vr.ok === false) {
+      malformed.push({ id: fid, reason: "invalid-scope-refs" });
       continue;
     }
-    if (!isValidAffectedNorm(r.affectedNorm)) {
-      malformed.push({ id: r.id, reason: "invalid-affected-norm" });
+    if (!isValidAffectedNorm(s.affectedNorm)) {
+      malformed.push({ id: fid, reason: "invalid-affected-norm" });
       continue;
     }
-    memberIds.push(r.id);
+    // F1: the grouping input is the SCREENED value, copied once here.
+    memberIds.push(fid);
+    memberInputs.push({
+      id: fid,
+      scopeRefs: [...vr.refs],
+      affectedNorm: (s.affectedNorm ?? null) as AffectedNorm | null,
+    });
   }
-  // G5P-R3-F3: update-side integrity faults join the same list —
-  // one malformed list, one policy (refuse the snapshot).
-  if (updateMalformed.length > 0) malformed.push(...updateMalformed);
-  return { memberIds, excluded, malformed };
+  return { memberIds, excluded, malformed, memberInputs };
 }
 
 /* ===================== record construction ========================= */
@@ -412,7 +516,7 @@ function checkArgs(args: WaveStartArgs): void {
   } catch (e) {
     throw new WaveStartArgsError(
       `ts ${String(args.ts)} is outside the canonical numeric domain (${
-        e instanceof CanonError ? `${e.code}: ${e.message}` : String(e)
+        safeIsInstance(e, CanonError) ? `${(e as CanonError).code}: ${(e as CanonError).message}` : describeThrownValue(e)
       })`,
     );
   }
@@ -445,6 +549,28 @@ export function buildPartitionRecord(
   log: readonly PrefixRecord[],
   computedOverRecordId: string,
 ): { record: PartitionRecord; membership: Membership } {
+  // cycle-22 fence: this door's documented throws are TYPED
+  // (WaveStartAnchorError/WaveStartArgsError) — a raw TypeError from
+  // a caller carrier's trap (a stateful getter that passes screening
+  // then throws on a derivation re-read) must be converted to the
+  // typed refusal, never escape raw (docs/11 §14.12.3 posture).
+  try {
+    return buildPartitionRecordInner(args, log, computedOverRecordId);
+  } catch (e) {
+    // cycle-22 terra audit F2: the TESTED value is attacker-chosen —
+    // `e instanceof X` on a revoked proxy THROWS inside the catch.
+    // safeIsInstance answers false on an undecidable carrier, which
+    // then takes the wrapped-refusal branch (fail closed).
+    if (safeIsInstance(e, WaveStartAnchorError) || safeIsInstance(e, WaveStartArgsError)) throw e;
+    throw new WaveStartArgsError(`integrity: the log carries an unreadable record (a field read threw mid-derivation, cycle-22) — wave-start refused fail closed`);
+  }
+}
+
+function buildPartitionRecordInner(
+  args: WaveStartArgs,
+  log: readonly PrefixRecord[],
+  computedOverRecordId: string,
+): { record: PartitionRecord; membership: Membership } {
   checkArgs(args);
   // G5P-R3-F2 fix (audit round-3 F2): a partition id that collides
   // with ANY id in the anchored prefix (not just another partition)
@@ -453,7 +579,16 @@ export function buildPartitionRecord(
   // bricking the episode's wave path. Refuse at construction — the
   // retry path below matches kind==="partition" only, so the guard
   // belongs here, before any derivation.
-  if (log.some((r) => r.id === args.id)) {
+  // cycle-22 fence: an unreadable id in the log can never DISPROVE
+  // the collision, so a trap-throwing carrier is refused fail closed
+  // as if it collided (typed refusal, never a raw TypeError).
+  let collides = false;
+  try {
+    collides = log.some((r) => r.id === args.id);
+  } catch {
+    throw new WaveStartArgsError("integrity: the log carries an unreadable record (a field read threw) — a log the caller cannot prove collision-free is refused fail closed (cycle-22)");
+  }
+  if (collides) {
     throw new WaveStartArgsError(`integrity: record id "${args.id}" already stands in the log — a partition id is never reused (not even across kinds)`);
   }
   // G5P-R1-2 fix (audit round-2 F2): duplicate ids are an integrity
@@ -476,15 +611,11 @@ export function buildPartitionRecord(
     const list = membership.malformed.map((m) => `"${m.id}" (${m.reason})`).join(", ");
     throw new WaveStartArgsError(`integrity: malformed record(s) inside the anchored prefix: ${list}`);
   }
-  const byId = new Map<string, PrefixRecord>();
-  for (const r of fenced.prefix) {
-    if (r.kind === "audit-finding" && !byId.has(r.id)) byId.set(r.id, r);
-  }
-  const groupables: GroupableFinding[] = membership.memberIds.map((id) => {
-    const f = byId.get(id)!;
-    return { id, scopeRefs: [...(f.scopeRefs ?? [])], affectedNorm: f.affectedNorm ?? null };
-  });
-  const groups = buildGroups(groupables);
+  // cycle-22 terra round-7 F1: group from the SCREENED snapshot that
+  // membership validated — never a second read of the live finding
+  // (a getter that validated narrow and reads `[]` here would widen
+  // the group to the unscoped wildcard).
+  const groups = buildGroups(membership.memberInputs);
   const record: PartitionRecord = {
     schema: ENVELOPE_SCHEMA,
     id: args.id,
@@ -561,8 +692,74 @@ export function appendWaveStart<T extends object>(
   s5: S5LogLike<T>,
   args: WaveStartArgs,
 ): WaveStartResult<T> {
+  // cycle-22 terra round-6 F4: the seam's `appendUnit` METHOD GET is
+  // a caller trap that runs BEFORE any lock exists — a throw there
+  // provably appended nothing, so it is a definite refusal. The CALL
+  // is different: once invoked, the seam may have committed a write
+  // before throwing, so an invocation throw is OUTCOME-UNKNOWN and
+  // must not be reported as "nothing appended" (one exception, made
+  // explicit below: a refusal raised inside `make` passes through as
+  // definite UNDER THE S5 SEAM CONTRACT, not as a proven fact — see
+  // the comment on that pass-through).
+  let appendUnit: S5LogLike<T>["appendUnit"];
+  try {
+    appendUnit = s5.appendUnit;
+  } catch {
+    throw new WaveStartCarrierRefusalError("its appendUnit getter threw");
+  }
+  if (typeof appendUnit !== "function") {
+    throw new WaveStartCarrierRefusalError("its appendUnit member is not a function");
+  }
+  return appendWaveStartInner(s5, args, appendUnit);
+}
+
+/* Named refusal for a hostile SEAM/args carrier whose acquisition
+ * failed (the appendUnit getter threw, or the member is not a
+ * function). Definite: the failure happened before the seam was
+ * invoked, nothing appended. */
+export class WaveStartCarrierRefusalError extends TypeError {
+  constructor(why: string) {
+    super(
+      `wave-start partition refused: the append seam is an unreadable carrier (${why}, cycle-22) — nothing appended`,
+    );
+    this.name = "WaveStartCarrierRefusalError";
+  }
+}
+
+/* Named refusal for an invocation throw from the seam. OUTCOME
+ * UNKNOWN: the seam was invoked and may have committed before
+ * throwing, so callers must re-read the log to learn what landed.
+ * Never claims "nothing appended". */
+export class WaveStartOutcomeUnknownError extends Error {
+  constructor(cause?: unknown) {
+    super(
+      "wave-start partition outcome UNKNOWN: the append seam threw during its invocation and may have committed — re-read the log before retrying (cycle-22)",
+      cause === undefined ? undefined : { cause },
+    );
+    this.name = "WaveStartOutcomeUnknownError";
+  }
+}
+
+function appendWaveStartInner<T extends object>(
+  s5: S5LogLike<T>,
+  args: WaveStartArgs,
+  appendUnit: S5LogLike<T>["appendUnit"],
+): WaveStartResult<T> {
   let built: { record: PartitionRecord; membership: Membership; digest: string } | null = null;
-  const unit = s5.appendUnit((locked) => {
+  // Set ONLY when `make` itself refuses (a module-typed throw from the
+  // locked callback, before it returns records to append). Nothing has
+  // been handed to the transport then, so the refusal is definite.
+  let refusedInMake: unknown = undefined;
+  let unit: UnitResult<T>;
+  try {
+    unit = appendUnit.call(s5, (locked) => {
+    // cycle-22 fence (terra audit F3): the ENTIRE callback body runs
+    // caller carriers — the prefix.length read, checkArgs(args)'s
+    // argument reads, the prior lookup and the envelope re-reads —
+    // so the fence opens at the top: any raw trap-throw (including
+    // one raised inside checkArgs) is converted to the typed refusal
+    // thrown inside `make`, so nothing is appended (docs/11 §14.12.3).
+    try {
     const prefix = locked.records as readonly PrefixRecord[];
     if (prefix.length === 0) {
       throw new WaveStartAnchorError("the log prefix is empty — there is no last line to anchor the snapshot to");
@@ -581,6 +778,12 @@ export function appendWaveStart<T extends object>(
     // nothing written) and returns the durable record. An id reused
     // with a different envelope is an integrity refusal — never a
     // silent overwrite, never a silent new snapshot.
+    // cycle-22 fence: every carrier read below (the prior lookup's
+    // kind/id reads, the envelope re-reads, the anchor read) runs
+    // caller traps — covered by the top-of-callback fence, whose
+    // catch converts any raw trap-throw into the typed refusal
+    // thrown inside `make`, so nothing is appended (docs/11
+    // §14.12.3 posture).
     const prior = prefix.find(
       (r) => r.kind === "partition" && r.id === args.id,
     ) as PartitionRecord | undefined;
@@ -630,7 +833,40 @@ export function appendWaveStart<T extends object>(
     const digest = partitionDigestOf(record);
     built = { record, membership, digest };
     return [record as unknown as T];
+    } catch (e) {
+      // cycle-22 terra audit F2: no raw `instanceof` on an
+      // attacker-chrown thrown value — undecidable takes the wrapped
+      // refusal branch (fail closed).
+      if (safeIsInstance(e, WaveStartAnchorError) || safeIsInstance(e, WaveStartArgsError)) {
+        refusedInMake = e;
+        throw e;
+      }
+      const unreadable = new WaveStartAnchorError("the append unit produced no snapshot: the locked prefix carries an unreadable record (a field read threw, cycle-22) — refused, nothing appended");
+      refusedInMake = unreadable;
+      throw unreadable;
+    }
   });
+  } catch (e) {
+    // cycle-22 terra round-7 F3: once the seam has been INVOKED, any
+    // throw may follow a committed write (a hostile seam or a transport
+    // whose post-fsync errors are documented as "the ack was owed").
+    // Class identity says what was thrown, not whether anything was
+    // written. So the DEFAULT for an invocation throw is
+    // WaveStartOutcomeUnknownError — never a clean refusal.
+    // The original error is kept as `cause` for diagnosis only.
+    // THE ONE EXCEPTION, stated precisely: a refusal raised INSIDE
+    // `make` passes through as definite. Its definiteness ("nothing
+    // was written") is NOT proven inside this module — it rests on
+    // the S5LogLike seam CONTRACT: the real transport calls `make`
+    // before any sync or mutation (s5log c1a), and under docs/22
+    // PTA-1 the seam is that declared transport. A seam violating
+    // the contract (writing before/inside make) is a PTA-1 breach:
+    // from this side its outcome is indistinguishable. Outside the
+    // contract, treat a passed-through make refusal as
+    // outcome-unknown too.
+    if (refusedInMake !== undefined && e === refusedInMake) throw e;
+    throw new WaveStartOutcomeUnknownError(e);
+  }
   if (built === null) {
     // make ran and threw, or the host refused before make: no snapshot.
     throw new WaveStartAnchorError("the append unit produced no snapshot (refused before or inside make)");
@@ -696,15 +932,20 @@ export function closedWireShapeErrors(rec: PartitionRecord): string[] {
   // integrity failure (probe: recomputeForReplay(null, []) threw
   // "Cannot convert undefined or null to object"). A non-object is a
   // wire fault, reported as one.
-  if (rec === null || typeof rec !== "object" || Array.isArray(rec)) {
+  if (!isPlainObjectCarrier(rec)) {
     return ["wire shape: the supplied partition record is not a plain object"];
   }
+  // cycle-22 fence: isPlainObjectCarrier admits a Proxy whose
+  // getPrototypeOf answers Object.prototype — the key enumeration and
+  // every field read below run traps too and must be answered as a
+  // reported wire fault, never an escaping TypeError.
+  try {
   for (const key of Object.keys(rec)) {
     if (!PARTITION_WIRE_FIELDS.includes(key)) {
       errors.push(`wire shape: unknown top-level field "${key}" on partition "${String((rec as { id?: unknown }).id)}"`);
     }
   }
-  if (Array.isArray(rec.groups)) {
+  if (safeIsArray(rec.groups)) {
     rec.groups.forEach((g, i) => {
       if (g === null || typeof g !== "object") return; // shape validator owns this case
       for (const key of Object.keys(g)) {
@@ -715,12 +956,38 @@ export function closedWireShapeErrors(rec: PartitionRecord): string[] {
     });
   }
   return errors;
+  } catch {
+    return [...errors, "wire shape: the supplied partition record is an UNREADABLE carrier (a key enumeration or field getter threw — revoked proxy or hostile getter, cycle-22); refused fail closed (docs/11 §14.12.3 posture)"];
+  }
 }
 
 export function recomputeForReplay(
   record: PartitionRecord,
   log: readonly PrefixRecord[],
   options: ReplayOptions = {},
+): ReplayCheck {
+  // cycle-22 fence: after the shape doors pass, replay still reads
+  // `record.id`/`record.computedOverRecordId`/groups directly and
+  // every read runs caller traps — a revoked proxy or hostile getter
+  // between the doors and the digest would raw-throw a TypeError out
+  // of the advertised {ok:false} contract. Answer fail closed, never
+  // crash (docs/11 §14.12.3 posture).
+  try {
+    return recomputeForReplayInner(record, log, options);
+  } catch {
+    return {
+      ok: false,
+      derivedGroups: null,
+      digestMatches: false,
+      errors: ["replay: the supplied partition record is an UNREADABLE carrier (a field read threw mid-replay — revoked proxy or hostile getter, cycle-22); replay refused fail closed"],
+    };
+  }
+}
+
+function recomputeForReplayInner(
+  record: PartitionRecord,
+  log: readonly PrefixRecord[],
+  options: ReplayOptions,
 ): ReplayCheck {
   const errors: string[] = [];
   const requirePredecessor = options.requirePredecessor !== false;
@@ -738,7 +1005,7 @@ export function recomputeForReplay(
       return { digest: partitionDigestOf(rec) };
     } catch (e) {
       return {
-        err: `integrity: partition record "${String(rec.id)}" cannot be canonicalized for the replay digest (${e instanceof Error ? `${String(e.name)}: ${String(e.message)}` : String(e)})`,
+        err: `integrity: partition record "${String(rec.id)}" cannot be canonicalized for the replay digest (${describeThrownValue(e)})`,
       };
     }
   };
@@ -797,7 +1064,7 @@ export function recomputeForReplay(
       ok: false,
       derivedGroups: null,
       digestMatches: false,
-      errors: [`integrity: validating standing partition "${String(record.id)}" failed (${String(e)})`],
+      errors: [`integrity: validating standing partition "${String(record.id)}" failed (${describeThrownValue(e)})`],
     };
   }
 
@@ -883,19 +1150,19 @@ export function recomputeForReplay(
       ),
     };
   }
-  // G5P-R1-3 fix (audit round-2 F3): FIRST accepted filing wins for
-  // grouping too — the old `new Map(entries)` kept the LAST occurrence,
-  // so a duplicate id could grant membership from the first filing but
-  // scope/authorization data from a divergent later copy.
-  const byId = new Map<string, PrefixRecord>();
-  for (const r of prefix) {
-    if (r.kind === "audit-finding" && !byId.has(r.id)) byId.set(r.id, r);
-  }
-  const groupables: GroupableFinding[] = membership.memberIds.map((id) => {
-    const f = byId.get(id)!;
-    return { id, scopeRefs: [...(f.scopeRefs ?? [])], affectedNorm: f.affectedNorm ?? null };
-  });
-  const derived = buildGroups(groupables).groups.map((g) => ({ members: [...g.members], scope: [...g.scope] }));
+  // cycle-22 terra round-8 (owner Decision 3a, 2026-11-30): replay
+  // derives grouping from the SCREENED single-read inputs the
+  // membership pass already produced — the old form RE-READ
+  // `f.scopeRefs` off the live carrier (a second getter read; under a
+  // stateful flip the first read authorized ["src/a"] and the second
+  // returned [], replaying to the wildcard marker with ok:true).
+  // Under PTA-1 (docs/22) the flip is unreachable, but construction
+  // already screens from the snapshot; replay keeping a second read
+  // was the last validation/derivation split in the module. The
+  // malformed screen above already refuses any finding the membership
+  // pass would have screened out, and first-filing-wins is decided
+  // INSIDE computeMembership (seen set) — no carrier re-read needed.
+  const derived = buildGroups(membership.memberInputs).groups.map((g) => ({ members: [...g.members], scope: [...g.scope] }));
   // G5P-R1-1 fix (audit round-2 F1): the digest comparison rebuilds
   // from the verified SOURCE record (the logged one in positional
   // mode), never from a same-ID substitute handed in by the caller.
@@ -923,15 +1190,40 @@ export function recomputeForReplay(
  * empty scope entry; `["*"]` is the legal unscoped scope).
  */
 export function validatePartitionRecord(rec: PartitionRecord): { ok: boolean; errors: string[] } {
+  // cycle-22 fence: isPlainObjectCarrier admits a Proxy whose
+  // getPrototypeOf answers Object.prototype — every field read, the
+  // groups forEach, and the member/scope scans below run traps that
+  // throw on a revoked proxy or hostile getter. The documented
+  // contract is "never throws on a malformed record — returns
+  // {ok:false, errors}": answer as a reported wire fault (cycle-22;
+  // docs/11 §14.12.3 posture).
   const errors: string[] = [];
+  try {
+    // cycle-22 terra round-5 F4: the errors accumulator is built by
+    // the INNER walk and is the caller's — a later hostile getter
+    // (the catch) must APPEND its carrier fault, never REPLACE the
+    // faults already discovered. The old catch returned the
+    // unreadable message ALONE, silently discarding independent
+    // wire faults found before the trap (reported-never-silent,
+    // docs/11 §14.12.3).
+    validatePartitionRecordInner(rec, errors);
+    return { ok: errors.length === 0, errors };
+  } catch {
+    errors.push("the supplied partition record is an UNREADABLE carrier (a field getter or enumeration threw — revoked proxy or hostile getter, cycle-22); refused fail closed");
+    return { ok: false, errors };
+  }
+}
+
+function validatePartitionRecordInner(rec: PartitionRecord, errors: string[]): void {
   // G5P-R10-2 fix (flash audit round-10 F2): the documented contract is
   // "never throws on a malformed record — returns {ok:false, errors}"
   // (the F6 fix pinned it for group shapes), but the field screens
   // below dereference the top level, so validatePartitionRecord(null)
   // threw "Cannot read properties of null (reading 'kind')" (probe).
   // A non-object is a wire fault like any other: report, don't throw.
-  if (rec === null || typeof rec !== "object" || Array.isArray(rec)) {
-    return { ok: false, errors: ["the supplied partition record is not a plain object"] };
+  if (!isPlainObjectCarrier(rec)) {
+    errors.push("the supplied partition record is not a plain object");
+    return;
   }
   if (rec.kind !== "partition") errors.push(`kind is "${String(rec.kind)}", expected "partition"`);
   if (rec.schema !== ENVELOPE_SCHEMA) errors.push(`schema is "${String(rec.schema)}", expected "${ENVELOPE_SCHEMA}"`);
@@ -949,9 +1241,9 @@ export function validatePartitionRecord(rec: PartitionRecord): { ok: boolean; er
     errors.push("taskId must be a string or null when present");
   }
   if (typeof rec.computedOverRecordId !== "string" || rec.computedOverRecordId === "") errors.push("computedOverRecordId must be a non-empty string");
-  if (!Array.isArray(rec.groups)) {
+  if (!safeIsArray(rec.groups)) {
     errors.push("groups must be an array");
-    return { ok: false, errors };
+    return;
   }
   const seen = new Map<string, number>();
   rec.groups.forEach((g, i) => {
@@ -964,13 +1256,13 @@ export function validatePartitionRecord(rec: PartitionRecord): { ok: boolean; er
       errors.push(`group[${i}] is not an object`);
       return;
     }
-    const membersOk = Array.isArray(g.members);
+    const membersOk = safeIsArray(g.members);
     if (!membersOk) {
       errors.push(`group[${i}].members is not an array`);
     } else if (g.members.length === 0) {
       errors.push(`group[${i}] has no members`);
     }
-    const scopeOk = Array.isArray(g.scope);
+    const scopeOk = safeIsArray(g.scope);
     if (!scopeOk) {
       errors.push(`group[${i}].scope is not an array (an unscoped group records ["*"], never [])`);
     } else if (g.scope.length === 0) {
@@ -1002,7 +1294,6 @@ export function validatePartitionRecord(rec: PartitionRecord): { ok: boolean; er
       else seen.set(m, i);
     }
   });
-  return { ok: errors.length === 0, errors };
 }
 
 /* ============== log-then-act: dispatch needs its snapshot ========== */
@@ -1034,6 +1325,23 @@ export type DispatchBinding =
  * bind at all; it passes `undefined` and gets a digest-mismatch.
  */
 export function checkDispatchSnapshotBinding(
+  log: readonly PrefixRecord[],
+  snapshotId: string,
+  expectedPartitionDigest: string | undefined,
+): DispatchBinding {
+  // cycle-22 fence: the log entries are caller carriers — the
+  // kind/id reads in the find below (and any traversal fault in the
+  // guarded helpers' own iteration) must surface as a binding
+  // refusal, never a raw throw (docs/11 §14.12.3 posture). An
+  // unreadable snapshot can attest nothing: refuse.
+  try {
+    return checkDispatchSnapshotBindingInner(log, snapshotId, expectedPartitionDigest);
+  } catch {
+    return { ok: false, reason: "digest-mismatch" };
+  }
+}
+
+function checkDispatchSnapshotBindingInner(
   log: readonly PrefixRecord[],
   snapshotId: string,
   expectedPartitionDigest: string | undefined,

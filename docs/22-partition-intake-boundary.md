@@ -7,3 +7,684 @@
 The raw input limit is a policy separate from the 1 MiB canonical-output limit: whitespace or JSON escape spellings can make an otherwise canonicalizable document exceed the input limit. `canonicalize(string)` retains its original contract and is not a substitute for a bounded byte-stream intake.
 
 As of this change, no production caller of `src/partition/escapes.ts` or `src/partition/canon.ts` was found outside `src/partition`; the byte intake is **not wired to a production ledger or transport**. Future integration must connect the boundary before parsing or constructing untrusted records, and apply its limit per record as well as aggregate/rate limits. Do not claim existing ingress is protected by this helper until that integration is made and tested.
+
+## PTA-1 — Partition input trust statement (owner decision 2026-11-30, cycle-22 round-6)
+
+**Trust basis PTA-1 ("Parsed-Input Trust Assumption").** Every module in
+`src/partition/` accepts, as its carrier inputs, only (a) values produced
+by `JSON.parse` over transport bytes (the S5 reader path — `readState` /
+`buildPrefix` in the S5 log module — or the bounded byte intake of
+`canonicalizePartitionInput` above), (b) values constructed directly by
+tests, or (c) plain in-process objects built by the supervisor from
+already-parsed data. Under PTA-1 a carrier is a PLAIN object tree: no
+accessor properties, no Proxy exotic, no stateful `length`/iterator traps,
+and no property re-read may observe a different value than its first read.
+A finding that an enforcement in `src/partition/` rests on PTA-1 is
+answered here, not re-found (precedent: the `TA-1…TA-5` trust basis at
+docs/11 §14.10.0).
+
+**What this does NOT concede.** Malformed-but-inert data (wrong types,
+sparse arrays, holes, non-string refs, truncated subtrees, values beyond
+derived length) is NOT exempted — the typed refusals and fail-closed
+accumulators for those shapes are contract behavior and stay. PTA-1
+exempts only the ACTIVE-adversary shapes (throwing/flipping getters,
+Proxy traps, re-entrant carriers) whose delivery requires a caller to
+inject executable JavaScript objects — exactly the class the first
+paragraph of this document already forbids passing to these APIs.
+
+**Citation correction.** Source comments in `src/partition/` citing
+"docs/11 §14.12.3 posture" for hostile-carrier behavior cite the wrong
+section: §14.12.3 defines the canonical value domain, verdict table, and
+fail-closed doctrine for RECORD SHAPES and history integrity — it contains
+no hostile-input/getter/Proxy requirement. The hostile-carrier handling
+that exists is a self-imposed belt (fine to keep where cheap); the
+BINDING posture is this document plus PTA-1. Comments should cite
+"docs/22 PTA-1" when distinguishing the two.
+
+**ACTIVATION TRIPWIRE (the binding part).** PTA-1 holds only while the
+import graph holds: the only non-`src/partition/` importers of
+`src/partition/*` are `src/findings/` (shapes/validators) and tests. If a
+change adds any other importer — or any importer that can hand
+`src/partition/` a carrier not derived from `JSON.parse` — the tripwire
+fires and its owner MUST do exactly one of:
+1. fence at the caller (P15 pattern: resolve port methods once through a
+   guarded binder, descriptor-copies, own-data-only reads), or
+2. re-open PTA-1 as an owner decision and complete the island-wide
+   hostile-carrier posture instead.
+
+The tripwire is MECHANICAL, not aspirational:
+`test/partition-boundary.test.ts` fails the suite when the importer set
+changes, and pins the current exceptions. It does not police WHICH
+functions a known importer calls; caller-derived-carrier detection
+remains an audit question.
+
+## Decision D3 (2026-11-30, cycle-22 round-7→8) — replay single-read, seam-wording
+
+Two residues of the PTA-1 narrowing were found in the round-6 audit arc and
+the owner chose to FIX BOTH rather than document them (option A of the
+round-7 decision table):
+
+1. **Replay single-read (3a).** `recomputeForReplay` used to re-read
+   `f.scopeRefs` off the live carrier (a second getter read after the
+   membership scan). Construction had already moved to the screened
+   single-read inputs (`memberInputs`, round-7 F1), so keeping a second
+   read in replay was the module's last validation/derivation split.
+   Replay now derives groups exclusively from `membership.memberInputs`
+   — the screened snapshot computeMembership captured. Mechanically
+   pinned (R8-F1, `test/partition-cycle22-round6.test.ts`): exactly ONE
+   scopeRefs read per finding per replay call. This was a belt-consistency
+   fix, NOT a PTA-1 breach — under PTA-1 flip carriers are unreachable.
+2. **Seam wording (3b).** The pass-through of a `make`-internal refusal
+   (`WaveStartAnchorError`/`WaveStartArgsError`) in `appendWaveStart` is
+   documented as DEFINITE ("nothing appended"). That definiteness is not
+   provable inside this module: it rests on the S5LogLike seam contract
+   (the real transport calls `make` before any sync or mutation — s5log
+   c1a). So the precise claim is: a make-internal refusal passes through
+   as definite UNDER THE SEAM CONTRACT; every OTHER post-invocation throw
+   is outcome-unknown (`WaveStartOutcomeUnknownError`). A seam that
+   writes before or inside `make` is a PTA-1 contract breach whose
+   outcome is, from this side, indistinguishable — callers outside the
+   contract's scope should treat a passed-through make refusal as
+   outcome-unknown too. The inner-catch comment states this distinction
+   exactly (round-8 audit F3: the earlier wording "no throw from the
+   invocation is reported as a clean refusal" contradicted the
+   pass-through a few lines below it). The acquisition-side refusal
+   message also now says what actually failed (getter threw vs. member
+   is not a function) instead of always claiming the getter threw. No
+   behavior change; wording only.
+
+## Decision D1 (2026-12-02, cycle-22 round-9) — type-only `import()` edges across the PTA-1 boundary
+
+Round-9 surfaced that the boundary tripwire
+(`test/partition-boundary.test.ts`) can now DISTINGUISH a type-position
+`import("…")` node (`type X = import("…").T`, `typeof import("…")`) from
+a runtime edge. The question — does a type-only coupling from outside
+into `src/partition/` violate the PTA-1 activation tripwire? — is an
+owner decision, and the round-9 disposition is: **FAIL CLOSED, with a
+named, flipdial.**
+
+**D1 = fail closed.** A type edge into the island is reported as an
+offender by default (`TYPE_EDGES_FAIL_CLOSED = true` in the test). A
+type-only `import("…")` compiles to nothing, so it is NOT runtime
+coupling — but it IS a dependency edge, and type edges tend to grow
+runtime edges beside them; the tripwire's purpose is to make any
+boundary coupling LOUD before it becomes load-bearing. The scan message
+names the coupling kind (RUNTIME vs TYPE-only), so an owner who decides
+type-only coupling is acceptable flips ONE named constant — a visible,
+reviewable edit — rather than weakening the scanner. Runtime edges are
+never a flip: they are always offenders.
+
+Not choosing: silently excluding type nodes (a quiet gap the round-8
+scanner effectively had — it missed the forms entirely and called it
+coverage), and not "report but pass" (noise with no owner dial).
+
+**D1 confirmed and folded (2026-12-02, owner; final round):** two
+follow-up dials the audit raised came back **A / A**:
+
+- **D1a = A — the walk scans `.d.ts`.** Ambient files ship no runtime
+  import edge, but an `import("../…")` TYPE node inside one is real
+  coupling and declarations are a classic hiding place for it. The
+  scan-set claim is now pinned at the FILESYSTEM level (a temp tree
+  inside the repo with a `.d.ts` and a `.js` feeder is walked by the
+  tripwire's own `walk()` and its refs asserted to resolve into the
+  island) — coverage claims live next to the code that could break
+  them, not only in a comment.
+- **D1b = A — ONE dial for all type-only coupling.**
+  `moduleRefsFromSource` now classifies `isTypeOnly` on every
+  declaration form (`import type { } from`, `export type { } from`,
+  `import type x = require(…)`), so `TYPE_EDGES_FAIL_CLOSED` governs
+  ALL erasable edges and the offender message names the kind honestly
+  (the round-9 state recorded type-only declarations as runtime —
+  safe under the fail-closed default, but the dial's promise was
+  false for them). A mixed `import { run, type Cfg }` clause stays a
+  RUNTIME edge (the value import survives erasure). Pinned per form
+  in both directions (type forms classify true; the five runtime
+  spellings never do).
+
+## Decision D2 (2026-12-02, cycle-22 round-9; corrected and confirmed
+in the final round) — strict-boolean `done`: refuse any non-boolean
+completion flag
+
+`canonicalizePartitionInput` ends iteration only on `done === true`
+AND refuses any step whose `done` flag is not a boolean — before its
+`value` is ever read. Native `for await` tests `Boolean(done)`: a step
+`{ done: 1 }` ENDS the loop for it (its value is not yielded), and a
+falsy non-false flag (`{ done: 0 }`) continues iteration. Before this
+fold the door treated any non-`true` done as NOT-done — so
+`{ done: 1, value: <bytes> }` had its value CONSUMED into the
+accumulation (the audit reproduced `hostileSrc({done:1, value:"1"},
+{done:true})` returning `"1"` against the compiled intake), and
+`{ done: 0, value }` iterated like native: one malformed spelling
+silently accepted, its mirror refused.
+
+**D2 = A (owner-confirmed): strict boolean, both directions.** Rationale:
+a step that spells its completion outside `true`/`false` is an
+ambiguous end signal in EITHER direction — consuming its value or
+iterating past it both make intake decisions on what a malformed
+carrier claims about the bytes around it. Two corrections rode the
+fold: the round-9 text called non-boolean `done` a violation of the
+iteration protocol — WRONG, the protocol permits any truthiness
+(ES2015 IteratorResult `done` is "if present…"), the strictness is a
+hardening CHOICE, not faithfulness; and the divergence must be
+documented in both directions, because the door is now stricter than
+native on falsy-non-false too. Compatibility cost is confined: every
+producer in this repo and every generator the stdlib produces sends
+literal `true`/`false`.
+
+Pinned (`test/partition-intake.test.ts`, three tests beside the
+refusal): the audit reproduction (`done: 1` carrying bytes — refused,
+native yields `""`); `done: 1` AFTER accepted bytes (whole intake
+refused — prefix never handed back); falsy non-boolean (`done: 0`,
+`null`, `undefined`) refused where native iterates; and the
+compatibility half — `done: false` flows, `done: true` ends WITHOUT
+reading `value` (a throwing completion-value getter never fires).
+
+Not choosing: `Boolean(done)` — it imports the fail-open shape
+(silently accept prefix past a truthy completion, silently iterate
+past a falsy one) that round-3 F1 was raised to prevent, and buys
+compatibility no caller in this repo needs.
+
+## Round-9 defect ledger (what was a DEFECT vs what was always a decision)
+
+The round-9 pass separated three things the round-8 state blurred:
+
+- **DEFECT (fixed): scanner blind spots.** The round-8 AST walk missed
+  `import x = require("…")` (a RUNTIME edge) and type-position
+  `import("…")` (its string specifier is a `LiteralType` wrapping the
+  literal — reading the raw argument as a literal saw none of them),
+  and scanned `scripts/` with JS-only extensions while `src/` used
+  TS-only — a `.js` in `src/` or a `.ts` helper in `scripts/` was
+  invisible. A tripwire that misses forms is not a tripwire; the round-8
+  header COMMENT claimed the walk saw the forms it named ("every
+  .ts source", "dynamic import with any expression specifier") while
+  the code did not — comment claimed coverage the test did not pin is
+  itself the defect class. Now pinned by name in the negative-form
+  tests.
+- **DEFECT (fixed): unprovable regression test.** The round-8
+  accumulated-overflow test filtered copied buffers BY LENGTH, which
+  proves nothing for a small offender chunk (the cap-crossing 2-byte
+  chunk could have been copied freely). Round-9 attributes copies by
+  IDENTITY of the source buffer and asserts the offender appears in
+  zero copies.
+- **DECISIONS (documented, pinned): D1 and D2 above.** Both began as
+  places where "make it more faithful/strict" was NOT the immediate
+  move — owner-posture choices with named dials
+  (`TYPE_EDGES_FAIL_CLOSED`, strict-done) and behavior pins, where the
+  round-9 fix was a comment correction (each previously overstated
+  what it guaranteed). The final round then CONFIRMED both owner-wise
+  and folded the gaps the confirmations closed: D1b made the dial's
+  promise true for every type-only declaration form (classification
+  only — the default posture never changed), while D2 changed
+  behavior in both directions (truthy-done values are no longer
+  consumed; falsy non-boolean flags are refused where native
+  iterates), pinned against the native probe on each side.
+
+## Round-12 (2026-12-08, terra cycles) — tripwire walk + scanner indirection
+
+Each item is labelled. **DEFECT** = a bug we found and fixed (pinned by a
+test that fails on the old behaviour). **KNOWN LIMIT** = a bypass we have
+documented but not fixed; it is open until the owner decides. **DECISION**
+= an owner-approved choice, and only with the approval cited. An item is
+never called a DECISION without that approval, and a KNOWN LIMIT is never
+called accepted.
+
+### DEFECTS (fixed, pinned)
+
+- **DEFECT D-13.1 (cycle-1 audit) — destructured in-file `require`
+  alias.** `const {require:r} = {require}; r(s)` really loads (live-probed
+  against dist/: `r("./dist/src/partition/canon.js").canonicalize` is a
+  function) but the scanner saw no ref — the alias collector only handled
+  plain identifier initializers. In-file destructuring is NOT the accepted
+  D-12.6 cross-file class: both the binding and the source property are
+  in the scanned file. Fixed fail-closed: any object-binding property
+  NAMED `require` (dot/shorthand/literal-computed, any nesting depth)
+  yields its local name as an alias; array patterns alias on a require
+  expression at the same literal index. Cycle 2 closed two more shapes:
+  grouping around the init literal (`const [r] = ([require])`) is
+  transparent, and an object-literal PROPERTY VALUE that is a require
+  expression aliases its local name whatever the key is
+  (`const {r} = {r:require}`). Cycle 3 closed two more shapes:
+  QUOTED/computed/template property keys compare by their unquoted key
+  text (raw `getText()` keeps the quotes and hid `{"r":require}`), and
+  a binding DEFAULT that is require aliases whatever the container
+  contains (`const {r = require} = {}`). A post-cycle-3 self-audit
+  found cycle 3's closure claim was OVERSTATED on two points, now
+  fixed: the array-pattern default rule had been checked only when the
+  init was an array literal (`const [r = require] = getEmpty()` hid
+  the alias — the default rule is now INDEPENDENT of the init's shape,
+  live-proven to load), and NESTED patterns compared keys by raw
+  identifier text only, so the cycle-3 quoted-key fix did not reach
+  them (`const {"x":{r}} = {"x":{r:require}}` — nested keys now use
+  the same normalized comparison, live-proven). Both pinned in the
+  terra C1 form rows (r14–r16) with non-require controls. A second
+  self-audit round corrected the spread rule and closed nested
+  defaults: the first spread guard suppressed EVERY element of a
+  spread literal (`const [r] = [...[require]]` — live-proven to load —
+  classified empty); now a fixed index is trusted only when no spread
+  precedes it, and with any spread present a require expression
+  ANYWHERE in the literal (including nested array-literal spreads)
+  aliases the local — conservative over-flag, never a miss. Nested
+  patterns now also recurse into the element's DEFAULT container
+  (`const {x:{r} = {r:require}} = {}` — live-proven), while still
+  recursing unconditionally for the provenance-independent
+  key-named-require rule (r18–r21 rows; spread-without-require and
+  non-require nested defaults stay quiet). NOTE: the audit's own
+  repro `const [, r] = [...[], require]` binds undefined at runtime
+  (index 1 of a 1-element array). It is flagged by the conservative
+  spread rule: an over-flag of a non-loading shape, not a missed load.
+  Accepted residuals are exactly the owner-approved DECISIONS below
+  (D-12.6 no dataflow; D-12.7 computed loader names; D-12.8 eval
+  resolution; D-13.2 function-return loader flow — approved 2026-12-08
+  with O-2's shapes 2/3 fixed in the scanner). Several direct in-file
+  binding misses (literal, grouping, destructuring, nesting, defaults,
+  spreads) were fixed; this is not a claim of exhaustive coverage.
+  O-1 (same-file container indirection) received the scanner extensions
+  below.
+  DEFECT O-1 (audit round 6, extended round 7) — FIXED: container
+  tracking. `const o = {r: require}; const {r} = o; r(s)` stores the
+  loader in a same-file container and destructures it later. A variable
+  bound (directly, via grouping, or via another container variable) to an
+  object/array literal is a container; destructuring from it resolves to
+  that literal so the normal key/index rules apply precisely (containers
+  without require, and require under an unbound key, stay quiet).
+  Round 7 introduced function-scope container tracking and fixpoint
+  propagation. A follow-up audit found a block-local declaration could
+  mask a visible outer loader. Lookup now considers candidates in all
+  enclosing function scopes, rather than stopping at the first match.
+  This conservatively over-flags genuine shadows; sibling functions
+  remain separate. Regression rows include the block collision and the
+  original sibling-name collision. The reverse-declaration chain is a
+  static propagation test with a temporal-dead-zone error, not a live
+  execution proof; the forward chain was live-proven. A follow-up audit
+  found a source-order miss: alias collection ran once, so a function
+  declared before `const q = require; const o = {r: q};` missed its
+  destructured loader (runnable: hoisted function, call after init).
+  Alias collection now runs to a fixpoint (monotone growth, so it is
+  terminating and idempotent) — rows r45–r46, forward chain live-proven.
+
+- **O-2 (audit round 7) — deeper same-file dataflow. RESOLVED: OWNER
+  DISPOSITION 2026-12-08 (option B).** Shapes 2 and 3 are FIXED in the
+  scanner. Shape 2 (reassignment): every object/array literal ASSIGNED
+  to a name binds at FILE scope as a candidate, regardless of statement
+  order or enclosing function (`let o = {}; o = {r: require}`, and
+  `function set(){o = {r: require}} set()` — fail-closed over-flag;
+  rows r47, r53). Shape 3 (member chains): destructuring from a member
+  access on a container resolves through the container's candidates to
+  the property value — dotted/bracket/recursive (rows r48–r50); a
+  member VALUE that is an identifier resolves through ITS container
+  candidates (shorthand and explicit, r54/r57); a candidate literal
+  with a spread and reachable require yields the literal itself so the
+  spread rule over-flags (r55); and a member-chain value assigned to a
+  variable propagates (`const x = holder.inner; const {r} = x`, r56).
+  Negatives r51–r52, r58–r60 (non-loader values, missing keys,
+  require-less spreads stay quiet). All positives live-proven.
+  **Audit round 9 (3-cycle round, cycle 3/3) added three extensions:**
+  (i) a member VALUE is grouping-transparent before identifier
+  resolution (`const inner = {r: require}; const holder = {inner:
+  (inner)}` — the parenthesized form no longer defeats the r54 rule;
+  r61, negative r66); (ii) require-REACHABILITY follows dataflow
+  through container identifiers, so a spread supplying an
+  identifier-valued member over-flags (`const inner = {r: require};
+  const holder = {...{inner}}` — r62, negative r67; the walk stays
+  cycle-guarded on node identity and container-node-opaque, so function
+  bodies never leak); (iii) PROPERTY WRITES bind by path:
+  `const holder = {inner: {}}; holder.inner = {r: require}; const {r}
+  = holder.inner` resolves via a synthetic re-keyed candidate under the
+  root name (`h.a["b"] = v` → `h` gains `{a:{b:v}}`; dotted/bracket/
+  nested handled, r63–r65, negatives r68–r69: non-loader write value
+  and a write under an unread key stay quiet). The round-9 claim
+  "dynamic-root all handled" was an OVERCLAIM (cycle-1 audit): only
+  identifier-rooted paths resolved then; the residual was the plain
+  non-identifier root (`f().inner = v`), the D-13.2 function-return
+  class. See the cycle-3 entry below for what is now covered.
+  Shape 1
+  (a loader returned from a function and destructured by the caller,
+  `function mk(){return {r: require}} const {r} = mk(); r(s)`) is
+  ACCEPTED as DECISION D-13.2 below.
+- **DEFECT D-14.1 (cycle-3 audit) — write classes invisible to the
+  scanner.** The round-9 property-write rule only collected plain `=`
+  writes to member expressions whose root was resolvable. Six classes
+  of stores the scanner missed, each live-proven in node to load:
+  (i) COMPOUND and LOGICAL assignment into a member path
+  (`h.inner ||= {r:require}`, `h.a.b ||= …`, `h.inner ??= …`) — the
+  scanner collected only `EqualsToken`; now every operator in the
+  `FirstAssignment..LastAssignment` range is collected (the condition
+  the scanner cannot evaluate makes every one of them a possible
+  store; fail-closed). (ii) LOGICAL expressions as the written value
+  (`h.inner = h.inner || {r:require}`) — both operands flatten into
+  the candidate list. (iii) `Object.assign(t, {k: v}, …)` stores every
+  own enumerable source property into `t`; now modeled as one path
+  write per property (row r74, alias-root r80). (iv)
+  `Object.defineProperty(t, k, {value: v})` stores one key (r75); a
+  `get:` descriptor's accessor function is NOT resolved — a loader
+  living only inside a getter body was the accepted D-13.2 class
+  until the Step A contract (OG-2 answer, 2026-07-30) made it a
+  REPORTED droppedWrite; see the Step A entry below.
+  (v) `Object.setPrototypeOf(t, p)` and `h.__proto__ = v` route every
+  inherited read on `t` to the value; modeled as a write at the
+  `__proto__` path whose effect binds the raw value (and, for an
+  identifier value, the value's own candidates) directly to the root
+  (r78/r79, negatives r85/r86/r88). (vi) ALIAS-ROOT writes and
+  VARIABLE KEYS (`const g = h; g.inner = v` mutates what `h` reads;
+  `const k = "inner"; h[k] = v`) — writes now bind through
+  bidirectional alias peers recomputed in the fixpoint, and a path
+  segment whose key is an identifier bound to a literal resolves
+  through that literal (r76/r77). Negatives r82–r87: the same six
+  classes over a non-loader value, and defineProperty under a key the
+  read does not use, stay quiet. RESIDUAL (corrected, replacing the
+  round-9 "dynamic-root all handled" overclaim): a path with a
+  NON-literal-composable key (`h[f()] = v`, `h[a+b] = v`) or a
+  non-identifier root (`f().inner = v`) is dropped — both are the
+  accepted classes (D-12.7 key construction; D-13.2 value-from-return)
+  recomputed here as the *write-side* face of those decisions, and
+  pinned as dropped-by-class, not silently: the drop condition is one
+  `pathOf` branch with this citation.
+- **STEP A — fail-closed dropped-write contract (terra cycle-4 F6;
+  owner answers OG-1/OG-2, 2026-07-30; plan
+  `.tre/delegation/partition-scanner-fail-closed.md`).** The
+  residual above was audited (terra cycle 4) and found to be
+  SILENTLY silent: writes the resolver could not model were dropped
+  with no report at all. Contract now: every unmodelling drop —
+  non-literal key or unresolvable root (OG-1), `Object.assign`
+  non-literal/shorthand source, `defineProperty` dynamic key or
+  non-literal descriptor, `get:`/`set:` accessor body (OG-2), a
+  non-bindable stored value, and a `require`/`global` write root —
+  is RECORDED during the gather/resolution passes and evaluated for
+  LOADER PLAUSIBILITY after the candidate + alias fixpoints converge
+  (so `containsRequireDeep` sees final candidate lists). A plausible
+  drop (the recorded value contains a require reference or resolves
+  through candidates to one; an accessor whose body references a
+  loader) surfaces as a loud `nonliteral` ref with `droppedWrite:
+  true` and no spec — the tripwire reports it as "a loader-plausible
+  write the scanner could not model; a reviewer must verify it
+  cannot smuggle the island". A drop whose value provably carries no
+  loader (`h.k = 1`, a require-free module's plain `=>` source)
+  stays quiet — the owner-approved bounded over-flagging (plan §5):
+  reported-or-cited, never silent-by-accident. Pinned by the "Step A
+  (fail-closed …)" test with positive rows per class (each
+  live-proven in node to attempt a real load), negative controls per
+  class, and a precision control (a modeled static `value:` write
+  classifies with a spec and does NOT also report). The real-repo
+  scan stays at 0 offenders (all shipped `Object.*` sites are
+  static-key/non-loader).
+- **D-12.8 EXTENSION — flattened loader-mention rule (terra cycle-4).**
+  D-12.8 flags eval-family *references* but deliberately ignores
+  TYPE-position names (`cls: Function` erases — no runtime loader) and
+  never looks at `require` outside call shapes. A loader-vocabulary
+  MENTION is where a runtime use grows beside it, and `Function`-typed
+  values are callable, so the scanner now emits a spec-less
+  `loaderMention` ref (`mentionToken`/`mentionCtx`/`mentionLine`) for
+  (a) a type-position identifier of `require`/`eval`/`Function` and
+  (b) an exact-token string/template mention (`h["require"]`,
+  `{"eval": …}`, `` h[`Function`] ``). The rule is kept DISJOINT from
+  the loud rules — an import specifier, import-equals/import()
+  argument, global bracket form (`globalThis["eval"]`), or unwrapped
+  `x["require"](…)` call is never re-emitted — and never fires on
+  prose, property names, or near-miss identifiers (pinned both ways
+  by the "flattened loader-mention rule" test). The repo-wide
+  tripwire exempts the island and `src/findings/*` (same zones as
+  PTA-1); every other mention must appear in
+  `LOADER_MENTION_BLESSED` as a (file, token, ctx) triple with an
+  owner note here, and the test DRIFT-CHECKS the list: a bless whose
+  mention no longer exists fails. Shipped-tree state: the only
+  mention in the whole repo is `src/partition/canon.ts:549`
+  (`cls: Function`, inside the island) — outside the island/findings
+  the count is 0 and the bless list is empty by design.
+- **DECISION D-13.2 — function-return loader flow is not tracked.
+  ACCEPTED (owner approval 2026-12-08, option B).** Tracking returns
+  means call-graph analysis (returns of aliases, returns from called
+  functions, `mk2 = mk` indirection) with no closure boundary; per the
+  D-12.6 rationale it turns the tripwire into a mini compiler without
+  ever being complete. Review rule: on any boundary change, grep for
+  functions returning objects/arrays that contain a loader reference.
+  (Probe-confirmed missed before the fix: all three shapes returned [].)
+  Audit round 3 replaced the piecemeal spread/nesting rules with one
+  rule (`containsRequireDeep`): grouping is unwrapped everywhere; when a
+  literal's position or key cannot be trusted (a spread shifts indices,
+  an object spread supplies any key), a require reachable anywhere in its
+  value graph aliases the names bound on that side, and a nested pattern
+  under an untrustworthy spread over-flags every name it binds. Repros
+  now classified and live-loaded: `{x:{r} = ({r:require})} = {}`,
+  `[r] = [...([require])]`, `[[r]] = [...[[require]]]`, and
+  `{r} = {...{r:require}}`. Non-require spreads and grouped defaults stay
+  quiet (r22–r28 rows and controls). Audit round 4 extended the
+  object-spread rule to NESTED patterns: a spread in the init object plus
+  a reachable require over-flags every name the nested pattern binds
+  (`{x:{r}} = {...{x:{r:require}}}`, `{x:[r]} = {...{x:[require]}}` —
+  live-loaded), spreads without require stay quiet (r29–r31). Audit
+  round 5: the object-pattern key check now uses the normalized key text,
+  so a no-substitution template computed key (`{[`require`]: r} = obj`)
+  aliases like the identifier, string, and literal-computed forms
+  (r32–r33, live-loaded).
+- **DEFECT D-12.1 — require indirection invisible to the scanner.**
+  The scanner matched a `require` call only when the callee was the
+  identifier `require`. `require.call(null, s)`, `require.apply(null, [s])`,
+  `require.bind(null, s)`, `module.require(s)`, file-local aliases
+  (`const r = require; r(s)`) and `<x>.require(...)` were not seen.
+  `call`, `apply` and direct calls load the module when executed.
+  `bind` only constructs a bound function; the load happens when that
+  function is later invoked (see the audit-round-2 note below). Fixed: the call chain is unwrapped
+  over the vocabulary {require, call, apply, bind}; the spec is read from
+  the loader-correct argument position; a non-literal position is
+  flagged fail-closed. Pinned by "round-12 terra C1".
+- **DEFECT D-12.2 — literal computed access was syntax evasion.**
+  `require["call"](null, s)` and `module["require"](s)` are the same
+  property access as the dotted form and load the module; they were not
+  seen. Fixed: a string-literal element-access key is normalized into the
+  chain (matcher and alias collector). Pinned by "round-12 terra C1"
+  (extended forms).
+- **DEFECT D-12.3 — grouping was not transparent.**
+  `(require)(s)`, `(require.call)(null, s)`, `const r = (require); r(s)`,
+  `(module)["require"](s)` load the module and were not seen. Fixed:
+  parentheses are unwrapped at every chain step, in the alias initializer,
+  and at the call root to any depth (`((require))(s)`). Pinned by
+  "round-12 terra C1" and its nested-grouping rows.
+- **DEFECT D-12.4 — the walk swallowed every readdir error.** The
+  `optional` flag tolerated any failure, so an unreadable directory (or a
+  missing required root such as `src/`) silently emptied the scan: a
+  tripwire passing by not scanning. Fixed: `optional` applies only to the
+  caller-supplied root and only to ENOENT/ENOTDIR; every other failure
+  propagates at readdir and stat level. The test injects a throwing
+  filesystem (`WalkFs`) so the contract is checked deterministically, not
+  through `chmod` (which root bypasses). Pinned by "round-12 A1".
+- **DEFECT D-12.5 — name-based skip list at every depth.** The round-11
+  deny list skipped `node_modules`, `dist`, `.git`, `.journal` by NAME
+  anywhere, so `src/.journal/x.ts` or `src/dist/x.ts` was invisible. Fixed:
+  exclusions are exact repo-root paths (`SKIP_PATHS`). Pinned by the
+  corrected "round-11 F1" test.
+
+### DECISIONS (owner-approved 2026-12-08 — approval: owner chose the
+### agent's recommended package "accept, accept, flag-and-accept")
+
+- **DECISION D-12.6 — no dataflow analysis. ACCEPTED.** The scanner is
+  syntactic; cross-file loader aliases (function params, a
+  `createRequire` result stored elsewhere and passed in) are NOT
+  tracked. Rationale: cross-file tracking turns a ~150-line review aid
+  into a mini compiler and is never complete anyway (the loader can
+  always be constructed dynamically). Review rule: a grep for loader
+  names passed as params is part of reviewing a boundary change.
+- **DECISION D-12.7 — computed loader names are not resolved. ACCEPTED.**
+  `global["req" + "uire"]` (and `["re","qui","re"].join("")`,
+  `String.fromCharCode(...)`, ...) build the loader name at runtime. A
+  bounded constant fold would close one door and leave ten windows;
+  accepted with the review rule that any computed member access naming
+  a loader on a global object is a manual finding.
+- **DECISION D-12.8 — eval-family loaders: FLAG, DO NOT RESOLVE.
+  PARTIALLY CLOSED.** Resolution stays out of scope (same rationale as
+  D-12.7), but the silence was not accepted: `moduleRefsFromSource` now
+  flags EVERY call to `eval` / `Function` / `new Function` (plus the
+  `global`/`globalThis`/`window`/`self` property forms) as a finding,
+  regardless of arguments — the tripwire's over-flag posture. Detection
+  is by REFERENCE, not call shape, so indirect calls (`(0, eval)(s)`,
+  `eval.call(...)`), in-file aliases (`const e = eval`, transitively,
+  use-order independent), passing it on (`Reflect.apply(eval, ...)`),
+  and callable `.constructor` references — direct, grouped
+  `((f).constructor)(...)`, or aliased `const C = f.constructor; C(...)`
+  — are all flagged. `.constructor.name` reads (the legit repo pattern)
+  are not callable and stay quiet. Type-position names (`cls: Function`)
+  are not loaders and are not flagged. Applies to EVERY scanned file,
+  including the island and `src/findings/`, which the import-boundary
+  exemptions do not cover (pinned by "round-13 F2"). Pinned by
+  "round-12 D-12.8 (owner decision 2026-12-08)". Residuals unchanged:
+  a computed name (`global["ev"+"al"]`) falls under D-12.7; an eval
+  value entering via a function param or another file falls under
+  D-12.6.
+
+The D-12.6/7 residuals are the accepted bypass class. The list is not
+claimed complete beyond what is written here; new exotic loaders found
+in review are findings, not prose updates.
+
+Known equivalence (round-12): the alias pre-pass's fixpoint loop is
+defense-in-depth only — every alias chain's root contains a textual
+reference to a direct eval-family name, which the reference detector
+flags regardless of propagation. The reverse-order/transitive rows in
+the D-12.8 test pin the behavior, not the loop.
+
+### Audit-round-2 corrections (this section)
+
+- The ledger separates DEFECT (fixed) from DECISION (owner-approved,
+  approval cited). The three former pending limits (D-12.6/7/8) were
+  decided by the owner on 2026-12-08 (accept / accept / flag-and-accept)
+  and now appear under DECISIONS with that approval cited.
+
+- The bracket negative control is now an actual test row
+  (`fetch["call"](...)`, `(fetch)(...)` must not classify), previously
+  only dotted controls existed.
+- `require.bind(null, s)` returns a bound function; it loads the module
+  only when that function is invoked. The scanner classifies the bind
+  call's spec as a reference, which is the conservative choice for a
+  review tripwire (over-flag, never under-flag).
+
+### Terra cycle-5 findings (F1–F7) — DEFECTS fixed, pinned 2026-07-30
+
+- **DEFECT F1 (BLOCKER) — `Object.assign` source members other than
+  plain property assignments were silently dropped.** The Step A
+  per-property modeling walked only `PropertyAssignment` members of
+  each source literal: `{...{r:require}}` (SPREAD — its literal's
+  members are never visited) and `{get r(){ return require }}`
+  (ACCESSOR member — body never visited) stored a loader at runtime
+  with no ref and no recorded drop. Fixed: assign-source collection
+  now descends SpreadAssignment/SpreadElement literals, treats an
+  AccessorDeclaration member's body as a candidate value, and (the
+  general hole behind both) a plain object-literal VALUE written to
+  any path is swept for object-literal ACCESSORS inside it —
+  `containsRequireDeep` could not see a getter body pre-fix. Live-
+  proven load rows for all three classes in the "Step A (fail-closed
+  …)" test.
+- **DEFECT F2 (BLOCKER) — every ORDINARY getter-descriptor form of
+  `Object.defineProperty` was silent.** Only `{get k(){}}`-style
+  (MethodDeclaration with an identifier named `get`) parsed as an
+  accessor: `{get(){…}}` (method literally named `get`), `{get:
+  function(){…}}` (PropertyAssignment `get:` — the canonical form!),
+  `{["get"](){…}}`, and `{get}` shorthand all fell through to the
+  non-bindable-value path whose `containsRequireDeep` cannot see a
+  function body — no accessor drop recorded, no plausibility check.
+  Fixed by resolving the descriptor argument through the candidate
+  machinery (its literal's members resolve), then detecting the four
+  getter forms (`get`/`set` key whether identifier, string literal,
+  computed `["get"]`, or shorthand) and recording the accessor-body
+  drop per OG-2. Four live-proven rows added.
+- **DEFECT F3 (MAJOR) — a blessed loader-mention ref still tripped
+  PTA-1.** The mention ref carries `nonliteral: true` (it has no
+  spec); PTA-1's nonliteral branch reported every nonliteral ref, so
+  blessing the (file, token, ctx) triple in `LOADER_MENTION_BLESSED`
+  silenced the mention tripwire but the SAME ref then appeared as a
+  PTA-1 partition offender — a bless could not suppress what it
+  blessed, making the bless list useless for any mention outside the
+  exempt zones. Fixed by ownership: refs with `loaderMention` are
+  owned by the MENTION tripwire and skipped unconditionally in PTA-1's
+  nonliteral branch (PTA-1 sees only real spec/`droppedWrite` refs;
+  the mention rules cannot emit a spec, so nothing smuggles). Pinned
+  by "terra cycle-5 F3" (plants an out-of-zone `h["require"]` + bless
+  → both tripwires silent; removes the bless → mention tripwire loud
+  again).
+- **DEFECT F4 (MAJOR) — qualified type names on the mention rule.**
+  `type X = A.require` (QualifiedName under a TypeReference) was not
+  classified `type` — the identifier's parent is the QualifiedName,
+  not the type node — so the mention never fired (an evasion), while
+  `type Y = A.Function` DID fire but under the wrong rule path in the
+  round-12 classifier review. Fixed: an identifier that is the
+  RIGHT-hand side of a QualifiedName whose ancestor chain is
+  type-only counts as type ctx. Pinned with positive rows for both
+  forms in the mention-rule test.
+- **DEFECT F5 (MINOR) — disjointness gaps double-flagged mentions
+  beside a loud classification.** `import("eval")`, `require("eval")`
+  /`require("require")`, `r("require")` (classified require-alias
+  call), `require.call(null,"require")`, `apply(null,["require"])`,
+  and member keys deep in unwrapped require chains
+  (`module["require"].call.call.call(null,"x")`, `h["require"]` as a
+  pure member read of an unwrapped chain) emitted BOTH the loud ref
+  and a redundant `loaderMention`. The loud classification already
+  covers the string, so the mention is now suppressed for a string
+  that is an ARGUMENT (or arguments-array element) of a classified
+  loader call, or a member key inside such a chain. Non-classified
+  contexts still mention (`someFn("require")`, a bare `h["require"]`
+  with no require-chain unwrapping). 10 probe cases pinned.
+- **F6 (MINOR, comment overclaim) — FIXED with an exact-behavior pin.**
+  The disjointness comment implied the conversion never flags a token
+  that a loud rule saw; the true contract is narrower: a bracket token
+  that is NOT the global/require form converts to a mention
+  (`x["eval"]` → mention) while the global form
+  (`globalThis["eval"]`) stays evalLoader-loud and is never
+  re-emitted. Comment corrected in place; pinned by a conversion-row
+  test asserting exactly this pair.
+- **F7 (INFO, bless granularity wording) — FIXED in prose.**
+  `LOADER_MENTION_BLESSED` is a (file, token, ctx) TRIPLE set: a
+  second occurrence of the same triple in the same file does NOT
+  accumulate silently-but-reviewably — it is covered by the existing
+  bless and only a diff of per-file mention counts would reveal
+  growth. The ledger/comment now state this explicitly (occurrence-
+  level review would need an expected-count field; not built,
+  accepted). No code change.
+
+## Meta cycle-6 findings (M1/M2) — DEFECTS fixed
+
+- **DEFECT M1 (BLOCKER) — `Object.defineProperties` (plural) silently
+  bypassed every descriptor rule.** The F2 fix was written only for
+  the singular `Object.defineProperty` branch; the plural form —
+  runtime-identical, `Object.defineProperties(h,{k:desc,…})` defines
+  EVERY key with the same per-key semantics — fell through to the
+  outer else (proto path, wrong model) so
+  `Object.defineProperties(h,{k:{get(){ return require }}})` classified
+  empty. Fixed by factoring the descriptor analysis into one
+  `handleDescriptor` helper (get/set accessor declarations, the four
+  F2 getter forms, `value:` binding, computed/dynamic keys) shared by
+  EVERY defineProperty-shaped write, plus a per-entry walk of the
+  plural map literal (property/shorthand/spread/accessor members each
+  drop loud per Step A). Live-proven:
+  `Object.defineProperties(h,{x:{get(){ return require }}}); h.x("m")`
+  attempts a real load.
+- **DEFECT M2 (BLOCKER) — the `Reflect.*` forwarding facade was
+  silent.** `Reflect.defineProperty`/`Reflect.set` are
+  runtime-identical to their `Object.*` siblings; the receiver check
+  accepted only `Object`, so the F2 fix never ran for them. Fixed:
+  `objectCallOf` accepts both globals, `Reflect.defineProperty`/
+  `Reflect.defineProperties` route to the SAME `handleDescriptor`,
+  and `Reflect.set(t,k,v)` is modeled as the three-argument path write
+  it is (2-arg/malformed calls drop fail-closed). NOTE:
+  `Reflect.defineProperties` (plural) does not exist at runtime — the
+  scanner analyzes the name anyway (harmless over-flag on a shadowed
+  `Reflect`); its ledger row is pinned with a polyfill live-proof.
+- **PARITY CONTRACT (the anti-bypass pin).** Because M1/M2 are the
+  same class as F2 at one level up — a fix written for one name/
+  receiver pair leaving the siblings silent — the suite adds
+  "meta cycle-6 M1/M2: sibling defineProperty APIs classify
+  identically": every descriptor pattern in the Step A table is
+  rewritten under all four expressible APIs and the verdicts must
+  AGREE (and be REPORT — unanimous silence is a four-way bypass, not
+  parity). A future one-API fix fails structurally, not in
+  production. Precision controls: `value:` through plural/Reflect
+  still binds with a spec (no droppedWrite); loader-free sibling
+  writes stay silent.
+- **Residual audit (no new class).** `const rq = require;` written to
+  a PATH (`h.f = rq` / `{value: rq}` under any of the five APIs) and
+  later CALLED (`h.f(s)`) is silent for the plain-assignment baseline
+  too — the file-wide alias machinery resolves a name bound directly
+  to `require`, not one stored behind an object path then invoked.
+  This is the accepted D-12.6/D-13.2 no-dataflow boundary (plan §5:
+  bounded over-flagging), NOT a sibling-parity gap: the six-form probe
+  shows identical silence across ALL write shapes.
+
+Full suite after F1–F7 + M1/M2: 3955 pass / 0 fail / 14 skipped
+(19/19 in partition-boundary incl. the new M1/M2 rows and the parity
+test); quality gate green; real-repo scan still 0 offenders.

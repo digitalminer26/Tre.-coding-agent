@@ -1,0 +1,2529 @@
+/**
+ * PTA-1 ACTIVATION TRIPWIRE (docs/22, owner decision 2026-11-30, cycle-22
+ * round-6; round-8 F2: scanner rewritten from regex to the TypeScript AST).
+ *
+ * The Partition input trust statement (PTA-1) declares that
+ * `src/partition/` receives only parsed-plain carriers (JSON.parse output,
+ * test-built values, or supervisor copies of already-parsed data). That
+ * declaration holds ONLY while the import graph holds: the sole non-
+ * `src/partition/` importers of `src/partition/*` are `src/findings/`
+ * (shapes/validators over parsed records) and the test suite.
+ *
+ * This test is the mechanical half of the tripwire. It fails when ANY
+ * other file imports a partition module, because a new importer is exactly
+ * the event at which its owner must either fence carriers at the caller
+ * (P15 pattern) or re-open PTA-1 as an owner decision. It pins the current
+ * exception set explicitly: widening it is a deliberate, visible edit.
+ *
+ Round-8 audit F1: the original regex scanner MISSED valid import forms —
+ * dynamic `import(\`…\`)` (template-literal specifier) and
+ * `require("…")` — so a new importer could slip past the guard it was
+ * built to police. The scanner is now a real TypeScript AST walk over
+ * every .ts/.tsx/.mts/.cts source under src/ (plus scripts/ if present):
+ *   - import declarations and export-from (`export * from`)
+ *   - dynamic import() with any expression specifier: string literals of
+ *     any quote style, and NONLITERAL specifiers (a template/concatenated
+ *     path could name the island at runtime, so it FAILS CLOSED — the
+ *     owner either proves the resolved set or pins the site here)
+ *   - require("…") call expressions
+ *   - import-equals (`import x = require("…")`) — a RUNTIME edge in a
+ *     CommonJS-flavored file, missed by the round-8 AST walker (round-9
+ *     audit F1: the walker claimed to see every form and did not)
+ *   - type-position `import("…")` nodes (`type X = import("…").T`,
+ *     `typeof import("…")`) — these compile to NOTHING, so they are not
+ *     runtime edges. Whether a type-only coupling across the boundary
+ *     violates PTA-1 is an OWNER DECISION (docs/22 §D1, owner-confirmed):
+ *     the default here is FAIL CLOSED (a type edge is reported; relaxing
+ *     it is a visible edit to `TYPE_EDGES_FAIL_CLOSED` below), because
+ *     the tripwire's whole purpose is to make boundary coupling LOUD, and
+ *     a type edge tends to grow a runtime one beside it.
+ *   - type-only DECLARATIONS (`import type { } from`, `export type { }
+ *     from`, `import type x = require(…)`): classified `typeOnly` like
+ *     import()-type nodes, so the one dial governs all erasable edges
+ *     (docs/22 §D1b, owner-confirmed). Scan set: every module extension
+ *     under both roots, `.d.ts` included (docs/22 §D1a) — pinned at the
+ *     filesystem level, not just claimed in this comment.
+ * The scanner itself is pinned by negative tests below: a form the
+ * scanner cannot see is a finding, not a blind spot.
+ *
+ * It does NOT police which functions a known importer calls, nor whether
+ * a caller's objects are getter-free — caller-derived-carrier detection
+ * remains an audit question, per docs/22.
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync, statSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+// This test runs from BOTH locations: source (test/) and the compiled
+// tree (dist/test/) — `npm test` runs the latter. Walk the real repo
+// root either way (dist/test/../../ == repo root).
+const REPO = [path.resolve(HERE, ".."), path.resolve(HERE, "..", "..")].find(
+  (c) => statSync(path.join(c, "src", "partition", "scope.ts"), { throwIfNoEntry: false })?.isFile(),
+)!;
+
+// Round-9 audit F1 (extensions) + round-9-final audit (D1a,
+// owner-confirmed): BOTH roots scan the full module-extension set
+// (JS files parse through the same TS AST; TS files never break a JS
+// scan — the distinction bought nothing but a bypass). .d.ts IS
+// scanned: it ships no runtime import edge, but an `import("../…")`
+// TYPE node inside one is real coupling, and ambient declarations are
+// a classic hiding place for it — D1a=A. Runtime refs in a .d.ts are
+// mechanically impossible, so the scan costs nothing extra there;
+// type refs follow the D1 dial like any others.
+const SCAN_EXTS = new Set([".ts", ".tsx", ".mts", ".cts", ".mjs", ".cjs", ".js"]);
+
+// Round-11 audit F1 removed the blanket dot-prefix skip (it made
+// `src/.internal/x.ts` importing the island INVISIBLE). Round-12
+// audit (terra) then caught that the replacement — a DENY LIST OF
+// NAMES applied at every depth — is the same class of hole:
+// `src/.journal/consumer.ts` or `src/dist/x.ts` hides behind a name
+// that only earns its skip as a repo-root / known-artifact location.
+// A name is a naming convention; a PATH is a reviewable claim. The
+// exclusion is now EXACT ARTIFACT PATHS: only these locations are
+// skipped, anywhere a walk reaches them, and everything else under a
+// scan root is scanned by extension alone. (None of these live under
+// the tripwire's scan roots today — the set pins the contract, and
+// scripts/.journal is the one OBSERVED runtime artifact dir.)
+const SKIP_PATHS = new Set([
+  path.join(REPO, "node_modules"),
+  path.join(REPO, "dist"),
+  path.join(REPO, ".git"),
+  path.join(REPO, "scripts", ".journal"),
+]);
+
+/** Collect every scannable source file under `dir`.
+ *  Round-12 audit A1+A2 contract:
+ *  - `optional` is ONLY for the CALLER-SUPPLIED root (scripts/ may
+ *    legitimately not exist). A readdir failure at any OTHER level,
+ *    or a permission/IO failure anywhere, PROPAGATES — an unreadable
+ *    directory is never treated as an empty one, because a tripwire
+ *    that silently skips what it cannot read is a tripwire that
+ *    passes by not scanning.
+ *  - skips are SKIP_PATHS (exact artifact paths), never names. */
+/** Filesystem seam for the walk. Production uses the real fs; the
+ *  unreadable-directory test injects a throwing readdir so the contract
+ *  is exercised deterministically (round-12 audit finding 2: chmod 000
+ *  is not a reliable EACCES under root / CAP_DAC_OVERRIDE). */
+export interface WalkFs {
+  readdir: (dir: string) => string[];
+  stat: (p: string) => { isDirectory(): boolean };
+}
+const REAL_FS: WalkFs = { readdir: (d) => readdirSync(d), stat: (p) => statSync(p) };
+
+function* walk(dir: string, exts: Set<string> = SCAN_EXTS, optional = false, fs: WalkFs = REAL_FS): Generator<string> {
+  let entries: string[];
+  try {
+    entries = fs.readdir(dir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (optional && (code === "ENOENT" || code === "ENOTDIR")) return; // declared-optional root absent
+    throw err; // EACCES/EPERM/etc at any level, or ENOENT at a REQUIRED level: fail loud
+  }
+  for (const entry of entries) {
+    const p = path.join(dir, entry);
+    if (SKIP_PATHS.has(p)) continue;
+    let st;
+    try {
+      st = fs.stat(p);
+    } catch (err) {
+      // Vanished between readdir and stat (a benign race only at
+      // walk time — the repo scan is not a tmp sweeper): skip the
+      // missing entry, but propagate any unreadability that is not
+      // "not found" (A1 again, at the stat level).
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw err;
+    }
+    if (st.isDirectory()) yield* walk(p, exts, false, fs); // nested dirs are NEVER optional
+    else if (exts.has(path.extname(p))) yield p; // includes .d.ts (D1a=A)
+  }
+}
+
+/** One module reference found in a source file. `nonliteral` marks a
+ *  dynamic import()/require() whose specifier is not a string literal —
+ *  it COULD resolve into the island and is refused fail closed.
+ *  `typeOnly` marks a TYPE-position `import("…")` node — no runtime
+ *  edge; whether it violates the boundary is the owner decision in
+ *  docs/22 §D1 (see TYPE_EDGES_FAIL_CLOSED). */
+export interface ModuleRef {
+  spec?: string;
+  nonliteral: boolean;
+  typeOnly?: boolean;
+  /** round-12 owner decision D-12.8: a call to an eval-family loader
+   *  (`eval(...)`, `Function(...)`, `new Function(...)`). The load it
+   *  may construct is NOT statically visible, so there is no spec —
+   *  the ref exists purely to make the call LOUD (flag, don't
+   *  resolve). Owner decision 2026-12-08: accept as out of scope for
+   *  resolution, flag every such call as a finding. */
+  evalLoader?: boolean;
+  /** Step A of the fail-closed contract (plan
+   *  .tre/delegation/partition-scanner-fail-closed.md, owner answers
+   *  OG-1/OG-2 2026-07-30): a WRITE whose target path the scanner
+   *  could not resolve (dynamic key, non-identifier root, unresolved
+   *  Object.* call part) or whose stored value flows through an
+   *  accessor body, AND whose value is loader-plausible (contains a
+   *  require reference directly or through a resolved candidate).
+   *  Such writes were previously DROPPED SILENTLY (terra cycle-4 F6);
+   *  the fail-closed contract is reported-or-cited, so each now
+   *  surfaces as a loud ref with no spec. */
+  droppedWrite?: boolean;
+  /** Flattened loader-mention rule (D-12.8 extension, terra cycle-4):
+   *  a mention of the loader vocabulary (`require` / `eval` /
+   *  `Function`) that NO other rule makes loud — a type-position
+   *  identifier (`cls: Function` — D-12.8 deliberately ignores type
+   *  positions) or a STRING-literal mention (bracket-form access
+   *  keys, config keys, literal-type spellings: `h["require"]`,
+   *  `globalThis["Function"]`, `{"eval": …}`). The scanner is
+   *  reference-based, never prose-based (see the "comment or string
+   *  that is not an import" test), so the MENTION rule is kept
+   *  disjoint from the import rules: only exact-token strings and
+   *  type-position identifiers. Every mention is loud unless its
+   *  (file, token, context) triple appears in LOADER_MENTION_BLESSED
+   *  — an owner-pinned, machine-checked residual list. */
+  loaderMention?: boolean;
+  /** the loader token of a loaderMention ref ("require" | "eval" | "Function") */
+  mentionToken?: string;
+  /** where the mention sits: "type" = type-position identifier,
+   *  "string" = exact-token string/template literal */
+  mentionCtx?: "type" | "string";
+  /** 1-based line of a loaderMention ref (blessing is pinned by
+   *  (file, token, ctx); the line makes a reviewer's diff-check and a
+   *  blessed-entry drift failure precise) */
+  mentionLine?: number;
+}
+
+// OWNER DECISION (docs/22 §D1), not a defect: a type-only `import("…")`
+// compiles to nothing, so it is NOT a runtime coupling — but it IS a
+// dependency edge, and type edges tend to grow runtime edges beside
+// them. The tripwire's purpose is to make any boundary coupling LOUD,
+// so the DEFAULT is fail closed: a type edge into the island is an
+// offender. An owner who decides type-only coupling is acceptable
+// flips this to false (a visible, reviewable edit — which is exactly
+// why it is a named constant and not baked into the predicate).
+const TYPE_EDGES_FAIL_CLOSED = true;
+
+/** Extract every module reference (static, export-from, dynamic import,
+ *  require, import-equals, type-position import()) from a source TEXT
+ *  via the TypeScript AST. Pure over text so the scanner itself is
+ *  testable against hostile import forms. */
+/** Collect names bound (file-locally) to `require` — the one-hop
+ *  aliases (`const r = require;`, `let q = global.require;`,
+ *  destructured `{ require: myReq } = obj` is NOT tracked) plus the
+ *  global `require` itself. round-12 terra C1.
+ *  Step A (fail-closed contract, plan OG-1/OG-2 owner answers):
+ *  `onDropped` receives every loader-plausible write/path the resolver
+ *  could NOT model. Plausibility is evaluated AFTER the candidate
+ *  fixpoint (when `containsRequireDeep` sees final candidate lists), so
+ *  a value that only LOOKS loader-shaped (`h.x = someUnrelatedVar`)
+ *  stays quiet while any write through which a require can reach the
+ *  target is reported — reported-or-cited, never silent (terra
+ *  cycle 4 F6). The SET of alias names is returned alongside the
+ *  gathered dropped-write records (plausibility is evaluated by the
+ *  CALLER, after this function's fixpoints have converged, so
+ *  containsRequireDeep sees the final candidate lists and alias set). */
+// Fail-closed contract (terra cycle-4 F6; plan
+// .tre/delegation/partition-scanner-fail-closed.md Step A, owner answers
+// OG-1/OG-2 2026-07-30): every write the resolver CANNOT model is recorded
+// and surfaced as a loud finding after the candidate + alias fixpoints.
+// Plausibility (could the stored value carry a loader?) is evaluated LAST,
+// so containsRequireDeep sees the FINAL candidate lists and alias set — a
+// write that provably cannot carry a loader stays quiet (bounded
+// over-flagging, plan §5). `getter` marks the OG-2 class: a `get:`/`set:`
+// accessor whose body references a loader (a Node, not just an Expression,
+// so an accessor DECLARATION node is accepted).
+type DroppedWrite = { reason: string; value?: ts.Expression; getter?: ts.Node };
+/** collectRequireAliases' bundle: the alias-name set, the gathered
+ *  unmodelling-drop records, and the plausibility verdict (evaluated by
+ *  the CALLER — after the fixpoints converge — on each record). */
+type RequireGather = { names: Set<string>; dropped: DroppedWrite[]; plausible: (rec: DroppedWrite) => boolean };
+function collectRequireAliases(sf: ts.SourceFile): RequireGather {
+  const names = new Set<string>(["require"]);
+  const add = (name: string) => { names.add(name); };
+  const isRequireExpr = (e: ts.Expression): boolean => {
+    while (ts.isParenthesizedExpression(e)) e = e.expression; // const r = (require) — round-12 terra C3
+    return (ts.isIdentifier(e) && (e.text === "require" || names.has(e.text))) ||
+      (ts.isPropertyAccessExpression(e) && e.name.text === "require") ||
+      (ts.isElementAccessExpression(e) && e.argumentExpression !== undefined
+        && ts.isStringLiteralLike(e.argumentExpression) && e.argumentExpression.text === "require");
+  };
+  const visit = (n: ts.Node): void => {
+    if (ts.isVariableDeclaration(n) && n.initializer !== undefined) {
+      if (ts.isIdentifier(n.name) && isRequireExpr(n.initializer)) add(n.name.text);
+      else if (ts.isArrayBindingPattern(n.name) || ts.isObjectBindingPattern(n.name)) collectDestructured(n.name, n.initializer);
+    }
+    ts.forEachChild(n, visit);
+  };
+  // round-13 (cycle-1 audit MAJOR): `const {require:r} = {require}; r(s)`
+  // really loads — a destructured binding is an in-file alias just like
+  // `const r = require`, and the source property is in the scanned file
+  // (NOT the accepted D-12.6 cross-file/param class). Fail-closed: any
+  // object-binding property NAMED `require` (dot, literal computed, or
+  // shorthand) yields its local name as an alias, regardless of the
+  // object's provenance — `<x>.require` is already treated as CJS-require
+  // at call sites. Array patterns alias only when the initializer is an
+  // array literal with a require expression at the same index.
+  // PropertyName → its literal key text (a QUOTED key {"r":…} must
+  // compare as `r`, not `"r"` — cycle-3 audit: raw getText() keeps the
+  // quotes and hid the alias).
+  const keyText = (pn: ts.PropertyName | undefined): string | undefined => {
+    if (pn === undefined) return undefined;
+    if (ts.isIdentifier(pn)) return pn.text;
+    if (ts.isStringLiteralLike(pn)) return pn.text;
+    if (ts.isComputedPropertyName(pn) && ts.isStringLiteralLike(pn.expression)) return pn.expression.text;
+    if (ts.isNumericLiteral(pn)) return pn.text;
+    return undefined;
+  };
+  // Grouping is transparent everywhere (cycle-2 audit).
+  const unwrapExpr = (e: ts.Expression): ts.Expression => {
+    let x = e;
+    while (ts.isParenthesizedExpression(x)) x = x.expression;
+    return x;
+  };
+  // Fail-closed reachability: does a require expression sit anywhere in
+  // this literal's value graph (grouping, array elements, spreads, object
+  // property values, object spreads, shorthand {require})? Used wherever a
+  // fixed index or key can no longer be trusted (a spread shifts positions).
+  // Cycle-3 audit: reachability follows DATAFLOW, not just syntax —
+  // identifiers resolve through their container candidates
+  // (`const inner={r:require}; const holder={inner}` reaches the loader
+  // through `inner`). Container nodes stay opaque (no deep syntactic
+  // walk), so function bodies never leak. Cycle-guarded on node pos.
+  const containsRequireDeep = (e: ts.Expression, seen: Set<ts.Node> = new Set()): boolean => {
+    const x = unwrapExpr(e);
+    if (seen.has(x)) return false; // identity, not pos: synthetic
+                                   // path-write nodes share pos === -1
+    seen.add(x);
+    if (isRequireExpr(x)) return true;
+    if (ts.isSpreadElement(x)) return containsRequireDeep(x.expression, seen);
+    if (ts.isIdentifier(x)) {
+      for (const c of lookup(x, x.text)) if (containsRequireDeep(c, seen)) return true;
+      return false;
+    }
+    if (ts.isArrayLiteralExpression(x)) return x.elements.some((el) => containsRequireDeep(el, seen));
+    if (ts.isObjectLiteralExpression(x)) {
+      return x.properties.some((p) =>
+        ts.isPropertyAssignment(p) ? containsRequireDeep(p.initializer, seen)
+          : ts.isSpreadAssignment(p) ? containsRequireDeep(p.expression, seen)
+          : ts.isShorthandPropertyAssignment(p) && containsRequireDeep(p.name, seen));
+    }
+    return false;
+  };
+  // Static member path rooted at an identifier (`h.a["b"]` ->
+  // {root:"h", keys:["a","b"]}; any dynamic member access -> null).
+  // Cycle-3 audit: property WRITES (`holder.inner = {r: require}`) bind
+  // by path because reads (`const {r} = holder.inner`) resolve by path.
+  // Element-access key: string/numeric literal directly, or an
+  // identifier whose file-scope candidates include a string/numeric
+  // literal (`const k="inner"; h[k]` — cycle-3 terra: a variable key
+  // must not defeat path resolution). Dynamic (non-static) keys ->
+  // undefined; that residual matches the accepted D-12.7 computed-name
+  // class only for NON-literal-composable keys (docs/22).
+  const memberKeyOf = (arg: ts.Expression | undefined): string | undefined => {
+    if (arg === undefined) return undefined;
+    const x = unwrapExpr(arg);
+    if (ts.isStringLiteralLike(x) || ts.isNumericLiteral(x)) return x.text;
+    if (ts.isIdentifier(x)) {
+      for (const c of lookup(x, x.text)) {
+        const y = unwrapExpr(c);
+        if (ts.isStringLiteralLike(y) || ts.isNumericLiteral(y)) return y.text;
+      }
+      // pathOf runs BEFORE the candidate fixpoint, so scopes may still
+      // be empty: fall back to a direct scan of the collected
+      // declarations (complete once gatherDecls has run).
+      for (const d of declsAll) {
+        if (!ts.isIdentifier(d.name) || d.name.text !== x.text || d.initializer === undefined) continue;
+        const y = unwrapExpr(d.initializer);
+        if (ts.isStringLiteralLike(y) || ts.isNumericLiteral(y)) return y.text;
+      }
+    }
+    return undefined;
+  };
+  const pathOf = (e: ts.Expression): { root: string; keys: string[] } | null => {
+    const keys: string[] = [];
+    let cur: ts.Node = unwrapExpr(e);
+    for (;;) {
+      const x = unwrapExpr(cur as ts.Expression);
+      if (ts.isPropertyAccessExpression(x)) {
+        keys.unshift(x.name.text);
+        cur = unwrapExpr(x.expression as ts.Expression);
+      } else if (ts.isElementAccessExpression(x)) {
+        const k = memberKeyOf(x.argumentExpression);
+        if (k === undefined) return null; // dynamic key: path is untrustworthy
+        keys.unshift(k);
+        cur = unwrapExpr(x.expression as ts.Expression);
+      } else break;
+    }
+    const root = unwrapExpr(cur as ts.Expression);
+    if (!ts.isIdentifier(root) || root.text === "require" || root.text === "global") return null;
+    return { root: root.text, keys };
+  };
+  // Over-flag every identifier a pattern binds (used when a spread makes
+  // the positional match untrustworthy for a nested pattern).
+  const addAllBindings = (pattern: ts.BindingPattern): void => {
+    for (const el of pattern.elements) {
+      if (!ts.isBindingElement(el)) continue;
+      if (ts.isIdentifier(el.name)) add(el.name.text);
+      else addAllBindings(el.name);
+    }
+  };
+  const collectDestructured = (pattern: ts.BindingPattern, initRaw: ts.Expression | undefined): void => {
+    if (initRaw === undefined) { collectDestructuredWith(pattern, undefined); return; }
+    for (const c of candidatesFor(initRaw)) collectDestructuredWith(pattern, c);
+  };
+  const collectDestructuredWith = (pattern: ts.BindingPattern, init: ts.Expression | undefined): void => {
+    const arrInit = init !== undefined && ts.isArrayLiteralExpression(init) ? init : undefined;
+    const arrHasSpread = arrInit !== undefined && arrInit.elements.some((e) => ts.isSpreadElement(e));
+    const objInit = init !== undefined && ts.isObjectLiteralExpression(init) ? init : undefined;
+    pattern.elements.forEach((el, i) => {
+      if (!ts.isBindingElement(el)) return; // array rest elements carry no name
+      if (ts.isArrayBindingPattern(el.name) || ts.isObjectBindingPattern(el.name)) {
+        // Nested pattern. Positional sub-initializer only when no spread
+        // could have shifted the index; otherwise over-flag its bindings
+        // if any require is reachable through the literal.
+        let subInit: ts.Expression | undefined;
+        if (arrInit !== undefined) {
+          if (!arrHasSpread) subInit = arrInit.elements[i];
+          else if (containsRequireDeep(arrInit)) addAllBindings(el.name);
+        } else if (objInit !== undefined) {
+          // an object spread can supply ANY key (audit round 4): with a
+          // spread present and require reachable through the literal, the
+          // key match is untrustworthy — over-flag the nested pattern's
+          // bindings, mirroring the array-spread rule above.
+          if (objInit.properties.some((p) => ts.isSpreadAssignment(p)) && containsRequireDeep(objInit)) {
+            addAllBindings(el.name);
+          }
+          if (el.propertyName !== undefined) {
+            const wantKey = keyText(el.propertyName);
+            if (wantKey !== undefined) {
+              for (const prop of objInit.properties) {
+                if (ts.isPropertyAssignment(prop) && keyText(prop.name) === wantKey) subInit = prop.initializer;
+              }
+            }
+          }
+        }
+        // Recurse unconditionally: the key-NAMED-require rule is
+        // provenance-independent (D-13.1).
+        collectDestructured(el.name, subInit);
+        // A nested default is an in-file container: it supplies values
+        // when the property is absent (`{x: {r} = ({r: require})} = {}`).
+        if (el.initializer !== undefined) collectDestructured(el.name, el.initializer);
+        return;
+      }
+      if (ts.isObjectBindingPattern(pattern)) {
+        const pn = el.propertyName;
+        const localName = ts.isIdentifier(el.name) ? el.name.text : undefined;
+        // Key named `require` by normalized text: identifier, string,
+        // literal-computed, and no-substitution template keys all denote
+        // the same runtime property (audit round 5: the template form
+        // `{[`require`]: r}` was missed by the string-literal-only check).
+        const keyIsRequire = pn === undefined
+          ? (ts.isIdentifier(el.name) && isRequireExpr(el.name)) // shorthand {require}
+          : (ts.isIdentifier(pn) && isRequireExpr(pn)) || keyText(pn) === "require";
+        let valueIsRequire = false;
+        if (objInit !== undefined) {
+          // an object spread can supply any key: trust reachability, not the key
+          if (objInit.properties.some((p) => ts.isSpreadAssignment(p)) && containsRequireDeep(objInit)) {
+            valueIsRequire = true;
+          }
+          const wantKey = pn === undefined ? localName : keyText(pn);
+          if (wantKey !== undefined) {
+            for (const prop of objInit.properties) {
+              const pk = ts.isPropertyAssignment(prop) ? keyText(prop.name)
+                : ts.isShorthandPropertyAssignment(prop) ? prop.name.text : undefined;
+              if (pk === undefined || pk !== wantKey) continue;
+              if (ts.isPropertyAssignment(prop) ? containsRequireDeep(prop.initializer)
+                  : ts.isShorthandPropertyAssignment(prop) && isRequireExpr(prop.name)) valueIsRequire = true;
+            }
+          }
+        }
+        const defaultIsRequire = el.initializer !== undefined && containsRequireDeep(el.initializer);
+        if ((keyIsRequire || valueIsRequire || defaultIsRequire) && localName !== undefined) add(localName);
+      } else {
+        // Array binding element. Value at a trusted literal index, or a
+        // default, aliases when it is require.
+        let valueIsRequire = false;
+        if (arrInit !== undefined) {
+          if (!arrHasSpread) {
+            const elem = arrInit.elements[i];
+            valueIsRequire = elem !== undefined && containsRequireDeep(elem);
+          } else {
+            valueIsRequire = containsRequireDeep(arrInit);
+          }
+        }
+        const defaultIsRequire = el.initializer !== undefined && containsRequireDeep(el.initializer);
+        if ((valueIsRequire || defaultIsRequire) && ts.isIdentifier(el.name)) add(el.name.text);
+      }
+    });
+  };
+  // Audit round 6 (O-1): one-hop CONTAINER tracking. `const o =
+  // {r: require}; const {r} = o; r(s)` stores the loader in a same-file
+  // container variable and destructures it later — D-12.6's
+  // cross-file/param rationale does not cover it (the whole chain is in
+  // this file), and leaving it unseen contradicts the in-file closure
+  // claim. Resolution stays syntactic: a variable bound to an
+  // object/array literal (possibly via another such variable) is a
+  // container; destructuring from it resolves to that literal, so the
+  // normal key/index rules apply PRECISELY (no over-flag: `const {x} = o`
+  // with x absent from the literal stays quiet).
+  // Audit round 7 (O-1 follow-up): SCOPE-AWARE container resolution.
+  // Resolve conservatively across enclosing scopes: function-level scope
+  // approximates blocks, so candidates from ALL enclosing scopes must be
+  // retained. Stopping at the first match can hide a visible outer binding
+  // when an inner block declares the same name. This may over-flag shadows.
+  // Propagation runs to a true fixpoint (bounded: the candidate set is a
+  // finite set of literal/identifier nodes).
+  const scopeOf = (n: ts.Node): ts.Node => {
+    let p: ts.Node = n;
+    while (p.parent !== undefined && !(ts.isFunctionLike(p) || ts.isSourceFile(p))) p = p.parent;
+    return p;
+  };
+  const scopes = new Map<ts.Node, Map<string, ts.Expression[]>>();
+  const bind = (scope: ts.Node, name: string, expr: ts.Expression): boolean => {
+    let m = scopes.get(scope);
+    if (m === undefined) { m = new Map(); scopes.set(scope, m); }
+    let list = m.get(name);
+    if (list === undefined) { list = []; m.set(name, list); }
+    if (list.includes(expr)) return false;
+    list.push(expr);
+    return true;
+  };
+  const lookup = (from: ts.Node, name: string): ts.Expression[] => {
+    let p: ts.Node | undefined = from;
+    const candidates: ts.Expression[] = [];
+    while (p !== undefined) {
+      if (ts.isFunctionLike(p) || ts.isSourceFile(p)) {
+        const hit = scopes.get(p)?.get(name);
+        if (hit !== undefined) candidates.push(...hit);
+      }
+      p = p.parent;
+    }
+    return candidates;
+  };
+  // O-2 shape 3: a member access on a container (`const {x} =
+  // holder.inner`, also holder["inner"]) resolves through the
+  // container's literal candidates to the property value. Recursive,
+  // so chains (h.a.b) resolve; a base with no literal candidate falls
+  // back to the expression itself (unresolved, matches nothing).
+  // Audit round extensions: (a) a matched value that is an IDENTIFIER
+  // resolves through its own container candidates (`const inner =
+  // {r: require}; const holder = {inner}; const {r} = holder.inner`;
+  // shorthand and explicit `{inner: inner}`); (b) a candidate literal
+  // containing a spread with require reachable through it yields the
+  // literal ITSELF, so the existing spread rule in
+  // collectDestructuredWith over-flags the pattern's bindings
+  // (`const holder = {...{inner: {r: require}}}`).
+  const memberCandidates = (base: ts.Expression, key: string): ts.Expression[] => {
+    const out: ts.Expression[] = [];
+    for (const c of candidatesFor(base)) {
+      if (!ts.isObjectLiteralExpression(c)) continue;
+      if (c.properties.some((p) => ts.isSpreadAssignment(p)) && containsRequireDeep(c)) { out.push(c); continue; }
+      for (const prop of c.properties) {
+        let v: ts.Expression | undefined;
+        if (ts.isPropertyAssignment(prop) && keyText(prop.name) === key) v = prop.initializer;
+        else if (ts.isShorthandPropertyAssignment(prop) && prop.name.text === key) v = prop.name;
+        if (v === undefined) continue;
+        v = unwrapExpr(v); // cycle-3 audit: `{inner: (inner)}` — grouping
+                           // must not defeat the identifier resolution
+        if (ts.isIdentifier(v)) {
+          const hit = lookup(v, v.text);
+          if (hit.length > 0) { out.push(...hit); continue; }
+        }
+        out.push(v);
+      }
+    }
+    return out;
+  };
+  // All candidate initializers for a destructuring source: a resolved
+  // container identifier yields every candidate; anything else is itself.
+  const candidatesFor = (e: ts.Expression): ts.Expression[] => {
+    const x = unwrapExpr(e);
+    if (ts.isIdentifier(x)) {
+      const hit = lookup(x, x.text);
+      return hit.length > 0 ? hit : [x];
+    }
+    if (ts.isPropertyAccessExpression(x)) return memberCandidates(x.expression, x.name.text);
+    if (ts.isElementAccessExpression(x) && x.argumentExpression !== undefined
+        && ts.isStringLiteralLike(x.argumentExpression)) {
+      return memberCandidates(x.expression, x.argumentExpression.text);
+    }
+    return [x];
+  };
+  const declsAll: ts.VariableDeclaration[] = [];
+  const asgsAll: ts.BinaryExpression[] = [];
+  // Every path-shaped write gathered raw (paths resolve AFTER gathering:
+  // a variable key `const k="inner"; h[k].inner = …` needs `k`'s
+  // declaration collected). `extraKeys` come from Object.* call forms
+  // where the stored key is not part of a member-expression LHS.
+  const pathWrites: { target: ts.Expression; extraKeys: string[]; value: ts.Expression }[] = [];
+  // Fail-closed contract (terra cycle-4 F6; plan
+  // .tre/delegation/partition-scanner-fail-closed.md Step A, owner answers
+  // OG-1/OG-2 2026-07-30): every write the resolver CANNOT model is recorded
+  // here and surfaced via `onDropped` after the candidate + alias fixpoints.
+  // Plausibility (could the stored value carry a loader?) is evaluated LAST,
+  // so containsRequireDeep/plausibleLoader see the FINAL candidate lists and
+  // alias set — a write that provably cannot carry a loader stays quiet
+  // (bounded over-flagging, plan §5). `getter` marks the OG-2 class: a
+  // `get:` accessor whose body references a loader (function-like node —
+  // (DroppedWrite declared at module scope above.)
+  const droppedWrites: DroppedWrite[] = [];
+  // Cycle-3 terra: assignment-kind writes go beyond `=` — compound AND
+  // logical assignment (`||=` / `&&=` / `??=` / `+=` …) all STORE the
+  // RHS into the target under conditions the scanner cannot evaluate,
+  // so every assignment operator is collected (fail-closed over-flag).
+  const isAssignOp = (k: ts.SyntaxKind): boolean =>
+    k >= ts.SyntaxKind.FirstAssignment && k <= ts.SyntaxKind.LastAssignment;
+  const isLogical = (k: ts.SyntaxKind): boolean =>
+    k === ts.SyntaxKind.BarBarToken || k === ts.SyntaxKind.AmpersandAmpersandToken
+    || k === ts.SyntaxKind.QuestionQuestionToken;
+  // A value's candidate expressions: a LOGICAL expression (`x || {r:
+  // require}`) stores one of its operands at runtime, so BOTH flatten
+  // into the candidate list (cycle-3 terra: `h.inner = h.inner ||
+  // {r: require}` really loads). Everything else is itself.
+  const valueFlats = (v: ts.Expression): ts.Expression[] => {
+    const x = unwrapExpr(v);
+    if (ts.isBinaryExpression(x) && isLogical(x.operatorToken.kind)) {
+      return [...valueFlats(x.left), ...valueFlats(x.right)];
+    }
+    return [x];
+  };
+  const bindableValue = (v: ts.Expression): boolean =>
+    ts.isObjectLiteralExpression(v) || ts.isArrayLiteralExpression(v)
+    || ts.isIdentifier(v) || ts.isPropertyAccessExpression(v) || ts.isElementAccessExpression(v);
+  // Object.assign / Object.defineProperty / Object.setPrototypeOf calls.
+  const objectCallOf = (n: ts.Node): { name: string; recv: string; args: ts.NodeArray<ts.Expression> } | null => {
+    if (!ts.isCallExpression(n) || !ts.isPropertyAccessExpression(n.expression)) return null;
+    const recv = unwrapExpr(n.expression.expression);
+    // Meta cycle-5 M1: `Reflect` is the forwarding facade for the same
+    // write APIs — `Reflect.defineProperty/defineProperties/set` are
+    // runtime-identical to their Object.* siblings (the F2 fix was
+    // written only for Object.defineProperty; these stayed silent).
+    // Analyze both globals with the same rules; a user shadowing
+    // `Reflect` is exactly the over-flag posture wants.
+    if (!ts.isIdentifier(recv) || (recv.text !== "Object" && recv.text !== "Reflect")) return null;
+    return { name: n.expression.name.text, recv: recv.text, args: n.arguments };
+  };
+  // Descriptor analysis shared by EVERY defineProperty-shaped write —
+  // Object.defineProperty, Reflect.defineProperty (Meta cycle-5 M1/M2)
+  // and each entry of Object/Reflect.defineProperties (cycle-6 M1).
+  // These forms are runtime-identical, so they MUST run the same rules:
+  // a fix written only for one name/receiver pair leaves the siblings as
+  // silent bypasses (exactly the class cycle-5 F2 fixed one level down).
+  // `key === undefined` ⇒ the defined property name is dynamic; `desc`
+  // is the (unwrapped) descriptor expression.
+  const handleDescriptor = (target: ts.Expression, key: string | undefined, desc: ts.Expression | undefined): void => {
+    if (key === undefined) {
+      // Step A: a non-static key means an unknown property gets
+      // defined — the write is unmodeled (D-12.7-class ONLY if
+      // loader-implausible; reported otherwise).
+      droppedWrites.push({ reason: "defineProperty dynamic key", value: desc ?? target });
+      return;
+    }
+    if (desc === undefined || !ts.isObjectLiteralExpression(desc)) {
+      // An identifier/computed descriptor object is unmodeled.
+      droppedWrites.push({ reason: "defineProperty descriptor not a literal", value: desc ?? target });
+      return;
+    }
+    let v: ts.Expression | undefined;
+    for (const prop of desc.properties) {
+      if (ts.isGetAccessorDeclaration(prop) || ts.isSetAccessorDeclaration(prop)) {
+        // OG-2 (owner answer 2026-07-30): a get/set accessor
+        // whose BODY references a loader is reported even though
+        // the flow through the call body is unmodeled.
+        droppedWrites.push({ reason: "defineProperty accessor body", getter: prop.body ?? prop });
+        continue;
+      }
+      // Terra cycle-5 F2: `{ get(){…} }` and `{ ["get"](){…} }`
+      // parse as METHODS named get/set (NOT accessor
+      // declarations), and `{ get: fn }` is a property
+      // assignment — none of the three hit the branch above,
+      // yet at runtime all THREE are the descriptor getter (the
+      // method/function value is called and its return becomes
+      // the read value). All three drop loud; plausibility
+      // (OG-2: body/subtree references a loader) decides report
+      // vs. silent residual.
+      if (ts.isMethodDeclaration(prop)) {
+        const mk = keyText(prop.name);
+        if (mk === undefined || mk === "get" || mk === "set") {
+          droppedWrites.push({ reason: "defineProperty descriptor method", getter: prop.body ?? prop });
+        }
+        continue;
+      }
+      if (!ts.isPropertyAssignment(prop)) {
+        // Shorthand `{ get }` binds the LOCAL `get` under the
+        // descriptor key "get" — a real getter if that binding
+        // holds a function (`const get = () => require`).
+        if (ts.isShorthandPropertyAssignment(prop)) {
+          droppedWrites.push({ reason: "defineProperty descriptor shorthand", value: prop.name });
+        }
+        continue;
+      }
+      const pk = keyText(prop.name);
+      if (pk === "value") { v = prop.initializer; continue; } // `get:` accessors handled above
+      // A computed descriptor key is unknown at scan time — at
+      // runtime `{ [k]: require }` with k === "value" really
+      // defines the loader (and k === "get" a getter).
+      // Fail-closed drop (D-12.7-class ONLY if implausible).
+      if (pk === undefined) {
+        droppedWrites.push({ reason: "defineProperty computed descriptor key", value: unwrapExpr(prop.initializer) });
+        continue;
+      }
+      // Terra cycle-5 F2b: `get:`/`set:` under a STATIC name —
+      // the initializer IS the accessor function; its body may
+      // return a loader.
+      if (pk === "get" || pk === "set") {
+        droppedWrites.push({ reason: "defineProperty descriptor accessor property", value: unwrapExpr(prop.initializer) });
+      }
+    }
+    if (v !== undefined) pathWrites.push({ target, extraKeys: [key], value: unwrapExpr(v) });
+  };
+
+  const gatherDecls = (n: ts.Node): void => {
+    if (ts.isVariableDeclaration(n)) declsAll.push(n);
+    // O-2 shape 2 (owner decision 2026-12-08, option B): a container
+    // reassigned after declaration (`let o = {}; o = {r: require}`) must
+    // bind too. Over-approximate: every literal assigned to the name is
+    // a candidate regardless of statement order (fail-closed over-flag).
+    if (ts.isBinaryExpression(n) && isAssignOp(n.operatorToken.kind)) {
+      if (ts.isIdentifier(n.left)) asgsAll.push(n);
+      // Cycle-3 audit: PROPERTY writes too (`const holder={inner:{}};
+      // holder.inner = {r: require}; const {r} = holder.inner`). The
+      // write binds by PATH: the value is re-keyed into synthetic
+      // nested literals under the root name, so `holder.inner = {r}`
+      // and `holder["a"]["b"] = {r}` both resolve at read time.
+      else pathWrites.push({ target: n.left, extraKeys: [], value: unwrapExpr(n.right) });
+    }
+    // Cycle-3 terra: Object.assign(target, {k: v}, …) stores every own
+    // enumerable source property into the target (same path-write
+    // class); Object.defineProperty(target, key, {value|get}) stores
+    // ONE key; Object.setPrototypeOf(target, proto) routes ALL inherited
+    // reads to proto (modeled as a write at the "__proto__" path).
+    // get-descriptors whose value is an accessor function bind the
+    // FUNCTION node as a candidate (over-flag); a loader living only
+    // INSIDE a getter body stays the accepted D-13.2-adjacent class.
+    const oc = objectCallOf(n);
+    if (oc !== null && oc.args.length >= 2 && (oc.name === "assign" || oc.name === "defineProperty" || oc.name === "defineProperties" || oc.name === "setPrototypeOf" || (oc.name === "set" && oc.recv === "Reflect"))) {
+      const target = oc.args[0];
+      if (target !== undefined && ts.isExpression(target)
+          && !(ts.isIdentifier(target) && (target.text === "Object" || target.text === "require"))) {
+        if (oc.name === "assign") {
+          for (let i = 1; i < oc.args.length; i++) {
+            const srcArg = oc.args[i];
+            if (srcArg === undefined) continue;
+            for (const fv of valueFlats(srcArg)) {
+              if (!ts.isObjectLiteralExpression(fv)) {
+                // Fail-closed (Step A): a non-object-literal source (an
+                // identifier container, a call result, an array) really
+                // stores its own enumerable keys into the target — the
+                // scanner cannot know WHICH keys. Terra cycle-4 F1/F6.
+                droppedWrites.push({ reason: "Object.assign source not a literal", value: fv });
+                continue;
+              }
+              for (const prop of fv.properties) {
+                if (!ts.isPropertyAssignment(prop)) {
+                  // Shorthand `{require}`/`{r}` stores the LOCAL binding
+                  // under that name; a method/spread stores computed
+                  // keys. Both unmodeled (Step A).
+                  if (ts.isShorthandPropertyAssignment(prop)) {
+                    droppedWrites.push({ reason: "Object.assign shorthand source", value: prop.name });
+                  }
+                  // Terra cycle-5 F1a/F1b: the source literal's SPREAD
+                  // member (`{...{r:require}}`) and ACCESSOR member
+                  // (`{get r(){return require}}`) really store loader-
+                  // bearing content into the target — silent `continue`
+                  // made them invisible. Report like every other drop:
+                  // spread members carry their inner expression;
+                  // accessor members carry their BODY (OG-2 rule).
+                  if (ts.isSpreadAssignment(prop)) {
+                    droppedWrites.push({ reason: "Object.assign spread member", value: unwrapExpr(prop.expression) });
+                  } else if (ts.isGetAccessorDeclaration(prop) || ts.isSetAccessorDeclaration(prop)) {
+                    droppedWrites.push({ reason: "Object.assign accessor member", getter: prop.body ?? prop });
+                  }
+                  continue;
+                }
+                const k = keyText(prop.name);
+                if (k === undefined) {
+                  droppedWrites.push({ reason: "Object.assign dynamic key", value: unwrapExpr(prop.initializer) });
+                  continue;
+                }
+                pathWrites.push({ target, extraKeys: [k], value: unwrapExpr(prop.initializer) });
+              }
+            }
+          }
+        } else if (oc.name === "defineProperty") {
+          const key = oc.args[1] !== undefined ? memberKeyOf(oc.args[1]) : undefined;
+          handleDescriptor(target, key, oc.args[2] !== undefined ? unwrapExpr(oc.args[2]) : undefined);
+        } else if (oc.name === "defineProperties") {
+          // Terra cycle-6 M1 (plural): `Object.defineProperties(t, {k: desc, …})`
+          // defines EVERY key of the map literal with the SAME per-key
+          // semantics as defineProperty — the F2 descriptor rules were
+          // written only for the singular form, so the plural silently
+          // bypassed them (its accessor members parse as Methods too).
+          const mapArg = oc.args[1] !== undefined ? unwrapExpr(oc.args[1]) : undefined;
+          if (mapArg === undefined || !ts.isObjectLiteralExpression(mapArg)) {
+            // A non-literal descriptor map: which keys get defined (and
+            // with what) is unknowable at scan time — fail-closed drop.
+            droppedWrites.push({ reason: "defineProperties map not a literal", value: mapArg ?? oc.args[1] });
+          } else {
+            for (const prop of mapArg.properties) {
+              if (ts.isSpreadAssignment(prop)) {
+                droppedWrites.push({ reason: "defineProperties spread member", value: unwrapExpr(prop.expression) });
+                continue;
+              }
+              const k = keyText(prop.name);
+              if (k === undefined) {
+                droppedWrites.push({ reason: "defineProperties dynamic key", getter: prop });
+                continue;
+              }
+              if (ts.isPropertyAssignment(prop)) {
+                handleDescriptor(target, k, unwrapExpr(prop.initializer));
+                continue;
+              }
+              if (ts.isShorthandPropertyAssignment(prop)) {
+                // `{ descs }` binds the LOCAL under "descs" — an unknown
+                // descriptor object (which keys, which values) is
+                // unmodeled: fail-closed drop.
+                droppedWrites.push({ reason: "defineProperties shorthand descriptor", value: prop.name });
+                continue;
+              }
+              // The map's OWN accessor/method member (`get k(){…}`,
+              // `k(){…}`) — OG-2: a loader inside its body is reported.
+              if (ts.isGetAccessorDeclaration(prop) || ts.isSetAccessorDeclaration(prop) || ts.isMethodDeclaration(prop)) {
+                droppedWrites.push({ reason: "defineProperties map accessor member", getter: prop.body ?? prop });
+              }
+            }
+          }
+        } else if (oc.name === "set" && oc.recv === "Reflect") {
+          // Reflect.set(target, key, value): three-argument form — the
+          // VALUE is args[2] (args[1] is the key). A two-arg call is
+          // malformed JS (TypeError at runtime) but scanned fail-closed.
+          const key = oc.args[1] !== undefined ? memberKeyOf(oc.args[1]) : undefined;
+          if (key === undefined) {
+            droppedWrites.push({ reason: "Reflect.set dynamic key", value: oc.args[2] ?? oc.args[1] });
+          } else if (oc.args.length < 3) {
+            droppedWrites.push({ reason: "Reflect.set missing value arg", value: oc.args[1] });
+          } else {
+            const vArg = oc.args[2] as ts.Expression;
+            pathWrites.push({ target, extraKeys: [key], value: unwrapExpr(vArg) });
+          }
+        } else {
+          const protoArg = oc.args[1];
+          if (protoArg !== undefined) pathWrites.push({ target, extraKeys: ["__proto__"], value: unwrapExpr(protoArg) });
+        }
+      }
+    }
+    ts.forEachChild(n, gatherDecls);
+  };
+  // Re-key a value under a static path: {keys:["a","b"], value:v} ->
+  // `{a:{b:v}}` (synthetic nodes; unique positions, so `bind`
+  // deduplicates on node identity and the fixpoint stays finite).
+  const rekeyAt = (keys: string[], value: ts.Expression): ts.Expression =>
+    keys.length === 0 ? value
+      : ts.factory.createObjectLiteralExpression(
+          [ts.factory.createPropertyAssignment(keys[0] as string, rekeyAt(keys.slice(1), value))], false);
+  gatherDecls(sf);
+  // Resolve each gathered write to a static path NOW (declsAll is
+  // complete, so a variable key `const k="inner"; h[k].inner = v`
+  // resolves via memberKeyOf). Dynamic paths (non-static key or
+  // non-identifier root like `f().inner = v`) are dropped — the
+  // non-identifier-root class is the accepted D-13.2 function-return
+  // boundary, the non-literal-composable-key class is D-12.7 (docs/22).
+  type ResolvedWrite = { root: string; keys: string[]; value: ts.Expression };
+  const resolved: ResolvedWrite[] = [];
+  const synth: Map<string, ts.Expression[]> = new Map(); // dedup per (root+keys)
+  for (const w of pathWrites) {
+    const p = pathOf(w.target);
+    let root = p?.root; let keys = p?.keys ?? [];
+    if (root === undefined && ts.isIdentifier(unwrapExpr(w.target))) {
+      root = (unwrapExpr(w.target) as ts.Identifier).text; // bare identifier + extraKeys (Object.* forms)
+    }
+    if (root === undefined) {
+      // Step A (fail-closed, terra cycle-4 F6 / owner OG-1): the write
+      // target unwrapped to no static root — a computed root
+      // (`f().x = v`, `this.x = v`) or a `require`/`global` root. The
+      // stored value DOES mutate something at runtime; record the drop
+      // (plausibility decides report vs. silent-accepted residual).
+      droppedWrites.push({ reason: "unresolvable write root", value: w.value });
+      continue;
+    }
+    const allKeys = w.extraKeys.length > 0 ? [...keys, ...w.extraKeys] : keys;
+    if (allKeys.length === 0) continue; // plain reassign of a name: asgsAll path
+    for (const v of valueFlats(w.value)) {
+      if (!bindableValue(v)) {
+        // Step A: a call/new/template value really stores SOMETHING at
+        // the (resolvable) path; the scanner cannot model it (D-13.2
+        // function-return class — reported iff loader-plausible).
+        droppedWrites.push({ reason: "write value not bindable", value: v });
+        continue;
+      }
+      const ksig = root + "\u0000" + allKeys.join("\u0001");
+      let lst = synth.get(ksig);
+      if (lst === undefined) { lst = []; synth.set(ksig, lst); }
+      const rekeyed = rekeyAt(allKeys, v); // ONE synthetic per (write,value) — finite
+      lst.push(rekeyed);
+      resolved.push({ root, keys: allKeys, value: rekeyed });
+      // `h.__proto__ = {r: require}` routes EVERY key read on h to the
+      // value (cycle-3 terra): the raw value is a candidate for h too.
+      if (allKeys[allKeys.length - 1] === "__proto__") {
+        lst.push(v);
+        resolved.push({ root, keys: [], value: v });
+      }
+    }
+  }
+  // Bidirectional alias peers for a write root: `const g = h` means a
+  // write through g mutates the object read through h (and vice versa).
+  // Peer sets are recomputed in the fixpoint so alias chains converge.
+  const aliasPeers = (name: string): string[] => {
+    const out: string[] = [];
+    for (const d of declsAll) {
+      if (!ts.isIdentifier(d.name) || d.initializer === undefined) continue;
+      if (d.name.text === name) {
+        for (const fv of valueFlats(d.initializer)) if (ts.isIdentifier(fv)) out.push(fv.text);
+      } else {
+        for (const fv of valueFlats(d.initializer)) if (ts.isIdentifier(fv) && fv.text === name) out.push(d.name.text);
+      }
+    }
+    return out;
+  };
+  // Bind path-write candidates at FILE scope (a write may sit in a
+  // nested function; every lookup walks up to the source file).
+  const bindWrite = (w: ResolvedWrite): boolean => {
+    let did = false;
+    // Prototype routing with an IDENTIFIER value (`setPrototypeOf(h, p)`)
+    // routes every inherited read on h (and every alias of h) to p's own
+    // properties: expand p's candidates (fixpoint-resolved) so
+    // `const {r} = h` sees them.
+    const expanded = w.keys.length === 0 && ts.isIdentifier(w.value)
+      ? candidatesFor(w.value) : [w.value as ts.Expression];
+    const targets = [w.root, ...aliasPeers(w.root)];
+    for (const t of targets) {
+      if (t === "require" || t === "global") continue;
+      for (const e of expanded) did = bind(sf, t, e) || did;
+    }
+    return did;
+  };
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const w of resolved) if (bindWrite(w)) changed = true;
+    for (const d of declsAll) {
+      if (d.initializer === undefined || !ts.isIdentifier(d.name)) continue;
+      const init = unwrapExpr(d.initializer);
+      const scope = scopeOf(d);
+      if (ts.isObjectLiteralExpression(init) || ts.isArrayLiteralExpression(init)) {
+        if (bind(scope, d.name.text, init)) changed = true;
+      } else if (ts.isIdentifier(init)) {
+        for (const c of lookup(init, init.text)) {
+          if (bind(scope, d.name.text, c)) changed = true;
+        }
+      } else if (ts.isPropertyAccessExpression(init) || ts.isElementAccessExpression(init)) {
+        // Audit round: a MEMBER-CHAIN initial value propagates like a
+        // literal (`const x = holder.inner; const {r} = x;`).
+        for (const c of candidatesFor(init)) {
+          if (bind(scope, d.name.text, c)) changed = true;
+        }
+      }
+    }
+    for (const a of asgsAll) {
+      if (!ts.isIdentifier(a.left)) continue;
+      const init = unwrapExpr(a.right);
+      // Assignments bind at FILE scope: the write may happen inside a
+      // nested function (`function set(){o={r:require}} set()`), and
+      // every lookup walks up through the source file. Over-approximate
+      // across scopes (fail-closed); declarations stay scope-precise.
+      const scope = sf;
+      if (ts.isObjectLiteralExpression(init) || ts.isArrayLiteralExpression(init)) {
+        if (bind(scope, a.left.text, init)) changed = true;
+      } else if (ts.isIdentifier(init)) {
+        for (const c of lookup(init, init.text)) {
+          if (bind(scope, a.left.text, c)) changed = true;
+        }
+      } else if (ts.isPropertyAccessExpression(init) || ts.isElementAccessExpression(init)) {
+        for (const c of candidatesFor(init)) {
+          if (bind(scope, a.left.text, c)) changed = true;
+        }
+      }
+    }
+  }
+  // Audit (block-scope cycle): run alias collection to a fixpoint. A
+  // single source-order pass missed forward references: a function
+  // declared BEFORE `const q = require; const o = {r: q};` destructures
+  // `q` from `o` before `q` is known to be an alias. `names` grows
+  // monotonically and visit only adds, so iterating until stable
+  // terminates (bounded by the file's identifier set) and is idempotent.
+  let aliasBefore = -1;
+  while (names.size !== aliasBefore) {
+    aliasBefore = names.size;
+    visit(sf);
+  }
+  // Step A plausibility verdict (plan §2b, owner OG-1/OG-2): a recorded
+  // drop is REPORTED iff its stored value could hold a loader —
+  //  - contains a require reference anywhere in its subtree (literal
+  //    `require(...)` inside an unbindable value like an arrow/call), or
+  //  - resolves (through the FINAL candidate lists and alias set — this
+  //    runs after both fixpoints) to a require expression, or
+  //  - (OG-2) its getter body references a loader.
+  // A write whose value provably carries no loader (`h.k = 1`, a plain
+  // `=>` source in a require-free module) stays silent — bounded
+  // over-flagging per plan §5; anything else is reported, never
+  // silently dropped.
+  const refsRequireAny = (n: import("typescript").Node): boolean => {
+    if (ts.isExpression(n) && isRequireExpr(n as ts.Expression)) return true;
+    if (ts.isIdentifier(n) && names.has(n.text)) return true;
+    let hit = false;
+    n.forEachChild((c) => { if (!hit) { hit = refsRequireAny(c); } });
+    return hit;
+  };
+  const plausible = (rec: DroppedWrite): boolean => {
+    if (rec.getter !== undefined) return refsRequireAny(rec.getter);
+    if (rec.value === undefined) return false;
+    if (refsRequireAny(rec.value) || containsRequireDeep(rec.value)) return true;
+    // Terra cycle-5 F2e: a bare-identifier value bound FILE-WIDE to a
+    // function-like whose body references a loader (`const get =
+    // () => require; Object.defineProperty(o,"x",{get})` — the
+    // shorthand `{get}` descriptor getter IS that function). The
+    // candidate machinery never binds function values, so plausibility
+    // consults the declarations directly: ANY in-file declaration of
+    // that name whose initializer's subtree references a loader.
+    // Over-approximate (fail-closed); a plain `const get = 1` stays
+    // silent.
+    const vi = unwrapExpr(rec.value);
+    if (ts.isIdentifier(vi)) {
+      for (const d of declsAll) {
+        if (ts.isIdentifier(d.name) && d.name.text === vi.text && d.initializer !== undefined
+            && refsRequireAny(d.initializer)) return true;
+      }
+    }
+    return false;
+  };
+  // Terra cycle-5 F1 (the containsRequireDeep blind spot terra cited:
+  // accessor BODIES are invisible to the candidate machinery): a plain
+  // object-literal getter — `h.k = { get r(){ return require } }` or
+  // `const src = { get r(){ return require } }; Object.assign(h, src)`
+  // — really returns the loader at read time, and the destructured
+  // alias resolves to NOTHING (silent). Sweep every accessor
+  // declaration in an object literal whose body references a loader;
+  // bodies already recorded by the Object.assign/defineProperty rules
+  // are not re-recorded (no double-count).
+  const recordedBodies = new Set<ts.Node>(droppedWrites.map((d) => d.getter).filter((b): b is ts.Node => b !== undefined));
+  const sweepAccessors = (n: ts.Node): void => {
+    if ((ts.isGetAccessorDeclaration(n) || ts.isSetAccessorDeclaration(n))
+        && ts.isObjectLiteralExpression(n.parent) && n.body !== undefined
+        && !recordedBodies.has(n.body) && refsRequireAny(n.body)) {
+      droppedWrites.push({ reason: "object-literal accessor body", getter: n.body });
+      recordedBodies.add(n.body);
+    }
+    ts.forEachChild(n, sweepAccessors);
+  };
+  sweepAccessors(sf);
+  return { names, dropped: droppedWrites, plausible };
+}
+
+/** If this call expression's callee chain unwraps to a require edge
+ *  (`r`, `require.call`, `require.apply`, `require.bind`,
+ *  `<x>.require(...)`, `module.require(...)`), return its ModuleRef:
+ *  string literal spec when the loader-argument position holds one,
+ *  else a fail-closed `nonliteral` ref. Chain members outside
+ *  {require, call, apply, bind} break the match (a real `.call` on a
+ *  real require, nothing else). round-12 terra C1 (live-probed: direct
+ *  calls, `.call` and `.apply` LOAD the module when executed; `bind`
+ *  constructs a bound function whose later invocation loads — the
+ *  scanner classifies the bind's spec anyway, the conservative
+ *  over-flag for a review tripwire). Residuals NOT tracked (owner-
+ *  accepted limits, docs/22 D-12.6/D-12.7): aliases from function params
+ *  / other files, computed global lookups (`global["req"+"uire"]`).
+ *  Indirect eval (`(0,eval)`, `eval.call`) is NOT residual here — the
+ *  D-12.8 reference detector flags it; only the D-12.6 cross-file and
+ *  D-12.7 computed-name classes remain. */
+function requireSpecOfCall(call: ts.CallExpression, aliases: Set<string>): ModuleRef | undefined {
+  let fn: ts.Expression = call.expression;
+  const chain: string[] = [];
+  // A string-literal computed access (require["call"]) is the SAME
+  // property access as require.call — normalize it, or the dot-chain
+  // match is just syntax evasion (round-12 terra C2: live-probed
+  // require["call"](null, spec) really loads; only GLOBAL-name
+  // computation like global["req"+"uire"] is an owner-ACCEPTED limit
+  // (docs/22 D-12.7, decided 2026-12-08: manual finding in review).
+  const accessName = (e: ts.Expression): { name: string; inner: ts.Expression } | undefined => {
+    for (;;) {
+      if (ts.isParenthesizedExpression(e)) { e = e.expression; continue; } // (require.call)(s) — parens are grouping, not a new expression (round-12 terra C3)
+      if (ts.isPropertyAccessExpression(e)) return { name: e.name.text, inner: e.expression };
+      if (ts.isElementAccessExpression(e) && e.argumentExpression !== undefined
+          && ts.isStringLiteralLike(e.argumentExpression)) {
+        return { name: e.argumentExpression.text, inner: e.expression };
+      }
+      return undefined;
+    }
+  };
+  for (;;) {
+    const a = accessName(fn);
+    if (a === undefined) break;
+    chain.push(a.name); // outermost first: require.call => ["call"]; module.require => ["require"]
+    fn = a.inner;
+  }
+  // The call ROOT may be parenthesized, any depth: (require)(s), ((require))(s).
+  // Round-12 audit finding 1: a single unwrap missed the nested form.
+  while (ts.isParenthesizedExpression(fn)) fn = fn.expression;
+  // Root must be a require name/alias, or the chain must already
+  // contain a `.require` member (module.require, <y>.require —
+  // fail-closed over-flag: in this repo `.require` members are
+  // CJS-require; for a review tripwire a false offender beats a miss).
+  const rootIsRequire =
+    (ts.isIdentifier(fn) && aliases.has(fn.text)) || chain.includes("require");
+  if (!rootIsRequire) return undefined;
+  // Every chain member must be require- or function-application vocabulary.
+  if (!chain.every((c) => c === "require" || c === "call" || c === "apply" || c === "bind")) return undefined;
+  const usesApply = chain.includes("apply");
+  const usesBind = chain.includes("bind");
+  const usesCall = chain.includes("call");
+  if (usesApply) {
+    // require.apply(thisArg, [spec, ...]) — spec in the args ARRAY
+    const arg = call.arguments[1];
+    if (arg !== undefined && ts.isArrayLiteralExpression(arg)) {
+      const first = arg.elements[0];
+      if (first !== undefined && ts.isStringLiteralLike(first)) return { spec: first.text, nonliteral: false };
+      return { nonliteral: true };
+    }
+    return { nonliteral: true };
+  }
+  if (usesBind || usesCall) {
+    // require.call(thisArg, spec) / require.bind(thisArg, spec, ...) — spec is the SECOND positional arg
+    const target = call.arguments[1];
+    if (target === undefined) return { nonliteral: true }; // no spec position: fail closed
+    if (ts.isStringLiteralLike(target)) return { spec: target.text, nonliteral: false };
+    return { nonliteral: true };
+  }
+  // plain require(spec) / alias(spec) / <y>.require(spec)
+  const arg = call.arguments[0];
+  if (arg === undefined) return undefined;
+  if (ts.isStringLiteralLike(arg)) return { spec: arg.text, nonliteral: false };
+  return { nonliteral: true };
+}
+
+export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[] {
+  const refs: ModuleRef[] = [];
+  const sf = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true);
+  const reqRes = collectRequireAliases(sf);
+  const requireAliases = reqRes.names;
+  // ---- round-12 D-12.8 machinery (flag eval-family references, don't
+  // resolve). Detection is by REFERENCE, not call shape.
+  const EVAL_NAMES = new Set(["eval", "Function"]);
+  // Flattened loader-mention rule (terra cycle-4 extension of D-12.8):
+  // the FULL loader vocabulary, including `require` (whose CALL forms
+  // the import rules already resolve, but whose non-call mentions —
+  // type positions, exact-token strings — no other rule makes loud).
+  const MENTION_VOCAB = new Set(["require", "eval", "Function"]);
+  const GLOBAL_OBJECTS = new Set(["global", "globalThis", "window", "self"]);
+  const unparen = (e: ts.Expression): ts.Expression => {
+    while (ts.isParenthesizedExpression(e)) e = e.expression;
+    return e;
+  };
+  const flagEval = (): void => { refs.push({ nonliteral: true, evalLoader: true }); };
+  // ---- flattened loader-mention rule (terra cycle-4) ----
+  // Positions already LOUD via another rule (import resolution or the
+  // D-12.8 eval reference rule) — a mention here is not pushed again;
+  // the eval branch converts to a MENTION only when the loud rules
+  // stayed silent (see the disjointness pin in the mention test).
+  const mentionPosLoud = (n: ts.Node): boolean => {
+    const p: ts.Node | undefined = n.parent;
+    if (p === undefined) return false;
+    // dynamic import()/require() call callee
+    if (ts.isIdentifier(n) && ts.isCallExpression(p) && p.expression === n
+        && (n.text === "require" || n.text === "import")) return true;
+    // exact-token string that the import rules already consume: an
+    // import/export module specifier, an import-equals argument, or an
+    // ImportTypeNode argument (incl. its LiteralType wrapper). A string
+    // inside a TemplateExpression's spans is NOT one of these.
+    if (ts.isStringLiteralLike(n)) {
+      const t = n.text;
+      if ((ts.isImportDeclaration(p) || ts.isExportDeclaration(p)) && p.moduleSpecifier === n) return true;
+      if (ts.isExternalModuleReference(p)) return true;
+      // (parser-version belt: some TS builds store the import()
+      // specifier directly on the ImportTypeNode, others wrap it in a
+      // LiteralTypeNode — the cast keeps both spellings checked.)
+      if (ts.isImportTypeNode(p) && (p.argument as ts.Node) === n) return true;
+      if (ts.isLiteralTypeNode(p) && p.literal === n
+          && ts.isImportTypeNode(p.parent) && p.parent.argument === p) return true;
+      // D-12.8 global member form: `globalThis["eval"]` / `window
+      // ["Function"]` is LOUD via the eval-reference rule (it fires on
+      // the member access itself, global-base + eval token).
+      if (ts.isElementAccessExpression(p) && p.argumentExpression === n
+          && (t === "eval" || t === "Function")) {
+        const base = unparen(p.expression);
+        if (ts.isIdentifier(base) && GLOBAL_OBJECTS.has(base.text)) return true;
+      }
+      // require-chain unwrap: `module["require"](spec)` (and any `<x>
+      // ["require"](…)`) is consumed as a require edge by
+      // requireSpecOfCall on the DIRECT call form — loud already.
+      if (ts.isElementAccessExpression(p) && p.argumentExpression === n
+          && t === "require" && ts.isCallExpression(p.parent)
+          && p.parent.expression === p) return true;
+      // Terra cycle-5 F5 (disjointness gaps, live-classified):
+      //  (i) an ARGUMENT of a call the resolution rules consume —
+      //      `import("eval")`, `require("require")`, `r("require")`,
+      //      `require.call(null,"require")` — is part of the loud edge
+      //      (double-flagging the string adds noise, never signal). A
+      //      non-require call (requireSpecOfCall returns undefined)
+      //      keeps its mention: `someFn("require")` is not an edge.
+      //  (ii) a `"require"` MEMBER KEY anywhere inside an unwrapped
+      //      require CHAIN — `module["require"].call.call.call(null,
+      //      "x")` — not only in the direct-call form the old check
+      //      recognized. Over-suppression here (a token that is
+      //      really the thisArg, `require.call("require", x)`) stays
+      //      loud via the classified call's own ref.
+      if (ts.isCallExpression(p)
+          && (p.expression.kind === ts.SyntaxKind.ImportKeyword
+              || requireSpecOfCall(p, requireAliases) !== undefined)) {
+        return true;
+      }
+      // `require.apply(null, ["require"])` — the spec lives in the
+      // args ARRAY of a classified apply-call; the string's parent is
+      // the literal, but it is still part of the loud edge.
+      if (ts.isArrayLiteralExpression(p) && ts.isCallExpression(p.parent)
+          && requireSpecOfCall(p.parent, requireAliases) !== undefined) {
+        return true;
+      }
+      if (t === "require") {
+        let cur: ts.Node = p;
+        for (;;) {
+          const par: ts.Node | undefined = cur.parent;
+          if (par === undefined) break;
+          if (ts.isCallExpression(par) && par.expression === cur
+              && requireSpecOfCall(par, requireAliases) !== undefined) return true;
+          if ((ts.isPropertyAccessExpression(par) || ts.isElementAccessExpression(par))
+              && (par as ts.AccessExpression).expression === cur) { cur = par; continue; }
+          break;
+        }
+      }
+    }
+    return false;
+  };
+  const flagMention = (tok: string, ctx: "type" | "string", pos: ts.Node): void => {
+    const lc = sf.getLineAndCharacterOfPosition(pos.getStart(sf));
+    refs.push({ nonliteral: true, loaderMention: true, mentionToken: tok,
+                mentionCtx: ctx, mentionLine: lc.line + 1 });
+  };
+  // the literal member name of `o.name` / `o["name"]`, else undefined
+  const memberNameOf = (e: ts.PropertyAccessExpression | ts.ElementAccessExpression): string | undefined => {
+    if (ts.isPropertyAccessExpression(e)) return e.name.text;
+    const a = e.argumentExpression;
+    return a !== undefined && ts.isStringLiteralLike(a) ? a.text : undefined;
+  };
+  // Is e invoked as callee, through ANY depth of grouping?
+  const isCallTarget = (e: ts.Expression): boolean => {
+    let par: ts.Node | undefined = e.parent;
+    while (par !== undefined && ts.isParenthesizedExpression(par)) par = par.parent;
+    return par !== undefined && (ts.isCallExpression(par) || ts.isNewExpression(par)) && unparen(par.expression) === e;
+  };
+  // Names this file binds to an eval-family value (`const e = eval`,
+  // `const C = x.constructor`). COLLECTED IN A PRE-PASS TO FIXPOINT:
+  // detection is use-order independent (`e("x"); const e = eval;` flags)
+  // and transitive (`const e = eval; const d = e; d("x")` flags d).
+  // An eval value entering via a FUNCTION PARAM or ANOTHER FILE stays
+  // untracked — the accepted D-12.6 posture, not a new residual.
+  const evalAliases = new Set<string>();
+  const bindsEvalValue = (init: ts.Expression): boolean => {
+    const e = unparen(init);
+    if (ts.isIdentifier(e)) return EVAL_NAMES.has(e.text) || evalAliases.has(e.text);
+    if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
+      const key = memberNameOf(e);
+      if (key === undefined) return false;
+      if ((EVAL_NAMES.has(key) || evalAliases.has(key)) && ts.isIdentifier(unparen(e.expression))
+          && GLOBAL_OBJECTS.has((unparen(e.expression) as ts.Identifier).text)) return true;
+      // ANY `.constructor` is Function-capable once invoked — audit
+      // finding 1: grouped `((() => {}).constructor)(...)` and aliased
+      // `const C = f.constructor; C(...)` must not escape.
+      return key === "constructor";
+    }
+    return false;
+  };
+  for (let changed = true; changed; ) {
+    changed = false;
+    const pre = (nd: ts.Node): void => {
+      if (ts.isVariableDeclaration(nd) && ts.isIdentifier(nd.name) && nd.initializer !== undefined
+          && !evalAliases.has(nd.name.text) && bindsEvalValue(nd.initializer)) {
+        evalAliases.add(nd.name.text); changed = true;
+      }
+      ts.forEachChild(nd, pre);
+    };
+    pre(sf);
+  }
+  const visit = (n: ts.Node): void => {
+    // eval-family REFERENCE detection (D-12.8): any identifier use of
+    // `eval`/`Function`/a collected alias outside type/binding/member-
+    // name positions, global-object property forms, and call-target
+    // `.constructor` references.
+    if (ts.isIdentifier(n) && (EVAL_NAMES.has(n.text) || evalAliases.has(n.text))) {
+      const p = n.parent;
+      const isBindingOrMember =
+        (ts.isPropertyAccessExpression(p) && p.name === n) ||
+        ((ts.isPropertyAssignment(p) || ts.isMethodDeclaration(p) || ts.isPropertyDeclaration(p) ||
+          ts.isFunctionDeclaration(p) || ts.isClassDeclaration(p)) && p.name === n);
+      // Terra cycle-5 F4: `type X = A.Function` parses the identifier
+      // as the RIGHT of a QualifiedName whose own parent is a type
+      // node — the old immediate-parent check called that a VALUE use
+      // and fired evalLoader on an erased type mention. A qualified
+      // name under a type node IS a type position (the mention rule
+      // below makes it loud as a type mention).
+      const inTypeName = ts.isQualifiedName(p) && ts.isTypeNode(p.parent);
+      if (!ts.isTypeNode(p) && !inTypeName && !isBindingOrMember) flagEval();
+    }
+    // ---- flattened loader-mention rule (terra cycle-4): type-position
+    // identifiers of the FULL loader vocabulary. D-12.8 deliberately
+    // ignores type positions (`cls: Function` erases — no runtime
+    // loader); the mention rule makes the MENTION loud anyway: a type
+    // naming a loader is where a runtime use grows beside it, and
+    // `Function`-typed values are callable (an island-review surface),
+    // so every such mention is reported unless blessed.
+    // Terra cycle-5 F4a: `type X = A.require` puts the identifier on
+    // the RIGHT of a QualifiedName whose parent is the type node —
+    // immediate-parent-only checking let it vanish silently. A
+    // qualified name under a type node is a type mention too.
+    if (ts.isIdentifier(n) && MENTION_VOCAB.has(n.text)
+        && (ts.isTypeNode(n.parent) || (ts.isQualifiedName(n.parent) && ts.isTypeNode(n.parent.parent)))) {
+      flagMention(n.text, "type", n);
+    }
+    // ---- flattened loader-mention rule: exact-token STRING mentions.
+    // A string whose text is EXACTLY a loader token (`h["require"]`,
+    // `globalThis["Function"]`, `{"eval": 1}`) — bracket-form access
+    // keys and config keys that no other rule makes loud. Prose
+    // strings merely CONTAINING the token never match (exact-token
+    // only), so the reference-based import tests stay untouched.
+    // Positions the loud import rules already consume are skipped —
+    // the rule is DISJOINT from them, never double-counting.
+    if ((ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n))
+        && MENTION_VOCAB.has(n.text) && !mentionPosLoud(n)) {
+      flagMention(n.text, "string", n);
+    }
+    if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) {
+      const key = memberNameOf(n);
+      if (key !== undefined && (EVAL_NAMES.has(key) || evalAliases.has(key)) && ts.isIdentifier(unparen(n.expression))
+          && GLOBAL_OBJECTS.has((unparen(n.expression) as ts.Identifier).text)) flagEval();
+      // `.constructor` reached by member access AND callable is the
+      // Function constructor (audit 2026-12-08 finding 1: grouped
+      // `((() => {}).constructor)(…)` and aliased `const C = x
+      // .constructor; C(…)` — parens transparent, alias via pre-pass).
+      // `.constructor.name` reads (legit in this repo: err.constructor
+      // .name) are not call targets and stay quiet.
+      if (key === "constructor" && isCallTarget(n)) flagEval();
+    }
+    if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) {
+      if (n.moduleSpecifier !== undefined) {
+        // D1b (owner-confirmed): `import type { X } from "…"` and
+        // `export type { X } from "…"` are TYPE-ONLY declarations —
+        // they erase at compile time, exactly like import()-type nodes.
+        // They must classify typeOnly so the TYPE_EDGES_FAIL_CLOSED
+        // dial governs ALL type-only edges (the round-9 state recorded
+        // them as runtime: safe under the fail-closed default, but the
+        // dial's documented promise was false for them and the
+        // offender message mislabeled them).
+        //
+        // round-10 F3: the classification's REAL-world warrant is
+        // this repo's own emit (tsconfig: verbatimModuleSyntax:true,
+        // module:NodeNext — live-probed with THIS file's compiler in
+        // the "F3: emit evidence pins..." test below, so a tsconfig
+        // flip that would invalidate the claim fails loudly there):
+        //   `import type { Z } from "p.js"` → DECLARATION ERASED, the
+        //       module request is GONE from the emit → no runtime
+        //       edge at all → typeOnly (round-9 recorded these as
+        //       runtime: fail-closed-safe but mislabeled).
+        //   `import { type Only } from "p.js"` → emits
+        //       `import {} from "p.js"` — the inline `type` markers
+        //       erase the BINDINGS but verbatimModuleSyntax keeps the
+        //       MODULE REQUEST: in NodeNext ESM the module is still
+        //       fetched and linked at runtime → genuine RUNTIME edge.
+        //       The clause-level isTypeOnly flag (below) is false
+        //       here, which is exactly right: do NOT "optimize" this
+        //       to typeOnly on the theory that no value bindings
+        //       survive — the carrier still loads. Pinned both ways
+        //       by the emit test.
+        const typeOnly = ts.isImportDeclaration(n)
+          ? n.importClause?.isTypeOnly === true
+          : n.isTypeOnly === true;
+        if (ts.isStringLiteralLike(n.moduleSpecifier)) refs.push({ spec: n.moduleSpecifier.text, nonliteral: false, typeOnly });
+        else refs.push({ nonliteral: true, typeOnly });
+      }
+    }
+    // round-9 audit F1: `import x = require("…")` — a RUNTIME edge in
+    // a CommonJS-flavored file (and TS `import x = ns` namespaced
+    // imports); the round-8 walker missed it entirely. D1b: the
+    // `import type x = require("…")` spelling is type-only and
+    // classifies as such.
+    if (ts.isImportEqualsDeclaration(n)) {
+      const m = n.moduleReference;
+      if (ts.isExternalModuleReference(m)) {
+        const arg = m.expression;
+        const typeOnly = n.isTypeOnly === true;
+        if (ts.isStringLiteralLike(arg)) refs.push({ spec: arg.text, nonliteral: false, typeOnly });
+        else refs.push({ nonliteral: true, typeOnly });
+      }
+    }
+    // round-9 audit F1: type-position `import("…")` / `typeof import(…)`
+    // — no runtime edge; classified typeOnly and governed by
+    // TYPE_EDGES_FAIL_CLOSED (owner decision, docs/22 §D1). In a TYPE
+    // position the argument is a TypeNode, so a string specifier is a
+    // LiteralType WRAPPING the StringLiteral (round-9 probe: reading
+    // the raw argument as a literal missed every plain type import).
+    if (ts.isImportTypeNode(n)) {
+      let arg: ts.Node = n.argument;
+      if (ts.isLiteralTypeNode(arg)) arg = arg.literal;
+      // a `typeof import(…)` wraps its specifier in a TypeOperatorNode
+      // whose child is the ImportTypeNode — the walker reaches it.
+      if (ts.isStringLiteralLike(arg)) refs.push({ spec: arg.text, nonliteral: false, typeOnly: true });
+      else refs.push({ nonliteral: true, typeOnly: true });
+    }
+    if (ts.isCallExpression(n)) {
+      const isDynamicImport = n.expression.kind === ts.SyntaxKind.ImportKeyword;
+      const isRequire = ts.isIdentifier(n.expression) && n.expression.text === "require";
+      if (isDynamicImport || isRequire) {
+        const arg = n.arguments[0];
+        if (arg !== undefined && ts.isStringLiteralLike(arg)) refs.push({ spec: arg.text, nonliteral: false });
+        else refs.push({ nonliteral: true });
+      } else {
+        // round-12 terra C1: `require.call(null, "s")` /
+        // `require.apply(null, ["s"])` / `require.bind(null, "s")` /
+        // `module.require("s")` / `const r = require; r("s")` were
+        // invisible to the identifier-only match. Live-probed: direct
+        // calls, .call and .apply LOAD on execution (require.call
+        // really loads dist/partition/canon.js); .bind constructs a
+        // bound function that loads when invoked — its spec is
+        // classified anyway (conservative over-flag). Fail-closed unwrap: any property chain of
+        // .require / .call / .apply / .bind rooted at `require`, a
+        // file-local require alias, or ANY `<x>.require` member (in
+        // this repo that is CJS-require; over-flag is the safe
+        // direction for a review tripwire) classifies as a require
+        // edge. Known residual, documented in docs/22: aliases
+        // introduced outside the file (params, createRequire stored
+        // under another name) and computed global lookups are not
+        // tracked — no dataflow analysis here, only local unwrapping.
+      const req = requireSpecOfCall(n, requireAliases);
+        if (req !== undefined) refs.push(req);
+      }
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  // Step A (fail-closed contract, terra cycle-4 F6; owner OG-1/OG-2
+  // answers 2026-07-30): every loader-plausible write the resolver
+  // could not model surfaces as a loud, spec-less ref. Plausibility is
+  // evaluated HERE — after collectRequireAliases' candidate + alias
+  // fixpoints have converged — so containsRequireDeep sees final
+  // candidate lists and a write that provably carries no loader stays
+  // silent (bounded over-flagging, plan §5). Reported-or-cited, never
+  // silently dropped.
+  for (const d of reqRes.dropped) {
+    if (reqRes.plausible(d)) refs.push({ nonliteral: true, droppedWrite: true });
+  }
+  return refs;
+}
+
+const PARTITION_DIR = path.join(REPO, "src", "partition");
+// scripts/*.mjs import the COMPILED tree — the island's runtime copy is
+// dist/src/partition, which a script importing directly is the same trip.
+const PARTITION_COMPILED_DIR = path.join(REPO, "dist", "src", "partition");
+
+/** Does a (relative or bare) specifier name the partition island? */
+function hitsPartition(spec: string, fileDir: string): boolean {
+  if (spec.startsWith(".")) {
+    const resolved = path.resolve(fileDir, spec);
+    for (const dir of [PARTITION_DIR, PARTITION_COMPILED_DIR]) {
+      if (resolved === dir || resolved.startsWith(dir + path.sep)) return true;
+    }
+    return false;
+  }
+  // bare specifier naming a partition module directly (would only
+  // resolve via path mapping, but a name match is loud enough).
+  return /partition\//.test(spec);
+}
+
+test("PTA-1 tripwire: only src/findings/* and tests import src/partition/*", () => {
+  const offenders: string[] = [];
+  const roots: Array<[string, Set<string>, boolean]> = [
+    [path.join(REPO, "src"), SCAN_EXTS, false],
+    [path.join(REPO, "scripts"), SCAN_EXTS, true], // may legitimately not exist
+  ];
+  for (const [root, exts, optional] of roots) {
+    for (const file of walk(root, exts, optional)) {
+      const rel = path.relative(REPO, file).split(path.sep).join("/");
+      const fileRefs = moduleRefsFromSource(readFileSync(file, "utf8"), file);
+      // D-12.8 applies to EVERY scanned file, including the island and the
+      // findings exception — the import-boundary exemptions do not cover
+      // eval-family loads, which are not partition imports at all.
+      if (fileRefs.some((r) => r.evalLoader)) {
+        offenders.push(`${rel}: eval-family loader reference (eval/Function) — D-12.8: flagged by owner decision; a reviewer must verify it cannot load the island`);
+      }
+      if (file.startsWith(PARTITION_DIR + path.sep)) continue; // the island itself
+      if (rel.startsWith("src/findings/")) continue; // pinned exception
+      for (const ref of fileRefs) {
+        if (ref.evalLoader) continue; // already reported above
+        // Terra cycle-5 F3: a loaderMention ref is spec-less by
+        // construction — it is NOT an import/require specifier and is
+        // owned by the flattened-mention tripwire (with its bless list
+        // + drift check). Reporting it here would make the documented
+        // bless path useless: the owner-approved triple could suppress
+        // the mention tripwire but not this one, so a mention-only
+        // file could never pass. Loud twice is fine (both tripwires
+        // see it); UNSUPPRESSABLE is not.
+        if (ref.loaderMention) continue;
+        if (ref.nonliteral) {
+          offenders.push(ref.droppedWrite
+            ? `${rel}: loader-plausible write the boundary scanner could not model (fail-closed Step A, terra cycle-4 F6 — a reviewer must verify it cannot smuggle the island at runtime)`
+            : `${rel}: nonliteral dynamic import/require specifier (could name the island at runtime — refuse fail closed)`);
+          continue;
+        }
+        if (hitsPartition(ref.spec!, path.dirname(file))) {
+          // Type edges are the docs/22 §D1 owner decision; the default
+          // is fail closed, and the message says WHICH kind of coupling
+          // was found so the owner flips the RIGHT dial (runtime edges
+          // are never a flip — they are always offenders).
+          if (ref.typeOnly && !TYPE_EDGES_FAIL_CLOSED) continue;
+          offenders.push(`${rel}: ${ref.typeOnly ? "TYPE-only" : "RUNTIME"} import "${ref.spec}"`);
+        }
+      }
+    }
+  }
+  assert.deepEqual(
+    offenders,
+    [],
+    `PTA-1 TRIPWIRE (docs/22): new importer(s) of src/partition/* detected. ` +
+      `The new caller's owner must (1) fence carriers at the caller (P15 pattern: ` +
+      `guarded binder, descriptor copies, own-data-only reads), OR (2) re-open ` +
+      `PTA-1 as an owner decision and complete the island-wide hostile-carrier ` +
+      `posture — then pin the importer here. Offenders:\n${offenders.join("\n")}`,
+  );
+});
+
+// ── Round-8 F2 / round-9 F1: scanner negative tests ────────────────────
+// Every import form below must be SEEN by moduleRefsFromSource. These are
+// the forms the round-6 regex scanner missed (template-literal dynamic
+// import, require()) and the forms the round-8 AST walker missed
+// (import-equals, type-position import()) — a form the scanner cannot
+// see is a tripwire finding, not a blind spot.
+test("PTA-1 tripwire scanner: every import form is detected", () => {
+  const forms: Array<[string, string]> = [
+    ['import { x } from "../partition/snapshot.js";', "../partition/snapshot.js"],
+    ["import { x } from '../partition/snapshot.js';", "../partition/snapshot.js"],
+    ['export * from "../partition/snapshot.js";', "../partition/snapshot.js"],
+    ['export { x } from "../partition/snapshot.js";', "../partition/snapshot.js"],
+    ['import "../partition/scope.js";', "../partition/scope.js"],
+    ['const p = await import("../partition/snapshot.js");', "../partition/snapshot.js"],
+    ["const p = await import(`../partition/snapshot.js`);", "../partition/snapshot.js"],
+    ['const p = require("../partition/snapshot.js");', "../partition/snapshot.js"],
+    ['const p = require(`../partition/snapshot.js`);', "../partition/snapshot.js"],
+    ['const side = { v: 1 }; import d from "../partition/intake.js";', "../partition/intake.js"],
+    // round-9 F1: the forms the round-8 AST walker missed — both must
+    // be caught by name, not by prose claim.
+    ['import x = require("../partition/snapshot.js");', "../partition/snapshot.js"],
+    ['type X = import("../partition/snapshot.js").Foo;', "../partition/snapshot.js"],
+    ['const f = (m: typeof import("../partition/canon.js")) => m;', "../partition/canon.js"],
+  ];
+  for (const [src, want] of forms) {
+    const refs = moduleRefsFromSource(src, "probe.ts");
+    assert.ok(
+      refs.some((r) => !r.nonliteral && r.spec === want),
+      `scanner missed form: ${src} (refs: ${JSON.stringify(refs)})`,
+    );
+  }
+});
+
+test("PTA-1 tripwire scanner: type-position import is classified typeOnly (runtime edges never are)", () => {
+  // The classification is what lets docs/22 §D1 (the owner decision on
+  // type-only coupling) be flipped WITHOUT touching runtime-edge
+  // detection — and what keeps a runtime import from being silently
+  // downgraded to typeOnly by an edit.
+  const typeRefs = moduleRefsFromSource('type X = import("../partition/snapshot.js").Foo;', "probe.ts");
+  assert.equal(typeRefs.length, 1);
+  assert.equal(typeRefs[0]!.typeOnly, true);
+  const runtimeRefs = moduleRefsFromSource('import { x } from "../partition/snapshot.js";', "probe.ts");
+  assert.equal(runtimeRefs.length, 1);
+  assert.notEqual(runtimeRefs[0]!.typeOnly, true, "a runtime import must never be classified typeOnly");
+  const reqEquals = moduleRefsFromSource('import x = require("../partition/snapshot.js");', "probe.ts");
+  assert.equal(reqEquals.length, 1);
+  assert.notEqual(reqEquals[0]!.typeOnly, true, "import-equals is a runtime edge (CJS-flavored files)");
+  // a nonliteral TYPE edge (computed specifier) — still fail-closed noise
+  const tnl = moduleRefsFromSource('type X = import(`../${p}/snapshot.js`).Foo;', "probe.ts");
+  assert.equal(tnl.length, 1);
+  assert.equal(tnl[0]!.nonliteral, true);
+});
+
+test("round-13 F2: the D-12.8 eval check runs BEFORE the import-boundary exemptions (island + src/findings are scanned for eval)", () => {
+  // The exemptions that hide the island and src/findings/* from the
+  // PTA-1 IMPORT check must NOT hide them from the D-12.8 eval check
+  // (audit 2026-12-08 finding 2: the ordering was verified only by a
+  // manual probe — this pins it deterministically). Plant one file in
+  // each exempt location plus a control outside, apply the tripwire's
+  // OWN scan-order contract to them, and require all three eval hits.
+  // Self-cleaning; the repo-wide tripwire separately proves the
+  // shipped tree stays clean, and the final loop here double-guards.
+  const probes: Array<{ rel: string; src: string }> = [
+    { rel: path.join(PARTITION_DIR, "__r13f2-island-probe.ts"), src: 'export const z = 1;\nconst e = eval; e("1");\n' },
+    { rel: path.join(REPO, "src", "findings", "__r13f2-findings-probe.ts"), src: 'export const z = 1;\n(0, eval)("1");\n' },
+    { rel: path.join(REPO, "src", "__r13f2-plain-probe.ts"), src: 'export const z = 1;\nconst F = Function; F("1");\n' },
+  ];
+  try {
+    for (const pr of probes) writeFileSync(pr.rel, pr.src);
+    const hits: string[] = [];
+    for (const pr of probes) {
+      const refs = moduleRefsFromSource(readFileSync(pr.rel, "utf8"), pr.rel);
+      // the tripwire's ordering contract: eval check FIRST, exemptions
+      // only for the import check afterwards.
+      if (refs.some((r) => r.evalLoader)) hits.push(path.basename(pr.rel));
+      else if (pr.rel.startsWith(PARTITION_DIR + path.sep) || pr.rel.includes("/src/findings/")) hits.push("HIDDEN:" + path.basename(pr.rel));
+      else hits.push("MISSED:" + path.basename(pr.rel));
+    }
+    assert.deepEqual(hits.sort(), [
+      "__r13f2-findings-probe.ts", "__r13f2-island-probe.ts", "__r13f2-plain-probe.ts",
+    ].sort(), "every planted eval must be seen despite exemptions; got " + hits.join(", "));
+  } finally {
+    for (const pr of probes) rmSync(pr.rel, { force: true });
+  }
+  // shipped tree must still be eval-clean (guards probe leakage)
+  for (const file of walk(path.join(REPO, "src"), SCAN_EXTS, false)) {
+    assert.ok(!moduleRefsFromSource(readFileSync(file, "utf8"), file).some((r) => r.evalLoader),
+      "shipped source must stay eval-family clean: " + file);
+  }
+});
+
+test("round-12 D-12.8 (owner decision 2026-12-08): eval-family loaders are FLAGGED, not resolved", () => {
+  // Owner decision: eval/Function construct loads at runtime that are
+  // not statically visible. We do NOT try to resolve them (that is a
+  // constant folder / interpreter, not a tripwire); we flag EVERY such
+  // call as a finding — over-flag, never under-flag. The flag must
+  // fire on the plain call forms AND the global-object property forms,
+  // and must NOT fire on identifiers that merely contain the names.
+  const flagged = [
+    'eval("require(x)");',
+    "(eval)(\"require(x)\");",
+    "global.eval(\"1\");",
+    "globalThis[\"eval\"](\"1\");",
+    "window.eval(\"1\");",
+    "Function(\"return require(x)\");",
+    "new Function(\"return require(x)\");",
+    "global[\"Function\"](\"1\");",
+    // audit 2026-12-08 finding 1: indirect and reference forms
+    "(0, eval)(\"1\");",
+    "eval.call(null, \"1\");",
+    "eval.apply(null, [\"1\"]);",
+    "globalThis.eval.call(null, \"1\");",
+    "const e = eval; e(\"1\");",
+    "Reflect.apply(eval, null, [\"1\"]);",
+    "const F = Function; F(\"1\");",
+    "(function(){}).constructor(\"return 1\")();",
+    // audit 2026-12-08 finding 1: grouped and aliased .constructor
+    "((() => {}).constructor)(\"return 1\")();",
+    "const C = (() => {}).constructor; C(\"return 1\");",
+    "const f = () => {}; const C2 = f[\"constructor\"]; C2(\"return 1\");",
+    "const e = eval; const d = e; d(\"1\");",
+    "d(\"1\"); const d = eval;",
+    "const D = C; const C = (() => {}).constructor; D(\"1\");",  // reverse-order TRANSITIVE alias with no eval text in the file: flags ONLY if the pre-pass fixpoint propagates C (constructor) into D
+  ];
+  for (const src of flagged) {
+    const refs = moduleRefsFromSource(src, "probe.ts");
+    assert.ok(refs.some((r) => r.evalLoader === true && r.nonliteral), `eval-family call must flag: ${src}`);
+  }
+  const clean = [
+    'evaluateThing("x");',        // contains "eval" as a prefix
+    'myFunction();',              // contains "Function" as a suffix
+    'new Evaluator();',
+    'retrievable(evalKey);',      // identifier evalKey, not eval
+    'obj.eval();',                // a real method named eval on a local obj: NOT the global loader
+    'type T = Function;',         // type position: not a loader
+    'function f(cls: Function) { return cls; }', // type annotation: not a loader
+    'const o = { eval: 1, Function: 2 };',       // property NAMES, not references
+    'const n = err.constructor.name;',           // legit repo pattern: NOT callable
+    'const n2 = err.constructor?.name;',         // same, optional-chained read
+  ];
+  for (const src of clean) {
+    const refs = moduleRefsFromSource(src, "probe.ts");
+    assert.ok(!refs.some((r) => r.evalLoader === true), `must NOT flag: ${src}`);
+  }
+  // Negative controls stay clean for require classification too.
+  const rc = moduleRefsFromSource('fetch["call"](null, "../partition/canon.js"); (fetch)("../partition/canon.js");', "probe.ts");
+  assert.equal(rc.filter((r) => r.spec === "../partition/canon.js").length, 0);
+});
+
+test("round-12 terra C1: require reached through call/apply/bind, module.require, or a file-local alias is classified (call/apply load on execution; bind's spec classifies conservatively)", () => {
+  // Live-probed: `require.call(null, spec)` really loads the target.
+  // The identifier-only match blinked on every indirection; the
+  // fail-closed unwrap catches them all. Each form here must produce
+  // a ref whose spec names the island (the tripwire filters specs
+  // through hitsPartition, so classification is the fix point).
+  const want = "../partition/canon.js";
+  const forms: Array<[string, string]> = [
+    ['require.call(null, "../partition/canon.js");', want],
+    ['require.apply(null, ["../partition/canon.js"]);', want],
+    ['require.bind(null, "../partition/canon.js")();', want],
+    ['module.require("../partition/canon.js");', want],
+    ['const r = require; r("../partition/canon.js");', want],
+    ['const r2 = global.require; r2.call(undefined, "../partition/canon.js");', want],
+    ['loader.require("../partition/canon.js");', want], // <x>.require member: fail-closed
+    // round-12 terra C2: literal computed access is the SAME property
+    // access as the dot form — require["call"] must not be syntax
+    // evasion (live-probed: it really loads).
+    ['require["call"](null, "../partition/canon.js");', want],
+    ['module["require"]("../partition/canon.js");', want],
+    ['require["apply"](null, ["../partition/canon.js"]);', want],
+    ['const r = require; r["call"](undefined, "../partition/canon.js");', want],
+    // round-12 terra C3: parentheses are GROUPING, not a new
+    // expression — live-probed (require)(spec) really loads.
+    ['(require)("../partition/canon.js");', want],
+    ['(require.call)(null, "../partition/canon.js");', want],
+    ['const r = (require); r("../partition/canon.js");', want],
+    ['(module)["require"]("../partition/canon.js");', want],
+    // round-12 audit finding 1: nested grouping at the call root.
+    ['((require))("../partition/canon.js");', want],
+    ['((require.call))(null, "../partition/canon.js");', want],
+    // cycle-1 audit MAJOR: destructured in-file alias — live-probed to
+    // really load (const {require:r} = {require}; r(s) → canonicalize).
+    // In-file destructuring is NOT the accepted D-12.6 cross-file class.
+    ['const {require:r} = {require}; r("../partition/canon.js");', want],
+    ['const {require} = globalThis; require("../partition/canon.js");', want],
+    ['const {"require":r3} = obj; r3("../partition/canon.js");', want],
+    ['const [r4] = [require]; r4("../partition/canon.js");', want],
+    ['const {x:{require:r5}} = nest; r5("../partition/canon.js");', want],
+    // cycle-2 audit: grouping must stay transparent around the init
+    // literal, and an object-literal PROPERTY VALUE that is require
+    // aliases its local name whatever the key is.
+    ['const [r6] = ([require]); r6("../partition/canon.js");', want],
+    ['const {r7} = {r7:require}; r7("../partition/canon.js");', want],
+    ['const {r8} = ({r8:require}); r8("../partition/canon.js");', want],
+    ['const [[r9]] = [[require]]; r9("../partition/canon.js");', want],
+    // cycle-3 audit: quoted init keys compare unquoted, and a binding
+    // DEFAULT of require aliases whatever the container contains.
+    ['const {r10} = {"r10":require}; r10("../partition/canon.js");', want],
+    ['const {r11 = require} = {}; r11("../partition/canon.js");', want],
+    ['const [r12 = require] = []; r12("../partition/canon.js");', want],
+    ['const {r13} = {[`r13`]:require}; r13("../partition/canon.js");', want],
+    // post-cycle-3 self-audit: an array-pattern DEFAULT of require is
+    // an alias whatever the init's shape (`= getEmpty()` can yield
+    // undefined at the index), and NESTED patterns compare keys by
+    // normalized text (`{"x":{r}} = {"x":{r:require}}`).
+    ['const [r14 = require] = getEmpty(); r14("../partition/canon.js");', want],
+    ['const {"x": {r15}} = {"x": {r15: require}}; r15("../partition/canon.js");', want],
+    ['const {x: [r16 = require]} = {x: getEmpty()}; r16("../partition/canon.js");', want],
+    // audit round 3: grouped spread operands, nested-pattern spread shift,
+    // grouped nested defaults, and object spread supply.
+    ['const [r22] = [...([require])]; r22("../partition/canon.js");', want],
+    ['const [[r23]] = [...[[require]]]; r23("../partition/canon.js");', want],
+    ['const {x: {r24} = ({r24: require})} = {}; r24("../partition/canon.js");', want],
+    ['const {r25} = {...{r25: require}}; r25("../partition/canon.js");', want],
+    // audit round 4: object spreads must reach NESTED patterns too.
+    ['const {x: {r29}} = {...{x: {r29: require}}}; r29("../partition/canon.js");', want],
+    ['const {x: [r30]} = {...{x: [require]}}; r30("../partition/canon.js");', want],
+    // audit round 5: a no-substitution template computed key is the same
+    // runtime property as the string/identifier forms.
+    ['const obj = {require}; const {[`require`]: r32} = obj; r32("../partition/canon.js");', want],
+    ['const obj = {require}; const {["require"]: r33} = obj; r33("../partition/canon.js");', want],
+    // audit round 6 (O-1): loader stored in a same-file CONTAINER
+    // variable, destructured later — resolved by one-hop container
+    // tracking (declaration-order independent via the fixpoint pass).
+    ['const o34 = {r34: require}; const {r34} = o34; r34("../partition/canon.js");', want],
+    ['const a35 = {r35: require}; const b35 = a35; const {r35} = b35; r35("../partition/canon.js");', want],
+    ['const [r36] = arr36; const arr36 = [require]; r36("../partition/canon.js");', want],
+    // Scope collision regression and a runnable forward chain; the reverse
+    // declaration-order row is a static fixpoint test (it has a TDZ).
+    ['function f39(){const o39={r39:require};const {r39}=o39;r39("../partition/canon.js")} function g39(){const o39={r39:42}} f39();', want],
+    ['const e40={r40:require}; const d40=e40; const c40=d40; const b40=c40; const a40=b40; const {r40}=a40; r40("../partition/canon.js");', want],
+    ['function f41(){const {r41}=a41;r41("../partition/canon.js")} const a41=b41; const b41=c41; const c41=d41; const d41=e41; const e41={r41:require}; f41();', want],
+    ['const o44={r44:require}; function f44(){{const o44={r44:42}} const {r44}=o44; r44("../partition/canon.js")} f44();', want],
+    // Audit (block-scope cycle): alias declared AFTER the function that
+    // destructures it from a container (hoisted function + initialized
+    // consts before the call — runnable). Single-pass source order missed
+    // it; the alias fixpoint now resolves it.
+    ['function f45(){const {r45}=o45; r45("../partition/canon.js")} const q45=require; const o45={r45:q45}; f45();', want],
+    ['function f46(){const {r46}=o46; r46("../partition/canon.js")} const q46=require; const p46=q46; const o46={r46:p46}; f46();', want],
+    // O-2 shapes 2+3 (owner option B, 2026-12-08): container bound by a
+    // post-declaration assignment, and destructuring from a member chain
+    // rooted at a container — both live-proven to load.
+    ['let o47={}; o47={r47:require}; const {r47}=o47; r47("../partition/canon.js");', want],
+    ['const holder48={inner:{r48:require}}; const {r48}=holder48.inner; r48("../partition/canon.js");', want],
+    ['const h49={a:{inner:{r49:require}}}; const {r49}=h49.a.inner; r49("../partition/canon.js");', want],
+    ['const holder50={"inner":{r50:require}}; const {r50}=holder50["inner"]; r50("../partition/canon.js");', want],
+    // Audit round on the shape 2+3 fixes: reassignment from a NESTED
+    // function, member value referencing a container (shorthand and
+    // explicit), a spread-supplied member, and a member-chain value
+    // assigned to a variable — all live-proven to load.
+    ['let o53={}; function set53(){o53={r53:require}} set53(); const {r53}=o53; r53("../partition/canon.js");', want],
+    ['const inner54={r54:require}; const holder54={inner:inner54}; const {r54}=holder54.inner; r54("../partition/canon.js");', want],
+    ['const inner57={r57:require}; const holder57={inner57}; const {r57}=holder57.inner57; r57("../partition/canon.js");', want],
+    ['const holder55={...{inner:{r55:require}}}; const {r55}=holder55.inner; r55("../partition/canon.js");', want],
+    ['const holder56={inner:{r56:require}}; const x56=holder56.inner; const {r56}=x56; r56("../partition/canon.js");', want],
+    // Cycle-3 audit: grouped member VALUE (`{inner: (inner)}`), a spread
+    // supplying an identifier-valued member, and PROPERTY writes
+    // (path-bound: `holder.inner = {r: require}`) — all live-proven.
+    ['const inner61={r61:require}; const holder61={inner:(inner61)}; const {r61}=holder61.inner; r61("../partition/canon.js");', want],
+    ['const inner62={r62:require}; const holder62={...{inner62}}; const {r62}=holder62.inner62; r62("../partition/canon.js");', want],
+    ['const holder63={inner:{}}; holder63.inner={r63:require}; const {r63}=holder63.inner; r63("../partition/canon.js");', want],
+    ['const h64={a:{b:{}}}; h64.a.b={r64:require}; const {r64}=h64.a["b"]; r64("../partition/canon.js");', want],
+    ['const a65={r65:require}; const h65={inner:{}}; h65.inner=a65; const {r65}=h65.inner; r65("../partition/canon.js");', want],
+    // audit round 2: spread positions must fail CLOSED, not silent —
+    // a require expression anywhere in a (possibly-spread) array
+    // literal aliases the local; a nested pattern's DEFAULT is an
+    // in-file container (`const {x:{r} = {r:require}} = {}`).
+    ['const [r18] = [...[require]]; r18("../partition/canon.js");', want],
+    ['const [, r19] = [...[], require]; r19("../partition/canon.js");', want],
+    ['const {x: {r20} = {r20: require}} = {}; r20("../partition/canon.js");', want],
+    ['const [[r21] = [require]] = []; r21("../partition/canon.js");', want],
+    // Cycle-3 terra audit: writes the round-2 scanner missed — compound
+    // and logical assignment into a member path, Object.assign /
+    // Object.defineProperty stores, an alias-root write (`const g=h;
+    // g.inner=v`), a variable key (`h[k].inner=v`), and prototype
+    // routing (`h.__proto__={r:require}` then ANY-key read). Each form
+    // is live-proven in node to load.
+    ['const h71={inner:undefined}; h71.inner ||= {r71:require}; const {r71}=h71.inner; r71("../partition/canon.js");', want],
+    ['const h72={inner:undefined}; h72.inner ??= {r72:require}; const {r72}=h72.inner; r72("../partition/canon.js");', want],
+    ['const h73={inner:undefined}; h73.inner = h73.inner || {r73:require}; const {r73}=h73.inner; r73("../partition/canon.js");', want],
+    ['const h74={inner:{}}; Object.assign(h74, {inner:{r74:require}}); const {r74}=h74.inner; r74("../partition/canon.js");', want],
+    ['const h75={}; Object.defineProperty(h75, "inner", {value: {r75:require}}); const {r75}=h75.inner; r75("../partition/canon.js");', want],
+    ['const h76={inner:{}}; const g76=h76; g76.inner={r76:require}; const {r76}=h76.inner; r76("../partition/canon.js");', want],
+    ['const h77={inner:{}}; const k77="inner"; h77[k77]={r77:require}; const {r77}=h77.inner; r77("../partition/canon.js");', want],
+    ['const h78={}; h78.__proto__={r78:require}; const {r78}=h78; r78("../partition/canon.js");', want],
+    ['const h79={}; const p79={r79:require}; Object.setPrototypeOf(h79,p79); const {r79}=h79; r79("../partition/canon.js");', want],
+    ['const h80={inner:{}}; const g80=h80; Object.assign(g80, {inner:{r80:require}}); const {r80}=h80.inner; r80("../partition/canon.js");', want],
+    ['const h81={a:{b:undefined}}; h81.a.b ||= {r81:require}; const {r81}=h81.a.b; r81("../partition/canon.js");', want],
+  ];
+  for (const [src, spec] of forms) {
+    const refs = moduleRefsFromSource(src, "probe.ts");
+    assert.ok(
+      refs.some((x) => !x.nonliteral && x.spec === spec),
+      `scanner missed require indirection: ${src} (refs: ${JSON.stringify(refs)})`,
+    );
+  }
+  // Post-cycle-3 self-audit negative controls: a default (or nested
+  // value) that is NOT require must not classify.
+  assert.equal(moduleRefsFromSource('const [r17 = foo] = getEmpty(); r17("../partition/canon.js");', "probe.ts").length, 0, "non-require array default must not classify");
+  assert.equal(moduleRefsFromSource('const {"x": {r18}} = obj; r18("../partition/canon.js");', "probe.ts").length, 0, "nested pattern with no require source must not classify");
+  assert.equal(moduleRefsFromSource('const [, r22] = [...foo, bar]; r22("../partition/canon.js");', "probe.ts").length, 0, "spread literal without require must not classify");
+  assert.equal(moduleRefsFromSource('const [[r26]] = [...[[foo]]]; r26("../partition/canon.js");', "probe.ts").length, 0, "nested spread with no require must not classify");
+  assert.equal(moduleRefsFromSource('const {x: {r27} = ({r27: foo})} = {}; r27("../partition/canon.js");', "probe.ts").length, 0, "grouped nested default without require must not classify");
+  assert.equal(moduleRefsFromSource('const {r28} = {...{r28: foo}}; r28("../partition/canon.js");', "probe.ts").length, 0, "object spread without require must not classify");
+  assert.equal(moduleRefsFromSource('const {x: {r31}} = {...{x: {r31: foo}}}; r31("../partition/canon.js");', "probe.ts").length, 0, "nested pattern with spread without require must not classify");
+  assert.equal(moduleRefsFromSource('const o37 = {x37: 1}; const {r37} = o37; r37("../partition/canon.js");', "probe.ts").length, 0, "container without require must not classify (precise resolution, no over-flag)");
+  assert.equal(moduleRefsFromSource('const o38 = {x38: require}; const {r38} = o38; r38("../partition/canon.js");', "probe.ts").length, 0, "container require under the WRONG key must not classify");
+  assert.ok(moduleRefsFromSource('const o42={r:require}; function g42(){ const o42={r:42}; const {r}=o42; r("../partition/canon.js") }', "probe.ts").some((r) => r.spec === "../partition/canon.js"), "conservative outer-scope candidate may over-flag a true shadow");
+  assert.equal(moduleRefsFromSource('function f43(){const o43={r43:42};const {r43}=o43;r43("../partition/canon.js")} function g43(){const o43={r43:require}}', "probe.ts").length, 0, "same-name require container in a SIBLING scope must not leak into f43");
+  assert.equal(moduleRefsFromSource('const {x: {r23} = otherDefault} = {}; r23("../partition/canon.js");', "probe.ts").length, 0, "nested default without require must not classify");
+  // O-2 shape 3 negative controls: a member chain whose value is not a
+  // loader, and a key the holder does not have, must stay quiet.
+  assert.equal(moduleRefsFromSource('const holder51={inner:{r51:42}}; const {r51}=holder51.inner; r51("../partition/canon.js");', "probe.ts").length, 0, "member chain with non-require value must not classify");
+  assert.equal(moduleRefsFromSource('const holder52={other:{r52:require}}; const {r52}=holder52.inner; r52("../partition/canon.js");', "probe.ts").length, 0, "member chain with missing key must not classify");
+  // Audit-round negative controls: shorthand member over a NON-loader
+  // value, spread member without require, nested-function assignment
+  // of a non-loader literal — all must stay quiet.
+  assert.equal(moduleRefsFromSource('function f58(){const inner58={r58:42}; const holder58={inner:inner58}; const {r58}=holder58.inner; return r58("../partition/canon.js")} void f58;', "probe.ts").length, 0, "member value referencing a non-loader container must not classify");
+  assert.equal(moduleRefsFromSource('const holder59={...{inner:{r59:42}}}; const {r59}=holder59.inner; r59("../partition/canon.js");', "probe.ts").length, 0, "spread member without require must not classify");
+  assert.equal(moduleRefsFromSource('let o60={}; function set60(){o60={q60:42}} set60(); const {q60}=o60; q60("../partition/canon.js");', "probe.ts").length, 0, "nested-function assignment of a non-loader literal must not classify");
+  // Cycle-3 audit negative controls: grouped non-loader member value,
+  // spread-supplied non-loader identifier member, and property writes
+  // (non-loader value / wrong key read) must stay quiet.
+  assert.equal(moduleRefsFromSource('const inner66={r66:42}; const holder66={inner:(inner66)}; const {r66}=holder66.inner; r66("../partition/canon.js");', "probe.ts").length, 0, "grouped non-loader member value must not classify");
+  assert.equal(moduleRefsFromSource('const inner67={r67:42}; const holder67={...{inner67}}; const {r67}=holder67.inner67; r67("../partition/canon.js");', "probe.ts").length, 0, "spread-supplied non-loader identifier member must not classify");
+  assert.equal(moduleRefsFromSource('const holder68={inner:{}}; holder68.inner={r68:42}; const {r68}=holder68.inner; r68("../partition/canon.js");', "probe.ts").length, 0, "property write of a non-loader value must not classify");
+  assert.equal(moduleRefsFromSource('const h69={a:{},other:{}}; h69.other={r69:require}; const {r69}=h69.a; r69("../partition/canon.js");', "probe.ts").length, 0, "property write under a key the read does not use must not classify");
+  // Cycle-3 terra negative controls: every new write class must stay
+  // quiet over a NON-loader value (mirrors of the live-proven r71–r81
+  // rows with `42`), and a proto write whose value lacks the read key.
+  assert.equal(moduleRefsFromSource('const h82={inner:undefined}; h82.inner ||= {r82:42}; const {r82}=h82.inner; r82("../partition/canon.js");', "probe.ts").length, 0, "compound-assignment write of a non-loader value must not classify");
+  assert.equal(moduleRefsFromSource('const h83={inner:{}}; Object.assign(h83, {inner:{r83:42}}); const {r83}=h83.inner; r83("../partition/canon.js");', "probe.ts").length, 0, "Object.assign write of a non-loader value must not classify");
+  assert.equal(moduleRefsFromSource('const h84={inner:{}}; Object.defineProperty(h84, "other", {value: {r84:require}}); const {r84}=h84.inner; r84("../partition/canon.js");', "probe.ts").length, 0, "defineProperty under a key the read does not use must not classify");
+  assert.equal(moduleRefsFromSource('const h85={}; const p85={r85:42}; Object.setPrototypeOf(h85,p85); const {r85}=h85; r85("../partition/canon.js");', "probe.ts").length, 0, "prototype routing of a non-loader value must not classify");
+  assert.equal(moduleRefsFromSource('const h86={}; h86.__proto__={r86:42}; const {r86}=h86; r86("../partition/canon.js");', "probe.ts").length, 0, "__proto__ write of a non-loader value must not classify");
+  assert.equal(moduleRefsFromSource('const h87={inner:{}}; const g87=h87; g87.inner={r87:42}; const {r87}=h87.inner; r87("../partition/canon.js");', "probe.ts").length, 0, "alias-root write of a non-loader value must not classify");
+  assert.equal(moduleRefsFromSource('const h88={a:{},other:{}}; Object.setPrototypeOf(h88,{r88:require}); const {r88}=h88.a.other; r88("../partition/canon.js");', "probe.ts").length, 0, "proto-routed require read under TWO unwritten keys must not classify");
+  // Nonliteral positions fail closed too: require.call(null, expr)
+  const nl = moduleRefsFromSource("require.call(null, prefix + '/canon.js');", "probe.ts");
+  assert.equal(nl.length, 1);
+  assert.equal(nl[0]!.nonliteral, true);
+  const nla = moduleRefsFromSource("require.apply(null, args);", "probe.ts");
+  assert.equal(nla.length, 1);
+  assert.equal(nla[0]!.nonliteral, true);
+  // Negative controls: an UNRELATED .call/.bind/.require chain is NOT
+  // a require edge (a real function's .call must not phantom-flag).
+  assert.equal(moduleRefsFromSource('fetch.call(null, "../partition/canon.js");', "probe.ts").length, 0, "unrelated obj.call must not classify");
+  assert.equal(moduleRefsFromSource('bus.emit.bind(bus, "../partition/canon.js");', "probe.ts").length, 0, "unrelated obj.bind chain must not classify");
+  // Bracket-form negative controls (round-12 audit finding 3): the
+  // computed-key normalization must not phantom-flag an unrelated
+  // object's bracket-called method.
+  assert.equal(moduleRefsFromSource('fetch["call"](null, "../partition/canon.js");', "probe.ts").length, 0, "unrelated obj[\"call\"] must not classify");
+  assert.equal(moduleRefsFromSource('(fetch)("../partition/canon.js");', "probe.ts").length, 0, "unrelated parenthesized call must not classify");
+  // A param named require shadows nothing we can prove — but the
+  // global-require assumption (aliases seeded with "require") means
+  // it still classifies; that is the fail-closed direction.
+});
+
+test("PTA-1 tripwire scanner: nonliteral dynamic import/require is flagged fail-closed", () => {
+  const refs = moduleRefsFromSource("const p = await import(`../${name}/snapshot.js`);", "probe.ts");
+  assert.equal(refs.length, 1);
+  assert.equal(refs[0]!.nonliteral, true, "a template-computed specifier must be flagged nonliteral");
+  const req = moduleRefsFromSource("const p = require(prefix + '/snapshot.js');", "probe.ts");
+  assert.equal(req.length, 1);
+  assert.equal(req[0]!.nonliteral, true, "a computed require specifier must be flagged nonliteral");
+});
+
+test("PTA-1 tripwire scanner: a comment or string that is not an import is NOT a ref", () => {
+  // Guards against a scanner that flags prose containing partition paths
+  // (would make the tripwire unmergeable noise).
+  const refs = moduleRefsFromSource(
+    'const prose = "see ../partition/snapshot.js for details"; // ../partition/scope.js\nthrow new Error("../partition/canon.js");',
+    "probe.ts",
+  );
+  assert.deepEqual(refs, [], "string contents and comments are not module references");
+});
+
+test("D1b: every type-only declaration form classifies typeOnly; runtime forms never do", () => {
+  // The dial's promise (docs/22 §D1) is that flipping
+  // TYPE_EDGES_FAIL_CLOSED governs ALL type-only edges — so every
+  // erasable spelling must classify, not just import()-type nodes.
+  const typeForms = [
+    'type X = import("../partition/snapshot.js").Foo;',
+    'const f = (m: typeof import("../partition/canon.js")) => m;',
+    'import type { X } from "../partition/snapshot.js";',
+    'export type { X } from "../partition/snapshot.js";',
+    'import type X = require("../partition/snapshot.js");',
+  ];
+  for (const src of typeForms) {
+    const refs = moduleRefsFromSource(src, "probe.ts");
+    assert.equal(refs.length, 1, `expected one ref from: ${src}`);
+    assert.equal(refs[0]!.typeOnly, true, `must classify typeOnly: ${src}`);
+  }
+  const runtimeForms = [
+    'import { x } from "../partition/snapshot.js";',
+    'export * from "../partition/snapshot.js";',
+    'import x = require("../partition/snapshot.js");',
+    'const p = await import("../partition/snapshot.js");',
+    'const p = require("../partition/snapshot.js");',
+  ];
+  for (const src of runtimeForms) {
+    const refs = moduleRefsFromSource(src, "probe.ts");
+    assert.equal(refs.length, 1, `expected one ref from: ${src}`);
+    assert.notEqual(refs[0]!.typeOnly, true, `must NOT classify typeOnly: ${src}`);
+  }
+  // Mixed clause: `import { run, type Cfg }` is a RUNTIME edge (the
+  // value import survives erasure); only whole-declaration type-only
+  // forms erase to nothing.
+  const mixed = moduleRefsFromSource('import { run, type Cfg } from "../partition/snapshot.js";', "probe.ts");
+  assert.equal(mixed.length, 1);
+  assert.notEqual(mixed[0]!.typeOnly, true, "a mixed value+type clause is a runtime edge");
+});
+
+// ── round-10 F3: inline-`type` classification, pinned to REAL emit ─────
+// The D1b classification rule (whole-declaration isTypeOnly → typeOnly,
+// everything else → runtime) rests on a claim about COMPILER OUTPUT:
+// with this repo's tsconfig (verbatimModuleSyntax:true, NodeNext), an
+// all-inline-type clause `import { type Only } from "p.js"` still EMITS
+// a module request (`import {} from "p.js"`) — the module is fetched
+// and linked — while `import type { Z } from "p.js"` erases the request
+// entirely. A scanner that "optimized" the first form to typeOnly
+// would silently downgrade a runtime edge off the tripwire.
+//
+// A test that only asserts the classification re-asserts the rule
+// without its evidence. This test derives the evidence from the
+// compiler itself: transpile each form under the repo's REAL compiler
+// options and check the module request survives or vanishes, then
+// check the scanner's classification AGREES with the emit.
+test("F3: emit evidence pins inline-type classification under this repo's real compiler options", () => {
+  // Load the repo's tsconfig through the TypeScript API (same source
+  // of truth tsc uses) rather than hardcoding options here — if the
+  // owner flips verbatimModuleSyntax, THIS test notices, not just the
+  // prose comment.
+  const rf = ts.readConfigFile(path.join(REPO, "tsconfig.json"), (p) => {
+    try {
+      return readFileSync(p, "utf8");
+    } catch {
+      return undefined;
+    }
+  });
+  assert.equal(rf.error, undefined, "tsconfig.json must parse for the emit probe");
+  const parsed = ts.parseJsonConfigFileContent(rf.config, ts.sys, REPO);
+  const opts = parsed.options;
+  // An EMPTY options bag is the trap that made an earlier probe
+  // vacuous (every compiler option undefined → defaults → CJS emit,
+  // the wrong semantics). Fail loudly on that, never on a silent
+  // default.
+  assert.equal(
+    opts.verbatimModuleSyntax,
+    true,
+    "tsconfig.verbatimModuleSyntax must be true for this probe's premise (if the owner changed it, re-derive the classification rule — do not just update this assertion)",
+  );
+  assert.equal(
+    opts.module,
+    ts.ModuleKind.NodeNext,
+    "tsconfig.module must be NodeNext for this probe's premise",
+  );
+
+  const emitOf = (src: string): string =>
+    ts.transpileModule(src, { compilerOptions: opts, fileName: "probe.mts" }).outputText;
+
+  // Evidence 1: all-inline-type clause — bindings erase, MODULE
+  // REQUEST SURVIVES (the emitted line references the specifier).
+  const inlineImp = emitOf('import { type Only } from "../partition/snapshot.js";\nconst k = 1;');
+  assert.match(
+    inlineImp,
+    /\.\.\/partition\/snapshot\.js/,
+    "verbatimModuleSyntax must keep the module request for an all-inline-type import (the premise of classifying it as a runtime edge)",
+  );
+  const inlineExp = emitOf('export { type T } from "../partition/snapshot.js";');
+  assert.match(
+    inlineExp,
+    /\.\.\/partition\/snapshot\.js/,
+    "verbatimModuleSyntax must keep the module request for an all-inline-type export-from",
+  );
+  // Evidence 2: whole-declaration type-only — the specifier is GONE
+  // from the emit (no runtime edge).
+  const declTypeImp = emitOf('import type { Z } from "../partition/snapshot.js";');
+  assert.doesNotMatch(
+    declTypeImp,
+    /partition\/snapshot\.js/,
+    "`import type` must erase the module request entirely (the premise of classifying it typeOnly)",
+  );
+  const declTypeExp = emitOf('export type { Z } from "../partition/snapshot.js";');
+  assert.doesNotMatch(
+    declTypeExp,
+    /partition\/snapshot\.js/,
+    "`export type { } from` must erase the module request entirely",
+  );
+
+  // Agreement: the scanner classifies each form the way its EMIT
+  // behaves — surviving module request → runtime edge; erased
+  // declaration → typeOnly.
+  const forms: Array<[string, boolean, string]> = [
+    ['import { type Only } from "../partition/snapshot.js";', false, "all-inline-type import emits a module request → runtime edge"],
+    ['export { type T } from "../partition/snapshot.js";', false, "all-inline-type export-from emits a module request → runtime edge"],
+    ['import { run, type Cfg } from "../partition/snapshot.js";', false, "mixed clause keeps value bindings → runtime edge"],
+    ['import type { Z } from "../partition/snapshot.js";', true, "`import type` erases the request → type edge"],
+    ['export type { Z } from "../partition/snapshot.js";', true, "`export type from` erases the request → type edge"],
+  ];
+  for (const [src, wantTypeOnly, why] of forms) {
+    const refs = moduleRefsFromSource(src, "probe.ts");
+    assert.equal(refs.length, 1, `expected one ref from: ${src}`);
+    assert.equal(refs[0]!.typeOnly, wantTypeOnly, `${why} (scanner disagrees with emit semantics): ${src}`);
+  }
+});
+
+test("D1a: the scan walks .d.ts and .js files (filesystem-level, via the tripwire's own walk)", () => {
+  // The round-9 defect class was a scanner whose COMMENT claimed
+  // coverage the filesystem walk did not have. This probe runs the
+  // real walk over a temp tree — .d.ts and .js must be yielded, and
+  // a partition-path TYPE import inside one must be visible to the
+  // same pipeline the tripwire runs (scan -> refs -> hits). The temp
+  // tree lives INSIDE the repo but OUTSIDE the tripwire's scan roots
+  // (src/ and scripts/ — round-11 F1 made hidden dirs scannable, so
+  // the dot-prefix no longer isolates it; being under no scan root
+  // does) so its `../src/partition/…` specifiers resolve into the
+  // real island.
+  const tmp = mkdtempSync(path.join(REPO, ".d1a-scan-"));
+  try {
+    writeFileSync(path.join(tmp, "ambient.d.ts"), 'type T = import("../src/partition/snapshot.js").Foo;\n');
+    writeFileSync(path.join(tmp, "helper.js"), 'const p = require("../src/partition/scope.js");\n');
+    writeFileSync(path.join(tmp, "notes.txt"), 'import("../src/partition/snapshot.js")'); // not scannable
+    const files = [...walk(tmp)];
+    const names = files.map((f) => path.basename(f)).sort();
+    assert.deepEqual(names, ["ambient.d.ts", "helper.js"], `walk must yield .d.ts and .js: ${names}`);
+    for (const f of files) {
+      const refs = moduleRefsFromSource(readFileSync(f, "utf8"), f);
+      assert.equal(refs.length, 1, `expected one module ref in ${path.basename(f)}`);
+      assert.ok(hitsPartition(refs[0]!.spec!, tmp), `${path.basename(f)}: spec ${refs[0]!.spec} must resolve into the island from the tmp dir`);
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("round-12 A1: walk fails LOUD on an unreadable dir or a missing required root (silent skip = tripwire passing by not scanning)", () => {
+  // The round-11 walk swallowed EVERY readdir error as "optional
+  // root" — an unreadable directory anywhere (EACCES) made the
+  // tripwire silently see nothing, and so did a genuinely missing
+  // REQUIRED root (src/). Contract now: `optional` applies ONLY to
+  // the caller-supplied root and ONLY for ENOENT/ENOTDIR; every
+  // other failure propagates. Probes all four quadrants with the
+  // REAL walk:
+  //  (1) unreadable nested dir -> THROW (was: silent empty — the
+  //      hiding place: put the importer inside it and the scan is
+  //      blind by permission);
+  //  (2) missing root, optional=false -> THROW (src/ must exist);
+  //  (3) missing root, optional=true -> empty, no throw (scripts/);
+  //  (4) present root with entries still walks (positive control).
+  const tmp = mkdtempSync(path.join(REPO, ".r12a1-scan-"));
+  try {
+    // Deterministic EACCES: a fake fs whose readdir throws on the nested
+    // directory. No chmod — root/CAP_DAC_OVERRIDE bypasses permission
+    // bits, so a chmod-based probe passes or fails by environment.
+    const denied = path.join(tmp, "noderef");
+    const eacces = Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+    const deniedFs: WalkFs = {
+      readdir: (d) => { if (d === denied) throw eacces; return REAL_FS.readdir(d); },
+      stat: (p) => REAL_FS.stat(p),
+    };
+    mkdirSync(denied);
+    assert.throws(() => [...walk(tmp, SCAN_EXTS, false, deniedFs)], (e: NodeJS.ErrnoException) => e.code === "EACCES",
+      "an unreadable nested directory must abort the walk, never be treated as empty");
+    // Stat-level EACCES propagates too (not only readdir).
+    const statDeniedFs: WalkFs = {
+      readdir: (d) => REAL_FS.readdir(d),
+      stat: (p) => { if (p === denied) throw Object.assign(new Error("EACCES"), { code: "EACCES" }); return REAL_FS.stat(p); },
+    };
+    assert.throws(() => [...walk(tmp, SCAN_EXTS, false, statDeniedFs)], (e: NodeJS.ErrnoException) => e.code === "EACCES",
+      "an unstatable entry must abort the walk unless the error is ENOENT");
+
+    assert.throws(() => [...walk(path.join(tmp, "does-not-exist"))], (e: NodeJS.ErrnoException) => e.code === "ENOENT",
+      "a MISSING ROOT is an error unless declared optional — src/ silently absent must fail the tripwire");
+
+    const empty = [...walk(path.join(tmp, "does-not-exist"), SCAN_EXTS, true)];
+    assert.deepEqual(empty, [], "an OPTIONAL root that is absent yields nothing, quietly (scripts/ on a scripts-less checkout)");
+
+    writeFileSync(path.join(tmp, "plain.ts"), 'export const x = 1;\n');
+    assert.ok([...walk(tmp)].some((f) => f.endsWith("plain.ts")), "positive control: a readable tree still walks");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("round-11 F1 (+ round-12 A2 correction): every entry under a scan root is walked except the exact artifact paths (a dot-named importer is not invisible; a src-scope artifact NAME is not a skip)", () => {
+  // Round-10 skipped EVERY dot-prefixed entry (hidden importers were
+  // invisible). Round-11 "fixed" it with a DENY LIST OF NAMES applied
+  // at every depth — round-12 audit caught that `src/.journal/x.ts`
+  // or `src/dist/x.ts` then hid behind a name that only earns its
+  // skip as a repo-root artifact. Contract now: skips are EXACT
+  // PATHS (SKIP_PATHS, all repo-root-anchored), so under a tmp tree
+  // NOTHING is skipped — hidden dirs, dot-files, and even
+  // node_modules/.git-named subdirectories of a tmp tree are all
+  // yielded (they are not the REPO-root artifacts SKIP_PATHS names).
+  // The REPO-anchored skips themselves are exercised by the tripwire
+  // test above, which passes only while dist/ (full of island
+  // imports) stays excluded.
+  const tmp = mkdtempSync(path.join(REPO, ".r11f1-scan-"));
+  try {
+    mkdirSync(path.join(tmp, ".internal"));
+    writeFileSync(path.join(tmp, ".internal", "sneak.ts"), 'import { snap } from "../../src/partition/snapshot.js";\nexport const v = snap;\n');
+    writeFileSync(path.join(tmp, ".dotfile.ts"), 'const p = require("../src/partition/scope.js");\n');
+    mkdirSync(path.join(tmp, "node_modules")); // a NAME, not the REPO-root artifact: scannable
+    writeFileSync(path.join(tmp, "node_modules", "dep.ts"), 'import "../../src/partition/canon.js";\n');
+    mkdirSync(path.join(tmp, ".journal")); // same: only scripts/.journal is an artifact path
+    writeFileSync(path.join(tmp, ".journal", "hook.ts"), 'import "../../src/partition/canon.js";\n');
+    const found = [...walk(tmp)].map((f) => path.relative(tmp, f).split(path.sep).join("/")).sort();
+    assert.deepEqual(found, [".dotfile.ts", ".internal/sneak.ts", ".journal/hook.ts", "node_modules/dep.ts"], `everything under a walk root is yielded EXCEPT exact SKIP_PATHS entries: ${found}`);
+    // Pipeline agreement: every planted importer resolves into the island.
+    for (const rel of found) {
+      const f = path.join(tmp, rel);
+      const refs = moduleRefsFromSource(readFileSync(f, "utf8"), f);
+      assert.equal(refs.length, 1, `one module ref in ${rel}`);
+      assert.ok(hitsPartition(refs[0]!.spec!, path.dirname(f)), `${rel}: spec ${refs[0]!.spec} must resolve into the island`);
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("PTA-1 tripwire: the scan actually sees importers (a silently-broken scanner would let every future violation pass)", () => {
+  // Sanity: the AST scanner must find the pinned findings/ importers of
+  // the island, using the same code path the tripwire runs.
+  let found = 0;
+  for (const file of walk(path.join(REPO, "src", "findings"))) {
+    for (const ref of moduleRefsFromSource(readFileSync(file, "utf8"), file)) {
+      if (!ref.nonliteral && ref.spec !== undefined && hitsPartition(ref.spec, path.dirname(file))) found++;
+    }
+  }
+  assert.ok(found >= 2, `scanner found ${found} partition imports from src/findings — expected >= 2 (scan is broken)`);
+  // …and the hit-test agrees with the filesystem: the resolved path of a
+  // pinned importer's specifier exists inside the island.
+  assert.ok(hitsPartition("../partition/snapshot.js", path.join(REPO, "src", "findings")));
+  assert.ok(!hitsPartition("../findings/s5log.js", path.join(REPO, "src", "core")), "non-partition relative paths must not hit");
+});
+
+// ── Step A: fail-closed dropped-write contract ─────────────────────────
+// terra cycle-4 F6 / plan .tre/delegation/partition-scanner-fail-closed.md
+// (owner answers OG-1/OG-2 2026-07-30): every write the resolver cannot
+// model is RECORDED, and every recorded drop whose stored value is
+// loader-plausible (a require reference in its subtree, or one that
+// resolves through the final candidate lists to a require) surfaces as a
+// loud `nonliteral` ref with `droppedWrite: true`. Loader-implausible
+// residuals (plan §5 bounded over-flagging) stay silent. Each positive
+// class below is LIVE-PROVEN: the same source actually loads the island
+// when executed as a CJS body, so a silent miss would be a real bypass.
+test("Step A (fail-closed, terra cycle-4 F6 / OG-1 / OG-2): every unmodelling drop of a loader-plausible write is a loud droppedWrite ref", () => {
+  const reported: Array<[string, string]> = [
+    // F6 class 1 — dynamic (non-static) key with a loader value.
+    ["dynamic key",       'const h={}; h[f()]={r:require}; void h;'],
+    ["computed key sum",  'const h={}; h[a+b]={r:require}; void h;'],
+    // F6 class 2 (OG-1) — unresolvable write ROOT: computed / `this` /
+    // call-return targets really store at runtime.
+    ["computed root call","const h={}; function g(){return h} g().x={r:require};"],
+    ["this.x root",       'class C{ m(){ this.x={r:require}; } }'],
+    // F6 class 3 — Object.assign whose SOURCE is not a literal: the
+    // stored key set is unknowable; the source resolves to a loader.
+    ["assign ident src",  'const h={}; const src={deep:{r:require}}; Object.assign(h,src); void h;'],
+    ["assign call src",   'const h={}; Object.assign(h, mk({r:require})); void h;'],
+    // Shorthand stores the LOCAL binding — plausible iff that binding
+    // is (or resolves to) a loader.
+    ["assign shorthand alias", 'const h={}; const rr=require; Object.assign(h,{rr}); void h;'],
+    // defineProperty: dynamic key / non-literal descriptor with a loader.
+    ["defineProperty dyn key", 'const h={}; Object.defineProperty(h, key(), {value:{r:require}}); void h;'],
+    ["defineProperty ident desc", 'const d={value:{r:require}}; const h={}; Object.defineProperty(h,"k",d); void h;'],
+    // OG-2 — real `get:`/`set:` accessor (MethodDeclaration form!)
+    // whose body references a loader.
+    ["defineProperty get body", 'const h={}; Object.defineProperty(h,"k2",{get k(){return {r:require}}}); void h;'],
+    ["defineProperty set body", 'const h={}; Object.defineProperty(h,"k2",{set k(v){ this.z={r:require}; }}); void h;'],
+    // Terra cycle-5 F1 — Object.assign source members other than
+    // property assignments: a SPREAD carries a loader literal; an
+    // ACCESSOR member's body returns one.
+    ["assign spread member",   'const h={}; Object.assign(h,{...{r:require}}); void h;'],
+    ["assign accessor member", 'const h={}; Object.assign(h,{get r(){ return require }}); void h;'],
+    // Terra cycle-5 F2 — the ORDINARY getter-descriptor forms (a
+    // method named get / a `get:` property / a computed ["get"]):
+    // none parsed as an accessor declaration, all silent pre-fix.
+    ["dp descriptor method get()", 'const h={}; Object.defineProperty(h,"x",{get(){ return require }}); void h;'],
+    ["dp descriptor get: fn",      'const h={}; Object.defineProperty(h,"x",{get: function(){ return require }}); void h;'],
+    ["dp descriptor [get]()",      'const h={}; Object.defineProperty(h,"x",{["get"](){ return require }}); void h;'],
+    ["dp descriptor shorthand",    'const get = () => require; const h={}; Object.defineProperty(h,"x",{get}); void h;'],
+    // Terra cycle-5 F1 (containsRequireDeep blind spot): a plain
+    // object-literal getter on ANY write path — the body is invisible
+    // to the candidate machinery, so the sweep records it.
+    ["object-literal getter write", 'const h={}; h.k={ get r(){ return require } }; void h;'],
+    // Meta cycle-6 M1/M2: the SIBLING defineProperty APIs. The F2 fix
+    // was written for Object.defineProperty only; the plural form and
+    // the Reflect.* forwarding facade are runtime-identical and were
+    // silent bypasses. Each entry must classify EXACTLY like its
+    // singular Object.* twin (pinned by the parity test below).
+    ["dps plural descriptor get()", 'const h={}; Object.defineProperties(h,{x:{get(){ return require }}}); void h;'],
+    ["dps plural descriptor get: fn", 'const h={}; Object.defineProperties(h,{x:{get: function(){ return require }}}); void h;'],
+    ["dps map not a literal",  'const h={}; Object.defineProperties(h, mk({a:{value:{r:require}}})); void h;'],
+    ["dps map dynamic key",    'const h={}; Object.defineProperties(h, { [key()]: {value:{r:require}} }); void h;'],
+    ["dps map spread member",  'const h={}; Object.defineProperties(h, {...{a:{value:{r:require}}}}); void h;'],
+    ["Reflect.defineProperty get()", 'const h={}; Reflect.defineProperty(h,"x",{get(){ return require }}); void h;'],
+    ["Reflect.defineProperty get: fn", 'const h={}; Reflect.defineProperty(h,"x",{get: function(){ return require }}); void h;'],
+    // NOTE: `Reflect.defineProperties` (plural) DOES NOT EXIST at
+    // runtime — Reflect only forwards the SINGULAR defineProperty.
+    // The scanner still analyzes the name (harmless over-flag on a
+    // user-shadowed `Reflect.defineProperties`), pinned here so the
+    // shape stays covered if a polyfill ever ships it.
+    ["Reflect.defineProperties plural", 'const h={}; Reflect.defineProperties(h,{x:{get(){ return require }}}); void h;'],
+    ["Reflect.defineProperty dyn key", 'const h={}; Reflect.defineProperty(h, key(), {value:{r:require}}); void h;'],
+    ["Reflect.set dynamic key", 'const h={}; Reflect.set(h, key(), {r:require}); void h;'],
+    // Non-bindable VALUE at a RESOLVABLE path (D-13.2 call-return
+    // class) — the value itself references a loader.
+    ["call value w/ require", 'const h={}; h.k=g(require);'],
+    // require/global write roots: pathOf refuses them; the stored value
+    // still mutates a loader-reachable object graph.
+    ["require root write", 'require.cache={r:require};'],
+    ["global root write",  'global.h={r:require};'],
+  ];
+  for (const [name, src] of reported) {
+    const refs = moduleRefsFromSource(src, "probe.ts");
+    assert.ok(
+      refs.some((r) => r.droppedWrite === true && r.nonliteral),
+      `must report droppedWrite [${name}], got ${JSON.stringify(refs)}`,
+    );
+  }
+  // Live-proof: every class above really loads the island when run as
+  // a CJS body (a silent [] here would be a genuine scanner bypass).
+  const live = (src: string): boolean => {
+    // A fake `require` that throws LOAD on ANY call: if the executed
+    // CJS body reaches require at all, the pattern is live.
+    const fakeReq = ((s: string) => { throw new Error("LOAD:" + s); }) as unknown as NodeRequire;
+    try { new Function("require", src)(fakeReq); return false; }
+    catch (e) { return String((e as Error).message).startsWith("LOAD:"); }
+  };
+  assert.ok(live('const h={}; const key=()=>"x"; h[key()]={r:require("m")}; void h;'), "dynamic-key class must actually attempt a load (live)");
+  assert.ok(live('const src={r:require("m")}; const h={}; Object.assign(h,src); void h;'), "assign-ident class must actually attempt a load (live)");
+  assert.ok(live('const h={}; Object.assign(h,{...{r:require}}); h.r("m");'), "F1a spread-member class must actually attempt a load (live)");
+  assert.ok(live('const h={}; Object.assign(h,{get r(){ return require }}); h.r("m");'), "F1b assign-accessor class must actually attempt a load (live)");
+  assert.ok(live('const h={}; Object.defineProperty(h,"x",{get(){ return require }}); h.x("m");'), "F2 descriptor-method class must actually attempt a load (live)");
+  assert.ok(live('const h={}; Object.defineProperty(h,"x",{get: function(){ return require }}); h.x("m");'), "F2 get:-property class must actually attempt a load (live)");
+  assert.ok(live('const get=()=>require; const h={}; Object.defineProperty(h,"x",{get}); h.x("m");'), "F2 shorthand-getter class must actually attempt a load (live)");
+  assert.ok(live('const h={}; h.k={ get r(){ return require } }; h.k.r("m");'), "object-literal-getter class must actually attempt a load (live)");
+  // ── Negative controls (plan §5: bounded over-flagging) — writes the
+  // scanner drops but whose value provably carries NO loader stay quiet.
+  const silent: Array<[string, string]> = [
+    ["dynamic key, plain value",  'const h={}; h[f()]=1; void h;'],
+    ["dynamic key, string value", 'const h={}; h[f()]="x"; void h;'],
+    ["computed root, plain value","const h={}; function g(){return h} g().x=1;"],
+    ["assign ident, no loader",   'const h={}; const src={deep:1}; Object.assign(h,src); void h;'],
+    ["assign shorthand unrelated",'const h={}; const zzz=1; Object.assign(h,{zzz}); void h;'],
+    ["defineProperty plain value", 'const h={}; Object.defineProperty(h,"k",{value:1}); void h;'],
+    ["plain get accessor",        'const h={}; Object.defineProperty(h,"k2",{get k(){return 1}}); void h;'],
+    ["method NAMED get, no loader",'const h={}; Object.defineProperty(h,"k2",{get(){ return 2; }}); void h;'],
+    ["call value, no loader",     'const h={}; h.k=g(1);'],
+    ["require root, plain value", 'require.cache=1;'],
+  ];
+  for (const [name, src] of silent) {
+    const refs = moduleRefsFromSource(src, "probe.ts");
+    assert.deepEqual(refs, [], `must stay silent [${name}], got ${JSON.stringify(refs)}`);
+  }
+  // Precision control: a static-key defineProperty `value:` with a
+  // loader still binds PRECISELY (no droppedWrite — the write IS
+  // modeled), and reads through the path classify with a spec.
+  const prec = moduleRefsFromSource(
+    'const h={}; Object.defineProperty(h,"k2",{value:{r:require}}); const {r}=h.k2; r("../partition/canon.js");',
+    "probe.ts");
+  assert.ok(prec.some((x) => x.spec === "../partition/canon.js"), "precise value: path still classifies with a spec");
+  assert.ok(!prec.some((x) => x.droppedWrite), "a modeled write must NOT also report droppedWrite");
+  // Meta cycle-6 M1/M2 precision controls: the SIBLING APIs bind
+  // `value:` precisely too (parity with the singular form above), and
+  // loader-free writes through them stay silent (bounded over-flag).
+  const precPlural = moduleRefsFromSource(
+    'const h={}; Object.defineProperties(h,{k2:{value:{r:require}}}); const {r}=h.k2; r("../partition/canon.js");',
+    "probe.ts");
+  assert.ok(precPlural.some((x) => x.spec === "../partition/canon.js"), "plural precise value: path still classifies with a spec");
+  assert.ok(!precPlural.some((x) => x.droppedWrite), "a modeled plural write must NOT report droppedWrite");
+  const precReflect = moduleRefsFromSource(
+    'const h={}; Reflect.defineProperty(h,"k2",{value:{r:require}}); const {r}=h.k2; r("../partition/canon.js");',
+    "probe.ts");
+  assert.ok(precReflect.some((x) => x.spec === "../partition/canon.js"), "Reflect precise value: path still classifies with a spec");
+  assert.ok(!precReflect.some((x) => x.droppedWrite), "a modeled Reflect write must NOT report droppedWrite");
+  const precReflectSet = moduleRefsFromSource(
+    'const h={}; Reflect.set(h,"k2",{r:require}); const {r}=h.k2; r("../partition/canon.js");',
+    "probe.ts");
+  assert.ok(precReflectSet.some((x) => x.spec === "../partition/canon.js"), "Reflect.set precise path still classifies with a spec");
+  const silentSiblings: Array<[string, string]> = [
+    ["dps plain values",       'const h={}; Object.defineProperties(h,{a:{value:1},b:{value:2}}); void h;'],
+    ["dps plain get()",        'const h={}; Object.defineProperties(h,{a:{get(){ return 2; }}}); void h;'],
+    ["Reflect dp plain value", 'const h={}; Reflect.defineProperty(h,"k",{value:1}); void h;'],
+    ["Reflect dp plain get()", 'const h={}; Reflect.defineProperty(h,"k",{get(){ return 2; }}); void h;'],
+    ["Reflect.set plain",      'const h={}; Reflect.set(h,"a",42); void h;'],
+  ];
+  for (const [name, src] of silentSiblings) {
+    const refs = moduleRefsFromSource(src, "probe.ts");
+    assert.deepEqual(refs, [], `must stay silent [${name}], got ${JSON.stringify(refs)}`);
+  }
+  // Live-proof for the sibling classes (the whole point: these RUNTIME
+  // forms load the island exactly like the singular forms).
+  assert.ok(live('const h={}; Object.defineProperties(h,{x:{get(){ return require }}}); h.x("m");'), "M1 plural descriptor-method class must actually attempt a load (live)");
+  assert.ok(live('const h={}; Reflect.defineProperty(h,"x",{get(){ return require }}); h.x("m");'), "M2 Reflect descriptor-method class must actually attempt a load (live)");
+  assert.ok(live('const h={}; const dp=Object.defineProperties; Reflect.defineProperties=dp; Reflect.defineProperties(h,{x:{get(){ return require }}}); h.x("m");'), "M2 Reflect plural class must actually attempt a load (live, with polyfill — Reflect.defineProperties is not a standard API)");
+  assert.ok(live('const h={}; Reflect.set(h,"x",require); h.x("m");'), "M2 Reflect.set class must actually attempt a load (live)");
+});
+
+// Parity contract (meta cycle-6): the sibling defineProperty APIs are
+// runtime-identical to Object.defineProperty, so EVERY pattern in the
+// Step A table must classify IDENTICALLY under each rewrite. This is
+// the structural anti-bypass pin: a future fix written for one
+// name/receiver pair (the F2 mistake) fails here, not in production.
+test("meta cycle-6 M1/M2: sibling defineProperty APIs classify identically to Object.defineProperty", () => {
+  // The descriptor-bearing patterns from the Step A table (the two
+  // arguments AFTER the target: key, descriptor).
+  const patterns: Array<[string, string]> = [
+    ['"x",{get(){ return require }}', "descriptor method get()"],
+    ['"x",{get: function(){ return require }}', "descriptor get: fn"],
+    ['"x",{["get"](){ return require }}', "descriptor [get]()"],
+    ['key(), {value:{r:require}}', "dynamic key"],
+    ['"k", d', "ident descriptor"],
+  ];
+  const rewrites: Array<[string, (p: string) => string]> = [
+    ["Object.defineProperty", (p) => `"h", ${p}`],
+    ["Object.defineProperties", (p) => {
+      // ("x", desc) -> ("h", { x: desc })
+      const m = p.match(/^\s*("(?:[^"]*)")\s*,\s*([\s\S]+)\s*$/);
+      if (!m) return `/*unrewritable*/ ${p}`;
+      return `"h", { ${m[1]}: ${m[2]} }`;
+    }],
+    ["Reflect.defineProperty", (p) => `"h", ${p}`],
+    ["Reflect.defineProperties", (p) => {
+      const m = p.match(/^\s*("(?:[^"]*)")\s*,\s*([\s\S]+)\s*$/);
+      if (!m) return `/*unrewritable*/ ${p}`;
+      return `"h", { ${m[1]}: ${m[2]} }`;
+    }],
+  ];
+  for (const [pat, label] of patterns) {
+    const results = rewrites.map(([apiName, rw]) => {
+      const wrapped = rw(pat);
+      if (wrapped.startsWith("/*unrewritable*/")) return `${apiName}:SKIP`;
+      const full = `const h={}; const d={value:{r:require}}; const key=()=>"k"; ${apiName}(${wrapped}); void h;`;
+      const refs = moduleRefsFromSource(full, "parity.ts");
+      return refs.some((r) => r.droppedWrite && r.nonliteral) ? "REPORT" : refs.length ? "OTHER" : "SILENT";
+    });
+    // APIs that can express the pattern must all agree. (Dynamic-key
+    // patterns are SKIPped for the plural map form — a dynamic map key
+    // is a different source shape, pinned separately above.)
+    const uniq = new Set(results.map((r) => r.split(":").pop() as string).filter((v) => v !== "SKIP"));
+    const verdicts = results.filter((r) => !r.endsWith(":SKIP"));
+    assert.ok(uniq.size === 1, `parity violation [${label}]: ${verdicts.join(" | ")}`);
+    const only = [...uniq][0] as string;
+    // And the agreed verdict must be REPORT — every pattern carries a
+    // loader, so a unanimous SILENT is a four-way bypass, not parity.
+    assert.ok(only === "REPORT", `all siblings must REPORT [${label}]: ${verdicts.join(" | ")}`);
+  }
+});
+
+test("Step A contract coverage: every droppedWrite class from terra cycle-4 F6 maps to a reported probe above (ledger: docs/22 §D-14.1 fail-closed)", () => {
+  // Structural pin: the emitted ref carries BOTH flags, so the tripwire
+  // message can name the class, and no spec is invented for an
+  // unmodeled write.
+  const refs = moduleRefsFromSource('const h={}; h[f()]={r:require}; void h;', "probe.ts");
+  const d = refs.find((r) => r.droppedWrite);
+  assert.ok(d !== undefined && d.nonliteral === true && d.spec === undefined,
+    "a droppedWrite ref is nonliteral and spec-less (nothing to resolve)");
+});
+
+// ── flattened loader-mention rule (terra cycle-4 extension of D-12.8) ──
+// OWNER-PINNED RESIDUAL LIST: every mention of the loader vocabulary
+// (`require` / `eval` / `Function`) outside the partition island and the
+// findings exception must be loud. An entry here blesses a mention by
+// (file, token, ctx): the scanner still EMITS the ref (never silently
+// drops it) and the tripwire skips exactly the listed triple. A bless is
+// drift-checked: the (file, token, ctx) triple must still exist at scan
+// time or the entry itself fails the test — blesses cannot outlive the
+// code they excuse, and cannot outlive the code they excuse. GRANULARITY
+// RESIDUAL (terra cycle-5 F7, owner-accepted): the check is TRIPLE-level,
+// not occurrence-level — one entry suppresses EVERY matching occurrence
+// in that file, and the drift check cannot see a count change (5 -> 3,
+// or 1 -> many). Accumulation of the same (file, token, ctx) mention is
+// loud in review only via the diff that added it; independent per-
+// occurrence review would need an expected-count field (not built).
+const LOADER_MENTION_BLESSED: Array<{ file: string; token: string; ctx: "type" | "string" }> = [
+  // (empty by design: the shipped tree is mention-clean outside the
+  // island — see the tripwire below. Add entries ONLY with an owner
+  // note in docs/22 naming the review that accepted the mention.)
+];
+
+test("flattened loader-mention rule (D-12.8 extension): loader-vocabulary mentions outside the island/findings are LOUD unless blessed", () => {
+  // (a) Positive rows — every mention class is emitted with its token,
+  // context, and line, so a bless entry can pin the exact triple.
+  const pos: Array<[string, string, "type" | "string"]> = [
+    ['function f(cls: Function) { return cls; }', "Function", "type"],
+    ['type F = Function;', "Function", "type"],
+    ['type R = require;', "require", "type"],
+    ['interface I { cb: Function }', "Function", "type"],
+    ['let cb: eval;', "eval", "type"],
+    ['const o = { "eval": 1 };', "eval", "string"],
+    ['const v = h["require"];', "require", "string"],
+    ['const v = obj["Function"];', "Function", "string"],
+    ['const v = h[`eval`];', "eval", "string"],          // no-substitution template, exact token
+    ['declare const f: Function;', "Function", "type"],   // ambient declaration is still a mention
+    // Terra cycle-5 F4: qualified type names — the identifier is the
+    // RIGHT of a QualifiedName under a type node. Pre-fix: `A.require`
+    // was silently missed and `A.Function` misfired as evalLoader.
+    ['import * as A from "fs"; type X = A.require;', "require", "type"],
+    ['import * as A from "fs"; type Y = A.Function;', "Function", "type"],
+  ];
+  for (const [src, token, ctx] of pos) {
+    const m = moduleRefsFromSource(src, "probe.ts").filter((r) => r.loaderMention);
+    assert.equal(m.length, 1, `exactly one mention expected: ${src} (got ${JSON.stringify(m)})`);
+    assert.equal(m[0]!.mentionToken, token, `token of mention in: ${src}`);
+    assert.equal(m[0]!.mentionCtx, ctx, `context of mention in: ${src}`);
+    assert.equal(m[0]!.mentionLine, 1, `line of mention in: ${src}`);
+    assert.ok(m[0]!.nonliteral && m[0]!.spec === undefined, "a mention ref is nonliteral and spec-less (flag, never resolve)");
+  }
+  // A multi-line file pins the LINE (bless drift-check needs it).
+  const ml = moduleRefsFromSource('export const a = 1;\nconst v = h["require"];\nvoid v;', "probe.ts").filter((r) => r.loaderMention);
+  assert.deepEqual(ml.map((r) => r.mentionLine), [2], "mention line is 1-based");
+
+  // (b) Disjointness pins — the mention rule NEVER double-counts a
+  // position a louder rule already owns, and never flags prose,
+  // property names, or near-miss identifiers.
+  const quiet: Array<[string, string]> = [
+    ['import { x } from "require";', "an import specifier IS the edge (resolution rule owns it)"],
+    ['import x = require("foo");', "import-equals specifier (resolution rule)"],
+    ['type X = import("Function").y;', "import()-type specifier (resolution rule)"],
+    ['require("foo");', "a require CALL resolves (resolution rule)"],
+    ['module["require"]("foo");', "element-access require call: unwrapped to a resolved edge"],
+    ['globalThis["eval"]("1");', "D-12.8 global member form is LOUD as evalLoader"],
+    ['window["Function"]("1");', "same, window base"],
+    ['eval("1");', "D-12.8 call reference is loud"],
+    ['const m = "the function requires care";', "prose never matches (exact-token only)"],
+    ['const m = "evaluator";', "prose containing the token is not the token"],
+    ['const o = { eval: 1, Function: 2 };', "property NAMES are declarations, not mentions"],
+    ['evaluateThing(); retrievable(evalKey);', "near-miss identifiers"],
+  ];
+  for (const [src, why] of quiet) {
+    const refs = moduleRefsFromSource(src, "probe.ts");
+    assert.ok(!refs.some((r) => r.loaderMention), `must NOT emit a mention: ${src} — ${why} (got ${JSON.stringify(refs)})`);
+  }
+  // evalLoader and loaderMention never BOTH fire on the same file for
+  // the same token-position (the disjointness contract of (b), stated
+  // for the shipped forms): global forms are eval-only, type positions
+  // are mention-only.
+  const both = moduleRefsFromSource('const g = globalThis["eval"]; type F = Function;', "probe.ts");
+  assert.ok(both.some((r) => r.evalLoader), "global bracket form stays evalLoader-loud");
+  assert.deepEqual(both.filter((r) => r.loaderMention).map((r) => `${r.mentionToken}/${r.mentionCtx}`), ["Function/type"],
+    "only the type-position mention supplements the eval rule (bracket form is not re-emitted)");
+  // Terra cycle-5 F6: the CONVERSION the scanner comment claims is now
+  // pinned from both sides — a non-global exact-token bracket the eval
+  // rule stays silent on MUST convert to a mention, and the global
+  // base (loud rule fires) must NOT re-emit it.
+  const conv = moduleRefsFromSource('const h: any = {}; const v = h["eval"]; void v;', "probe.ts");
+  assert.ok(!conv.some((r) => r.evalLoader), "h[\"eval\"] is not a global-base access: the eval rule must stay silent");
+  assert.deepEqual(conv.filter((r) => r.loaderMention).map((r) => `${r.mentionToken}/${r.mentionCtx}`), ["eval/string"],
+    "the silent branch converts the exact-token string to a mention");
+  const glob = moduleRefsFromSource('const v = globalThis["eval"]; void v;', "probe.ts");
+  assert.ok(glob.some((r) => r.evalLoader), "globalThis[\"eval\"] is evalLoader-loud");
+  assert.ok(!glob.some((r) => r.loaderMention), "…and is NOT re-emitted as a mention (disjointness)");
+
+  // (c) Repo-wide tripwire — same walk and zones as PTA-1: the island
+  // and src/findings/* are exempt (their mentions are island-internal
+  // and reviewer-visible via the PTA-1 diff), everything else must be
+  // mention-free or blessed.
+  const offenders: string[] = [];
+  const blessedHits = new Map<number, boolean>();
+  LOADER_MENTION_BLESSED.forEach((_, i) => blessedHits.set(i, false));
+  const roots: Array<[string, Set<string>, boolean]> = [
+    [path.join(REPO, "src"), SCAN_EXTS, false],
+    [path.join(REPO, "scripts"), SCAN_EXTS, true], // may legitimately not exist
+  ];
+  for (const [root, exts, optional] of roots) {
+    for (const file of walk(root, exts, optional)) {
+      const rel = path.relative(REPO, file).split(path.sep).join("/");
+      const fileRefs = moduleRefsFromSource(readFileSync(file, "utf8"), file);
+      if (file.startsWith(PARTITION_DIR + path.sep)) continue; // the island itself
+      if (rel.startsWith("src/findings/")) continue; // pinned exception
+      for (const ref of fileRefs) {
+        if (!ref.loaderMention) continue;
+        const bi = LOADER_MENTION_BLESSED.findIndex(
+          (b) => b.file === rel && b.token === ref.mentionToken && b.ctx === ref.mentionCtx);
+        if (bi !== -1) { blessedHits.set(bi, true); continue; }
+        offenders.push(`${rel}:${ref.mentionLine} ${ref.mentionToken}/${ref.mentionCtx} — loader-vocabulary mention, unblessed (flattened D-12.8 extension: bless in LOADER_MENTION_BLESSED with an owner note in docs/22, or remove the mention)`);
+      }
+    }
+  }
+  assert.deepEqual(offenders, [], "LOADER-MENTION TRIPWIRE: unblessed loader-vocabulary mention(s) detected outside the island/findings.");
+  // Bless drift-check: a blessed entry whose mention no longer exists
+  // (code removed, token renamed, ctx changed) is ITSELF a failure —
+  // residuals cannot silently outlive their code.
+  const stale = LOADER_MENTION_BLESSED.filter((_, i) => !blessedHits.get(i))
+    .map((b) => `${b.file} ${b.token}/${b.ctx}`);
+  assert.deepEqual(stale, [], "LOADER-MENTION bless drift: blessed mention(s) no longer found — remove the entry (the residual is gone) or fix its triple.");
+});
+
+test("terra cycle-5 F3: a blessed mention cannot be defeated by PTA-1 — loaderMention refs are owned by the MENTION tripwire, never PTA-1's nonliteral branch", () => {
+  // Reproduction of terra's finding: `const v = h["require"]` outside
+  // the zones emits a spec-less loaderMention. Before the fix, PTA-1's
+  // nonliteral branch reported it first, so adding the documented
+  // (file, token, ctx) triple suppressed only the mention tripwire and
+  // the file could NEVER pass. Plant such a file, apply BOTH trips'
+  // contracts (same predicates as the loops above), and require:
+  //   PTA-1: zero offenders (the mention ref is skipped by contract);
+  //   mention trip: unblessed offender — and blessed-clean once the
+  //   exact triple is listed. Self-cleaning probe.
+  const rel = "src/__f3-mention-probe.ts";
+  const abs = path.join(REPO, rel);
+  try {
+    writeFileSync(abs, 'export const a = 1;\nconst v = (h as any)["require"];\nvoid v;\n');
+    const refs = moduleRefsFromSource(readFileSync(abs, "utf8"), abs);
+    const mentions = refs.filter((r) => r.loaderMention);
+    assert.deepEqual(mentions.map((r) => `${r.mentionToken}/${r.mentionCtx}`), ["require/string"],
+      "the planted mention is emitted with its bless triple");
+    // PTA-1's contract (post-fix): evalLoader check, then mention skip,
+    // then the nonliteral/spec branches.
+    const pta1 = refs.some((r) => r.evalLoader)
+      || refs.some((r) => !r.evalLoader && !r.loaderMention && r.nonliteral);
+    assert.ok(!pta1, "F3: PTA-1 must NOT report a loaderMention ref as a nonliteral specifier");
+    // The mention tripwire owns it: unblessed -> offender...
+    const unblessed = mentions.some((r) => !LOADER_MENTION_BLESSED
+      .some((b) => b.file === rel && b.token === r.mentionToken && b.ctx === r.mentionCtx));
+    assert.ok(unblessed, "an unlisted planted mention is an offender of the MENTION tripwire (ownership moved, not lost)");
+    // ...and blessable: the same triple makes it clean (this is the
+    // documented owner path PTA-1 must not defeat).
+    const fakeBless = [{ file: rel, token: "require", ctx: "string" as const }];
+    const blessedClean = mentions.every((r) => fakeBless
+      .some((b) => b.file === rel && b.token === r.mentionToken && b.ctx === r.mentionCtx));
+    assert.ok(blessedClean, "blessing the exact triple silences the mention tripwire (and PTA-1 never fired)");
+  } finally {
+    rmSync(abs, { force: true });
+  }
+  // shipped tree guard (probe leakage)
+  for (const file of walk(path.join(REPO, "src"), SCAN_EXTS, false)) {
+    assert.ok(!path.basename(file).startsWith("__f3-"), "probe leaked: " + file);
+  }
+});

@@ -4,9 +4,99 @@
  * Callers must provide bounded chunks and stop the underlying transport on
  * rejection; this function cannot undo allocation performed by a producer.
  */
-import { CANON_MAX_BYTES, CanonError, canonicalize } from "./canon.js";
+import { CANON_MAX_BYTES, CanonError, canonicalize, safeIsInstance } from "./canon.js";
 
 export const PARTITION_MAX_INPUT_BYTES = CANON_MAX_BYTES;
+
+/* cycle-22 terra round-3 F4 → round-10 F1: NO EXAMINATION-BASED
+ * ERROR AUTHENTICATION. The round-3 isModuleIntakeRefusal decided,
+ * from a caught value, "this is one of THIS module's refusals — pass
+ * it through". That is unanswerable from the value: a Proxy with
+ * CanonError.prototype in its chain, or a TypeError whose `message`
+ * getter answers "partition intake …", passed every probe (and the
+ * probes themselves were fenceable) and was then rethrown VERBATIM —
+ * handing the caller a live hostile object with armed getters
+ * (reproduced against the compiled door: a forged CanonError escaped
+ * unchanged and its hostile `message` getter threw in the caller).
+ *
+ * The fix removes the question, not the answer: provenance BY
+ * CONSTRUCTION. Every guarded region below contains ONLY operations
+ * whose faults are producer-caused (property reads and calls into
+ * producer-chosen objects); this module throws NOTHING inside them,
+ * so those catches convert UNCONDITIONALLY with no examination. The
+ * module's own refusals are thrown strictly OUTSIDE guarded regions,
+ * or are returned as tagged results (screenChunk) and thrown by the
+ * unguarded caller. A producer-thrown value is therefore NEVER
+ * examined, NEVER classified, and NEVER passed through. */
+
+/** Verify a yielded chunk is a REAL byte view and return its TRUE
+ * extent. The guarded body performs only producer-observable work
+ * (prototype accessor resolution and [[Get]]/call through the
+ * carrier), so ANY throw it makes is foreign: it is folded into the
+ * "fault" outcome and never rethrown. All refusals are constructed by
+ * the CALLER from the tagged result — outside any catch.
+ *
+ * Why the accessors (cycle-22 terra round-2 F5): a Proxy over a REAL
+ * Uint8Array passes the instance test and FORGES `byteLength` (0 →
+ * the chunk was silently SKIPPED and `1X` accepted as `1`).
+ * byteLength/byteOffset/buffer are getters on %TypedArray%.prototype,
+ * and their [[Get]] runs a MANDATORY internal-slot check on the
+ * this-value: a Proxy has NO typed-array internal slots (slots are
+ * never forwarded through the proxy — the proxy IS the object for
+ * slot purposes), so calling an intrinsic getter with a Proxy as
+ * this-value THROWS a TypeError (the exact message is engine-specific
+ * — never classify on it). The fence catches that and refuses the
+ * chunk — proxies are REJECTED, not answered from the target.
+ * Genuine typed arrays (the only carriers with real slots) pass the
+ * check and their true extent is unfakeable, because no own property
+ * of them is consulted: the copy is built from the verified (buffer,
+ * offset, length) the intrinsics reported — exact for legitimate
+ * sub-views. */
+type ChunkScreen =
+  | { ok: true; buffer: ArrayBufferLike; offset: number; length: number }
+  | { ok: false; why: "accessors" | "extent" | "store" | "fault" };
+
+function screenChunk(chunk: unknown): ChunkScreen {
+  try {
+    // The typed-array accessors live on %TypedArray%.prototype
+    // (Uint8Array.prototype's proto) — resolve them through the
+    // chain, never trusting an own property of the carrier.
+    const taProto = Object.getPrototypeOf(Uint8Array.prototype) as object;
+    const getAcc = (name: string): (() => unknown) | undefined => {
+      for (const p of [Uint8Array.prototype, taProto]) {
+        const d = Object.getOwnPropertyDescriptor(p, name);
+        if (d && typeof d.get === "function") return d.get as () => unknown;
+      }
+      return undefined;
+    };
+    const bl = getAcc("byteLength");
+    const bo = getAcc("byteOffset");
+    const bf = getAcc("buffer");
+    if (typeof bl !== "function" || typeof bo !== "function" || typeof bf !== "function") {
+      return { ok: false, why: "accessors" };
+    }
+    const vLen: unknown = bl.call(chunk);
+    const vOff: unknown = bo.call(chunk);
+    const vBuf: unknown = bf.call(chunk);
+    if (
+      typeof vLen !== "number" || typeof vOff !== "number" ||
+      !Number.isSafeInteger(vLen) || !Number.isSafeInteger(vOff) ||
+      vLen < 0 || vOff < 0
+    ) {
+      return { ok: false, why: "extent" };
+    }
+    const storeLen: unknown = (vBuf as ArrayBuffer).byteLength;
+    if (typeof storeLen !== "number" || vOff + vLen > storeLen) {
+      return { ok: false, why: "store" };
+    }
+    return { ok: true, buffer: vBuf as ArrayBuffer, offset: vOff as number, length: vLen as number };
+  } catch {
+    // ONLY producer-caused faults can reach here (the guarded body's
+    // own branches return, never throw) — the carrier's member reads
+    // threw: refuse, do not examine or rethrow `e`.
+    return { ok: false, why: "fault" };
+  }
+}
 
 /** Consume at most one record's raw UTF-8 bytes, then canonicalize it.
  * Malformed UTF-8 is refused rather than replaced. */
@@ -15,16 +105,169 @@ export async function canonicalizePartitionInput(
 ): Promise<string> {
   const parts: Buffer[] = [];
   let total = 0;
-  for await (const chunk of chunks) {
-    if (!(chunk instanceof Uint8Array)) throw new TypeError("partition intake requires byte chunks");
-    total += chunk.byteLength;
-    if (total > PARTITION_MAX_INPUT_BYTES) {
+  // cycle-22 terra round-2 F4: the ITERABLE ITSELF is a caller
+  // carrier — `for await` reads Symbol.asyncIterator / next / return
+  // through traps, and a revoked proxy raw-threw the engine's
+  // TypeError out of this documented never-throw-door. Manual
+  // iteration: every carrier read is fenced and answered with the
+  // SAME documented intake refusal. A step's `value` is re-screened
+  // per yielded chunk exactly as the for-await body did.
+  let it: AsyncIterator<Uint8Array>;
+  let acquired: unknown;
+  try {
+    const getIt = (chunks as AsyncIterable<Uint8Array>)[Symbol.asyncIterator];
+    // round-10 F1: the shape test is folded INTO the guarded region
+    // as a result flag (it must read a producer-observable property),
+    // and the refusal is thrown OUTSIDE — the catch below converts
+    // unconditionally and cannot be spoofed into pass-through.
+    if (typeof getIt === "function") {
+      acquired = getIt.call(chunks);
+    }
+  } catch {
+    // The producer's acquisition threw: foreign BY CONSTRUCTION
+    // (nothing in this guarded region is thrown by this module).
+    throw new TypeError("partition intake requires an async iterable of byte chunks (the iterator acquisition threw)");
+  }
+  if (acquired === undefined) {
+    throw new TypeError("partition intake requires an async iterable of byte chunks");
+  }
+  it = acquired as AsyncIterator<Uint8Array>;
+  // cycle-22 terra round-2 F4-support + round-3 F5: `for await`
+  // calls `it.return()` ONLY on abrupt completion (throw) and AWITS
+  // its promise before propagating — a source with async cleanup
+  // must be fully closed before the caller sees the rejection, and
+  // natural completion (done) must NOT call return(). Manual
+  // iteration reproduces both: `naturalEnd` distinguishes the exits
+  // and the finally AWAITs a trap-fenced return().
+  let naturalEnd = false;
+  const terminate = async (): Promise<void> => {
+    try {
+      const ret = (it as AsyncIterator<Uint8Array>).return;
+      if (typeof ret === "function") {
+        await Promise.resolve(ret.call(it) as Promise<unknown>);
+      }
+    } catch {
+      /* a throwing/erroring return() is part of the hostile
+         surface: cleanup is best-effort, never escalates */
+    }
+  };
+  // Abrupt exits (any throw) must terminate the source — natural
+  // completion (done) makes return() a no-op, so one finally covers
+  // both faithfully.
+  try {
+  for (;;) {
+    let step: IteratorResult<Uint8Array>;
+    try {
+      step = await it.next();
+    } catch {
+      // A producer-thrown error is NEVER examined and NEVER passed
+      // through (round-10 F1): this guarded region throws nothing of
+      // this module's own, so the conversion is unconditional and
+      // forgery-proof — a producer error forged to look like ours
+      // (prototype brands, message prefixes) dies here like any
+      // other. Provenance comes from WHERE the throw came from, not
+      // from WHAT it looks like.
+      throw new TypeError("partition intake: the chunk producer threw mid-stream (refused fail closed)");
+    }
+    let done: unknown;
+    let stepIsObject = false;
+    try {
+      // cycle-22 terra round-3 F1: an UNREADABLE step (non-object
+      // step, throwing done getter) is NOT end-of-stream — treating
+      // it as such silently accepted the accumulated bytes and
+      // dropped the unknown remainder (fail-open). The fence REFUSES
+      // the whole intake; only an explicitly proven done flag ends
+      // the stream (a non-object IteratorResult is itself a refusal;
+      // for-await agrees on that case). The strict-boolean test on
+      // the flag itself (the OWNER DECISION D2 gate, docs/22) runs
+      // below, BEFORE the step's value is ever read — an ambiguous
+      // completion never has its value consumed.
+      if (step !== null && typeof step === "object") {
+        stepIsObject = true;
+        done = step.done; // producer-observable read — the ONLY thing that may throw here
+      }
+    } catch {
+      throw new TypeError("partition intake: the iterator step is unreadable (refused fail closed)");
+    }
+    if (!stepIsObject) {
+      throw new TypeError("partition intake: the iterator produced a non-object step (refused fail closed)");
+    }
+    // OWNER DECISION D2 (docs/22, owner-confirmed 2026-12-02, cycle-22
+    // round-9 audit fold): STRICT-BOOLEAN done. This door ends the
+    // stream ONLY on done === true, and a step whose done flag is not
+    // a boolean at all is REFUSED — never consumed, never treated as
+    // end-of-stream, never accepted past. Native `for await` ends on
+    // BOOLEAN(done) and iterates on falsy-non-false; the JS iteration
+    // protocol does NOT require a boolean done (that earlier claim was
+    // wrong — corrected in that fold), so strictness here is a
+    // hardening CHOICE, not faithfulness. Rationale: a truthy non-true
+    // completion ({ done: 1 }) is an ambiguous end signal — trusting
+    // it (native: end cleanly; old door: continue and consume the
+    // step's value) makes an intake decision on a carrier that spells
+    // its completion outside the canonical form. Refusing is the
+    // fail-closed answer both ways. Compatibility cost is confined:
+    // every producer in this repo, and every generator the stdlib
+    // produces, sends literal `true`/`false`.
+    if (typeof done !== "boolean") {
+      throw new TypeError("partition intake: the iterator step's done flag is not a boolean (strict done===true posture, docs/22 D2)");
+    }
+    if (done === true) break;
+    let chunk: unknown;
+    try {
+      chunk = step.value; // producer-observable read; module throws nothing here
+    } catch {
+      throw new TypeError("partition intake: the iterator step is unreadable (refused fail closed)");
+    }
+    // cycle-22 fence: `instanceof Uint8Array` runs [[GetPrototypeOf]]
+    // on the chunk — a caller-thrown revoked Proxy throws a raw
+    // TypeError from the test itself; the fence answers FALSE and the
+    // SAME documented refusal fires.
+    if (!safeIsInstance(chunk, Uint8Array)) throw new TypeError("partition intake requires byte chunks");
+    const screened = screenChunk(chunk);
+    if (!screened.ok) {
+      const why =
+        screened.why === "accessors" ? "typed-array accessors unavailable"
+        : screened.why === "extent" ? "forged view extent"
+        : screened.why === "store" ? "view extent exceeds the backing store"
+        : "a chunk member read threw";
+      throw new TypeError(`partition intake requires byte chunks (${why})`);
+    }
+    // cycle-22 terra round-8 F1: the cap is checked against the
+    // TRUE extent BEFORE any copy — the old order (copy, then
+    // check) let a producer force a second full allocation through
+    // the very path it was refused on (a cap+1 chunk copied in
+    // full before over-cap fired). The producer's OWN allocation
+    // remains the transport's problem per docs/22; intake adds no
+    // new one. Round-10 F1: the check now runs OUTSIDE any catch —
+    // the CanonError is thrown directly, never routed through a
+    // pass-through that a forger could impersonate.
+    if (total + screened.length > PARTITION_MAX_INPUT_BYTES) {
       throw new CanonError("over-cap", "partition input exceeds the raw byte limit");
     }
+    let real: Buffer;
+    try {
+      // Copy from a FRESH real view over the true range: the producer
+      // may reuse or mutate its buffer after yielding, and the
+      // carrier's per-index getters are bypassed entirely. The
+      // guarded construction takes only VERIFIED values (screened
+      // above); a fault here (e.g. a store detached between the
+      // screen and the copy) is refused with the member-read refusal
+      // — nothing of ours is thrown inside, so nothing to examine.
+      real = Buffer.from(new Uint8Array(screened.buffer as ArrayBuffer, screened.offset, screened.length));
+    } catch {
+      throw new TypeError("partition intake requires byte chunks (a chunk member read threw)");
+    }
+    total += real.length;
     // Empty chunks carry no data; do not accumulate an unbounded parts list.
-    if (chunk.byteLength === 0) continue;
-    // Copy: the producer may reuse or mutate its buffer after yielding.
-    parts.push(Buffer.from(chunk));
+    if (real.length === 0) continue;
+    parts.push(real);
+  }
+  naturalEnd = true;
+  } finally {
+    // round-3 F5: return() is awaited (the source's async cleanup
+    // completes BEFORE the caller sees our rejection) and runs ONLY
+    // on an abrupt exit — exactly the for-await contract.
+    if (!naturalEnd) await terminate();
   }
   let source: string;
   try {

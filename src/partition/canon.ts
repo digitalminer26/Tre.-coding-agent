@@ -242,7 +242,7 @@ function canonicalNumberToken(token: string): string {
  */
 export function canonicalValueToken(value: number): string {
   if (typeof value !== "number" || !Number.isFinite(value)) {
-    throw new CanonError("malformed", `value has no canonical form: ${String(value)}`);
+    throw new CanonError("malformed", `value has no canonical form: ${describeThrownValue(value)}`);
   }
   const token = String(value);
   // Grammar first (canonicalNumberToken assumes a token that already
@@ -533,6 +533,45 @@ export function canonicalize(source: string): string {
   return canonical;
 }
 
+/* ===================== caller-carrier class-test fence ==============
+ * Audit-F3-class doctrine (cycle-22 terra, MAJOR): `v instanceof X`
+ * runs [[GetPrototypeOf]] on v and `Array.isArray(v)` runs
+ * [[IsArray]] — both THROW on a caller-supplied REVOKED PROXY (and
+ * `instanceof` throws on a value thrown BY a caller-controlled
+ * getter, INSIDE the enclosing catch, escaping the guard meant to
+ * contain it). Any identity/class test on a caller-owned carrier or
+ * a caller-thrown value is answered ONLY behind this fence; an
+ * unanswerable test is FALSE — the value is not that class, and the
+ * enclosing code takes its fail-closed branch. Never crash a
+ * documented never-throws surface with a class test. Precedents:
+ * executor/exec.ts isExecRefusal (audit F3); escapes.ts
+ * ownerIdentityAssuranceCheck's cycle-3 G2 guard. */
+export function safeIsInstance(v: unknown, cls: Function): boolean {
+  try { return v instanceof (cls as never); } catch { return false; }
+}
+export function safeIsArray(v: unknown): v is readonly unknown[] {
+  try { return Array.isArray(v); } catch { return false; }
+}
+/** Class-test fence (cycle-22): "is this a non-null non-array
+ * OBJECT" answered ONLY behind the fence — a revoked Proxy passes
+ * typeof and its IsArray test throws, so an undecidable carrier is
+ * NOT a plain object (fail closed: the caller reports the wire
+ * fault instead of dereferencing a carrier that explodes under it). */
+export function isPlainObjectCarrier(v: unknown): boolean {
+  try { return v !== null && typeof v === "object" && !Array.isArray(v); } catch { return false; }
+}
+/** Report a CAUGHT value without ever letting the report throw:
+ * `String(e)` / `e.message` / `e.name` on a caller-thrown revoked
+ * Proxy (or toString trap) throw INSIDE the catch — the report path
+ * is fenced; an unreportable value is itself reported as such. */
+export function describeThrownValue(e: unknown): string {
+  try {
+    return e instanceof Error ? `${String(e.name)}: ${String(e.message)}` : String(e);
+  } catch {
+    return "an unreportable thrown value (a caller-controlled trap threw a value whose own description throws — e.g. a revoked proxy)";
+  }
+}
+
 /* ======================= canonicalize (JS value) ===================== */
 
 /**
@@ -547,7 +586,24 @@ export function canonicalize(source: string): string {
  * (a JS object CAN hold both NFC-distinct spellings of one key —
  * they collide here exactly like vector 8).
  */
-export function canonicalValue(value: unknown, guardRead: <T>(read: () => T) => T = (read) => read()): string {
+export function canonicalValue(
+  value: unknown,
+  guardRead: <T>(read: () => T) => T = (read) => {
+    // cycle-22 root fence: the DEFAULT guard converts a caller-
+    // controlled trap throw (revoked proxy, hostile getter — even the
+    // thrown value itself being a revoked proxy) into the named
+    // CanonError, so NO carrier read in the walk can let a raw
+    // TypeError escape the documented fail-closed surface. Callers
+    // that want to distinguish traps from refusals pass their own
+    // guard (guardDerivationRead in escapes.ts); this only changes
+    // the no-guard default, which previously leaked.
+    try {
+      return read();
+    } catch (e) {
+      throw new CanonError("malformed", `carrier read threw a caller-controlled trap (${describeThrownValue(e)})`);
+    }
+  },
+): string {
   const parts: string[] = [];
   let bytes = 0;
   const append = (part: string): void => {
@@ -626,16 +682,20 @@ export function canonicalValue(value: unknown, guardRead: <T>(read: () => T) => 
       // Capture the length once; every caller-controlled operation passes
       // through guardRead so a caller can distinguish traps from refusals.
       const array = v as unknown[];
-      const length = guardRead(() => {
-        const value: unknown = array.length;
-        // A proxy can return arbitrary values for length. Reject them
-        // without coercion: conversion hooks are caller-controlled and
-        // cannot be evidence of a canonicalization mismatch.
-        if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 0xffff_ffff) {
-          throw new TypeError("unreadable array length");
-        }
-        return value;
-      });
+      // The guard wraps ONLY the raw carrier read; the validation
+      // refusal below runs OUTSIDE it so the documented TypeError
+      // ("unreadable array length", never coerced — cycle-13) is
+      // never laundered into the cycle-22 trap wrapper: a library
+      // refusal is a refusal, not a caller trap (the test
+      // "invalid proxy array lengths are never coerced" pins it).
+      const lengthValue = guardRead(() => array.length as unknown);
+      // A proxy can return arbitrary values for length. Reject them
+      // without coercion: conversion hooks are caller-controlled and
+      // cannot be evidence of a canonicalization mismatch.
+      if (typeof lengthValue !== "number" || !Number.isInteger(lengthValue) || lengthValue < 0 || lengthValue > 0xffff_ffff) {
+        throw new TypeError("unreadable array length");
+      }
+      const length = lengthValue;
       // Every element needs at least one byte and each adjacent pair
       // needs a comma, in addition to the brackets. This bound rejects
       // impossible arrays without touching any indexed properties.
@@ -681,7 +741,10 @@ export function canonicalValue(value: unknown, guardRead: <T>(read: () => T) => 
       // so the bound only bites objects far wider than anything the
       // canonical output could ever encode.
       const rawKeys = guardRead(() => Reflect.ownKeys(obj));
-      const keyCount = Array.isArray(rawKeys) ? rawKeys.length : Number.MAX_SAFE_INTEGER;
+      // cycle-22 fence: a hostile ownKeys trap may RETURN a revoked
+      // Proxy instead of a key list — the IsArray test on the
+      // returned carrier must not throw either.
+      const keyCount = guardRead(() => safeIsArray(rawKeys)) ? (rawKeys as readonly unknown[]).length : Number.MAX_SAFE_INTEGER;
       if (!Number.isFinite(keyCount) || keyCount > OBJECT_KEY_SCAN_CAP) {
         throw new CanonError("too-wide", `object declares ${keyCount === Number.MAX_SAFE_INTEGER ? "an uncountable" : keyCount} own keys — beyond the ${OBJECT_KEY_SCAN_CAP}-key scan bound (work bound, MAX_DEPTH analogue; declared-wide is refused unread, never walked)`);
       }
@@ -822,7 +885,18 @@ export function digestOf(value: unknown): string {
 export const SCOPE_DIGEST_VERSION = "tre-scope-digest/1";
 
 export function digestExcluding(record: Record<string, unknown>, field: string): string {
-  if (!Object.hasOwn(record, field)) {
+  // cycle-22 fence: `record` is a caller carrier — hasOwn and keys run
+  // [[GetPrototypeOf]]/[[OwnPropertyKeys]] traps that throw on a
+  // revoked proxy; the field-existence contract answers fail-closed.
+  let hasField: boolean;
+  let ownKeys: readonly string[];
+  try {
+    hasField = Object.hasOwn(record, field);
+    ownKeys = Object.keys(record);
+  } catch {
+    throw new CanonError("malformed", "digestExcluding: record is an unreadable carrier (a trap threw — revoked proxy or hostile getter)");
+  }
+  if (!hasField) {
     throw new CanonError("malformed", `digestExcluding: record has no '${field}' field to exclude`);
   }
   // G5P-R1-6 fix: the clone is a NULL-PROTOTYPE object. A plain `{}`
@@ -836,8 +910,12 @@ export function digestExcluding(record: Record<string, unknown>, field: string):
   // (`Object.keys` includes it, canonicalValue walks it), so every
   // own enumerable key — special names included — survives the copy.
   const clone: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-  for (const k of Object.keys(record)) {
-    if (k !== field) clone[k] = record[k];
+  try {
+    for (const k of ownKeys) {
+      if (k !== field) clone[k] = record[k];
+    }
+  } catch {
+    throw new CanonError("malformed", "digestExcluding: a value on the record carrier is unreadable (a trap threw during the clone)");
   }
   return sha256Hex(`${SCOPE_DIGEST_VERSION}\n${canonicalValue(clone)}`);
 }

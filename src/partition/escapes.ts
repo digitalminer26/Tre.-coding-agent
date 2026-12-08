@@ -6,6 +6,18 @@
  * (docs/11-orchestrator-schema.md §14.14.4; mapping row `i`,
  * docs/audits/g5-implementation-mapping.md:321 + :460).
  *
+ * BELT NOTICE (docs/22 PTA-1, owner decision 2026-11-30, cycle-22
+ * round-6): the hostile-carrier handling in this module (trap-carrying
+ * prefix containers, throwing field getters, revoked proxies, the
+ * EscapeArgsError conversions) is BELT — defense-in-depth, NOT binding
+ * posture. Under PTA-1 the island receives parsed-plain carriers only.
+ * Inline citations reading "docs/11 §14.12.3 posture" are corrected
+ * hereby: §14.12.3 governs the canonical value domain and fail-closed
+ * verdict doctrine for record SHAPES/history integrity — no
+ * hostile-input mandate. Binding carrier trust: docs/22 + PTA-1. Do
+ * not extend the belt without an owner decision; malformed-data
+ * refusals are contract behavior and stay.
+ *
  * Clause map (each pinned by a vector named in mapping row i):
  *
  * 1. THE ESCAPE EVENT (§14.14.4 v5 c3; docs/11:11001). Every escape
@@ -101,7 +113,7 @@
  * filesystem truth and lives at the append door / G3, never in the
  * pure fold. Ids and timestamps arrive in args (supervisor-minted).
  */
-import { digestOf, CanonError, canonicalValue, sha256Hex } from "./canon.js";
+import { digestOf, CanonError, canonicalValue, sha256Hex, safeIsInstance, safeIsArray } from "./canon.js";
 import { ownerActPayloadDigest, OWNER_ACT_DIGEST_VERSION } from "./authorize.js";
 import type { AuthorizePrefixRecord } from "./authorize.js";
 import { ENVELOPE_SCHEMA, ESCAPE_DECISION_CLOSED_SET, isUlid, isSha256Hex } from "../findings/records.js";
@@ -401,7 +413,7 @@ function validateResolutionInner(
   // blocking channel; the door reports matching facts) — pinned by
   // the X2 test; a malformed/unreadable identity is refused below
   // via the stored IDENTITY_FAILURE fact.
-  const doorOptionFaults = (Array.isArray(sanitizedOpts.optionFaults) ? sanitizedOpts.optionFaults : [])
+  const doorOptionFaults = (safeIsArray(sanitizedOpts.optionFaults) ? sanitizedOpts.optionFaults : [])
     .filter((f) => /cycle-3 B2 reentrancy/.test(f.reason) || f.reason.includes('"ownerIdentity"'));
   if (doorOptionFaults.length > 0) {
     return {
@@ -608,7 +620,7 @@ function validateWaiverInner(
   // must refuse exactly what the verdict gate blocks (docs/11
   // §14.12.3 + :11016).
   const sanitizedOpts = verdictFoldOptions(opts);
-  const doorOptionFaults = (Array.isArray(sanitizedOpts.optionFaults) ? sanitizedOpts.optionFaults : [])
+  const doorOptionFaults = (safeIsArray(sanitizedOpts.optionFaults) ? sanitizedOpts.optionFaults : [])
     .filter((f) => /cycle-3 B2 reentrancy/.test(f.reason) || f.reason.includes('"ownerIdentity"'));
   if (doorOptionFaults.length > 0) {
     return {
@@ -850,7 +862,11 @@ export interface InternalEscapeFoldOptions extends EscapeFoldOptions {
  * fail-OPEN; blocking is the sound half. */
 function normalizeInvalidIds(supplied: unknown): { ids: ReadonlySet<string>; fault: { recordId: string; reason: string } | null } {
   if (supplied === undefined) return { ids: new Set<string>(), fault: null };
-  if (supplied instanceof Set) return { ids: supplied as ReadonlySet<string>, fault: null };
+  // cycle-22 fence: `instanceof Set` / `Array.isArray` on the
+  // SUPPLIED carrier run getPrototypeOf/IsArray on it — a revoked
+  // Proxy throws there, crashing the fold (whose documented posture
+  // is: malformed handoff = reported BLOCKING fault, never a crash).
+  if (safeIsInstance(supplied, Set)) return { ids: supplied as ReadonlySet<string>, fault: null };
   let duck = false;
   try {
     duck = supplied !== null && typeof supplied === "object" &&
@@ -860,7 +876,21 @@ function normalizeInvalidIds(supplied: unknown): { ids: ReadonlySet<string>; fau
     duck = false; // hostile getter on has/size — unreadable, fail closed below
   }
   if (duck) return { ids: supplied as ReadonlySet<string>, fault: null };
-  const kind = supplied === null ? "null" : Array.isArray(supplied) ? "an array" : `a ${typeof supplied}`;
+  // A revoked proxy passes the typeof-duck prelude untouched (every
+  // probe threw) — the kind description goes through fenced helpers
+  // and even those can fail when the value IS the revoked proxy
+  // (cycle-22): answer with a fault, never an escaping TypeError.
+  let kind: string;
+  try {
+    kind =
+      supplied === null
+        ? "null"
+        : safeIsArray(supplied)
+          ? "an array"
+          : `a ${typeof supplied}`;
+  } catch {
+    kind = "an unreadable value (a revoked proxy or a trap that throws)";
+  }
   return {
     ids: new Set<string>(),
     fault: {
@@ -888,7 +918,11 @@ function foldCheckerFaults(
   supplied: unknown,
 ): { faults: { recordId: string; reason: string }[]; note: string | null } {
   if (supplied === undefined) return { faults: [], note: null };
-  if (!Array.isArray(supplied)) {
+  // cycle-22 fence: IsArray on a revoked-Proxy carrier THROWS — an
+  // undecidable array test is conservatively NOT-an-array (the
+  // malformed-handoff blocking fault, never a crash escaping the
+  // documented never-throws fold).
+  if (!safeIsArray(supplied)) {
     return {
       faults: [{
         recordId: "",
@@ -1257,7 +1291,7 @@ function pairEscapeActsInner(prefixIn: readonly EscapePrefixRecord[], opts: Inte
       continue;
     }
     const eff = act.effectRecordIds;
-    if (!Array.isArray(eff) || eff.length !== 1 || typeof eff[0] !== "string") {
+    if (!safeIsArray(eff) || eff.length !== 1 || typeof eff[0] !== "string") {
       errors.push(`act "${actId}": effectRecordIds must be exactly one record id (the record the act authorizes, §14.10.3 effect binding)`);
       continue;
     }
@@ -1602,7 +1636,7 @@ function buildFoldDoorContextInner(
   const scan = readablePrefix(live); // `live` is a fresh plain array (filter output) — never hostile
   if (scan.faulted) return undefined;
   const sanitizedOpts = verdictFoldOptions(opts); // the fold's opts are an already-sanitized snapshot: guard returns it untouched
-  const doorOptionFaults = (Array.isArray(sanitizedOpts.optionFaults) ? sanitizedOpts.optionFaults : [])
+  const doorOptionFaults = (safeIsArray(sanitizedOpts.optionFaults) ? sanitizedOpts.optionFaults : [])
     .filter((f) => /cycle-3 B2 reentrancy/.test(f.reason) || f.reason.includes('"ownerIdentity"'));
   const identityFault = (sanitizedOpts as Record<symbol, { fault: { recordId: string; reason: string } | null } | undefined>)[IDENTITY_FAILURE]?.fault ?? null;
   const pairing = pairEscapeActs(live, sanitizedOpts, scan);
@@ -1749,7 +1783,7 @@ function raw_episode_of(r: EscapePrefixRecord): string {
  * and fault rules fire on records, exactly as before.
  */
 function isRecordView(r: unknown): r is EscapePrefixRecord {
-  return r !== null && typeof r === "object" && !Array.isArray(r);
+  return r !== null && typeof r === "object" && !safeIsArray(r);
 }
 
 /** Drop non-record entries (null/undefined/primitive/array holes)
@@ -1888,7 +1922,10 @@ function guardDerivationRead<T>(read: () => T): T {
 function canonOrUnknown<T>(fn: () => T, fallback: T): T {
   try { return fn(); }
   catch (e) {
-    if (e instanceof CanonError) return fallback;
+    // cycle-22 fence: instanceof on a caller-thrown value is itself
+    // trappable (a revoked Proxy answers getPrototypeOf by throwing)
+    // — the class test is answered only behind the fence.
+    if (safeIsInstance(e, CanonError)) return fallback;
     throw new UnknownDerivation("unreadable value during canonical derivation");
   }
 }
@@ -1956,6 +1993,14 @@ function demand(snap: CarrierSnap, key: string, zone: string, code: EscapeArgsEr
   return v;
 }
 
+/* The caller-carrier class-test fence (cycle-22 MAJOR) is exported
+ * from canon.ts (single doctrine source): `safeIsInstance` /
+ * `safeIsArray` answer `v instanceof X` / `Array.isArray(v)` behind
+ * a try/catch — a revoked Proxy (or a value thrown BY a
+ * caller-controlled getter, caught and then class-tested INSIDE the
+ * enclosing catch) makes the class test itself throw, escaping the
+ * very guard meant to contain it. An unanswerable test is FALSE. */
+
 /** Backstop for every exported builder body: EscapeArgsError passes
  * through; ANY other thrown value (a raw getter trap) becomes the
  * documented refusal. */
@@ -1963,7 +2008,7 @@ function mintDoorGuard<T>(builder: string, body: () => T): T {
   try {
     return body();
   } catch (e) {
-    if (e instanceof EscapeArgsError) throw e;
+    if (safeIsInstance(e, EscapeArgsError)) throw e;
     throw new EscapeArgsError("prefix-unscannable", `${builder}: a caller-controlled carrier (envelope/fields/prefix) threw a raw non-refusal value (throwing getter / hostile member) — the builder refuses to mint and reports instead (cycle-21 audit, docs/11 §14.12.3 posture)`);
   }
 }
@@ -1997,7 +2042,7 @@ function privConsumptionActGuarded(r: unknown, builder: string): boolean {
   if (op !== "scope-escape-resolution" && op !== "scope-escape-waiver") return false;
   const effIds = getField(r, "effectRecordIds");
   if (effIds === UNREADABLE_FIELD) throw new EscapeArgsError("prefix-unscannable", `${builder}: a consuming act's effectRecordIds are unreadable (throwing getter) — the scan's verdict is unknowable and the builder refuses (cycle-21 audit)`);
-  return Array.isArray(effIds);
+  return safeIsArray(effIds);
 }
 
 /** Guarded `id` read (cycle-2 T4): a non-string/unreadable id
@@ -2344,7 +2389,7 @@ function foldEscapeStatesUnchecked(
   // cycle-2 X2: unreadable option getters (faults produced by
   // verdictFoldOptions' guarded key reads) land HERE — BLOCKING
   // integrity faults, reported, never dropped, never rethrown.
-  if (Array.isArray(opts.optionFaults) && opts.optionFaults.length > 0) {
+  if (safeIsArray(opts.optionFaults) && opts.optionFaults.length > 0) {
     integrityFaults.push(...opts.optionFaults);
     errors.push(`${opts.optionFaults.length} fold option(s) unreadable (throwing getters) — BLOCKING faults, fail closed (cycle-2 X2)`);
   }
@@ -2883,7 +2928,7 @@ function verdictFoldOptions(opts: EscapeFoldOptions | undefined | null): Interna
       REENTRY_SEEN.add(opts);
       (snapshot as { optionFaults?: readonly { recordId: string; reason: string }[] }).optionFaults =
         Object.freeze([
-          ...(Array.isArray(snapshot.optionFaults) ? snapshot.optionFaults : []),
+          ...(safeIsArray(snapshot.optionFaults) ? snapshot.optionFaults : []),
           REENTRY_FAULT,
         ]);
       (snapshot as Record<symbol, unknown>)[OPTS_REENTRY] = true;
@@ -3942,7 +3987,7 @@ export function buildEscapeEvent(
   const paths = demand(F, "paths", "fields", "bad-field");
   if (!Number.isInteger(cycle) || (cycle as number) < 0) throw new EscapeArgsError("bad-field", "cycle must be a non-negative integer");
   if (taskId === "" || authId === "" || evidenceRef === "") throw new EscapeArgsError("bad-field", "taskId/authId/evidenceRef are required non-empty strings");
-  if (!Array.isArray(paths) || paths.length === 0 || !paths.every((p) => typeof p === "string" && p !== "")) throw new EscapeArgsError("bad-field", "paths must be a non-empty array of non-empty strings");
+  if (!safeIsArray(paths) || paths.length === 0 || !paths.every((p) => typeof p === "string" && p !== "")) throw new EscapeArgsError("bad-field", "paths must be a non-empty array of non-empty strings");
   const rec = {
     kind: "scope-escape" as const,
     schema: ENVELOPE_SCHEMA,
@@ -4044,7 +4089,7 @@ export function constructResolutionAct(
   // the legitimate act-before-record flow let a caller mint TWO acts
   // for one pending record; appending both then poisoned the record
   // with a sticky F3 conflict (escape recomputed OPEN forever).
-  if (readable.records.some((r) => privConsumptionActGuarded(r, "constructResolutionAct") && Array.isArray(getField(r, "effectRecordIds")) && (getField(r, "effectRecordIds") as readonly unknown[])[0] === resolutionRecordId)) {
+  if (readable.records.some((r) => privConsumptionActGuarded(r, "constructResolutionAct") && safeIsArray(getField(r, "effectRecordIds")) && (getField(r, "effectRecordIds") as readonly unknown[])[0] === resolutionRecordId)) {
     throw new EscapeArgsError("escape-consumed", `the resolution record "${resolutionRecordId}" already has its consuming act (one act, one record)`);
   }
   const escapeId = demand(F, "escapeId", "fields", "bad-field") as string;
@@ -4143,7 +4188,7 @@ export function constructWaiverAct(
   }
   // audit-4c2 F7 (see constructResolutionAct): a prior act's claim
   // binds even when the effect record is not yet appended.
-  if (readable.records.some((r) => privConsumptionActGuarded(r, "constructWaiverAct") && Array.isArray(getField(r, "effectRecordIds")) && (getField(r, "effectRecordIds") as readonly unknown[])[0] === waiverRecordId)) {
+  if (readable.records.some((r) => privConsumptionActGuarded(r, "constructWaiverAct") && safeIsArray(getField(r, "effectRecordIds")) && (getField(r, "effectRecordIds") as readonly unknown[])[0] === waiverRecordId)) {
     throw new EscapeArgsError("escape-consumed", `the waiver record "${waiverRecordId}" already has its consuming act (one act, one record)`);
   }
   const epPrefix = readable.records.filter((r) => raw_episode_of(r) === episodeId);
