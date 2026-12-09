@@ -541,7 +541,7 @@ export function constructDispatchAuthorization(fields: AuthorizationFields): Dis
   // scopeDigest digest below refuses a lone surrogate with a raw
   // CanonError otherwise (the C-2 class), and a sparse retained list
   // mints a record its own validator could not re-read (E-1 class).
-  if (!denseCanonicalStrings(fields.retainedFindings)) {
+  if (!Array.isArray(fields.retainedFindings) || !denseCanonicalStrings(fields.retainedFindings)) {
     throw new AuthorizationArgsError("bad-envelope", "retainedFindings entries must be non-empty canonical strings (dense — no sparse holes)");
   }
   // Round-15e: construct/validator agreement — duplicates refused
@@ -549,7 +549,7 @@ export function constructDispatchAuthorization(fields: AuthorizationFields): Dis
   if (new Set(fields.retainedFindings).size !== fields.retainedFindings.length) {
     throw new AuthorizationArgsError("bad-envelope", "retainedFindings contains duplicate ids");
   }
-  if (!denseCanonicalStrings(fields.effectiveScope)) {
+  if (!Array.isArray(fields.effectiveScope) || !denseCanonicalStrings(fields.effectiveScope)) {
     throw new AuthorizationArgsError("bad-envelope", "effectiveScope entries must be non-empty canonical strings (dense — no sparse holes)");
   }
   if (fields.retainedFindings.length === 0) {

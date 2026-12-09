@@ -1854,3 +1854,82 @@ outputs + fresh probes (`.tre/audit-confirm/ob2-probe.mjs`).
 Suite: boundary 49/49, escapes 108/108 (targeted). Full gate at
 commit. NEXT: confirmation on this HEAD (CLEAN×1), then
 byte-identical ×2.
+
+## Convergence-gate decision (2026-12-09, owner-approved) — tripwire frozen; finite components keep CLEAN×2
+
+After six confirmation rounds (CB/KB/MB/NB/OB series), the
+extractor layer is declared **enumerative by construction**: a
+syntactic scanner against the whole JS loader surface cannot be
+complete, and requiring CLEAN×2 from it is a stopping rule that
+cannot be satisfied honestly ("this auditor, within this budget,
+invented no new spelling" is not a completeness proof). The
+owner-approved exit (option 1 of three considered):
+
+- **The tripwire is a review aid, not a security proof.** It is
+  FROZEN at the round-15e+OB-2 state: classifier candidate
+  composition, alias collectors (wrappers/destructures/assigns),
+  exec-vocabulary flags (vm/Worker/spawn/Module/Reflect), the
+  strict specifier policy, and the loader ledger. Freeze criteria
+  (all must hold; verified at freeze time, re-checked by the
+  suites on every commit): shipped tree ledger-clean (loader
+  ledger gate), boundary suite green, residuals documented
+  (D-12.6 dataflow incl. container dispatch, D-12.7 computed
+  names, D-13.2 function-return, B-1 bare-package resolution,
+  #imports). New spellings found later are FIXED when cheap but
+  no longer block convergence or gate other work; they enter as
+  ordinary hardening findings, not count restarts.
+- **Finite components keep the CLEAN×2 bar**: the escapes fold
+  verdict core, canonical screens, snapshot/authorize doors —
+  finite schemas/state machines where two clean independent
+  rounds are meaningful. Their count restarts on the structural
+  HEAD (`2246d94` is the current candidate; verification in
+  flight at freeze time).
+- **Invariants that must not regress** (suite-enforced, freeze or
+  not): ledger completeness both directions, shipped-tree policy
+  compliance, classifier candidate composition, extractor pins
+  for every fixed family (CB/KB/MB/NB/OB rows). A regression in
+  these is a defect; a NEW spelling outside them is a finding
+  for the fix queue, not a convergence restart.
+
+Rationale recorded because six rounds of identical-process
+findings is itself the evidence: the class is open-ended, the
+fixes were all correct and diminishing, and continued chasing
+consumes the budget step 6 needs. The security-relevant boundary
+remains the ledgered shipped tree + the island's own doors; the
+scanner's role is review visibility, which it now provides
+without pretending to be a proof.
+
+## Finite-component confirmation (2026-12-09, on `2246d94`) — FE-1/FE-2/FE-3 fixed; verdict core clean
+
+Per the convergence-gate decision, only the finite components
+(escapes/snapshot/authorize doors) are on the CLEAN×2 track. The
+worker (muse-ember) died rc=3 (budget) with batches 0-2 complete
+in its log + probes f1-f3 retained; orchestrator adjudicated +
+fixed. **Findings restart the finite count — still ×0.**
+
+- **FE-1 (snapshot, MINOR)**: `checkArgs` screened cycle by
+  integer only — 2^53/1e21 minted undigestible partitions that
+  the validator itself refused. Canonical number screen added
+  (2^53−1 mints + validates).
+- **FE-2 (snapshot, MINOR)**: total canonical size — big
+  scopeRef/member sums (and episodeId+baseCommit sums) minted
+  records whose digest throws while the validator accepted.
+  Total-size screen at builder (assembled record) and validator
+  (screened-value snapshot — an absent taskId must not enter the
+  snapshot as undefined; caught by the 2^53−1 agreement cell).
+- **FE-3 (authorize, MINOR)**: `constructDispatchAuthorization`
+  threw raw TypeErrors on non-array retainedFindings/
+  effectiveScope (dense screen reads length/`in` unguarded is
+  fine for arrays; non-arrays now refuse typed via Array.isArray
+  guards).
+- **Clean**: mint matrix (every door × every field screen),
+  verdict matrix (123 checks), belt (0 raw escapes), duck-Set
+  adjudicated by-design. Unadjudicated worker cells (double-
+  consumption clean=true, episodeArg="" empty scan, recompute
+  faultReport with invalid=[]) are prior-adjudicated design
+  (one-for-one consumption refusal is an error, not a fault;
+  caller-supplied episode with no records is an empty scan;
+  tampered-act self-disproof per docs/11:11043).
+
+Suite targeted 253/253. Full gate at commit. NEXT: finite
+confirmation on this HEAD (CLEAN×1), then byte-identical ×2.

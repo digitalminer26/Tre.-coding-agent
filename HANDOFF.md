@@ -63,6 +63,38 @@ Boundary 46/46 incl. both new gates. **Status: CLEAN×0** (count
 restarts on this HEAD regardless). NEXT: confirmation (CLEAN×1),
 then byte-identical ×2.
 
+## 2026-12-09 — finite-component confirmation: FE-1/FE-2/FE-3 fixed — finite CLEAN×0
+
+Finite track only (extractor frozen per the gate decision).
+Worker batches green on verdict core; three MINOR agreement
+defects fixed (docs/22 "Finite-component confirmation"):
+
+- **FE-1**: snapshot cycle canonical screen (2^53/1e21 minted
+  undigestible; validator already refused).
+- **FE-2**: snapshot total-size screen at builder + validator.
+- **FE-3**: authorize construct Array.isArray guards (raw
+  TypeError → typed refusal).
+
+**NEXT:** finite confirmation on this HEAD (CLEAN×1), then
+byte-identical ×2; G5 step 6 after.
+
+## 2026-12-09 — convergence-gate DECISION: tripwire frozen (extractor exits CLEAN×2 chase); finite components keep ×2
+
+Owner-approved after six confirmation rounds (docs/22
+"Convergence-gate decision", this entry's predecessor). The
+extractor is enumerative by construction — CLEAN×2 is not an
+honest stopping rule for it. The tripwire freezes at its current
+state under explicit criteria (ledger-clean tree, suite green,
+residuals documented); new spellings become ordinary hardening
+findings, not count restarts. Finite components (escapes verdict
+core, canonical screens, snapshot/authorize doors) keep the
+CLEAN×2 bar on the structural HEAD `2246d94`.
+
+**NEXT:** verify freeze criteria on `2246d94`, run the finite-
+component confirmation (CLEAN×1 toward ×2), then G5 step 6
+(`escape-gate.ts` + first-ingress wiring of
+`canonicalizePartitionInput`).
+
 ## 2026-12-09 — convergence confirmation: OB-2 fixed; escapes clean — CLEAN count stays ×0
 
 Workers on `72c403b` (muse-ember sequential) died on turn budgets

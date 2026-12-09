@@ -1273,3 +1273,31 @@ test("round-15e: builder refuses surrogate taskId (builder/validator agreement)"
     "surrogate taskId refuses at construction (was: minted, then refused by its own validator)",
   );
 });
+
+/* ============== finite-confirmation pins (FE-1/FE-2) ============== */
+
+test("finite FE-1: checkArgs screens cycle in the canonical domain (2^53/1e21 refuse; 2^53-1 mints+validates)", () => {
+  for (const bad of [2 ** 53, 1e21]) {
+    assert.throws(
+      () => buildPartitionRecord(waveArgs({ id: "p-fe1", cycle: bad }), [filed("f1")], "f1"),
+      WaveStartArgsError,
+      `cycle=${bad} refuses at construction`,
+    );
+  }
+  const ok = buildPartitionRecord(waveArgs({ id: "p-fe1ok", cycle: 2 ** 53 - 1 }), [filed("f1")], "f1").record;
+  assert.equal(validatePartitionRecord(ok).ok, true, "2^53-1 mints and validates (builder/validator agreement)");
+});
+
+test("finite FE-2: snapshot total-size screen at builder and validator (undigestible totals refuse)", () => {
+  const big40 = Array.from({ length: 40 }, (_, i) => `src/f${i}-` + "x".repeat(32 * 1024) + ".ts");
+  const bigFiled = (id: string) => ({ kind: "audit-finding", id, ts: 0, episodeId: "ep-1", route: "code-fix", scopeRefs: big40, affectedNorm: null }) as never;
+  assert.throws(
+    () => buildPartitionRecord(waveArgs({ id: "p-fe2" }), [bigFiled("big1")], "big1"),
+    WaveStartArgsError,
+    "oversize-total partition refuses at construction",
+  );
+  const good = buildPartitionRecord(waveArgs({ id: "p-fe2ok" }), [filed("f1")], "f1").record;
+  assert.equal(validatePartitionRecord(good).ok, true, "non-vacuity: clean record validates");
+  const oversize = { ...good, episodeId: "e".repeat(700 * 1024), baseCommit: "b".repeat(700 * 1024) };
+  assert.equal(validatePartitionRecord(oversize as never).ok, false, "oversize-total hand record refuses at the validator");
+});

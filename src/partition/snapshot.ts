@@ -525,7 +525,10 @@ function checkArgs(args: WaveStartArgs): void {
   // baseCommit minted a record partitionDigestOf could not digest
   // (the C-1 class, builder side).
   if (typeof args.episodeId !== "string" || args.episodeId === "" || !canonicalTokenOk(args.episodeId)) throw new WaveStartArgsError("episodeId must be a non-empty string in the canonical domain");
-  if (!Number.isInteger(args.cycle) || args.cycle < 0) throw new WaveStartArgsError(`cycle must be a non-negative integer (got ${String(args.cycle)})`);
+  // FE-1 (finite confirmation): cycle joins ts under the canonical
+  // number screen — 2^53/1e21 are integer-valued doubles that
+  // minted undigestible records (validator already refused them).
+  if (!Number.isInteger(args.cycle) || args.cycle < 0 || !canonicalTokenOk(args.cycle)) throw new WaveStartArgsError(`cycle must be a non-negative integer in the canonical domain (got ${String(args.cycle)})`);
   if (typeof args.baseCommit !== "string" || args.baseCommit === "" || !canonicalTokenOk(args.baseCommit)) throw new WaveStartArgsError("baseCommit must be a non-empty string in the canonical domain");
   if (typeof args.id !== "string" || args.id === "" || !canonicalTokenOk(args.id)) throw new WaveStartArgsError("id must be a non-empty string in the canonical domain");
   // G5P-R0 (pre-cycle audit F1) fix (audit cycle-1): a finite ts can still be unrepresentable
@@ -671,6 +674,12 @@ function buildPartitionRecordInner(
     baseCommit: args.baseCommit,
     groups: groups.groups.map((g) => ({ members: [...g.members], scope: [...g.scope] })),
   };
+  // FE-2 (builder arm): the assembled record must digest — big
+  // scopeRefs/members summing over the cap minted undigestible
+  // partitions (validator agreed pre-fix; both now refuse).
+  if (!canonicalTokenOk(record)) {
+    throw new WaveStartArgsError("partition record exceeds the canonical 1 MiB total-size cap (convergence FE-2)");
+  }
   return { record, membership };
 }
 
@@ -1377,6 +1386,16 @@ function validatePartitionRecordInner(rec: PartitionRecord, errors: string[]): v
       else seen.set(m, i);
     }
   }
+  // FE-2 (finite confirmation): total canonical size — fields
+  // individually canonical but summing over the 1 MiB cap passed
+  // this validator while partitionDigestOf threw. Screen the
+  // screened-value snapshot (never re-read the carrier).
+  if (errors.length === 0 && !canonicalTokenOk({
+    kind: rec.kind, schema: rec.schema, id: rec.id, ts: rec.ts, episodeId: rec.episodeId,
+    cycle: rec.cycle, baseCommit: rec.baseCommit,
+    ...(rec.taskId !== undefined ? { taskId: rec.taskId } : {}),
+    computedOverRecordId: rec.computedOverRecordId, groups: rec.groups,
+  })) errors.push("record exceeds the canonical 1 MiB total-size cap (convergence FE-2)");
 }
 
 /* ============== log-then-act: dispatch needs its snapshot ========== */

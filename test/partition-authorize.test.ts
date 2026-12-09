@@ -808,3 +808,22 @@ test("round-15e: drop-act envelope screens canonical strings (episodeId/channel/
     );
   }
 });
+
+test("finite FE-3: constructDispatchAuthorization refuses non-array retainedFindings/effectiveScope typed (was raw TypeError)", () => {
+  const base = { id: AUTH_ID_C, ts: 1720, episodeId: "ep-1", snapshotId: "snap-1", groupIndex: 0, effectiveScope: ["src"] };
+  assert.throws(
+    () => constructDispatchAuthorization({ ...base, retainedFindings: "f1" as never }),
+    (e: unknown) => e instanceof AuthorizationArgsError && /dense/.test((e as Error).message),
+    "string retainedFindings refuses typed",
+  );
+  assert.throws(
+    () => constructDispatchAuthorization({ ...base, retainedFindings: null as never }),
+    (e: unknown) => e instanceof AuthorizationArgsError,
+    "null retainedFindings refuses typed (was: raw TypeError reading length)",
+  );
+  assert.throws(
+    () => constructDispatchAuthorization({ id: AUTH_ID_C, ts: 1721, episodeId: "ep-1", snapshotId: "snap-1", groupIndex: 0, retainedFindings: ["f1"], effectiveScope: 42 as never }),
+    (e: unknown) => e instanceof AuthorizationArgsError,
+    "numeric effectiveScope refuses typed",
+  );
+});
