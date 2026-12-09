@@ -536,8 +536,24 @@ export function constructDispatchAuthorization(fields: AuthorizationFields): Dis
     throw new AuthorizationArgsError("bad-envelope", `authorization id "${fields.id}" is not a conforming ULID`);
   }
   demandCanonicalTs(fields.ts, "ts");
-  if (fields.episodeId === "" || fields.snapshotId === "") {
-    throw new AuthorizationArgsError("bad-envelope", "episodeId and snapshotId are required");
+  // Round-15d solo audit: groupIndex must be in the canonical
+  // domain too — 2^53 passed the integer screens and escaped as a
+  // raw CanonError at the scopeDigest digest (the C-2 class).
+  if (!Number.isInteger(fields.groupIndex) || fields.groupIndex < 0 || !canonicalNumberToken(fields.groupIndex)) {
+    throw new AuthorizationArgsError(Number.isInteger(fields.groupIndex) && fields.groupIndex >= 0 ? "non-canonical" : "bad-envelope", "groupIndex must be a non-negative integer in the canonical domain");
+  }
+  if (!canonicalStringToken(fields.episodeId) || fields.episodeId === "" || !canonicalStringToken(fields.snapshotId) || fields.snapshotId === "") {
+    throw new AuthorizationArgsError("bad-envelope", "episodeId and snapshotId are required (canonical string domain)");
+  }
+  // Round-15d: the arrays must be dense canonical strings — the
+  // scopeDigest digest below refuses a lone surrogate with a raw
+  // CanonError otherwise (the C-2 class), and a sparse retained list
+  // mints a record its own validator could not re-read (E-1 class).
+  if (!denseCanonicalStrings(fields.retainedFindings)) {
+    throw new AuthorizationArgsError("bad-envelope", "retainedFindings entries must be non-empty canonical strings (dense — no sparse holes)");
+  }
+  if (!denseCanonicalStrings(fields.effectiveScope)) {
+    throw new AuthorizationArgsError("bad-envelope", "effectiveScope entries must be non-empty canonical strings (dense — no sparse holes)");
   }
   if (fields.retainedFindings.length === 0) {
     throw new AuthorizationArgsError(
@@ -615,6 +631,45 @@ const AUTH_WIRE_FIELDS: readonly string[] = Object.freeze([
  * consumption) live in {@link authorizationStatus} /
  * {@link validateDropConsumption}, not in the shape.
  */
+/**
+ * Canonical-string-domain boolean screen (round-15d solo audit —
+ * the C-1/E-6 class extended to strings): a lone-surrogate string
+ * passes every type screen yet tre-canonical-json/1 refuses it, so
+ * a record carrying one validated here but could never be digested
+ * (scopeDigest / ledger encoding). The canonizer itself is the
+ * oracle; a refusal is a reported shape failure.
+ */
+function canonicalStringToken(v: unknown): boolean {
+  if (typeof v !== "string") return false;
+  try {
+    canonicalValue(v);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Dense non-empty canonical strings (round-15d solo audit — the
+ * E-1 sparse-hole class): `every`/`Set` skip holes, and a
+ * lone-surrogate entry cannot be digested; the indexed `in` test
+ * reaches both. */
+function denseCanonicalStrings(v: readonly unknown[]): boolean {
+  for (let i = 0; i < v.length; i++) {
+    if (!(i in v)) return false;
+    const p = v[i];
+    if (typeof p !== "string" || p === "" || !canonicalStringToken(p)) return false;
+  }
+  return true;
+}
+
+/**
+ * Shape validation for a standing `dispatch-authorization` record —
+ * the never-throws door (the `validatePartitionRecord` precedent):
+ * closed wire fields, envelope conformance, vocabularies, and the
+ * scope-digest self-consistency. Chain rules (latest governs, drop
+ * consumption) live in {@link authorizationStatus} /
+ * {@link validateDropConsumption}, not in the shape.
+ */
 export function validateDispatchAuthorizationRecord(
   rec: unknown,
 ): { ok: boolean; errors: string[] } {
@@ -636,20 +691,24 @@ export function validateDispatchAuthorizationRecord(
   if (r.schema !== ENVELOPE_SCHEMA) errors.push(`schema must be "${ENVELOPE_SCHEMA}"`);
   if (typeof r.id !== "string" || !isUlid(r.id)) errors.push(`id "${String(r.id)}" is not a conforming ULID`);
   if (typeof r.ts !== "number" || !Number.isFinite(r.ts) || !canonicalNumberToken(r.ts)) errors.push("ts must be a finite number in the canonical domain");
-  if (typeof r.episodeId !== "string" || r.episodeId === "") errors.push("episodeId is required");
-  if (typeof r.snapshotId !== "string" || r.snapshotId === "") errors.push("snapshotId is required");
-  if (typeof r.groupIndex !== "number" || !Number.isInteger(r.groupIndex) || r.groupIndex < 0) {
-    errors.push("groupIndex must be a non-negative integer");
+  if (!canonicalStringToken(r.episodeId) || r.episodeId === "") errors.push("episodeId is required (canonical string domain)");
+  if (!canonicalStringToken(r.snapshotId) || r.snapshotId === "") errors.push("snapshotId is required (canonical string domain)");
+  if (typeof r.groupIndex !== "number" || !Number.isInteger(r.groupIndex) || r.groupIndex < 0 || !canonicalNumberToken(r.groupIndex)) {
+    errors.push("groupIndex must be a non-negative integer in the canonical domain");
   }
   if (!safeIsArray(r.retainedFindings) || r.retainedFindings.length === 0) {
     errors.push("retainedFindings must be a non-empty array (an empty group is skipped, never authorized)");
+  } else if (!denseCanonicalStrings(r.retainedFindings)) {
+    // Round-15d: holes skip Set/every checks (the E-1 class) and a
+    // lone-surrogate entry cannot be digested — dense + canonical.
+    errors.push("retainedFindings entries must be non-empty canonical strings (dense — no sparse holes)");
   } else if (new Set(r.retainedFindings).size !== r.retainedFindings.length) {
     errors.push("retainedFindings contains duplicate ids");
   }
   if (!safeIsArray(r.effectiveScope) || r.effectiveScope.length === 0) {
     errors.push("effectiveScope must be a non-empty array");
-  } else if (!r.effectiveScope.every((p) => typeof p === "string" && p !== "")) {
-    errors.push("effectiveScope entries must be non-empty strings");
+  } else if (!denseCanonicalStrings(r.effectiveScope)) {
+    errors.push("effectiveScope entries must be non-empty canonical strings (dense — no sparse holes)");
   }
   if (typeof r.scopeDigest !== "string" || !isSha256Hex(r.scopeDigest)) {
     errors.push("scopeDigest must be 64-char lowercase sha256 hex");

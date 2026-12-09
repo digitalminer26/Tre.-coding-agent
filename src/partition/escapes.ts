@@ -238,12 +238,26 @@ const ESCAPE_WIRE_FIELDS: readonly string[] = Object.freeze([
  * precedent, audit-5c4 R2): a hole is not a string.
  */
 function denseNonEmptyStrings(v: readonly unknown[]): boolean {
+  return materializeDenseStrings(v) !== null;
+}
+
+/**
+ * Materializing form (round-15d solo audit): reads each element
+ * EXACTLY ONCE into a fresh array — the mint door stores THESE
+ * values, so a stateful element getter cannot pass the check with
+ * one value and mint another (the cycle-21 one-touch guarantee,
+ * extended from fields to array elements; previously the minted
+ * record aliased the caller's live array).
+ */
+function materializeDenseStrings(v: readonly unknown[]): string[] | null {
+  const out: string[] = [];
   for (let i = 0; i < v.length; i++) {
-    if (!(i in v)) return false;
+    if (!(i in v)) return null;
     const p = v[i];
-    if (typeof p !== "string" || p === "") return false;
+    if (typeof p !== "string" || p === "" || !canonicalString(p)) return null;
+    out.push(p);
   }
-  return true;
+  return out;
 }
 
 /**
@@ -260,6 +274,25 @@ function canonicalNumber(v: unknown): boolean {
   if (typeof v !== "number" || !Number.isFinite(v)) return false;
   try {
     canonicalValueToken(v);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Canonical-string-domain screen (round-15d solo audit — the E-6/C-1
+ * class extended to strings): a lone-surrogate string passes every
+ * type screen yet the canonicalizer refuses it (lone-surrogate), so
+ * a record carrying one in taskId/paths/evidenceRef validated here
+ * but could never be digested for the ledger. Same shape as
+ * canonicalNumber: the canonizer itself is the oracle, a refusal is
+ * a reported shape failure, never a throw out of a door.
+ */
+function canonicalString(v: unknown): boolean {
+  if (typeof v !== "string") return false;
+  try {
+    canonicalValue(v);
     return true;
   } catch {
     return false;
@@ -304,18 +337,18 @@ function validateEscapeRecordInner(rec: unknown): { ok: boolean; errors: string[
   if (r.schema !== ENVELOPE_SCHEMA) errors.push(`schema must be "${ENVELOPE_SCHEMA}"`);
   if (typeof r.id !== "string" || !isUlid(r.id)) errors.push(`id "${String(r.id)}" is not a conforming ULID`);
   if (!canonicalNumber(r.ts)) errors.push("ts must be a finite number in the canonical domain (round-15c E-6)");
-  if (typeof r.episodeId !== "string" || r.episodeId === "") errors.push("episodeId is required");
+  if (!canonicalString(r.episodeId) || r.episodeId === "") errors.push("episodeId is required (non-empty, canonical string domain)");
   if (typeof r.cycle !== "number" || !Number.isInteger(r.cycle) || r.cycle < 0 || !canonicalNumber(r.cycle)) {
     errors.push("cycle must be a non-negative integer in the canonical domain (round-15c E-6)");
   }
-  if (typeof r.taskId !== "string" || r.taskId === "") errors.push("taskId is required (the escape names the task that escaped)");
-  if (typeof r.authId !== "string" || r.authId === "") errors.push("authId is required (the governing dispatch-authorization id)");
+  if (!canonicalString(r.taskId) || r.taskId === "") errors.push("taskId is required (the escape names the task that escaped; canonical string domain)");
+  if (!canonicalString(r.authId) || r.authId === "") errors.push("authId is required (the governing dispatch-authorization id; canonical string domain)");
   if (!Array.isArray(r.paths) || r.paths.length === 0) {
     errors.push("paths must be a non-empty array (an escape with no observed path is not an escape)");
   } else if (!denseNonEmptyStrings(r.paths)) {
-    errors.push("paths entries must be non-empty strings");
+    errors.push("paths entries must be non-empty strings in the canonical domain");
   }
-  if (typeof r.evidenceRef !== "string" || r.evidenceRef === "") errors.push("evidenceRef is required");
+  if (!canonicalString(r.evidenceRef) || r.evidenceRef === "") errors.push("evidenceRef is required (canonical string domain)");
   return { ok: errors.length === 0, errors };
 }
 
@@ -365,17 +398,17 @@ function resolutionShapeErrors(rec: object): string[] {
   if (r.schema !== ENVELOPE_SCHEMA) errors.push(`schema must be "${ENVELOPE_SCHEMA}"`);
   if (typeof r.id !== "string" || !isUlid(r.id)) errors.push(`id "${String(r.id)}" is not a conforming ULID`);
   if (!canonicalNumber(r.ts)) errors.push("ts must be a finite number in the canonical domain (round-15c E-6)");
-  if (typeof r.episodeId !== "string" || r.episodeId === "") errors.push("episodeId is required");
-  if (typeof r.escapeId !== "string" || r.escapeId === "") errors.push("escapeId is required");
-  if (typeof r.taskId !== "string" || r.taskId === "") errors.push("taskId is required (field-for-field with the escape record)");
+  if (!canonicalString(r.episodeId) || r.episodeId === "") errors.push("episodeId is required (non-empty, canonical string domain)");
+  if (!canonicalString(r.escapeId) || r.escapeId === "") errors.push("escapeId is required (canonical string domain)");
+  if (!canonicalString(r.taskId) || r.taskId === "") errors.push("taskId is required (field-for-field with the escape record; canonical string domain)");
   if (!isEscapeDecision(r.decision)) {
     errors.push(`decision "${String(r.decision)}" is not in {${ESCAPE_DECISION_CLOSED_SET.join("|")}}`);
   }
-  if (typeof r.authId !== "string" || r.authId === "") errors.push("authId is required (the escape's governing authorization id)");
-  if (!isOwnerAuthorityShape(r.authority)) {
-    errors.push(`authority "${String(r.authority)}" is not a tty: owner authority (§14.7; docs/11:11022 requires authority:"tty:…")`);
+  if (!canonicalString(r.authId) || r.authId === "") errors.push("authId is required (the escape's governing authorization id; canonical string domain)");
+  if (!isOwnerAuthorityShape(r.authority) || !canonicalString(r.authority)) {
+    errors.push(`authority "${String(r.authority)}" is not a tty: owner authority in the canonical string domain (§14.7; docs/11:11022 requires authority:"tty:…")`);
   }
-  if (typeof r.note !== "string") errors.push("note must be a string (advisory text, bytes bound by the act's noteDigest)");
+  if (!canonicalString(r.note)) errors.push("note must be a string in the canonical domain (advisory text, bytes bound by the act's noteDigest)");
   return errors;
 }
 
@@ -599,10 +632,10 @@ function waiverShapeErrors(rec: object): string[] {
   if (r.schema !== ENVELOPE_SCHEMA) errors.push(`schema must be "${ENVELOPE_SCHEMA}"`);
   if (typeof r.id !== "string" || !isUlid(r.id)) errors.push(`id "${String(r.id)}" is not a conforming ULID`);
   if (!canonicalNumber(r.ts)) errors.push("ts must be a finite number in the canonical domain (round-15c E-6)");
-  if (typeof r.episodeId !== "string" || r.episodeId === "") errors.push("episodeId is required");
-  if (typeof r.escapeId !== "string" || r.escapeId === "") errors.push("escapeId is required");
-  if (!isOwnerAuthorityShape(r.authority)) {
-    errors.push(`authority "${String(r.authority)}" is not a tty: owner authority (REQUIRED on the waiver, records.ts:1902)`);
+  if (!canonicalString(r.episodeId) || r.episodeId === "") errors.push("episodeId is required (non-empty, canonical string domain)");
+  if (!canonicalString(r.escapeId) || r.escapeId === "") errors.push("escapeId is required (canonical string domain)");
+  if (!isOwnerAuthorityShape(r.authority) || !canonicalString(r.authority)) {
+    errors.push(`authority "${String(r.authority)}" is not a tty: owner authority in the canonical string domain (REQUIRED on the waiver, records.ts:1902)`);
   }
   return errors;
 }
@@ -4067,8 +4100,11 @@ export function buildEscapeEvent(
   const evidenceRef = demand(F, "evidenceRef", "fields", "bad-field");
   const paths = demand(F, "paths", "fields", "bad-field");
   if (!Number.isInteger(cycle) || (cycle as number) < 0 || !canonicalNumber(cycle)) throw new EscapeArgsError("bad-field", "cycle must be a non-negative integer in the canonical domain");
-  if (taskId === "" || authId === "" || evidenceRef === "") throw new EscapeArgsError("bad-field", "taskId/authId/evidenceRef are required non-empty strings");
-  if (!safeIsArray(paths) || paths.length === 0 || !denseNonEmptyStrings(paths)) throw new EscapeArgsError("bad-field", "paths must be a non-empty array of non-empty strings");
+  if (!canonicalString(taskId) || !canonicalString(authId) || !canonicalString(evidenceRef) || taskId === "" || authId === "" || evidenceRef === "") throw new EscapeArgsError("bad-field", "taskId/authId/evidenceRef are required non-empty strings in the canonical domain");
+  // Round-15d: materialize the CHECKED elements — the minted record
+  // holds these values, never the caller's live array (one-touch).
+  const checkedPaths = safeIsArray(paths) ? materializeDenseStrings(paths) : null;
+  if (checkedPaths === null || checkedPaths.length === 0) throw new EscapeArgsError("bad-field", "paths must be a non-empty array of non-empty canonical strings");
   const rec = {
     kind: "scope-escape" as const,
     schema: ENVELOPE_SCHEMA,
@@ -4078,7 +4114,7 @@ export function buildEscapeEvent(
     cycle: cycle as number,
     taskId: taskId as string,
     authId: authId as string,
-    paths: paths as readonly string[],
+    paths: checkedPaths,
     evidenceRef: evidenceRef as string,
   };
   const v = validateEscapeRecord(rec);
@@ -4183,7 +4219,7 @@ export function constructResolutionAct(
   // a NON-STRING note minted a dead act here (digestOf(42) pairs with
   // no string-note record; buildResolutionRecord refuses the same
   // note at ITS door). The two mint doors now agree: note is a string.
-  if (typeof note !== "string") throw new EscapeArgsError("bad-field", "note must be a string (its bytes are bound by noteDigest)");
+  if (!canonicalString(note)) throw new EscapeArgsError("bad-field", "note must be a string in the canonical domain (its bytes are bound by noteDigest)");
   const epPrefix = readable.records.filter((r) => raw_episode_of(r) === episodeId);
   const open = openEscapeAt(epPrefix, escapeId, pairEscapeActs(epPrefix));
   if (open === null) {
@@ -4435,7 +4471,7 @@ function requireFreshAct(envSnap: CarrierSnap, prefix: readonly EscapePrefixReco
   // (records.ts) — a number minted as-is. Screened here so both act
   // builders share the refusal.
   const sessionRef = demand(envSnap, "sessionRef", "envelope", "bad-envelope");
-  if (sessionRef !== null && typeof sessionRef !== "string") throw new EscapeArgsError("bad-envelope", "sessionRef must be a string or null");
+  if (sessionRef !== null && !canonicalString(sessionRef)) throw new EscapeArgsError("bad-envelope", "sessionRef must be a canonical string or null");
   // cycle-8 terra audit finding 2: the act builder hands in the
   // pass's scan so the carrier is touched ONCE (the envelope checks
   // above never touch the carrier).

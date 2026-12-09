@@ -747,3 +747,33 @@ test("round-15c C-2: uncanonicalizable ts refuses non-canonical at every builder
   assert.equal(validateDispatchAuthorizationRecord(rec).ok, true, "non-vacuity: clean record validates");
   assert.equal(validateDispatchAuthorizationRecord({ ...rec, ts: 1e21 }).ok, false, "ts=1e21 refuses at the validator");
 });
+
+/* ============== round-15d solo-audit pins (canonical domain, strings + groupIndex) ============== */
+
+test("round-15d: groupIndex outside the canonical domain refuses typed at construct; validator agrees", () => {
+  assert.throws(
+    () => constructDispatchAuthorization({ id: AUTH_ID_B, ts: 1700, episodeId: "ep-1", snapshotId: "snap-1", groupIndex: 2 ** 53, retainedFindings: ["f1"], effectiveScope: ["src"] }),
+    (e: unknown) => e instanceof AuthorizationArgsError && e.code === "non-canonical",
+    "groupIndex=2^53 refuses non-canonical (was a raw CanonError escape)",
+  );
+  const rec = constructDispatchAuthorization({ id: AUTH_ID_C, ts: 1701, episodeId: "ep-1", snapshotId: "snap-1", groupIndex: 0, retainedFindings: ["f1"], effectiveScope: ["src"] });
+  assert.equal(validateDispatchAuthorizationRecord(rec).ok, true, "non-vacuity: clean record validates");
+  assert.equal(validateDispatchAuthorizationRecord({ ...rec, groupIndex: 2 ** 53 }).ok, false, "validator refuses groupIndex=2^53 at its own screen");
+});
+
+test("round-15d: sparse/surrogate retainedFindings + effectiveScope refuse dense-canonical at validator and construct", () => {
+  const rec = constructDispatchAuthorization({ id: AUTH_ID_C, ts: 1702, episodeId: "ep-1", snapshotId: "snap-1", groupIndex: 0, retainedFindings: ["f1"], effectiveScope: ["src"] });
+  assert.equal(validateDispatchAuthorizationRecord({ ...rec, retainedFindings: new Array(1) }).ok, false, "sparse retainedFindings refuses (Set skipped the hole)");
+  assert.equal(validateDispatchAuthorizationRecord({ ...rec, effectiveScope: ["bad\ud800x"] }).ok, false, "surrogate effectiveScope entry refuses");
+  assert.equal(validateDispatchAuthorizationRecord({ ...rec, episodeId: "bad\ud800x" }).ok, false, "surrogate episodeId refuses");
+  assert.throws(
+    () => constructDispatchAuthorization({ id: AUTH_ID_C, ts: 1703, episodeId: "ep-1", snapshotId: "snap-1", groupIndex: 0, retainedFindings: new Array(1) as string[], effectiveScope: ["src"] }),
+    (e: unknown) => e instanceof AuthorizationArgsError && (e as AuthorizationArgsError).code === "bad-envelope",
+    "sparse retainedFindings refuses at construct",
+  );
+  assert.throws(
+    () => constructDispatchAuthorization({ id: AUTH_ID_C, ts: 1704, episodeId: "bad\ud800x", snapshotId: "snap-1", groupIndex: 0, retainedFindings: ["f1"], effectiveScope: ["src"] }),
+    (e: unknown) => e instanceof AuthorizationArgsError && (e as AuthorizationArgsError).code === "bad-envelope",
+    "surrogate episodeId refuses at construct (was a raw CanonError at the digest)",
+  );
+});

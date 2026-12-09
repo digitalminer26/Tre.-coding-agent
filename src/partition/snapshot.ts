@@ -519,10 +519,14 @@ export class WaveStartArgsError extends Error {
 }
 
 function checkArgs(args: WaveStartArgs): void {
-  if (typeof args.episodeId !== "string" || args.episodeId === "") throw new WaveStartArgsError("episodeId must be a non-empty string");
+  // Round-15d solo audit: the string args are screened against the
+  // canonical domain like ts — a lone-surrogate episodeId/id/
+  // baseCommit minted a record partitionDigestOf could not digest
+  // (the C-1 class, builder side).
+  if (typeof args.episodeId !== "string" || args.episodeId === "" || !canonicalTokenOk(args.episodeId)) throw new WaveStartArgsError("episodeId must be a non-empty string in the canonical domain");
   if (!Number.isInteger(args.cycle) || args.cycle < 0) throw new WaveStartArgsError(`cycle must be a non-negative integer (got ${String(args.cycle)})`);
-  if (typeof args.baseCommit !== "string" || args.baseCommit === "") throw new WaveStartArgsError("baseCommit must be a non-empty string");
-  if (typeof args.id !== "string" || args.id === "") throw new WaveStartArgsError("id must be a non-empty string");
+  if (typeof args.baseCommit !== "string" || args.baseCommit === "" || !canonicalTokenOk(args.baseCommit)) throw new WaveStartArgsError("baseCommit must be a non-empty string in the canonical domain");
+  if (typeof args.id !== "string" || args.id === "" || !canonicalTokenOk(args.id)) throw new WaveStartArgsError("id must be a non-empty string in the canonical domain");
   // G5P-R0 (pre-cycle audit F1) fix (audit cycle-1): a finite ts can still be unrepresentable
   // in `tre-canonical-json/1` (1e-7 / 1e+21 stringify with an
   // exponent; more than 6 fractional digits overflows the money
@@ -1275,6 +1279,7 @@ function validatePartitionRecordInner(rec: PartitionRecord, errors: string[]): v
   if (rec.kind !== "partition") errors.push(`kind is "${String(rec.kind)}", expected "partition"`);
   if (rec.schema !== ENVELOPE_SCHEMA) errors.push(`schema is "${String(rec.schema)}", expected "${ENVELOPE_SCHEMA}"`);
   if (typeof rec.id !== "string" || rec.id === "") errors.push("id must be a non-empty string");
+  else if (!canonicalTokenOk(rec.id)) errors.push("id is outside the canonical string domain (lone surrogate)");
   // Round-15c audit C-1: the construction screen (checkArgs) refuses
   // ts values outside the canonical domain via canonicalValueToken
   // (G5P-R3-F1) — this validator screened by Number.isFinite only, so
@@ -1290,6 +1295,7 @@ function validatePartitionRecordInner(rec: PartitionRecord, errors: string[]): v
   else if (!canonicalTokenOk(rec.episodeId)) errors.push("episodeId is outside the canonical string domain (lone surrogate)");
   if (!Number.isInteger(rec.cycle) || rec.cycle < 0 || !canonicalTokenOk(rec.cycle)) errors.push("cycle must be a non-negative integer in the canonical domain");
   if (typeof rec.baseCommit !== "string" || rec.baseCommit === "") errors.push("baseCommit must be a non-empty string");
+  else if (!canonicalTokenOk(rec.baseCommit)) errors.push("baseCommit is outside the canonical string domain (lone surrogate)");
   // G5P-R5-2 fix (audit round-6 F2): the envelope requires
   // `taskId?: string | null` (records.ts) but record validation never
   // screened its TYPE — a durable record with `taskId: 123` validated
@@ -1297,8 +1303,11 @@ function validatePartitionRecordInner(rec: PartitionRecord, errors: string[]): v
   // nor null is a wire fault.
   if (rec.taskId !== undefined && rec.taskId !== null && typeof rec.taskId !== "string") {
     errors.push("taskId must be a string or null when present");
+  } else if (typeof rec.taskId === "string" && !canonicalTokenOk(rec.taskId)) {
+    errors.push("taskId is outside the canonical string domain (lone surrogate)");
   }
   if (typeof rec.computedOverRecordId !== "string" || rec.computedOverRecordId === "") errors.push("computedOverRecordId must be a non-empty string");
+  else if (!canonicalTokenOk(rec.computedOverRecordId)) errors.push("computedOverRecordId is outside the canonical string domain (lone surrogate)");
   if (!safeIsArray(rec.groups)) {
     errors.push("groups must be an array");
     return;
@@ -1325,8 +1334,8 @@ function validatePartitionRecordInner(rec: PartitionRecord, errors: string[]): v
       errors.push(`group[${i}].scope is not an array (an unscoped group records ["*"], never [])`);
     } else if (g.scope.length === 0) {
       errors.push(`group[${i}] has an empty scope (an unscoped group records ["*"], never [])`);
-    } else if (g.scope.some((s) => typeof s !== "string" || s === "")) {
-      errors.push(`group[${i}] scope has an empty/non-string entry`);
+    } else if (g.scope.some((s) => typeof s !== "string" || s === "" || !canonicalTokenOk(s))) {
+      errors.push(`group[${i}] scope has an empty/non-string entry outside the canonical string domain`);
     } else if (!(g.scope.length === 1 && g.scope[0] === "*")) {
       // G5P-R2-5 fix (audit round-3 F5): shape alone let a wire-valid
       // but semantically malformed scope through — "/absolute",
@@ -1343,8 +1352,8 @@ function validatePartitionRecordInner(rec: PartitionRecord, errors: string[]): v
     }
     if (!membersOk) return; // malformed members is already an error; never iterate it
     for (const m of g.members) {
-      if (typeof m !== "string" || m === "") {
-        errors.push(`group[${i}] has an empty member id`);
+      if (typeof m !== "string" || m === "" || !canonicalTokenOk(m)) {
+        errors.push(`group[${i}] has an empty or non-canonical member id`);
         continue;
       }
       const prior = seen.get(m);

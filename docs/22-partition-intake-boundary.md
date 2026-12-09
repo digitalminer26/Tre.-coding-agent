@@ -1269,3 +1269,59 @@ through), the PTA-1 belt/posture split (every confirmed escape
 finding is in the malformed-plain band PTA-1 keeps binding), fold
 verdicts on plain prefixes, depth/laundering fences, exemption
 ledger drift both directions, isBuiltin pin.
+
+## Round-15d (2026-12-09, solo audit of round-15c) — the canonical-domain class, completed
+
+A solo re-audit of the round-15c fixes (`740fd07`) found the
+C-1/E-6 class (a door WIDER than the ledger encoding: values the
+shape screens admit but `tre-canonical-json/1` refuses) extended to
+every string field — round-15c had screened only ts/cycle (numbers)
+and snapshot's episodeId. All confirmed live pre-fix, all fixed +
+regression-pinned:
+
+- **Snapshot builder minted undigestible records**: lone-surrogate
+  episodeId/id/baseCommit in `checkArgs` args minted partitions
+  `partitionDigestOf` cannot digest (probe: all three MINTED).
+  `checkArgs` now screens all three string args (canonicalValue).
+- **Snapshot validator**: id/baseCommit/computedOverRecordId/taskId
+  and group members/scope entries accepted surrogate strings
+  (`ok:true` while digestOf threw lone-surrogate). All screened.
+- **Escapes doors + mints**: taskId/authId/evidenceRef/episodeId/
+  escapeId/authority/note and paths entries accepted surrogates
+  (a minted surrogate-taskId record threw at digestOf). All string
+  fields screened (`canonicalString`); the mint door additionally
+  MATERIALIZES the checked `paths` elements into a fresh array —
+  a stateful element getter previously passed the check with
+  "first" and minted "second" (reads=2, live probe); now read-once,
+  checked values minted, no aliasing (the cycle-21 one-touch
+  guarantee extended to elements).
+- **Authorize**: `groupIndex=2^53` escaped `constructDispatch-
+  Authorization` as a raw CanonError at the scopeDigest digest
+  (the C-2 class, missed field); the validator refused it only via
+  a misdiagnosing scopeDigest-mismatch message. `groupIndex`
+  screened at construct (typed `non-canonical`) + validator.
+  `retainedFindings`/`effectiveScope` had the E-1 sparse-hole class
+  (Set/every skip holes; a sparse retained list minted a record
+  its own validator re-read with holes) + surrogate entries
+  reaching the digest as raw CanonError: dense-canonical screens
+  at validator AND construct. episodeId/snapshotId surrogate
+  screens added likewise.
+- **Classifier `?`/`#` arm** (B-2's sibling, found solo): relative
+  specs `./x.js?q=1` / `./x.js#frag` LOAD the stripped file (live-
+  probed) but the relative branch tested the raw name — the E5
+  file:-URL arm already stripped query/fragment. The relative
+  branch now tests the stripped spelling too (superset-of-hits;
+  policy rejects both chars by shape regardless; ledger 4→5 for
+  the live probe, deliberate).
+- Also in the same pass: escapes act-door note/sessionRef gained
+  the canonical-string arm (a surrogate note reached digestOf and
+  threw CanonError, backstopped but mislabeled).
+
+Verified still-clean on re-probe: stateful-element mint now reads
+once; `validateEscapeRecord`/`validatePartitionRecord`/
+`validateDispatchAuthorizationRecord` agree with their builders
+and digest funnels on every screened field.
+
+Suite after 15d: targeted partition suites 226/226; full suite via
+the commit gate. Convergence: the ×2 CLEAN count restarts on the
+15d commit (a fix round, like every round before it).

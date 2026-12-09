@@ -1739,6 +1739,18 @@ function hitsPartition(spec: string, fileDir: string): boolean {
       }
       if (decoded !== nspec) return testResolvedAgainstIsland(path.resolve(fileDir, decoded), spec, fileDir);
     }
+    // Round-15d (solo audit): the ESM loader resolves "./x.js?q" and
+    // "./x.js#frag" to the FILE x.js (query/fragment are module
+    // identity, stripped before filesystem resolution — live-probed,
+    // the E5 file:-URL arm already strips them at :1766). A relative
+    // spelling carrying ? or # therefore loads the stripped path;
+    // test it too (superset-of-hits; the round-15 policy rejects
+    // both chars by shape regardless).
+    const qf = nspec.search(/[?#]/);
+    if (qf >= 0) {
+      const stripped = nspec.slice(0, qf);
+      if (stripped !== nspec) return testResolvedAgainstIsland(path.resolve(fileDir, stripped), spec, fileDir);
+    }
     return false;
   }
   // bare / absolute / URL-shaped specifier. E5 (auditor cycle 5,
@@ -3539,6 +3551,20 @@ test("round-14h F-norm: URL-pipeline control-character obfuscation cannot hide a
       "B-2: malformed percent-encoding is unclassifiable — fail closed, never a quiet no");
     assert.ok(!hitsPartition("./plain%2etxt", tmp),
       "B-2 control: an encoded non-island relative stays a non-hit");
+    // Round-15d solo audit: query/fragment relative spellings load
+    // the stripped FILE (live-probed: "./alias.js?x=1" and
+    // "./alias.js#frag" both load) — the classifier tests the
+    // stripped form too (the E5 file:-URL arm already stripped).
+    assert.ok(hitsPartition("./alias.js?x=1", tmp),
+      "15d: query-carrying relative spec through a symlink is a hit");
+    assert.ok(hitsPartition("./alias.js#frag", tmp),
+      "15d: fragment-carrying relative spec through a symlink is a hit");
+    writeFileSync(path.join(tmp, "qf-probe.mjs"),
+      'const a = await import("./alias.js?x=1");\nconst b = await import("./alias.js#frag");\nexport const ok = typeof a.computeMembership === "function" && typeof b.computeMembership === "function";\n');
+    const qf = (await import(pathToFileURL(path.join(tmp, "qf-probe.mjs")).href)) as { ok: boolean };
+    assert.ok(qf.ok, "15d-LIVE: query/fragment relative specs really load island bytes");
+    assert.ok(!hitsPartition("./plain.js?x=1", tmp),
+      "15d control: a query-carrying non-island relative stays a non-hit");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -3817,8 +3843,8 @@ function policyNonliteralKind(r: ModuleRef): PolicyNonliteralKind | undefined {
  *  ledger; a probe was removed and the exemption must shrink too). */
 type PolicyExemption = { file: string; kind: PolicyNonliteralKind; count: number; reason: string };
 const POLICY_EXEMPT: ReadonlyArray<PolicyExemption> = [
-  { file: "test/partition-boundary.test.ts", kind: "nonliteral", count: 4,
-    reason: "tripwire self-test probes: import(spec)/import(url) with fixture-computed specs (symlink + F-norm live tests; +1 round-15c B-2 percent-encoded live probe, deliberate ledger amendment 2026-12-09)" },
+  { file: "test/partition-boundary.test.ts", kind: "nonliteral", count: 5,
+    reason: "tripwire self-test probes: import(spec)/import(url) with fixture-computed specs (symlink + F-norm live tests; +1 round-15c B-2 percent-encoded live probe; +1 round-15d query/fragment live probe — deliberate ledger amendments 2026-12-09)" },
   { file: "test/partition-boundary.test.ts", kind: "eval", count: 1,
     reason: "D-12.8 eval-family flag refs from the scanner's own probe fixtures (flag-only, reviewed: no island load)" },
 ];

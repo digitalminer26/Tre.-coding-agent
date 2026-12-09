@@ -1,3 +1,30 @@
+## 2026-12-09 — round-15d solo audit: canonical-domain class completed (strings + groupIndex + dense arrays + classifier ?/#) — gate-verified before commit
+
+Solo re-audit of `740fd07` (the round-15c fixes), diff-first then
+probe-driven (`.tre/audit15d/`). Round-15c screened only the NUMBER
+arm of the C-1/E-6 class (ts/cycle) and one string field; the class
+extended to every string field. All confirmed live pre-fix, all
+fixed + pinned (detail: docs/22 "Round-15d"):
+
+- **Snapshot builder minted undigestible records** (surrogate
+  episodeId/id/baseCommit — all MINTED, digestOf threw): checkArgs
+  screens all string args. Validator: id/baseCommit/
+  computedOverRecordId/taskId + group members/scope screened.
+- **Escapes**: every string field screened (`canonicalString`) at
+  doors and mints; `buildEscapeEvent` now MATERIALIZES checked
+  `paths` (stateful element getter read-once: minted = checked
+  value, no aliasing — cycle-21 one-touch extended to elements).
+- **Authorize**: `groupIndex=2^53` leaked raw CanonError at the
+  scopeDigest digest (typed `non-canonical` now); sparse-hole
+  `retainedFindings` (Set skips holes) + surrogate entries —
+  dense-canonical screens at validator and construct.
+- **Classifier**: relative `?query`/`#fragment` spellings load the
+  stripped file (live) — stripped form tested (policy still
+  rejects both chars; ledger 4→5 deliberate).
+
+Targeted suites 226/226. **NEXT unchanged:** fresh auditor CLEAN×2
+on this HEAD (restarts here), escape-fold cycle-18, step 6.
+
 ## 2026-12-09 — round-15c independent parallel audit: 2 MAJOR + 9 MINOR confirmed & fixed — HEAD after fixes (gate-verified before commit; docs/22 "Round-15c" is the full record)
 
 Fresh-context 3-endpoint READ-ONLY audit (parallel-delegation skill,

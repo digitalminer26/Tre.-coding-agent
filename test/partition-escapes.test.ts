@@ -3395,3 +3395,61 @@ test("round-15c E-6: ts/cycle outside the canonical domain refuse at the shape d
     "uncanonicalizable ts refuses at the mint door",
   );
 });
+
+/* ============== round-15d solo-audit pins (string-domain class) ==============
+ * The C-1/E-6 canonical-domain class extended to STRINGS: a
+ * lone-surrogate string passed every type screen yet the
+ * canonicalizer refuses it (lone-surrogate), so records carrying one
+ * validated at the doors but could never be digested (verified live
+ * pre-fix: buildEscapeEvent minted a surrogate-taskId record whose
+ * digestOf threw). Doors and mint doors now agree with the digest
+ * funnel on every string field. */
+
+const SURR = "bad\ud800id";
+
+test("round-15d: escapes doors refuse lone-surrogate strings (taskId/paths/evidenceRef/episodeId/authority/note)", () => {
+  const base = escapeAtCycle1()[0]!;
+  for (const field of ["taskId", "episodeId", "evidenceRef"] as const) {
+    const v = validateEscapeRecord({ ...base, [field]: SURR });
+    assert.equal(v.ok, false, `${field} surrogate refuses: ${v.errors.join("|")}`);
+  }
+  assert.equal(validateEscapeRecord({ ...base, paths: [SURR] }).ok, false, "paths entry surrogate refuses");
+  assert.equal(validateEscapeRecord({ ...base, authId: SURR }).ok, false, "authId surrogate refuses");
+  assert.equal(validateEscapeRecord(base).ok, true, "non-vacuity: clean fixture passes");
+  const res = resolutionRecord({ authority: `tty:${SURR}` });
+  assert.equal(validateResolution(res, escapeAtCycle1()).ok, false, "resolution authority surrogate refuses");
+  assert.equal(validateResolution({ ...res, note: SURR }, escapeAtCycle1()).ok, false, "resolution note surrogate refuses");
+  assert.equal(validateWaiver({ ...waiverRecord(), authority: `tty:${SURR}` }, escapeAtCycle1()).ok, false, "waiver authority surrogate refuses");
+});
+
+test("round-15d: escapes mint doors refuse surrogate fields; buildEscapeEvent materializes checked paths (one-touch elements)", () => {
+  const env = { id: ulid("E5F3"), ts: 730, episodeId: EP };
+  assert.throws(
+    () => buildEscapeEvent(env, { cycle: 1, taskId: SURR, authId: AUTH_A, evidenceRef: "ev", paths: ["../x.ts"] }, []),
+    (e: unknown) => e instanceof EscapeArgsError && /canonical domain/.test((e as Error).message),
+    "surrogate taskId refuses at the mint door",
+  );
+  // Stateful element getter: the minted record holds the CHECKED
+  // value, read exactly once, never the caller's live array (the
+  // cycle-21 one-touch guarantee extended to elements).
+  const paths = ["first"];
+  let reads = 0;
+  Object.defineProperty(paths, "0", { enumerable: true, configurable: true, get() { reads++; return reads === 1 ? "first" : "second"; } });
+  const rec = buildEscapeEvent(env, { cycle: 1, taskId: TASK_A, authId: AUTH_A, evidenceRef: "ev", paths }, []);
+  assert.equal(rec.paths[0], "first", "minted value is the checked value");
+  assert.equal(reads, 1, "element read exactly once");
+  assert.notEqual(rec.paths, paths, "no aliasing of the caller's array");
+  assert.equal(validateEscapeRecord(rec).ok, true);
+  // Surrogate sessionRef / note at the act doors.
+  const prefix0 = escapeAtCycle1();
+  assert.throws(
+    () => constructResolutionAct({ id: ulid("ACF4"), ts: 731, episodeId: EP, channel: TTY, sessionRef: SURR }, RES1, { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, note: "n" }, prefix0),
+    (e: unknown) => e instanceof EscapeArgsError && /sessionRef/.test((e as Error).message),
+    "surrogate sessionRef refuses",
+  );
+  assert.throws(
+    () => constructResolutionAct({ id: ulid("ACF5"), ts: 732, episodeId: EP, channel: TTY, sessionRef: null }, RES1, { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, note: SURR }, prefix0),
+    (e: unknown) => e instanceof EscapeArgsError && /note/.test((e as Error).message),
+    "surrogate note refuses at the act door (digestOf would throw)",
+  );
+});

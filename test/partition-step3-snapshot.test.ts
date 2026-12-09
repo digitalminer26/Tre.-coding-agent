@@ -1216,3 +1216,41 @@ test("round-15c C-4: two malformed updates sharing one id report two faults (per
   assert.equal(m.malformed.filter((f) => f.id === "u1").length, 2,
     `each wire-fault update reports its own fault: ${JSON.stringify(m.malformed)}`);
 });
+
+/* ============== round-15d solo-audit pins (string-domain screens) ==============
+ * The C-1 class extended: checkArgs screens episodeId/id/baseCommit
+ * (builder refused nothing there — it MINTED undigestible records),
+ * and the validator screens id/baseCommit/computedOverRecordId/
+ * taskId + group members/scope entries. */
+
+const SURR15D = "bad\ud800id";
+
+test("round-15d: builder refuses lone-surrogate episodeId/id/baseCommit (was: minted undigestible records)", () => {
+  // waveArgs ignores episodeId overrides (fixed "ep-1") — spread the
+  // surrogate OVER its result for the episodeId arm.
+  for (const args of [
+    { ...waveArgs({ id: "p-15d" }), episodeId: SURR15D },
+    { ...waveArgs({ id: SURR15D }) },
+    { ...waveArgs({ id: "p-15d", baseCommit: SURR15D }) },
+  ]) {
+    assert.throws(
+      () => buildPartitionRecord(args, [filed("f1")], "f1"),
+      WaveStartArgsError,
+      "surrogate arg refuses",
+    );
+  }
+});
+
+test("round-15d: validator refuses surrogate id/baseCommit/computedOver and group entries", () => {
+  const good = buildPartitionRecord(waveArgs({ id: "p-15d2" }), [filed("f1")], "f1").record;
+  assert.equal(validatePartitionRecord(good).ok, true, "non-vacuity: clean record validates");
+  for (const bad of [
+    { ...good, id: SURR15D },
+    { ...good, baseCommit: SURR15D },
+    { ...good, computedOverRecordId: SURR15D },
+    { ...good, groups: [{ members: [SURR15D], scope: ["src/a.ts"] }] },
+    { ...good, groups: [{ members: ["f1"], scope: [SURR15D] }] },
+  ]) {
+    assert.equal(validatePartitionRecord(bad as never).ok, false, `surrogate refuses: ${JSON.stringify(bad).slice(0, 90)}`);
+  }
+});
