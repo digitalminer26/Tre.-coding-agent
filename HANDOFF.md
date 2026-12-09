@@ -1,3 +1,60 @@
+## 2026-12-09 — round-15c independent parallel audit: 2 MAJOR + 9 MINOR confirmed & fixed — HEAD after fixes (gate-verified before commit; docs/22 "Round-15c" is the full record)
+
+Fresh-context 3-endpoint READ-ONLY audit (parallel-delegation skill,
+`.tre/delegation/audit-recent/`): terra on classifier+policy,
+muse-ember-1.1:free on escapes.ts, local qwen then muse-ember (resume)
+on canon/intake/snapshot. Every claimed finding was independently
+re-probed by the orchestrator against the prebuilt dist before any fix;
+probes/verdicts retained in the coordination dir.
+
+**Fixed (each regression-pinned; 3 prior pins amended in-test with
+rationale):**
+- **escapes E-1 MAJOR** — sparse `paths` holes skipped by
+  `Array.prototype.every` passed both doors in memory (wire spelling
+  refused): `denseNonEmptyStrings` at validate + mint doors.
+- **escapes E-2 MAJOR** — divergent duplicate escape id: entry =
+  first copy, but all THREE matching paths (openEscapeAt index,
+  legacy loop, foldDoorMatchInner) resolved against the LAST copy;
+  a resolution matching only the second copy closed CLEAN
+  (`needsOwner=false`). All three now first-copy; divergent
+  duplicates are BLOCKING integrity faults (identical redelivery
+  stays the cycle-2 no-op).
+- **escapes E-3/E-4/E-5 MINOR** — act doors: non-string note minted
+  a dead act; non-ULID effect ids / bare `tty:` / numeric
+  `sessionRef` minted unpairable; foreign-episode escape misreported
+  `escape-consumed`. All screened (cycle-21 hostile-note pin updated:
+  the type screen now refuses before digestOf).
+- **E-6 + C-1/C-2 MINOR** — ts/cycle outside the canonical domain
+  (1e21, 2^53, 1e-7) passed shape doors the digest funnel refused;
+  authorize builders leaked raw CanonError (dead `non-canonical`
+  code). Canonical screens at escapes/snapshot validators + authorize
+  builders (`AuthorizationArgsError("non-canonical")`). Pins updated:
+  G5P-R3-2 (validator refuses 1e-7; replay refuses at the validator).
+- **C-3 MINOR (docs)** — empty-union "unreachable by construction"
+  scoped to the authorization flow (pure functions CAN produce it).
+- **C-4 MINOR** — wire-fault updates deduped by id suppressed the
+  second record's fault; now per-record (G5P-R3-F3(d) pin amended).
+- **boundary B-2 MINOR** — percent-encoded relative ESM specs decode
+  in the loader but not the classifier: decode arm added (malformed
+  % fails closed A1), live-pinned; policy still rejects `%` (ledger
+  3→4 deliberate).
+- **boundary B-1 MAJOR claim → documented residual** — bare-package
+  node_modules resolution is deliberately NOT modeled by the
+  classifier (pre-existing accepted residual in a code comment):
+  a package main symlinked onto the island passes both layers
+  (live-probed). Now stated in docs/22's composed-guarantee
+  paragraph; the shipped tree has no such package. Closing it is a
+  future-round decision, not a silent widening.
+
+**Verified clean (auditors):** canon bounds/domain (cycles 11–18
+hold), intake provenance-by-construction, PTA-1 belt/posture split
+(all escape findings are malformed-PLAIN — the band PTA-1 keeps
+binding), exemption ledger, isBuiltin pin, fold verdicts.
+
+**NEXT unchanged:** fresh auditor CLEAN×2 on the new HEAD (the count
+restarts on every fix round — this HEAD included), escape-fold
+cycle-18, then step 6 (`escape-gate.ts`).
+
 ## 2026-12-09 — partition boundary arc: cycle-22 PTA-1 + owner audit rounds 14→15 LANDED — HEAD `c2e5dda` (pushed, remote == HEAD; suite 3978 pass / 0 fail / 14 skips)
 
 This entry closes the HANDOFF gap between `b85a2c6` (12-07, entry below)
@@ -39,8 +96,8 @@ mutation batteries. Chain:
 **Convergence status:** partition-boundary suite 37/37 at `c2e5dda`;
 no CLEAN×2 claimed for the round-14h/15 HEAD — the auditor CLEAN×2
 count restarts there and must be re-earned on byte-identical HEADs.
-Escape-fold step-5 convergence (cycle-18 CLEAN×2, from the entry below
-above) also remains open.
+Escape-fold step-5 convergence (cycle-18 CLEAN×2, from the entry
+below) also remains open.
 
 **NEXT:** (1) next independent auditor round on the current HEAD
 (partition intake/classifier/policy) — CLEAN×2 required; (2) escape

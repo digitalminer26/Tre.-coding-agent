@@ -3245,10 +3245,14 @@ test("gr-i cycle-21: a throwing getter on the CALLER carriers (env/fields) never
   //     refusal (the hostile value is never interpolated).
   const prefix0 = escapeAtCycle1();
   const hostileNote = { get a() { throw RAW; } };
+  // Round-15c audit E-3: a non-string note now refuses at the type
+  // screen (bad-field) BEFORE digestOf — the trap never runs, which
+  // is strictly stronger than the backstop this pin formerly proved
+  // (the raw value still never escapes; the refusal is contractual).
   assert.throws(
     () => constructResolutionAct({ id: ulid("AC91"), ts: 601, episodeId: EP, channel: TTY, sessionRef: null }, RES1, { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, note: hostileNote as unknown as string }, prefix0),
-    (e: unknown) => e instanceof EscapeArgsError && e.code === "prefix-unscannable" && /raw non-refusal/.test((e as Error).message),
-    "a trap inside digestOf(note) is backstopped into EscapeArgsError",
+    (e: unknown) => e instanceof EscapeArgsError && e.code === "bad-field",
+    "a non-string (hostile-object) note refuses at the type screen — the trap never runs (E-3)",
   );
   // (6) Guarded prefix-field reads: an owner-act prefix record whose
   //     `op` getter throws makes the consumed-check UNKNOWABLE —
@@ -3263,4 +3267,131 @@ test("gr-i cycle-21: a throwing getter on the CALLER carriers (env/fields) never
   // Non-vacuity: clean doors still mint (the guard is transparent).
   const esc = buildEscapeEvent({ id: ulid("E5E9"), ts: 610, episodeId: EP }, goodF, prefix0);
   assert.equal(esc.kind, "scope-escape");
+});
+
+/* ================= round-15c audit findings E-1..E-6 =================
+ * Independent parallel audit (2026-12-09, audit-recent): plain-but-
+ * malformed carriers spending the contract band PTA-1 keeps binding.
+ * Each vector names its finding; every fix is regression-pinned here
+ * so reverting it fails this block. */
+
+test("round-15c E-1: sparse paths holes refuse at BOTH paths doors (validate + mint)", () => {
+  const base = escapeAtCycle1()[0]!;
+  const sparseAll = { ...base, paths: new Array(2) as string[] };
+  const sparseMix = { ...base, paths: ["a", , "b"] as unknown as string[] };
+  for (const bad of [sparseAll, sparseMix]) {
+    const v = validateEscapeRecord(bad);
+    assert.equal(v.ok, false, `sparse paths must refuse: ${v.errors.join("|")}`);
+    assert.ok(v.errors.some((e) => /paths entries/.test(e)));
+  }
+  // The wire spelling (holes → null over JSON) refused all along —
+  // the doors now AGREE in memory and on the wire.
+  const wire = JSON.parse(JSON.stringify(sparseAll)) as unknown;
+  assert.equal(validateEscapeRecord(wire).ok, false);
+  // Mint door: a sparse paths field refuses instead of minting a
+  // self-invalid record.
+  const env = { id: ulid("E5F1"), ts: 700, episodeId: EP };
+  assert.throws(
+    () => buildEscapeEvent(env, { cycle: 1, taskId: TASK_A, authId: AUTH_A, evidenceRef: "ev", paths: new Array(2) as unknown as string[] }, []),
+    (e: unknown) => e instanceof EscapeArgsError && (e as EscapeArgsError).code === "bad-field",
+    "sparse paths refuse at the mint door",
+  );
+  // Non-vacuity: dense valid paths still pass both doors.
+  assert.equal(validateEscapeRecord(base).ok, true);
+  const minted = buildEscapeEvent(env, { cycle: 1, taskId: TASK_A, authId: AUTH_A, evidenceRef: "ev", paths: ["../x.ts"] }, []);
+  assert.equal(validateEscapeRecord(minted).ok, true);
+});
+
+test("round-15c E-2: divergent duplicate escape id blocks; identical redelivery stays a no-op", () => {
+  const rec = resolutionRecord();
+  const escA = escapeAtCycle1()[0]!;
+  const escB = { ...escA, taskId: "01TASKBBBBBBBBBBBBBBBB1" };
+  const resSecond = { ...rec, taskId: escB.taskId };
+  // A resolution matching only the SECOND (divergent) copy must NOT
+  // close the episode: the door resolves against the FIRST copy (the
+  // state entry's), and the divergence is a BLOCKING fault.
+  const divergent = [escA, escB, resSecond, resolutionAct(resSecond, ACT_R1)];
+  const f = foldEscapeStates(divergent, EP, OI);
+  assert.equal(f.escapes.length, 1, "one entry per escape id");
+  assert.equal(f.escapes[0]!.state, "open", "a resolution matching only the divergent copy never consumes");
+  assert.ok(f.integrityFaults.some((x) => /different contents/.test(x.reason)), `divergent duplicate is blocking: ${JSON.stringify(f.integrityFaults)}`);
+  assert.equal(boundaryNeedsOwner(divergent, EP, OI), true, "verdict blocks on the divergent duplicate");
+  // Mint doors resolve against the first copy too: an act builder
+  // call naming the second copy's taskId refuses at matching.
+  assert.throws(
+    () => constructResolutionAct({ id: ulid("ACF1"), ts: 710, episodeId: EP, channel: TTY, sessionRef: null }, RES1, { escapeId: ESC1, taskId: escB.taskId, decision: "accepted-widen", authId: AUTH_A, note: "n" }, [escA, escB]),
+    (e: unknown) => e instanceof EscapeArgsError && /taskId/.test((e as Error).message),
+    "builder matching sees the first copy",
+  );
+  // Identical redelivery: error report only, NO fault, the one legal
+  // consumption still applies (the cycle-2 pin, unchanged).
+  const identical = [...escapeAtCycle1(), ...escapeAtCycle1(), rec, resolutionAct(rec, ACT_R1)];
+  const f2 = foldEscapeStates(identical, EP, OI);
+  assert.equal(f2.escapes[0]!.state, "resolved", "identical redelivery: the single consumption stands");
+  assert.equal(f2.integrityFaults.length, 0, "identical redelivery is an error report, not a fault");
+});
+
+test("round-15c E-3/E-4/E-5: act mint doors screen note type, effect-id ULID, channel shape, sessionRef type, foreign escape", () => {
+  const prefix0 = escapeAtCycle1();
+  const env = { id: ulid("ACF2"), ts: 720, episodeId: EP, channel: TTY, sessionRef: null };
+  const fields = { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, note: "n" };
+  // E-3: a non-string note refuses bad-field at the act door (it
+  // previously minted a noteDigest binding no record could pair).
+  for (const badNote of [42, { x: 1 }, [1], null] as unknown[]) {
+    assert.throws(
+      () => constructResolutionAct(env, RES1, { ...fields, note: badNote as string }, prefix0),
+      (e: unknown) => e instanceof EscapeArgsError && (e as EscapeArgsError).code === "bad-field" && /note must be a string/.test((e as Error).message),
+      `non-string note ${JSON.stringify(badNote)} refuses`,
+    );
+  }
+  // E-4(a): a non-ULID effect id refuses (no legal record can carry it).
+  assert.throws(
+    () => constructResolutionAct(env, "bogus-non-ulid", fields, prefix0),
+    (e: unknown) => e instanceof EscapeArgsError && (e as EscapeArgsError).code === "bad-field",
+    "non-ULID effect id refuses",
+  );
+  assert.throws(
+    () => constructWaiverAct({ ...env, id: ulid("ACF3") }, "not-a-ulid", ESC1, prefix0),
+    (e: unknown) => e instanceof EscapeArgsError && (e as EscapeArgsError).code === "bad-field",
+    "non-ULID waiver effect id refuses",
+  );
+  // E-4(b): sessionRef must be string|null.
+  assert.throws(
+    () => constructResolutionAct({ ...env, sessionRef: 42 as unknown as string }, RES1, fields, prefix0),
+    (e: unknown) => e instanceof EscapeArgsError && (e as EscapeArgsError).code === "bad-envelope",
+    "numeric sessionRef refuses",
+  );
+  // E-4(c): bare "tty:" (empty device) refuses the owner shape door.
+  assert.throws(
+    () => constructResolutionAct({ ...env, channel: "tty:" }, RES1, fields, prefix0),
+    (e: unknown) => e instanceof EscapeArgsError && (e as EscapeArgsError).code === "bad-envelope",
+    "bare tty: channel refuses",
+  );
+  // E-5: an escape of ANOTHER episode is unknown here, not consumed.
+  const foreign = [{ ...escapeAtCycle1()[0]!, episodeId: "ep-2" }];
+  assert.throws(
+    () => constructResolutionAct(env, RES1, fields, foreign),
+    (e: unknown) => e instanceof EscapeArgsError && (e as EscapeArgsError).code === "escape-unknown",
+    "foreign-episode escape reports escape-unknown",
+  );
+  // Non-vacuity: the clean call still mints.
+  const act = constructResolutionAct(env, RES1, fields, prefix0);
+  assert.equal(act.op, "scope-escape-resolution");
+});
+
+test("round-15c E-6: ts/cycle outside the canonical domain refuse at the shape doors", () => {
+  const base = escapeAtCycle1()[0]!;
+  for (const badTs of [1e21, 2 ** 53, 1e-7]) {
+    const v = validateEscapeRecord({ ...base, ts: badTs });
+    assert.equal(v.ok, false, `ts=${badTs} refuses the canonical screen`);
+    assert.ok(v.errors.some((e) => /canonical domain/.test(e)), v.errors.join("|"));
+  }
+  assert.equal(validateEscapeRecord({ ...base, cycle: 2 ** 53 }).ok, false, "cycle=2^53 refuses");
+  assert.equal(validateEscapeRecord(base).ok, true, "non-vacuity: the valid fixture still passes");
+  // Mint door agrees.
+  assert.throws(
+    () => buildEscapeEvent({ id: ulid("E5F2"), ts: 1e21, episodeId: EP }, { cycle: 1, taskId: TASK_A, authId: AUTH_A, evidenceRef: "ev", paths: ["../x.ts"] }, []),
+    (e: unknown) => e instanceof EscapeArgsError && (e as EscapeArgsError).code === "bad-envelope",
+    "uncanonicalizable ts refuses at the mint door",
+  );
 });

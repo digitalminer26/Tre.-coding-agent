@@ -1129,6 +1129,22 @@ classifier's job. The shipped guarantee is composed:
 shape policy AND classifier resolution tests, both green, or the
 boundary is not pinned. Neither layer subsumes the other.
 
+Round-15c audit B-1 (2026-12-09) — RESIDUAL made explicit in this
+paragraph (it was previously only in a classifier code comment): the
+classifier does NO bare-package node_modules resolution. A bare
+specifier (`stealth`) whose installed package's main file is a
+symlink onto the island passes BOTH layers today (policy allows the
+shape; classifier answers by name only) while Node loads island
+bytes — live-probed (audit-recent probe). The shipped tree has no
+such package (every bare ref resolves to a real npm dependency with
+no symlinked targets), and adding one is a visible lockfile/review
+event — but the composed guarantee must not be read as covering
+bare-package resolution. Closing it (resolve bare specs via
+Node-compatible package resolution from the importer, or pin the
+allowed bare set + targets) is a future round; until then this is
+the stated residual, alongside the D-12.6/D-12.7 runtime-aliasing
+limits below.
+
 EXEMPTIONS (audit F1 — the file-wide-blanket class is closed): a
 spec-less ref is permitted only as a (file, kind) ledger entry with a
 PINNED EXACT COUNT — kinds `nonliteral` / `eval` / `droppedWrite`.
@@ -1164,3 +1180,92 @@ accepted documented limits.
 Suite after 15: partition-boundary 37/37; full suite 3978 pass /
 0 fail (14 pre-existing skips). Convergence loop: the ×2 CLEAN count
 restarts on the round-15 commit.
+
+## Round-15c (2026-12-09, independent parallel audit) — findings + fixes
+
+A fresh-context 3-endpoint READ-ONLY audit of the recent arc
+(`b85a2c6..7d2ffac`: cycle-22 PTA-1, rounds 14–15) — terra
+(classifier+policy), muse-ember-1.1:free (escapes), local qwen
+(canon/intake/snapshot; relaunched on muse-ember after the local
+endpoint stalled). Every finding was independently re-probed by the
+orchestrator against the shipped dist before fixing; probes retained
+under `.tre/delegation/audit-recent/probes/`. Verdicts:
+`.tre/delegation/audit-recent/logs/{boundary,escapes,canon}.status`.
+
+CONFIRMED + FIXED (each regression-pinned in its suite; two prior
+pins deliberately amended in-test with rationale):
+- escapes E-1 (MAJOR): sparse `paths` holes skipped by
+  `Array.prototype.every` passed both paths doors in memory while
+  the JSON-transport spelling refused — verdict depended on
+  spelling; the mint door produced self-invalid records. Fixed:
+  `denseNonEmptyStrings` (indexed `in` test, the checkerFaults
+  sparse precedent) at both doors.
+- escapes E-2 (MAJOR): a DIVERGENT duplicate scope-escape id opened
+  one entry (first copy) with a plain error, while all three
+  matching implementations (openEscapeAt index path, its legacy
+  loop, foldDoorMatchInner) resolved against the LAST copy — a
+  resolution matching only the second copy closed the episode
+  CLEAN (`needsOwner=false`) on an identity the entry never
+  carried. Fixed at all three sites (first-copy resolution) + the
+  divergent duplicate is now a BLOCKING integrity fault (the
+  privileged rule; identical redelivery stays a no-op, cycle-2 pin
+  unchanged).
+- escapes E-3/E-4/E-5 (MINOR): non-string `note` minted a dead act
+  (digestOf(42) pairs with no record); non-ULID effect ids, bare
+  `tty:` channel and numeric `sessionRef` minted unpairable acts;
+  a foreign-episode escape reported `escape-consumed` instead of
+  unknown. Fixed at the act doors (string note, ULID effect ids,
+  owner-authority channel shape + sessionRef type in
+  requireFreshAct, episode-filtered fallback find).
+- escapes E-6 (MINOR) + canon C-1/C-2 (MINOR): ts/cycle outside the
+  tre-canonical-json/1 domain (1e21, 2^53, 1e-7) passed the shape
+  doors while the digest funnel refused them — the validator door
+  was WIDER than the ledger encoding, and authorize's builders let
+  a raw CanonError escape the named-error contract (the declared
+  `non-canonical` code was dead). Fixed: canonical-domain screens
+  (canonicalValueToken / canonicalValue) at the escapes doors and
+  mint doors, snapshot's validatePartitionRecordInner (ts + cycle
+  + episodeId lone-surrogate), and authorize's builders mapping
+  CanonError → AuthorizationArgsError("non-canonical"). Pins
+  updated: G5P-R3-2 (validator now refuses 1e-7 at the door; replay
+  refuses at the validator message), cycle-21 hostile-note vector
+  (type screen refuses before digestOf — stronger than the
+  backstop it replaces).
+- canon C-3 (MINOR, docs): "empty-union trap unreachable by
+  construction" held only through revalidateAndAuthorize; the
+  exported pure functions CAN produce the empty concrete union.
+  Headers in scope.ts/authorize.ts scoped accordingly.
+- canon C-4 (MINOR): snapshotPrefix deduped wire-fault
+  audit-finding-updates by id — the second distinct malformed
+  update vanished from the refusal. Now per-record (the duplicate
+  id refuses separately via findDuplicateRecordId). Pin G5P-R3-F3(d)
+  amended deliberately.
+- boundary B-2 (MINOR, classifier): percent-encoded relative ESM
+  specs are decoded by the loader (`./alias%2ejs` loads
+  `./alias.js`) but the relative branch tested the raw name. Fixed:
+  decodeURIComponent arm (malformed % fails closed, A1); the
+  round-15 policy already rejects `%` by shape — classifier
+  completeness, no widening. Live-pinned in the F-norm block
+  (ledger nonliteral count 3→4, deliberate amendment).
+- boundary B-1 (MAJOR claim, RESIDUAL documented): bare package
+  names resolve through node_modules in Node, but the classifier
+  deliberately does no bare-package resolution — a package whose
+  main file is a symlink onto the island passes BOTH layers
+  (live-probed: `bare policy: true`, `bare classifier: false`,
+  `bare require resolves island: true`). This was already the
+  documented accepted residual in a classifier code comment
+  ("no node_modules resolution here"); round-15c states it in the
+  composed-guarantee paragraph above so a green pair of gates is
+  never read as covering bare-package resolution. The shipped tree
+  has no such package. Closing it (Node-compatible bare resolution
+  from the importer, or pinning allowed bare targets) is a future
+  round — NOT silently widened here.
+
+Also verified clean by the auditors (no fix): canon domain/bounds
+(cycles 11–18 hold on plain inputs: O(1) pre-cap refusals, bigint
+conversion-free refusal, exact 2^53 boundaries), intake
+provenance-by-construction (forged error classes never pass
+through), the PTA-1 belt/posture split (every confirmed escape
+finding is in the malformed-plain band PTA-1 keeps binding), fold
+verdicts on plain prefixes, depth/laundering fences, exemption
+ledger drift both directions, isBuiltin pin.

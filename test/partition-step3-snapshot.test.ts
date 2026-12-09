@@ -816,7 +816,13 @@ test("G5P-R3-2: a non-canonicalizable standing record returns an integrity failu
   const p = buildPartitionRecord(waveArgs({ id: "p-exp" }), [filed("f1")], "f1").record;
   const log: PrefixRecord[] = [filed("f1"), p];
   const expTs = { ...p, ts: 1e-7 } as typeof p;
-  assert.deepEqual(validatePartitionRecord(expTs), { ok: true, errors: [] }, "1e-7 is finite — envelope validation alone lets it through");
+  // Round-15c audit C-1 (2026-12-09): the validator now applies the
+  // construction screen (canonical domain) — it REFUSES 1e-7 here
+  // instead of letting it through to fail at the digest funnel. The
+  // disagreement this pin formerly encoded (validator wider than
+  // builder) was C-1's defect; replay still never throws, below.
+  assert.equal(validatePartitionRecord(expTs).ok, false, "1e-7 is outside the canonical domain — the validator refuses it at the door (C-1)");
+  assert.ok(validatePartitionRecord(expTs).errors.some((e) => /canonical domain/.test(e)));
 
   let positional: ReplayCheck | undefined;
   assert.doesNotThrow(() => {
@@ -824,14 +830,16 @@ test("G5P-R3-2: a non-canonicalizable standing record returns an integrity failu
   }, "positional fence digest must not throw");
   assert.equal(positional!.ok, false);
   assert.equal(positional!.digestMatches, false);
-  assert.match(positional!.errors.join(" "), /cannot be canonicalized/);
+  // C-1: replay now refuses at the VALIDATOR (canonical-domain) —
+  // the digest funnel is never reached for this record.
+  assert.match(positional!.errors.join(" "), /not a valid snapshot: ts must be finite and in the canonical domain/);
 
   let detached: ReplayCheck | undefined;
   assert.doesNotThrow(() => {
     detached = recomputeForReplay(expTs, log, { requirePredecessor: false });
   }, "detached rebuild digest must not throw");
   assert.equal(detached!.ok, false);
-  assert.match(detached!.errors.join(" "), /cannot be canonicalized/);
+  assert.match(detached!.errors.join(" "), /not a valid snapshot: ts must be finite and in the canonical domain/);
 });
 
 /* =================== G5P-R3 round-3 fixes =========================== */
@@ -904,10 +912,13 @@ test("G5P-R3-F3: wire-fault updates are malformed integrity faults, never silent
     computeMembership([filed("f-open"), noTarget]).malformed.map((e) => [e.id, e.reason]),
     [["u-null", "ghost-finding-id"]],
   );
-  // (d) first-occurrence only: a transport redelivery of the SAME bad
-  // record reports once (mirrors the duplicate-filing posture).
+  // (d) per-RECORD reporting (round-15c audit C-4, 2026-12-09 —
+  // supersedes the first-occurrence pin): two malformed updates
+  // sharing one id each report their own fault. "Reported never
+  // silent" is per-record; the duplicate id itself refuses
+  // separately via findDuplicateRecordId in build/replay.
   const m4 = computeMembership([filed("f-open"), ghost, ghost]);
-  assert.equal(m4.malformed.length, 1, "one fault, one report — redeliveries stay inert");
+  assert.equal(m4.malformed.length, 2, "one fault per record — no id-dedup suppression (C-4)");
   // (e) routine closures over FILED findings are untouched.
   const m5 = computeMembership([filed("f-a"), filed("f-b"), closedUpd("u-ok", "f-a")]);
   assert.deepEqual(m5.memberIds, ["f-b"]);
@@ -1174,4 +1185,34 @@ test("audit F2: a refused carrier with a HOSTILE anchor stays a per-record refus
   assert.deepEqual(m.memberIds, ["f-f2-good"],
     "F2: a hostile getter on a REFUSED field cannot cancel other findings' membership");
   assert.equal(anchorTouches, 0, "F2: the anchor getter was never reached — the verdict was decided without it");
+});
+
+/* ============== round-15c audit findings C-1 / C-4 ==============
+ * C-1: validatePartitionRecord must agree with construction (the
+ * canonical-domain screen checkArgs applies) — ts=1e21 / cycle=2^53 /
+ * lone-surrogate episodeId previously validated ok while the digest
+ * funnel refused them. C-4: wire-fault audit-finding-updates report
+ * per RECORD — two malformed updates sharing one id each report. */
+
+test("round-15c C-1: validatePartitionRecord refuses uncanonicalizable ts/cycle/episodeId", () => {
+  const good = buildPartitionRecord(waveArgs({ id: "p-c1" }), [filed("f1")], "f1").record;
+  assert.equal(validatePartitionRecord(good).ok, true, "non-vacuity: the clean record validates");
+  for (const bad of [
+    { ...good, ts: 1e21 },
+    { ...good, ts: 2 ** 53 },
+    { ...good, cycle: 2 ** 53 },
+    { ...good, episodeId: "bad\ud800id" },
+  ]) {
+    const v = validatePartitionRecord(bad as never);
+    assert.equal(v.ok, false, `must refuse: ${JSON.stringify(bad).slice(0, 80)} — ${v.errors.join("|")}`);
+  }
+});
+
+test("round-15c C-4: two malformed updates sharing one id report two faults (per-record)", () => {
+  const m = computeMembership([
+    closedUpd("u1", "ghost-1", "closed"),
+    closedUpd("u1", "ghost-2", "closed"),
+  ]);
+  assert.equal(m.malformed.filter((f) => f.id === "u1").length, 2,
+    `each wire-fault update reports its own fault: ${JSON.stringify(m.malformed)}`);
 });

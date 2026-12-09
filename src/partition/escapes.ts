@@ -113,7 +113,7 @@
  * filesystem truth and lives at the append door / G3, never in the
  * pure fold. Ids and timestamps arrive in args (supervisor-minted).
  */
-import { digestOf, CanonError, canonicalValue, sha256Hex, safeIsInstance, safeIsArray } from "./canon.js";
+import { digestOf, CanonError, canonicalValue, canonicalValueToken, sha256Hex, safeIsInstance, safeIsArray } from "./canon.js";
 import { ownerActPayloadDigest, OWNER_ACT_DIGEST_VERSION } from "./authorize.js";
 import type { AuthorizePrefixRecord } from "./authorize.js";
 import { ENVELOPE_SCHEMA, ESCAPE_DECISION_CLOSED_SET, isUlid, isSha256Hex } from "../findings/records.js";
@@ -228,6 +228,45 @@ const ESCAPE_WIRE_FIELDS: readonly string[] = Object.freeze([
 ]);
 
 /**
+ * Dense non-empty-strings check for the `paths` evidence array
+ * (round-15c audit E-1): `Array.prototype.every` SKIPS sparse holes,
+ * so `[,,]` passed both `paths` doors as valid in memory — while the
+ * SAME record over the PTA-1 JSON transport (holes become `null`) was
+ * correctly refused, and `buildEscapeEvent` minted a record that only
+ * became malformed after serialization. The indexed `in` test is the
+ * only way a hole reaches the check (the checkerFaults sparse-slot
+ * precedent, audit-5c4 R2): a hole is not a string.
+ */
+function denseNonEmptyStrings(v: readonly unknown[]): boolean {
+  for (let i = 0; i < v.length; i++) {
+    if (!(i in v)) return false;
+    const p = v[i];
+    if (typeof p !== "string" || p === "") return false;
+  }
+  return true;
+}
+
+/**
+ * Canonical-domain screen for envelope numbers (round-15c audit
+ * E-6/C-1 class): a finite ts/cycle can still be outside the
+ * `tre-canonical-json/1` closed form (1e21, 2^53, 1e-7) — the doors
+ * admitted such records while the digest funnel refused them, so
+ * the shape door was WIDER than the ledger encoding. Screened with
+ * the canonizer itself (the snapshot.ts G5P-R3 precedent): a value
+ * the canonicalizer refuses is a shape failure, reported — never a
+ * thrown CanonError out of a never-throws door.
+ */
+function canonicalNumber(v: unknown): boolean {
+  if (typeof v !== "number" || !Number.isFinite(v)) return false;
+  try {
+    canonicalValueToken(v);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Shape validation for the durable `scope-escape` event — the
  * never-throws door (the `validateDispatchAuthorizationRecord`
  * precedent). `paths` are OBSERVED out-of-scope paths (evidence,
@@ -264,16 +303,16 @@ function validateEscapeRecordInner(rec: unknown): { ok: boolean; errors: string[
   if (r.kind !== "scope-escape") errors.push(`kind must be "scope-escape", got ${String(r.kind)}`);
   if (r.schema !== ENVELOPE_SCHEMA) errors.push(`schema must be "${ENVELOPE_SCHEMA}"`);
   if (typeof r.id !== "string" || !isUlid(r.id)) errors.push(`id "${String(r.id)}" is not a conforming ULID`);
-  if (typeof r.ts !== "number" || !Number.isFinite(r.ts)) errors.push("ts must be a finite number");
+  if (!canonicalNumber(r.ts)) errors.push("ts must be a finite number in the canonical domain (round-15c E-6)");
   if (typeof r.episodeId !== "string" || r.episodeId === "") errors.push("episodeId is required");
-  if (typeof r.cycle !== "number" || !Number.isInteger(r.cycle) || r.cycle < 0) {
-    errors.push("cycle must be a non-negative integer");
+  if (typeof r.cycle !== "number" || !Number.isInteger(r.cycle) || r.cycle < 0 || !canonicalNumber(r.cycle)) {
+    errors.push("cycle must be a non-negative integer in the canonical domain (round-15c E-6)");
   }
   if (typeof r.taskId !== "string" || r.taskId === "") errors.push("taskId is required (the escape names the task that escaped)");
   if (typeof r.authId !== "string" || r.authId === "") errors.push("authId is required (the governing dispatch-authorization id)");
   if (!Array.isArray(r.paths) || r.paths.length === 0) {
     errors.push("paths must be a non-empty array (an escape with no observed path is not an escape)");
-  } else if (!r.paths.every((p) => typeof p === "string" && p !== "")) {
+  } else if (!denseNonEmptyStrings(r.paths)) {
     errors.push("paths entries must be non-empty strings");
   }
   if (typeof r.evidenceRef !== "string" || r.evidenceRef === "") errors.push("evidenceRef is required");
@@ -325,7 +364,7 @@ function resolutionShapeErrors(rec: object): string[] {
   if (r.kind !== "scope-escape-resolution") errors.push(`kind must be "scope-escape-resolution", got ${String(r.kind)}`);
   if (r.schema !== ENVELOPE_SCHEMA) errors.push(`schema must be "${ENVELOPE_SCHEMA}"`);
   if (typeof r.id !== "string" || !isUlid(r.id)) errors.push(`id "${String(r.id)}" is not a conforming ULID`);
-  if (typeof r.ts !== "number" || !Number.isFinite(r.ts)) errors.push("ts must be a finite number");
+  if (!canonicalNumber(r.ts)) errors.push("ts must be a finite number in the canonical domain (round-15c E-6)");
   if (typeof r.episodeId !== "string" || r.episodeId === "") errors.push("episodeId is required");
   if (typeof r.escapeId !== "string" || r.escapeId === "") errors.push("escapeId is required");
   if (typeof r.taskId !== "string" || r.taskId === "") errors.push("taskId is required (field-for-field with the escape record)");
@@ -559,7 +598,7 @@ function waiverShapeErrors(rec: object): string[] {
   if (r.kind !== "scope-escape-waiver") errors.push(`kind must be "scope-escape-waiver", got ${String(r.kind)}`);
   if (r.schema !== ENVELOPE_SCHEMA) errors.push(`schema must be "${ENVELOPE_SCHEMA}"`);
   if (typeof r.id !== "string" || !isUlid(r.id)) errors.push(`id "${String(r.id)}" is not a conforming ULID`);
-  if (typeof r.ts !== "number" || !Number.isFinite(r.ts)) errors.push("ts must be a finite number");
+  if (!canonicalNumber(r.ts)) errors.push("ts must be a finite number in the canonical domain (round-15c E-6)");
   if (typeof r.episodeId !== "string" || r.episodeId === "") errors.push("episodeId is required");
   if (typeof r.escapeId !== "string" || r.escapeId === "") errors.push("escapeId is required");
   if (!isOwnerAuthorityShape(r.authority)) {
@@ -711,7 +750,10 @@ export interface EscapeStateEntry {
   readonly state: EscapeObligationState;
   readonly resolvedBy: string | null;
   readonly waivedBy: string | null;
-  /** 0-based line of the escape event in the folded slice */
+  /** 0-based index into the fold's `escapes` array (round-15c audit
+   * E-7: NOT the absolute ledger line — foreign-episode and
+   * malformed records before it deflate it; `escapes[e.line] === e`
+   * is the only guaranteed reading) */
   readonly line: number;
 }
 
@@ -1529,7 +1571,15 @@ function openEscapeAt(upto: readonly EscapePrefixRecord[], escapeId: string | un
     if (pos === -1) return null;
     const cf = index.consumedFrom.get(escapeId);
     if (cf !== undefined && L >= cf) return null;
-    return index.records[pos] ?? null;
+    // Round-15c audit E-2: the FIRST occurrence inside `upto` is the
+    // copy the fold's state entry carries (duplicates change nothing);
+    // the last-position pick let a resolution matching the SECOND
+    // (divergent) copy consume the escape while the entry reported
+    // the first copy's identity — two sources of truth, fail-open.
+    // The first position below `pos` is the earliest recorded one.
+    const firstPos = positions.find((p) => p < L);
+    if (firstPos === undefined) return null;
+    return index.records[firstPos] ?? null;
   }
   let esc: EscapePrefixRecord | null = null;
   let consumed = false;
@@ -1540,7 +1590,10 @@ function openEscapeAt(upto: readonly EscapePrefixRecord[], escapeId: string | un
   let effById: Map<string, EscapePrefixRecord> | null = null;
   for (const r of upto) {
     if (r.kind === "scope-escape" && r.id === escapeId) {
-      esc = r;
+      // Round-15c audit E-2: FIRST copy wins — the copy the fold's
+      // state entry carries; later copies change nothing (and a
+      // divergent later copy is a blocking integrity fault below).
+      if (esc === null) esc = r;
     } else if (isPrivilegedConsumptionAct(r)) {
       // the pair consumes only when BOTH members are inside `upto`
       // AND the effect record targets THIS escapeId (a pair for a
@@ -1723,7 +1776,13 @@ function foldDoorMatchInner(ctx: FoldDoorContext, r: EscapePrefixRecord): { ok: 
       }
       if (pos !== -1) {
         const cf = ctx.index.consumedFrom.get(escapeId);
-        if (cf === undefined || L < cf) match = ctx.index.records[pos] ?? null;
+        if (cf === undefined || L < cf) {
+          // Round-15c audit E-2: the FIRST escape copy before this
+          // line is the match (the copy the fold's state entry
+          // carries) — the last-position pick is the fail-open above.
+          const firstPos = positions.find((p) => p < L);
+          match = firstPos === undefined ? null : (ctx.index.records[firstPos] ?? null);
+        }
       }
     }
   }
@@ -2485,6 +2544,11 @@ function foldEscapeStatesUnchecked(
     return updated;
   };
   const seenPrivileged = new Map<string, EscapePrefixRecord>();
+  // Round-15c audit E-2: the FIRST durable copy of each escape id (the
+  // copy the state entry carries) — a later copy with DIFFERENT
+  // contents is divergent (blocking, below); an identical redelivery
+  // is a no-op (§14.10.3, the privileged precedent).
+  const firstEscapeCopy = new Map<string, EscapePrefixRecord>();
   for (const r of live) {
     if (PRIVILEGED_ESCAPE_KIND_SET.has(r.kind)) {
       const previous = seenPrivileged.get(r.id);
@@ -2500,6 +2564,22 @@ function foldEscapeStatesUnchecked(
     if (r.kind === "scope-escape") {
       if (byEscape.has(r.id)) {
         errors.push(`scope-escape id "${r.id}" appears twice in the episode log (one record, one id) — the second copy changes nothing`);
+        // Round-15c audit E-2: a DIVERGENT second copy is NOT a mere
+        // error report — the two copies name different task/auth
+        // identities, and a matching door resolving against the
+        // second copy would close the episode on an identity the
+        // state entry never carried (fail-open). Divergent duplicate
+        // escapes join the privileged rule (F4 rule (c) scope): a
+        // BLOCKING integrity fault; the escape stays open and the
+        // verdict blocks. An identical redelivery stays a no-op
+        // error (§14.10.3 — the entry above, the cycle-2 pin).
+        const first = firstEscapeCopy.get(r.id);
+        if (first !== undefined) {
+          const firstDigest = digestOfCaller(first);
+          if (firstDigest === null || firstDigest !== digestOfCaller(r)) {
+            integrityFaults.push({ recordId: String(r.id), reason: `scope-escape id "${r.id}" appears twice with different contents (divergent duplicate — the matching door resolves against the first copy; a resolution matching only the second copy never consumes) — BLOCKING integrity fault (round-15c audit E-2)` });
+          }
+        }
         continue;
       }
       const shape = validateEscapeRecord(r);
@@ -2525,6 +2605,7 @@ function foldEscapeStatesUnchecked(
         line: entries.length,
       };
       entries.push(entry);
+      firstEscapeCopy.set(r.id, r);
       byEscape.set(r.id, entry);
       continue;
     }
@@ -3970,7 +4051,7 @@ export function buildEscapeEvent(
   const ts = demand(E, "ts", "envelope", "bad-envelope") as number;
   const episodeId = demand(E, "episodeId", "envelope", "bad-envelope") as string;
   if (!isUlid(id)) throw new EscapeArgsError("bad-envelope", `id "${id}" is not a conforming ULID`);
-  if (!Number.isFinite(ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number");
+  if (!canonicalNumber(ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number in the canonical domain");
   if (episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required");
   const readablePrefixView = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
   // audit-4c4 container-trap: an unscannable prefix answers NOTHING
@@ -3985,9 +4066,9 @@ export function buildEscapeEvent(
   const authId = demand(F, "authId", "fields", "bad-field");
   const evidenceRef = demand(F, "evidenceRef", "fields", "bad-field");
   const paths = demand(F, "paths", "fields", "bad-field");
-  if (!Number.isInteger(cycle) || (cycle as number) < 0) throw new EscapeArgsError("bad-field", "cycle must be a non-negative integer");
+  if (!Number.isInteger(cycle) || (cycle as number) < 0 || !canonicalNumber(cycle)) throw new EscapeArgsError("bad-field", "cycle must be a non-negative integer in the canonical domain");
   if (taskId === "" || authId === "" || evidenceRef === "") throw new EscapeArgsError("bad-field", "taskId/authId/evidenceRef are required non-empty strings");
-  if (!safeIsArray(paths) || paths.length === 0 || !paths.every((p) => typeof p === "string" && p !== "")) throw new EscapeArgsError("bad-field", "paths must be a non-empty array of non-empty strings");
+  if (!safeIsArray(paths) || paths.length === 0 || !denseNonEmptyStrings(paths)) throw new EscapeArgsError("bad-field", "paths must be a non-empty array of non-empty strings");
   const rec = {
     kind: "scope-escape" as const,
     schema: ENVELOPE_SCHEMA,
@@ -4072,7 +4153,7 @@ export function constructResolutionAct(
   // throw path — never a misleading "escape-unknown" on a carrier
   // the module could not read).
   if (readable.faulted) throw new EscapeArgsError("prefix-unscannable", `prefix container is unscannable (a hostile length/filter/indexed-read/iterator trap threw) — the act builder refuses to mint on evidence it cannot read (audit-4c4 container-trap; docs/11 §14.12.3 posture)`);
-  if (resolutionRecordId === "") throw new EscapeArgsError("bad-field", "resolutionRecordId is required (the act's single effect)");
+  if (resolutionRecordId === "" || !isUlid(resolutionRecordId)) throw new EscapeArgsError("bad-field", "resolutionRecordId is required and must be a conforming ULID (the act's single effect; round-15c audit E-4 — a non-ULID effect id can never name a legal record)");
   const eff = readable.records.find((r) => idEqGuarded(r, resolutionRecordId, "constructResolutionAct"));
   if (eff !== undefined) {
     if (!kindEqGuarded(eff, "scope-escape-resolution", "constructResolutionAct") || raw_episode_of(eff) !== episodeId) {
@@ -4098,10 +4179,17 @@ export function constructResolutionAct(
   const fAuthId = demand(F, "authId", "fields", "bad-field") as string;
   const note = demand(F, "note", "fields", "bad-field");
   if (!isEscapeDecision(decision)) throw new EscapeArgsError("bad-field", `decision "${typeof decision === "string" ? decision : String(typeof decision)}" is not in the closed enum`);
+  // Round-15c audit E-3: the note is bound by digest (schema:3721) —
+  // a NON-STRING note minted a dead act here (digestOf(42) pairs with
+  // no string-note record; buildResolutionRecord refuses the same
+  // note at ITS door). The two mint doors now agree: note is a string.
+  if (typeof note !== "string") throw new EscapeArgsError("bad-field", "note must be a string (its bytes are bound by noteDigest)");
   const epPrefix = readable.records.filter((r) => raw_episode_of(r) === episodeId);
   const open = openEscapeAt(epPrefix, escapeId, pairEscapeActs(epPrefix));
   if (open === null) {
-    const raw = readable.records.find((r) => kindEqGuarded(r, "scope-escape", "constructResolutionAct") && idEqGuarded(r, escapeId, "constructResolutionAct"));
+    // Round-15c audit E-5: the fallback find is episode-filtered —
+    // an escape of ANOTHER episode is unknown HERE, not consumed.
+    const raw = epPrefix.find((r) => kindEqGuarded(r, "scope-escape", "constructResolutionAct") && idEqGuarded(r, escapeId, "constructResolutionAct"));
     throw new EscapeArgsError(raw === undefined ? "escape-unknown" : "escape-consumed", raw === undefined ? `escapeId "${escapeId}" names no scope-escape record in the prefix` : `escapeId "${escapeId}" is already consumed (one act, one record)`);
   }
   if (fTaskId !== open.taskId) throw new EscapeArgsError("bad-field", `taskId "${String(fTaskId)}" != the escape's "${String(open.taskId)}"`);
@@ -4179,7 +4267,7 @@ export function constructWaiverAct(
   // throw path — never a misleading "escape-unknown" on a carrier
   // the module could not read).
   if (readable.faulted) throw new EscapeArgsError("prefix-unscannable", `prefix container is unscannable (a hostile length/filter/indexed-read/iterator trap threw) — the act builder refuses to mint on evidence it cannot read (audit-4c4 container-trap; docs/11 §14.12.3 posture)`);
-  if (waiverRecordId === "") throw new EscapeArgsError("bad-field", "waiverRecordId is required (the act's single effect)");
+  if (waiverRecordId === "" || !isUlid(waiverRecordId)) throw new EscapeArgsError("bad-field", "waiverRecordId is required and must be a conforming ULID (the act's single effect; round-15c audit E-4)");
   const eff = readable.records.find((r) => idEqGuarded(r, waiverRecordId, "constructWaiverAct"));
   if (eff !== undefined) {
     if (!kindEqGuarded(eff, "scope-escape-waiver", "constructWaiverAct") || raw_episode_of(eff) !== episodeId) {
@@ -4194,7 +4282,10 @@ export function constructWaiverAct(
   const epPrefix = readable.records.filter((r) => raw_episode_of(r) === episodeId);
   const open = openEscapeAt(epPrefix, escapeId, pairEscapeActs(epPrefix));
   if (open === null) {
-    const raw = readable.records.find((r) => kindEqGuarded(r, "scope-escape", "constructWaiverAct") && idEqGuarded(r, escapeId, "constructWaiverAct"));
+    // Round-15c audit E-5: episode-filtered fallback (see
+    // constructResolutionAct) — a foreign-episode escape is unknown
+    // here, not consumed.
+    const raw = epPrefix.find((r) => kindEqGuarded(r, "scope-escape", "constructWaiverAct") && idEqGuarded(r, escapeId, "constructWaiverAct"));
     throw new EscapeArgsError(raw === undefined ? "escape-unknown" : "escape-consumed", raw === undefined ? `escapeId "${escapeId}" names no scope-escape record in the prefix` : `escapeId "${escapeId}" is already consumed (one act, one record)`);
   }
   const payload: EscapeWaiverActPayload = { escapeId };
@@ -4243,7 +4334,7 @@ export function buildResolutionRecord(
   const ts = demand(E, "ts", "envelope", "bad-envelope") as number;
   const episodeId = demand(E, "episodeId", "envelope", "bad-envelope") as string;
   if (!isUlid(id)) throw new EscapeArgsError("bad-envelope", `id "${id}" is not a conforming ULID`);
-  if (!Number.isFinite(ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number");
+  if (!canonicalNumber(ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number in the canonical domain");
   if (episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required");
   const readablePrefixView = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
   // audit-4c4 container-trap: an unscannable prefix answers NOTHING
@@ -4297,7 +4388,7 @@ export function buildWaiverRecord(
   const ts = demand(E, "ts", "envelope", "bad-envelope") as number;
   const episodeId = demand(E, "episodeId", "envelope", "bad-envelope") as string;
   if (!isUlid(id)) throw new EscapeArgsError("bad-envelope", `id "${id}" is not a conforming ULID`);
-  if (!Number.isFinite(ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number");
+  if (!canonicalNumber(ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number in the canonical domain");
   if (episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required");
   const readablePrefixView = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
   // audit-4c4 container-trap: an unscannable prefix answers NOTHING
@@ -4332,9 +4423,19 @@ function requireFreshAct(envSnap: CarrierSnap, prefix: readonly EscapePrefixReco
   const episodeId = demand(envSnap, "episodeId", "envelope", "bad-envelope") as string;
   const channel = demand(envSnap, "channel", "envelope", "bad-envelope") as string;
   if (!isUlid(id)) throw new EscapeArgsError("bad-envelope", `act id "${id}" is not a conforming ULID`);
-  if (!Number.isFinite(ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number");
+  if (!canonicalNumber(ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number in the canonical domain");
   if (episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required");
   if (channel === "" || typeof channel !== "string" || !channel.startsWith("tty:")) throw new EscapeArgsError("bad-envelope", `channel "${typeof channel === "string" ? channel : String(typeof channel)}" is not a tty: confirmation channel`);
+  // Round-15c audit E-4: a bare "tty:" (empty device) passed the
+  // prefix screen above while the record door
+  // (isOwnerAuthorityShape) requires a non-empty device — the act
+  // could never pair. Same shape door, both builders.
+  if (!isOwnerAuthorityShape(channel)) throw new EscapeArgsError("bad-envelope", "channel is not a conforming owner-authority shape (tty:<device> with a non-empty device)");
+  // Round-15c audit E-4: sessionRef is `string | null` on the wire
+  // (records.ts) — a number minted as-is. Screened here so both act
+  // builders share the refusal.
+  const sessionRef = demand(envSnap, "sessionRef", "envelope", "bad-envelope");
+  if (sessionRef !== null && typeof sessionRef !== "string") throw new EscapeArgsError("bad-envelope", "sessionRef must be a string or null");
   // cycle-8 terra audit finding 2: the act builder hands in the
   // pass's scan so the carrier is touched ONCE (the envelope checks
   // above never touch the carrier).

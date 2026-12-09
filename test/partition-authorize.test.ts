@@ -709,3 +709,41 @@ test("groupIndex out of range / duplicate member throw as args faults (no record
     (e: unknown) => e instanceof AuthorizationArgsError && e.code === "duplicate-member",
   );
 });
+
+/* ============== round-15c audit finding C-2 ==============
+ * ts outside the canonical domain must refuse as the contractual
+ * AuthorizationArgsError("non-canonical") — never a raw CanonError
+ * out of the builder (the module's "a throw means no record, ever"
+ * named-error contract; the declared non-canonical code now has
+ * its producer). */
+
+test("round-15c C-2: uncanonicalizable ts refuses non-canonical at every builder; validator agrees", () => {
+  const fields = {
+    id: AUTH_ID_A, ts: 1e21, episodeId: "ep-1", snapshotId: "snap-1",
+    groupIndex: 0, retainedFindings: ["f1"], effectiveScope: ["src"],
+  };
+  assert.throws(
+    () => constructDispatchAuthorization(fields),
+    (e: unknown) => e instanceof AuthorizationArgsError && e.code === "non-canonical",
+    "constructDispatchAuthorization refuses ts=1e21 as non-canonical (not raw CanonError)",
+  );
+  assert.throws(
+    () => revalidateAndAuthorize({ ...AUTH_ARGS(), ts: 2 ** 53 }, PREFIX_OPEN),
+    (e: unknown) => e instanceof AuthorizationArgsError && e.code === "non-canonical",
+    "revalidateAndAuthorize refuses ts=2^53 as non-canonical",
+  );
+  assert.throws(
+    () => dropDispatchAuthorization({ id: ACT_ID_1, ts: 1e-7, episodeId: "ep-1", channel: "tty:x", sessionRef: null }, AUTH_ID_A, PREFIX_OPEN),
+    (e: unknown) => e instanceof AuthorizationArgsError && e.code === "non-canonical",
+    "the drop act builder refuses ts=1e-7 as non-canonical",
+  );
+  // The never-throws validator door agrees (a record the builder
+  // refuses cannot validate either). A genuinely-valid record comes
+  // from the builder itself (the authRec fixtures carry no schema).
+  const rec = constructDispatchAuthorization({
+    id: AUTH_ID_B, ts: 1700, episodeId: "ep-1", snapshotId: "snap-1",
+    groupIndex: 0, retainedFindings: ["f1"], effectiveScope: ["src"],
+  });
+  assert.equal(validateDispatchAuthorizationRecord(rec).ok, true, "non-vacuity: clean record validates");
+  assert.equal(validateDispatchAuthorizationRecord({ ...rec, ts: 1e21 }).ok, false, "ts=1e21 refuses at the validator");
+});

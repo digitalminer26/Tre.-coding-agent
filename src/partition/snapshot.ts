@@ -93,7 +93,7 @@
  * `appendWaveStart`, and even it reaches the log through the injected
  * `S5LogLike` seam, not through fs.
  */
-import { CanonError, canonicalValueToken, digestOf, safeIsArray, safeIsInstance, isPlainObjectCarrier, describeThrownValue } from "./canon.js";
+import { CanonError, canonicalValue, canonicalValueToken, digestOf, safeIsArray, safeIsInstance, isPlainObjectCarrier, describeThrownValue } from "./canon.js";
 import { buildGroups, type GroupableFinding } from "./groups.js";
 import { validateScopeRef, validateScopeRefs } from "./scope.js";
 import {
@@ -393,7 +393,6 @@ function snapshotPrefix(prefix: readonly PrefixRecord[], faults: MalformedFault[
   // read — a trap on a later carrier cannot erase it.
   const snap: Snap[] = [];
   const filedSoFar = new Set<string>();
-  const updateBadSeen = new Set<string>();
   for (const r of prefix) {
     const kind = r.kind;
     if (kind === "audit-finding") {
@@ -408,10 +407,12 @@ function snapshotPrefix(prefix: readonly PrefixRecord[], faults: MalformedFault[
       const ghost = !(typeof findingId === "string" && filedSoFar.has(findingId));
       const badTo = !isClosedUpdateTo(to);
       if (ghost || badTo) {
-        if (typeof id !== "string" || !updateBadSeen.has(id)) {
-          if (typeof id === "string") updateBadSeen.add(id);
-          faults.push({ id: typeof id === "string" ? id : String(id), reason: ghost ? "ghost-finding-id" : "unknown-update-to" });
-        }
+        // Round-15c audit C-4: reported per RECORD, never deduped by
+        // update id — two distinct malformed updates sharing one id
+        // each report their own fault ("reported never silent" is
+        // per-record; the duplicate id itself refuses separately via
+        // findDuplicateRecordId in build/replay).
+        faults.push({ id: typeof id === "string" ? id : String(id), reason: ghost ? "ghost-finding-id" : "unknown-update-to" });
       }
     } else {
       snap.push({ kind, id: undefined, findingId: undefined, to: undefined, route: undefined, scopeRefs: undefined, affectedNorm: undefined });
@@ -1246,6 +1247,20 @@ export function validatePartitionRecord(rec: PartitionRecord): { ok: boolean; er
   }
 }
 
+/** Canonical-domain boolean screen (round-15c audit C-1): true iff
+ * the canonizer accepts the value — the same screen checkArgs
+ * applies at construction, as a reported wire fault here. Uses the
+ * full value path (canonicalValueToken is number-only; the string
+ * arm screens lone surrogates). */
+function canonicalTokenOk(v: unknown): boolean {
+  try {
+    canonicalValue(v);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function validatePartitionRecordInner(rec: PartitionRecord, errors: string[]): void {
   // G5P-R10-2 fix (flash audit round-10 F2): the documented contract is
   // "never throws on a malformed record — returns {ok:false, errors}"
@@ -1260,9 +1275,20 @@ function validatePartitionRecordInner(rec: PartitionRecord, errors: string[]): v
   if (rec.kind !== "partition") errors.push(`kind is "${String(rec.kind)}", expected "partition"`);
   if (rec.schema !== ENVELOPE_SCHEMA) errors.push(`schema is "${String(rec.schema)}", expected "${ENVELOPE_SCHEMA}"`);
   if (typeof rec.id !== "string" || rec.id === "") errors.push("id must be a non-empty string");
-  if (!Number.isFinite(rec.ts)) errors.push("ts must be finite");
+  // Round-15c audit C-1: the construction screen (checkArgs) refuses
+  // ts values outside the canonical domain via canonicalValueToken
+  // (G5P-R3-F1) — this validator screened by Number.isFinite only, so
+  // validatePartitionRecord accepted records its own construction path
+  // refuses and partitionDigestOf cannot digest (1e21, 2^53). Same
+  // screen here, reported as a wire fault — the door agrees with the
+  // builder and the digest funnel. (A lone-surrogate episodeId is
+  // likewise outside the canonical domain the digest requires; the
+  // replay digest funnel already refuses it — C-1's second arm is
+  // screened by the same token check on the string fields below.)
+  if (!Number.isFinite(rec.ts) || !canonicalTokenOk(rec.ts)) errors.push("ts must be finite and in the canonical domain");
   if (typeof rec.episodeId !== "string" || rec.episodeId === "") errors.push("episodeId must be a non-empty string");
-  if (!Number.isInteger(rec.cycle) || rec.cycle < 0) errors.push("cycle must be a non-negative integer");
+  else if (!canonicalTokenOk(rec.episodeId)) errors.push("episodeId is outside the canonical string domain (lone surrogate)");
+  if (!Number.isInteger(rec.cycle) || rec.cycle < 0 || !canonicalTokenOk(rec.cycle)) errors.push("cycle must be a non-negative integer in the canonical domain");
   if (typeof rec.baseCommit !== "string" || rec.baseCommit === "") errors.push("baseCommit must be a non-empty string");
   // G5P-R5-2 fix (audit round-6 F2): the envelope requires
   // `taskId?: string | null` (records.ts) but record validation never

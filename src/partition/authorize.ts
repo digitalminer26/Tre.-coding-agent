@@ -22,8 +22,11 @@
  *    canonical union of RETAINED paths — then ∩ §14.7 episode
  *    authority via `scope.ts#intersectAuthority` (partition
  *    uncertainty NEVER grants authority). The empty-union refusal
- *    trap is unreachable by construction (`canonicalUnion` yields
- *    the wildcard for any empty contributor). A wildcard member
+ *    trap is unreachable THROUGH THIS FLOW (`canonicalUnion` yields
+ *    the wildcard for any empty MEMBER; an empty retained SET is
+ *    refused below before the union is computed — round-15c audit
+ *    C-3 scoped the claim: the pure functions in isolation can
+ *    still produce the empty concrete union). A wildcard member
  *    dropped late NARROWS the authorization (its paths are out —
  *    see 4); a wildcard retained WIDENS it to `["*"] ∩ authority`.
  *    Either change re-appends a FRESH authorization (re-dispatch
@@ -75,7 +78,7 @@
  * in `args` (supervisor-minted); the caller appends the returned
  * record through the S5 writer exactly as `appendWaveStart` does.
  */
-import { canonicalValue, digestExcluding, sha256Hex, safeIsArray, isPlainObjectCarrier } from "./canon.js";
+import { canonicalValue, canonicalValueToken, CanonError, digestExcluding, sha256Hex, safeIsArray, isPlainObjectCarrier } from "./canon.js";
 import {
   canonicalUnion,
   intersectAuthority,
@@ -194,6 +197,38 @@ export class AuthorizationArgsError extends Error {
     super(`authorize: ${message}`);
     this.name = "AuthorizationArgsError";
     this.code = code;
+  }
+}
+
+/**
+ * Canonical-domain ts screen (round-15c audit C-2): a finite ts can
+ * still be outside `tre-canonical-json/1` (1e21, 2^53, 1e-7) — the
+ * builders screened by `Number.isFinite` only and then let a raw
+ * CanonError escape the digest path, breaking the module's
+ * "a throw means no record, ever" named-error contract (the
+ * snapshot.ts G5P-R0/R3 precedent). Screened with the canonizer
+ * itself; a CanonError becomes the contractual
+ * AuthorizationArgsError("non-canonical", ...) — the declared code
+ * now has its producer.
+ */
+function demandCanonicalTs(ts: number, what: string): void {
+  if (typeof ts !== "number" || !Number.isFinite(ts)) {
+    throw new AuthorizationArgsError("bad-envelope", `${what} must be a finite number`);
+  }
+  try {
+    canonicalValueToken(ts);
+  } catch (e) {
+    throw new AuthorizationArgsError("non-canonical", `${what} ${String(ts)} is outside the canonical numeric domain${e instanceof CanonError ? ` (${e.code})` : ""}`);
+  }
+}
+
+/** Boolean form for the never-throws validator door (same screen). */
+function canonicalNumberToken(v: number): boolean {
+  try {
+    canonicalValueToken(v);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -341,9 +376,10 @@ export function revalidateAndAuthorize(
   prefix: readonly AuthorizePrefixRecord[],
 ): ReauthorizeResult {
   const { snapshot, groupIndex } = args;
-  if (args.id === "" || !Number.isFinite(args.ts) || args.episodeId === "") {
+  if (args.id === "" || args.episodeId === "") {
     throw new AuthorizationArgsError("bad-envelope", "id/ts/episodeId are required on the authorization envelope");
   }
+  demandCanonicalTs(args.ts, "ts");
   if (args.episodeId !== snapshot.episodeId) {
     throw new AuthorizationArgsError("bad-envelope", "authorization episodeId must match the governing snapshot");
   }
@@ -499,9 +535,7 @@ export function constructDispatchAuthorization(fields: AuthorizationFields): Dis
   if (!isUlid(fields.id)) {
     throw new AuthorizationArgsError("bad-envelope", `authorization id "${fields.id}" is not a conforming ULID`);
   }
-  if (!Number.isFinite(fields.ts)) {
-    throw new AuthorizationArgsError("bad-envelope", "ts must be a finite number");
-  }
+  demandCanonicalTs(fields.ts, "ts");
   if (fields.episodeId === "" || fields.snapshotId === "") {
     throw new AuthorizationArgsError("bad-envelope", "episodeId and snapshotId are required");
   }
@@ -601,7 +635,7 @@ export function validateDispatchAuthorizationRecord(
   if (r.kind !== "dispatch-authorization") errors.push(`kind must be "dispatch-authorization", got ${String(r.kind)}`);
   if (r.schema !== ENVELOPE_SCHEMA) errors.push(`schema must be "${ENVELOPE_SCHEMA}"`);
   if (typeof r.id !== "string" || !isUlid(r.id)) errors.push(`id "${String(r.id)}" is not a conforming ULID`);
-  if (typeof r.ts !== "number" || !Number.isFinite(r.ts)) errors.push("ts must be a finite number");
+  if (typeof r.ts !== "number" || !Number.isFinite(r.ts) || !canonicalNumberToken(r.ts)) errors.push("ts must be a finite number in the canonical domain");
   if (typeof r.episodeId !== "string" || r.episodeId === "") errors.push("episodeId is required");
   if (typeof r.snapshotId !== "string" || r.snapshotId === "") errors.push("snapshotId is required");
   if (typeof r.groupIndex !== "number" || !Number.isInteger(r.groupIndex) || r.groupIndex < 0) {
@@ -846,9 +880,10 @@ export function dropDispatchAuthorization(
   if (!isUlid(env.id)) {
     throw new AuthorizationArgsError("bad-envelope", `owner-act id "${env.id}" is not a conforming ULID`);
   }
-  if (!Number.isFinite(env.ts) || env.episodeId === "" || env.channel === "") {
+  if (env.episodeId === "" || env.channel === "") {
     throw new AuthorizationArgsError("bad-envelope", "ts/episodeId/channel are required on the act envelope");
   }
+  demandCanonicalTs(env.ts, "ts");
   if (prefix.some((r) => r.id === env.id)) {
     throw new AuthorizationArgsError("bad-envelope", `owner-act id "${env.id}" already exists in the prefix`);
   }

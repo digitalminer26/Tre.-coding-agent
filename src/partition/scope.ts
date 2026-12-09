@@ -361,8 +361,14 @@ export function pathOverlap(a: string, b: string): boolean {
 
 /** The canonical-union result: either a concrete path set or the
  * whole-repo wildcard marker `["*"]` (§14.14.3 v3 — an unscoped
- * member makes the union WILDCARD, never empty: the empty-union
- * refusal trap is unreachable by construction, §14.14.5 v6 c4-M14). */
+ * MEMBER makes the union WILDCARD, never empty. Round-15c audit
+ * C-3: the empty-union refusal trap is unreachable THROUGH THE
+ * AUTHORIZATION FLOW (`revalidateAndAuthorize` refuses an empty
+ * retained set before this function is consulted, and refuses an
+ * empty effective scope after) — the exported pure functions in
+ * isolation CAN produce the empty concrete union
+ * (`canonicalUnion([])` → `{wildcard:false, paths:[]}`); callers
+ * outside the flow must guard the empty input themselves. */
 export interface CanonicalUnion {
   /** true ⇒ the union is the wildcard `["*"]` (some contributing
    * member set was unscoped). `paths` is `["*"]` iff wildcard. */

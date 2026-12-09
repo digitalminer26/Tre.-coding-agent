@@ -1720,7 +1720,25 @@ function hitsPartition(spec: string, fileDir: string): boolean {
     const raw = testResolvedAgainstIsland(path.resolve(fileDir, spec), spec, fileDir);
     if (raw) return true;
     const nspec = loaderNormalizedName(spec);
-    if (nspec !== spec) return testResolvedAgainstIsland(path.resolve(fileDir, nspec), spec, fileDir);
+    if (nspec !== spec && testResolvedAgainstIsland(path.resolve(fileDir, nspec), spec, fileDir)) return true;
+    // Round-15c audit B-2: the ESM loader URL-decodes relative specs
+    // before hitting the filesystem ("./alias%2ejs" loads "./alias.js"
+    // — live-probed), so a percent-encoded spelling of an island-
+    // reaching name must classify exactly like its decoded form.
+    // decodeURIComponent failure (malformed %) is unclassifiable
+    // through this channel — fail closed (A1: never answer "no" from
+    // an unresolvable spelling). The round-15 policy rejects "%" by
+    // shape, so this is a classifier-layer completeness fix, never a
+    // policy widening.
+    if (spec.includes("%")) {
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(nspec);
+      } catch {
+        throw new Error(`hitsPartition: relative specifier "${spec}" carries malformed percent-encoding and cannot be URL-decoded — fail-closed, round-12 A1 contract`);
+      }
+      if (decoded !== nspec) return testResolvedAgainstIsland(path.resolve(fileDir, decoded), spec, fileDir);
+    }
     return false;
   }
   // bare / absolute / URL-shaped specifier. E5 (auditor cycle 5,
@@ -3499,6 +3517,28 @@ test("round-14h F-norm: URL-pipeline control-character obfuscation cannot hide a
     // Control: ordinary obfuscation-free non-island specs unchanged.
     assert.ok(!hitsPartition("./normal-relative", tmp),
       "F-norm: an ordinary relative non-hit stays a non-hit");
+    // Round-15c audit B-2: percent-encoded relative spellings are
+    // URL-decoded by the ESM loader before filesystem resolution —
+    // "./alias%2ejs" loads the alias.js symlink onto the island
+    // (live-probed by the audit; pinned live here). The classifier
+    // must decode and classify like the loader; the round-15 policy
+    // rejects "%" by shape regardless (no widening).
+    const alias = path.join(tmp, "alias.js");
+    symlinkSync(path.join(compiledIsland, "snapshot.js"), alias, "file");
+    assert.ok(hitsPartition("./alias%2ejs", tmp),
+      "B-2: percent-encoded relative spec through a symlink is a hit (loader decodes %2e → '.')");
+    assert.ok(hitsPartition("./alias.js", tmp), "B-2 control: the plain spelling is a hit");
+    // LIVE via a probe file carrying the RAW encoded specifier (a
+    // pathToFileURL would double-encode the "%").
+    writeFileSync(path.join(tmp, "pct-probe.mjs"),
+      'const m = await import("./alias%2ejs");\nexport const ok = typeof m.computeMembership === "function";\n');
+    const pct = (await import(pathToFileURL(path.join(tmp, "pct-probe.mjs")).href)) as { ok: boolean };
+    assert.ok(pct.ok, "B-2-LIVE: the encoded spec really loads island bytes");
+    // Malformed percent-encoding fails closed (A1), never "no".
+    assert.throws(() => hitsPartition("./alias%zz.js", tmp), /fail-closed/,
+      "B-2: malformed percent-encoding is unclassifiable — fail closed, never a quiet no");
+    assert.ok(!hitsPartition("./plain%2etxt", tmp),
+      "B-2 control: an encoded non-island relative stays a non-hit");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -3777,8 +3817,8 @@ function policyNonliteralKind(r: ModuleRef): PolicyNonliteralKind | undefined {
  *  ledger; a probe was removed and the exemption must shrink too). */
 type PolicyExemption = { file: string; kind: PolicyNonliteralKind; count: number; reason: string };
 const POLICY_EXEMPT: ReadonlyArray<PolicyExemption> = [
-  { file: "test/partition-boundary.test.ts", kind: "nonliteral", count: 3,
-    reason: "tripwire self-test probes: import(spec)/import(url) with fixture-computed specs (symlink + F-norm live tests)" },
+  { file: "test/partition-boundary.test.ts", kind: "nonliteral", count: 4,
+    reason: "tripwire self-test probes: import(spec)/import(url) with fixture-computed specs (symlink + F-norm live tests; +1 round-15c B-2 percent-encoded live probe, deliberate ledger amendment 2026-12-09)" },
   { file: "test/partition-boundary.test.ts", kind: "eval", count: 1,
     reason: "D-12.8 eval-family flag refs from the scanner's own probe fixtures (flag-only, reviewed: no island load)" },
 ];
