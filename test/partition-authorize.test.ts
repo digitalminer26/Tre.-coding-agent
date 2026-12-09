@@ -103,6 +103,12 @@ const dropAct = (id: string, authorizationId: string): AuthorizePrefixRecord => 
   episodeId: "ep-1",
   op: "dispatch-authorization-drop",
   payload: { authorizationId },
+  // GE-4: drop consumption verifies payloadDigest — fixtures mint
+  // real digests (a digest-less act is now correctly uncounted).
+  payloadDigest: ownerActPayloadDigest("dispatch-authorization-drop", { authorizationId }),
+  channel: "tty:x",
+  sessionRef: null,
+  effectRecordIds: [authorizationId],
 });
 
 const snapshot = (id: string, groups: { members: string[]; scope: string[] }[]): PartitionRecord =>
@@ -851,5 +857,38 @@ test("finite GE-3: construct total-size overflow refuses typed non-canonical (ne
     () => constructDispatchAuthorization({ id: AUTH_ID_C, ts: 1724, episodeId: "ep-1", snapshotId: "snap-1", groupIndex: 0, retainedFindings: ["f".repeat(600 * 1024)], effectiveScope: ["s".repeat(600 * 1024)] }),
     (e: unknown) => e instanceof AuthorizationArgsError && (e as AuthorizationArgsError).code === "non-canonical",
     "GE-3: oversize totals refuse typed (was: raw CanonError escape)",
+  );
+});
+
+/* ============== finite confirmation pins (GE-4/GE-5) ============== */
+
+test("finite GE-4: tampered drop digest never consumes (status stays governing; validator reports)", () => {
+  const rec = constructDispatchAuthorization({ id: AUTH_ID_B, ts: 1730, episodeId: "ep-1", snapshotId: "snap-1", groupIndex: 0, retainedFindings: ["f1"], effectiveScope: ["src"] });
+  const drop = dropDispatchAuthorization({ id: ACT_ID_1, ts: 1731, episodeId: "ep-1", channel: "tty:x", sessionRef: null }, AUTH_ID_B, [rec]);
+  const tampered = { ...drop, payloadDigest: "0".repeat(64) };
+  assert.equal(authorizationStatus([rec, drop], AUTH_ID_B), "dropped", "control: clean drop drops");
+  assert.equal(authorizationStatus([rec, tampered], AUTH_ID_B), "governing", "GE-4: forged drop does not kill the authorization");
+  const v = validateDropConsumption([rec, tampered]);
+  assert.equal(v.ok, false);
+  assert.ok(v.errors.some((e) => /payloadDigest/.test(e)), "validator cites the digest mismatch");
+});
+
+test("finite GE-5: authorize mint doors snapshot once (stateful carriers mint the checked value; hostile carriers refuse typed)", () => {
+  let reads = 0;
+  const evilScope = ["src/a.ts"];
+  Object.defineProperty(evilScope, "0", { enumerable: true, configurable: true, get() { reads++; return reads === 1 ? "src/a.ts" : "OTHER.ts"; } });
+  const r = constructDispatchAuthorization({ id: AUTH_ID_C, ts: 1732, episodeId: "ep-1", snapshotId: "snap-1", groupIndex: 0, retainedFindings: ["f1"], effectiveScope: evilScope });
+  assert.deepEqual(r.effectiveScope, ["src/a.ts"], "GE-5: minted value is the checked value (one-touch)");
+  assert.equal(reads, 1, "GE-5: element read exactly once");
+  const hostile = { id: AUTH_ID_C, ts: 1733, episodeId: "ep-1", snapshotId: "snap-1", groupIndex: 0, get retainedFindings() { throw new Error("hostile"); }, effectiveScope: ["src"] };
+  assert.throws(
+    () => constructDispatchAuthorization(hostile as never),
+    (e: unknown) => e instanceof AuthorizationArgsError && /unreadable/.test((e as Error).message),
+    "GE-5: throwing getter refuses typed (was: raw Error escape)",
+  );
+  assert.throws(
+    () => revalidateAndAuthorize(null as never, []),
+    (e: unknown) => e instanceof AuthorizationArgsError,
+    "GE-5: null args refuse typed (was: raw TypeError)",
   );
 });

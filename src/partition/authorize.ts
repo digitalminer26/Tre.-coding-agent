@@ -79,7 +79,7 @@
  * record through the S5 writer exactly as `appendWaveStart` does.
  */
 import { canonicalValue, canonicalValueToken, CanonError, digestExcluding, sha256Hex, safeIsArray, isPlainObjectCarrier } from "./canon.js";
-import { areDenseCanonicalStrings as denseCanonicalStrings, isCanonicalNumber as canonicalNumberToken, isCanonicalSized, isCanonicalString as canonicalStringToken } from "./screen.js";
+import { areDenseCanonicalStrings as denseCanonicalStrings, isCanonicalNumber as canonicalNumberToken, isCanonicalSized, isCanonicalString as canonicalStringToken, materializeDenseCanonicalStrings } from "./screen.js";
 import {
   canonicalUnion,
   intersectAuthority,
@@ -111,6 +111,10 @@ export interface AuthorizePrefixRecord extends PrefixRecord {
   /* owner-act fields */
   op?: string;
   payload?: unknown;
+  payloadDigest?: string;
+  channel?: string;
+  sessionRef?: string | null;
+  effectRecordIds?: readonly string[];
 }
 
 /* ============================ errors ================================ */
@@ -364,10 +368,16 @@ export type ReauthorizeResult =
  * scope strings (a filed empty array remains the unscoped wildcard).
  */
 export function revalidateAndAuthorize(
-  args: RevalidateArgs,
+  argsIn: RevalidateArgs,
   prefix: readonly AuthorizePrefixRecord[],
 ): ReauthorizeResult {
+  // GE-5 fence: snapshot the args carrier once (typed refusal on a
+  // hostile/null carrier instead of a raw TypeError).
+  const args = snapshotFields<RevalidateArgs>(argsIn, ["id", "ts", "episodeId", "snapshot", "groupIndex", "authority"], "args");
   const { snapshot, groupIndex } = args;
+  if (snapshot === null || typeof snapshot !== "object") {
+    throw new AuthorizationArgsError("bad-envelope", "snapshot is required (a governing partition record)");
+  }
   if (args.id === "" || args.episodeId === "") {
     throw new AuthorizationArgsError("bad-envelope", "id/ts/episodeId are required on the authorization envelope");
   }
@@ -523,7 +533,52 @@ export interface AuthorizationFields {
  * schema:10989). An empty `retainedFindings` is refused
  * (`empty-retained`): an empty group is SKIPPED, never authorized.
  */
-export function constructDispatchAuthorization(fields: AuthorizationFields): DispatchAuthorizationRecord {
+/**
+ * One-touch guarded field read (finite-confirmation GE-5 — the
+ * authorize sibling of escapes' cycle-21 snapshotCarrier): each
+ * named field is read EXACTLY ONCE under a guard; a throwing getter
+ * or a revoked proxy refuses TYPED (AuthorizationArgsError), never
+ * a raw escape, and check-and-mint see the same values (no second
+ * read can swap a checked value for a minted different one).
+ */
+function snapshotFields<T>(carrier: unknown, keys: readonly string[], what: string): T {
+  if (carrier === null || typeof carrier !== "object") {
+    throw new AuthorizationArgsError("bad-envelope", `${what} carrier is required`);
+  }
+  const out: Record<string, unknown> = {};
+  for (const k of keys) {
+    let v: unknown;
+    try {
+      v = (carrier as Record<string, unknown>)[k];
+    } catch {
+      throw new AuthorizationArgsError("bad-envelope", `${what}.${k} is unreadable (throwing getter) — the builder refuses to mint on a carrier it cannot read (finite GE-5 fence)`);
+    }
+    // One-touch for array fields: read each element exactly once into
+    // a fresh array NOW — later screens/mint must never re-read the
+    // caller's carrier (GE-5 stateful-element cell: read#2 swapped
+    // the minted value). Non-arrays pass through untouched.
+    if (Array.isArray(v)) {
+      const copy: unknown[] = [];
+      try {
+        for (let i = 0; i < v.length; i++) copy.push(v[i]);
+      } catch {
+        throw new AuthorizationArgsError("bad-envelope", `${what}.${k} elements are unreadable (throwing getter) — the builder refuses to mint on a carrier it cannot read (finite GE-5 fence)`);
+      }
+      // Preserve holes so dense screens still see them as holes.
+      for (let i = 0; i < v.length; i++) {
+        if (!(i in v)) delete copy[i];
+      }
+      out[k] = copy;
+    } else {
+      out[k] = v;
+    }
+  }
+  return out as T;
+}
+
+export function constructDispatchAuthorization(fieldsIn: AuthorizationFields): DispatchAuthorizationRecord {
+  const F = snapshotFields<AuthorizationFields>(fieldsIn, ["id", "ts", "episodeId", "snapshotId", "groupIndex", "retainedFindings", "effectiveScope"], "fields");
+  const fields = F;
   if (!isUlid(fields.id)) {
     throw new AuthorizationArgsError("bad-envelope", `authorization id "${fields.id}" is not a conforming ULID`);
   }
@@ -572,8 +627,8 @@ export function constructDispatchAuthorization(fields: AuthorizationFields): Dis
     kind: "dispatch-authorization",
     snapshotId: fields.snapshotId,
     groupIndex: fields.groupIndex,
-    retainedFindings: [...fields.retainedFindings],
-    effectiveScope: [...fields.effectiveScope],
+    retainedFindings: materializeDenseCanonicalStrings(fields.retainedFindings) ?? [],
+    effectiveScope: materializeDenseCanonicalStrings(fields.effectiveScope) ?? [],
     scopeDigest: "",
   };
   // digestExcluding requires the field to EXIST; the placeholder is
@@ -768,12 +823,14 @@ export function authorizationStatus(
 /** Fold the drop acts (log order) over the prefix: TRUE iff a
  * `dispatch-authorization-drop` owner act names `authId`. */
 function isDropped(prefix: readonly AuthorizePrefixRecord[], authId: string): boolean {
-  return dropActs(prefix).some((a) => a.authorizationId === authId);
+  return dropActs(prefix).some((a) => a.authorizationId === authId && a.digestValid);
 }
 
 interface DropAct {
   actId: string;
   authorizationId: string;
+  /** GE-4: payloadDigest re-derivation result (false = tampered). */
+  digestValid: boolean;
 }
 
 /** Extract every `dispatch-authorization-drop` act's payload binding
@@ -784,9 +841,23 @@ function dropActs(prefix: readonly AuthorizePrefixRecord[]): DropAct[] {
   for (const r of prefix) {
     if (r.kind !== "owner-act" || r.op !== "dispatch-authorization-drop") continue;
     const p = r.payload as { authorizationId?: unknown } | null;
+    // GE-4 (finite confirmation): a drop act whose payloadDigest
+    // does not re-derive is FORGED — it must not kill a governing
+    // authorization (the escapes fold's pairing discipline,
+    // F1a: a digest that fails re-derivation pairs with NOTHING).
+    // Malformed payloads (uncanonicalizable) also fail closed.
+    let digestValid = false;
+    try {
+      const pd = (r as { payloadDigest?: unknown }).payloadDigest;
+      digestValid = typeof pd === "string"
+        && pd === ownerActPayloadDigest("dispatch-authorization-drop", r.payload);
+    } catch {
+      digestValid = false;
+    }
     acts.push({
       actId: r.id,
       authorizationId: typeof p?.authorizationId === "string" ? p.authorizationId : "",
+      digestValid,
     });
   }
   return acts;
@@ -816,6 +887,10 @@ export function validateDropConsumption(
   }
   const droppedOnce = new Set<string>();
   for (const act of dropActs(prefix)) {
+    if (!act.digestValid) {
+      errors.push(`drop act "${act.actId}": payloadDigest does not re-derive from the payload (digest-mismatched — a forged drop never consumes, §14.10.3 F1a discipline)`);
+      continue;
+    }
     if (act.authorizationId === "") {
       errors.push(`drop act "${act.actId}": payload.authorizationId is missing or not a string`);
       continue;
@@ -903,7 +978,7 @@ export interface DropActEnvelope {
  * must be fresh across the entire prefix, regardless of record kind.
  */
 export function dropDispatchAuthorization(
-  env: DropActEnvelope,
+  envIn: DropActEnvelope,
   authorizationId: string,
   prefix: readonly AuthorizePrefixRecord[],
 ): {
@@ -919,6 +994,9 @@ export function dropDispatchAuthorization(
   sessionRef: string | null;
   effectRecordIds: string[];
 } {
+  // GE-5 fence: one-touch guarded snapshot (typed refusal on a
+  // throwing carrier instead of a raw escape).
+  const env = snapshotFields<DropActEnvelope>(envIn, ["id", "ts", "episodeId", "channel", "sessionRef"], "envelope");
   if (!isUlid(env.id)) {
     throw new AuthorizationArgsError("bad-envelope", `owner-act id "${env.id}" is not a conforming ULID`);
   }

@@ -1966,3 +1966,34 @@ count stays ×0.**
 Suite targeted 206/206. Full gate at commit. NEXT: finite
 confirmation on this HEAD (CLEAN×1), then byte-identical ×2.
 Extractor remains frozen (hardening findings only).
+
+## Finite-component confirmation (2026-12-09, on `7534100`) — GE-4/GE-5 fixed; ep-band accepted
+
+Worker (muse-ember, rc=3 budget; verdict file IN-PROGRESS with
+batches complete in log + probes f1/f2/g1/g2 retained).
+Orchestrator adjudicated + re-ran. **Finite count stays ×0.**
+
+- **GE-4 (authorize, verdict-relevant)**: the drop path never
+  verified `payloadDigest` — a forged drop act (tampered digest)
+  still dropped a governing authorization (`authorizationStatus`
+  = "dropped", consumption ok). `dropActs` now re-derives the
+  digest (F1a discipline, mirroring escapes pairing): tampered
+  drops don't count and `validateDropConsumption` reports them.
+  Fixtures updated to mint real digests.
+- **GE-5 (authorize, belt)**: mint doors had no fence — stateful
+  array elements minted the SECOND-read value (check-and-mint
+  disagreement), hostile getters escaped raw. One-touch
+  `snapshotFields` guards at construct/drop/revalidate (typed
+  refusals; arrays materialized at snapshot time; minted =
+  checked values, element reads = 1). Null carriers refuse typed.
+- **ep-band (accepted, not a defect)**: an escape with a 600K
+  episodeId mints+digests but no act builder can consume it (the
+  512K combined-envelope pre-screen refuses digestible acts).
+  Fail-closed over-refusal in the safe direction; episodeIds are
+  supervisor-minted short strings in every real flow. Recorded
+  here so a future widening is a deliberate decision, not drift.
+- Clean: FE-1/FE-2/FE-3 + NE-1/ME/LE/CE arms re-verified holding;
+  verdict matrix + duck-Set adjudications stand (worker batches).
+
+Suite targeted 257/257. Full gate at commit. NEXT: finite
+confirmation on this HEAD (CLEAN×1), then byte-identical ×2.

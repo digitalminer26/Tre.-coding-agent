@@ -63,6 +63,25 @@ Boundary 46/46 incl. both new gates. **Status: CLEAN×0** (count
 restarts on this HEAD regardless). NEXT: confirmation (CLEAN×1),
 then byte-identical ×2.
 
+## 2026-12-09 — finite confirmation: GE-4/GE-5 fixed (drop digest + authorize fence) — finite CLEAN×0
+
+Finite worker on `7534100` (budget-lost, batches retained)
+returned three candidates; orchestrator adjudicated each
+(docs/22 "Finite-component confirmation"):
+
+- **GE-4 (verdict-relevant)**: authorize drop path never
+  verified `payloadDigest` — a forged drop killed a governing
+  authorization. Now re-derived at consumption (F1a discipline).
+- **GE-5 (belt)**: authorize mint doors had no fence — stateful
+  carriers minted second-read values, hostile getters escaped
+  raw. One-touch snapshots at construct/drop/revalidate.
+- **ep-band accepted**: 600K-episodeId escapes mint but no act
+  builder consumes them (512K combined budget) — fail-closed
+  over-refusal, recorded as accepted.
+
+**NEXT:** finite confirmation on this HEAD (CLEAN×1), then
+byte-identical ×2. Extractor stays frozen.
+
 ## 2026-12-09 — finite confirmation: GE-1/GE-2/GE-3 fixed (authorize arms) — finite CLEAN×0
 
 Finite worker on `4e9e857` returned FINDINGS (complete verdict,
