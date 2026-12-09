@@ -1448,3 +1448,52 @@ Suite after convergence round 1 fixes: partition-boundary +
 partition-escapes 140/140; full suite via the commit gate.
 NEXT: confirmation audit (CLEAN×1) on this HEAD, then a second
 byte-identical round for CLEAN×2.
+
+## Convergence confirmation attempt (2026-12-09, round A on `a626311`) — KB-1/KB-2 found + fixed; escapes arm clean solo
+
+The confirmation round launched two workers (boundary on
+muse-ember-1.1:free, escapes on local qwen per the owner's endpoint
+rule). Both died on infrastructure (turn budget; Qwen 110k-context
+overflow on session replay; a silent endpoint exit) — the owner then
+stopped the workers. The orchestrator completed the round solo from
+the on-disk probes (`.tre/delegation/converge-confirm1/probes/`,
+outputs retained) plus fresh probes (`.tre/audit15e/kb-probe.mjs`,
+`.tre/audit-confirm/esc{1,2}.mjs`). **This is orchestrator evidence,
+not an independent CLEAN** — the ×2 bar still needs two independent
+clean rounds; this attempt's findings restart the count regardless.
+
+- **KB-1 (boundary, extractor)**: immediately-invoked createRequire
+  results — `createRequire(url)(spec)`, renamed/member/computed
+  forms (live island loads, zero loud refs). Not covered by D-13.2
+  (no function return involved) or D-12.6 (same-file, no params) —
+  a genuine gap in CB-2's claim. Fixed in `requireSpecOfCall`:
+  callee root that IS a createRequire call (bare/member/computed/
+  renamed-import via the binding set threaded through
+  `RequireGather`) classifies by the plain argument positions,
+  incl. `.call/.apply/.bind` on the result. Function-return
+  (D-13.2) and param-passed (D-12.6) forms probed and confirmed
+  still-untracked BY DECISION — pinned as controls so a future
+  "fix" that silently starts tracking them (or widening) is loud.
+- **KB-2 (boundary, extractor)**: aliased vm exec values and the
+  Worker constructor (`const f = vm.runInThisContext; f(..)`,
+  `const W = Worker; new W(..)`, `const S = vm.Script`) were
+  invisible. `bindsEvalValue` now binds vm-exec/Worker member
+  values and the bare Worker value into the eval-alias set
+  (same member-name precedent as `.constructor`).
+- **Escapes arm (solo sweep, clean)**: verdict controls correct
+  (double consumption blocks; divergent duplicates of every kind
+  block; identical redelivery resolves; no-identity consumption
+  leaves needsOwner=true with verified=false; tampered act digest
+  never consumes; sparse effectRecordIds/paths fail closed).
+  Mint agreement: CE-1 siblings all refuse typed (episodeId ""
+  at all four mint doors; non-string taskId at record AND act
+  doors — the p6e unpairable-act residual now refuses at its own
+  door via the matching screen). No new escapes finding.
+
+Ledger unchanged this round (new probe strings classify as specs,
+not nonliteral refs). Suite: partition-boundary 39/39,
+partition-escapes green (targeted run pre-commit).
+
+NEXT: independent confirmation round (CLEAN×1) on the fixed HEAD —
+fresh workers, endpoints muse-ember/qwen only — then a second
+byte-identical round for CLEAN×2.

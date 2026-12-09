@@ -1,3 +1,26 @@
+## 2026-12-09 — convergence confirmation attempt A: KB-1/KB-2 fixed (orchestrator-adjudicated); escapes arm clean solo — count stays ×0
+
+Workers on both endpoints died on infrastructure (turn budget,
+110k-context overflow on Qwen session replay, one silent exit);
+the owner stopped the round. Completed solo from the on-disk
+probes + fresh probes:
+
+- **KB-1**: immediately-invoked createRequire results
+  (`createRequire(url)(spec)`, renamed/member/computed) loaded the
+  island with zero loud refs — NOT D-13.2/D-12.6 (same-file direct).
+  `requireSpecOfCall` now classifies IIFE results (binding set
+  threaded via RequireGather). D-13.2/D-12.6 forms pinned as
+  documented-residual controls.
+- **KB-2**: aliased vm exec values + Worker constructor invisible —
+  bound into the eval-alias set.
+- **Escapes arm clean**: verdict controls correct across
+  consumption/identity/checker/sparse probes; CE-1 siblings all
+  refuse typed; p6e act now refuses at its own door.
+
+This is orchestrator evidence, NOT an independent CLEAN. NEXT:
+independent confirmation (CLEAN×1) on this HEAD with fresh
+muse-ember/qwen workers, then byte-identical ×2.
+
 ## 2026-12-09 — convergence round 1: boundary FINDINGS (CB-1..CB-5) + escapes CE-1, all fixed same-round — CLEAN count does NOT advance
 
 Two parallel fresh-context convergence audits on `4dc1bce` (the
