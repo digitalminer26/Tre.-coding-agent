@@ -892,3 +892,22 @@ test("finite GE-5: authorize mint doors snapshot once (stateful carriers mint th
     "GE-5: null args refuse typed (was: raw TypeError)",
   );
 });
+
+test("finite HE-1: revalidateAndAuthorize fences the prefix carrier (typed refusal, never raw TypeError)", () => {
+  const snap = snapshot("snap-he1", [{ members: ["f1"], scope: ["src/a.ts"] }]);
+  const args = { ...AUTH_ARGS(), snapshot: snap };
+  for (const bad of [null, undefined, "x", 42] as never[]) {
+    assert.throws(
+      () => revalidateAndAuthorize(args, bad),
+      (e: unknown) => e instanceof AuthorizationArgsError,
+      `non-array prefix refuses typed: ${String(bad)}`,
+    );
+  }
+  assert.throws(
+    () => revalidateAndAuthorize(args, [null] as never),
+    (e: unknown) => e instanceof AuthorizationArgsError && /non-record/.test((e as Error).message),
+    "null entry refuses typed",
+  );
+  const ok = revalidateAndAuthorize(args, PREFIX_OPEN);
+  assert.equal(ok.outcome, "authorized", "non-vacuity: clean prefix authorizes");
+});

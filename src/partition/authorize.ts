@@ -385,6 +385,18 @@ export function revalidateAndAuthorize(
   if (args.episodeId !== snapshot.episodeId) {
     throw new AuthorizationArgsError("bad-envelope", "authorization episodeId must match the governing snapshot");
   }
+  // HE-1 (finite confirmation): the PREFIX carrier is fenced like
+  // args — a non-array prefix or a null/non-record entry refuses
+  // TYPED here instead of raw TypeErrors at the first .some/.id read
+  // (the escapes readablePrefix posture, authorize arm).
+  if (!Array.isArray(prefix)) {
+    throw new AuthorizationArgsError("bad-envelope", "prefix must be an array of log records");
+  }
+  for (const r of prefix) {
+    if (r === null || typeof r !== "object" || typeof r.id !== "string") {
+      throw new AuthorizationArgsError("bad-envelope", "prefix contains a non-record entry (null or missing string id) — refusing to govern from an unreadable log");
+    }
+  }
   if (prefix.some((r) => r.id === args.id)) {
     throw new AuthorizationArgsError("bad-envelope", `authorization id "${args.id}" already exists in the prefix`);
   }

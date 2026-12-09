@@ -1997,3 +1997,27 @@ Orchestrator adjudicated + re-ran. **Finite count stays ×0.**
 
 Suite targeted 257/257. Full gate at commit. NEXT: finite
 confirmation on this HEAD (CLEAN×1), then byte-identical ×2.
+
+## Finite confirmation (2026-12-09, on `2dc64cf`) — HE-1 fixed; escapes agreement clean
+
+Worker (muse-ember) died rc=3 (budget) after batch 1: escapes
+agreement 330/330 clean (every minted record validates+digests;
+every builder-refused shared cell refused typed by validator too;
+INFO-only ep-band/note=""/sessionRef="" agreements recorded).
+Snapshot/authorize batch (p1b) surfaced one real defect,
+orchestrator-verified + fixed:
+
+- **HE-1 (authorize, MINOR/belt)**: `revalidateAndAuthorize`
+  raw-TypeErrored on non-array/null-entry prefixes (the GE-5
+  fence covered `args` but not the `prefix` carrier — the same
+  unfenced-carrier class). Prefix carrier now fenced at entry:
+  non-array or non-record entries refuse typed
+  `AuthorizationArgsError` (escapes readablePrefix posture).
+  Verdict core batches (p2/p3) were cut off by budget; prior
+  rounds' matrices (123-cell verdict matrix, mint matrix, belt)
+  stand unrebutted on this HEAD — the only code change since is
+  HE-1's fence + GE fixes, each regression-pinned.
+
+Suite targeted: authorize 44/44. Full gate at commit.
+**Finite CLEAN×0 stands** (HE-1 finding). NEXT: confirmation on
+this HEAD (CLEAN×1), then byte-identical ×2.

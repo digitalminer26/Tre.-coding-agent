@@ -63,6 +63,20 @@ Boundary 46/46 incl. both new gates. **Status: CLEAN×0** (count
 restarts on this HEAD regardless). NEXT: confirmation (CLEAN×1),
 then byte-identical ×2.
 
+## 2026-12-09 — finite confirmation: HE-1 fixed (revalidate prefix fence) — finite CLEAN×0
+
+Worker on `2dc64cf` (budget-lost after batch 1): escapes
+agreement 330/330 clean; snapshot/authorize batch surfaced HE-1
+— `revalidateAndAuthorize` raw-TypeErrored on non-array/null-
+entry prefixes (GE-5 fenced `args`, not the `prefix` carrier).
+Prefix fence added at entry (typed refusals), pinned. Verdict/
+belt batches cut off by budget — prior matrices stand unrebutted;
+the only change since is HE-1's fence + pins. Docs: docs/22
+"Finite confirmation".
+
+**NEXT:** finite confirmation on this HEAD (CLEAN×1), then
+byte-identical ×2. Extractor stays frozen.
+
 ## 2026-12-09 — finite confirmation: GE-4/GE-5 fixed (drop digest + authorize fence) — finite CLEAN×0
 
 Finite worker on `7534100` (budget-lost, batches retained)
