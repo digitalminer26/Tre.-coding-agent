@@ -3475,3 +3475,28 @@ test("round-15e: escapes mint doors refuse surrogate/non-string episodeId and su
   );
 });
 
+
+/* ============== convergence cycle-18 pin (CE-1) ==============
+ * The mint doors screened episodeId by canonicalString only — ""
+ * is a canonical string — so constructResolutionAct minted an act
+ * with episodeId "" against a malformed escape whose episodeId was
+ * also "" (the fold faults it malformed-blocking, so no verdict
+ * flipped; but the mint door disagreed with its own record door).
+ * Non-empty arm restored at all four mint sites (round-15e). */
+
+test("convergence CE-1: mint doors refuse empty episodeId (act builders included)", () => {
+  const prefix0 = escapeAtCycle1();
+  assert.throws(
+    () => constructResolutionAct({ id: ulid("ACF8"), ts: 750, episodeId: "", channel: TTY, sessionRef: null }, RES1, { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, note: "n" }, prefix0),
+    (e: unknown) => e instanceof EscapeArgsError && (e as EscapeArgsError).code === "bad-envelope",
+    "empty episodeId refuses at the act door",
+  );
+  assert.throws(
+    () => buildEscapeEvent({ id: ulid("E5F5"), ts: 751, episodeId: "" }, { cycle: 1, taskId: TASK_A, authId: AUTH_A, evidenceRef: "ev", paths: ["../x.ts"] }, []),
+    (e: unknown) => e instanceof EscapeArgsError && (e as EscapeArgsError).code === "bad-envelope",
+    "empty episodeId refuses at buildEscapeEvent",
+  );
+  // Non-vacuity: the clean envelope still mints.
+  const act = constructResolutionAct({ id: ulid("ACF9"), ts: 752, episodeId: EP, channel: TTY, sessionRef: null }, RES1, { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, note: "n" }, prefix0);
+  assert.equal(act.episodeId, EP);
+});

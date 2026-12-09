@@ -326,8 +326,57 @@ function collectRequireAliases(sf: ts.SourceFile): RequireGather {
     if (ts.isVariableDeclaration(n) && n.initializer !== undefined) {
       if (ts.isIdentifier(n.name) && isRequireExpr(n.initializer)) add(n.name.text);
       else if (ts.isArrayBindingPattern(n.name) || ts.isObjectBindingPattern(n.name)) collectDestructured(n.name, n.initializer);
+      // Convergence audit CB-2 (2026-12-09): `const r =
+      // createRequire(import.meta.url); r(spec)` is an in-file loader
+      // edge exactly like `const r = require` — the createRequire
+      // import is already a scanned literal ref ("node:module"), but
+      // the RESULT's calls were invisible (live-probed island load
+      // with zero policy refs). A variable bound to a createRequire
+      // CALL (bare, renamed import, or member form `M.createRequire`
+      // — fail-closed member-name match, the `<x>.require` precedent)
+      // joins the alias set, so requireSpecOfCall classifies its
+      // literal specs and flags nonliteral ones. Runs inside the
+      // same fixpoint visit, so alias chains through it converge.
+      else if (ts.isIdentifier(n.name) && isCreateRequireCall(n.initializer)) add(n.name.text);
     }
     ts.forEachChild(n, visit);
+  };
+  // `createRequire(...)` recognizing: bare identifier (any import
+  // binding named createRequire — the import itself is a scanned ref;
+  // an in-file-local function of that name is the accepted param/
+  // cross-file residual family), member access ending in
+  // `.createRequire` (dot or literal-computed), parenthesized.
+  // Convergence audit CB-2 follow-up: RENAMED imports (`import {
+  // createRequire as cr }`) — collect the local binding names of
+  // `createRequire` imported from "node:module" (the only module
+  // exporting it) in a pre-pass, so `cr(...)` recognizes too. A
+  // same-named local from another module is the residual family.
+  const createRequireNames = new Set<string>(["createRequire"]);
+  const collectImportBindings = (n: ts.Node): void => {
+    if (ts.isImportDeclaration(n) && ts.isStringLiteralLike(n.moduleSpecifier)
+        && n.moduleSpecifier.text === "node:module" && n.importClause?.namedBindings !== undefined
+        && ts.isNamedImports(n.importClause.namedBindings)) {
+      for (const el of n.importClause.namedBindings.elements) {
+        if (el.propertyName !== undefined && el.propertyName.text === "createRequire") {
+          createRequireNames.add(el.name.text);
+        }
+      }
+    }
+    ts.forEachChild(n, collectImportBindings);
+  };
+  collectImportBindings(sf);
+  const isCreateRequireCall = (e: ts.Expression): boolean => {
+    let x = unwrapExpr(e);
+    if (!ts.isCallExpression(x)) return false;
+    let callee: ts.Expression = x.expression;
+    while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
+    if (ts.isIdentifier(callee)) return createRequireNames.has(callee.text);
+    if (ts.isPropertyAccessExpression(callee)) return callee.name.text === "createRequire";
+    if (ts.isElementAccessExpression(callee) && callee.argumentExpression !== undefined
+      && ts.isStringLiteralLike(callee.argumentExpression)) {
+      return callee.argumentExpression.text === "createRequire";
+    }
+    return false;
   };
   // round-13 (cycle-1 audit MAJOR): `const {require:r} = {require}; r(s)`
   // really loads — a destructured binding is an in-file alias just like
@@ -1183,6 +1232,11 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
   // ---- round-12 D-12.8 machinery (flag eval-family references, don't
   // resolve). Detection is by REFERENCE, not call shape.
   const EVAL_NAMES = new Set(["eval", "Function"]);
+  // node:vm execution-API member names (convergence audit CB-3):
+  // runInThisContext / runInContext / runInNewContext / compileFunction
+  // execute caller code; `Script` constructs a runnable script.
+  // Member-name detection is fail-closed (see the visit site).
+  const VM_EXEC_MEMBERS = new Set(["runInThisContext", "runInContext", "runInNewContext", "compileFunction", "Script"]);
   // Flattened loader-mention rule (terra cycle-4 extension of D-12.8):
   // the FULL loader vocabulary, including `require` (whose CALL forms
   // the import rules already resolve, but whose non-call mentions —
@@ -1381,6 +1435,28 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
       // `.constructor.name` reads (legit in this repo: err.constructor
       // .name) are not call targets and stay quiet.
       if (key === "constructor" && isCallTarget(n)) flagEval();
+    }
+    // Convergence audit CB-3/CB-4 (2026-12-09): node:vm execution and
+    // worker_threads Worker construction are LOADER edges the eval
+    // rule cannot see — `vm.runInThisContext(code)`, `new vm.Script(
+    // code).runInThisContext()`, `new Worker(url)` / `new Worker(code,
+    // {eval:true})` execute/load code with zero refs flagged (live-
+    // probed island loads). Flag constructor/call shapes whose callee
+    // member name is in the exec vocabulary — member-name match is
+    // fail-closed over-flagging in the `<x>.require` precedent (in
+    // this repo `runInThisContext`/`compileFunction`/`Worker` member
+    // names are the loader APIs; a same-named local method is a
+    // reviewable false offender, never a silent miss). Bare
+    // `Worker(...)` calls (global Worker constructor form) count too.
+    if (ts.isCallExpression(n) || ts.isNewExpression(n)) {
+      const callee = unparen(n.expression);
+      const member = ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee) ? memberNameOf(callee) : undefined;
+      if (member !== undefined && VM_EXEC_MEMBERS.has(member)) flagEval();
+      // Bare named-import forms (`import {compileFunction} from
+      // "node:vm"; compileFunction(...)`, `new Script(...)`) — the
+      // identifier itself is the vocabulary name.
+      if (ts.isIdentifier(callee) && VM_EXEC_MEMBERS.has(callee.text)) flagEval();
+      if (member === "Worker" || (ts.isIdentifier(callee) && callee.text === "Worker")) flagEval();
     }
     if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) {
       if (n.moduleSpecifier !== undefined) {
@@ -1710,46 +1786,38 @@ function hitsPartition(spec: string, fileDir: string): boolean {
   const protoEarly = loaderUrlProtocol(spec);
   if (protoEarly === "data:" || protoEarly === "blob:") return true;
   if (spec.startsWith(".")) {
-    // F-norm (round-14h): the URL pipeline strips tab/LF/CR even
-    // from RELATIVE specs (live: the loader searches the STRIPPED
-    // name), so "./par\ttition/snapshot.js" from a fileDir whose
-    // stripped resolution is the island LOADS island bytes while
-    // the raw resolve() never sees "partition/". Test both the
-    // raw and the loader-normalized resolution — a superset, never
-    // quieter than before.
-    const raw = testResolvedAgainstIsland(path.resolve(fileDir, spec), spec, fileDir);
-    if (raw) return true;
+    // Convergence audit CB-1 (2026-12-09): the loader transforms
+    // COMPOSE — control-char stripping (F-norm), percent-decoding
+    // (B-2), and ?query/#fragment stripping (15d) all apply to one
+    // specifier before filesystem resolution, so the arms must
+    // compose, not short-circuit: "./link%2ejs?v=1" decodes AND
+    // strips to "./link.js" (live-probed island load; each arm
+    // alone missed it). Build the candidate set {raw, normalized,
+    // decoded, qf-stripped, decoded+qf-stripped} and test every
+    // member — a superset of hits, never quieter than any single
+    // arm was. Malformed % fails closed (A1) exactly as B-2 pinned.
+    const candidates: string[] = [spec];
     const nspec = loaderNormalizedName(spec);
-    if (nspec !== spec && testResolvedAgainstIsland(path.resolve(fileDir, nspec), spec, fileDir)) return true;
-    // Round-15c audit B-2: the ESM loader URL-decodes relative specs
-    // before hitting the filesystem ("./alias%2ejs" loads "./alias.js"
-    // — live-probed), so a percent-encoded spelling of an island-
-    // reaching name must classify exactly like its decoded form.
-    // decodeURIComponent failure (malformed %) is unclassifiable
-    // through this channel — fail closed (A1: never answer "no" from
-    // an unresolvable spelling). The round-15 policy rejects "%" by
-    // shape, so this is a classifier-layer completeness fix, never a
-    // policy widening.
+    if (nspec !== spec) candidates.push(nspec);
+    let decoded: string | null = null;
     if (spec.includes("%")) {
-      let decoded: string;
       try {
         decoded = decodeURIComponent(nspec);
       } catch {
         throw new Error(`hitsPartition: relative specifier "${spec}" carries malformed percent-encoding and cannot be URL-decoded — fail-closed, round-12 A1 contract`);
       }
-      if (decoded !== nspec) return testResolvedAgainstIsland(path.resolve(fileDir, decoded), spec, fileDir);
+      if (decoded !== nspec) candidates.push(decoded);
     }
-    // Round-15d (solo audit): the ESM loader resolves "./x.js?q" and
-    // "./x.js#frag" to the FILE x.js (query/fragment are module
-    // identity, stripped before filesystem resolution — live-probed,
-    // the E5 file:-URL arm already strips them at :1766). A relative
-    // spelling carrying ? or # therefore loads the stripped path;
-    // test it too (superset-of-hits; the round-15 policy rejects
-    // both chars by shape regardless).
-    const qf = nspec.search(/[?#]/);
-    if (qf >= 0) {
-      const stripped = nspec.slice(0, qf);
-      if (stripped !== nspec) return testResolvedAgainstIsland(path.resolve(fileDir, stripped), spec, fileDir);
+    const bases = decoded !== null && decoded !== nspec ? [nspec, decoded] : [nspec];
+    for (const base of bases) {
+      const qf = base.search(/[?#]/);
+      if (qf >= 0) {
+        const stripped = base.slice(0, qf);
+        if (stripped !== base && !candidates.includes(stripped)) candidates.push(stripped);
+      }
+    }
+    for (const cand of candidates) {
+      if (testResolvedAgainstIsland(path.resolve(fileDir, cand), spec, fileDir)) return true;
     }
     return false;
   }
@@ -1790,7 +1858,35 @@ function hitsPartition(spec: string, fileDir: string): boolean {
     // Plain absolute path spelling (posix "/…" or win32 "C:\…"):
     // strip the controls the URL pipeline strips (live: tabbed
     // absolute specs LOAD at the stripped path), then test.
-    return testResolvedAgainstIsland(loaderNormalizedName(spec), spec, fileDir) || nameLoud();
+    // Convergence audit CB-1 (2026-12-09): compose like the loader —
+    // decode (%2e) and ?#-strip apply to absolute spellings too
+    // (live-probed island loads; the E5 file: arm composes via URL
+    // parsing, this literal arm tested only the normalized name).
+    // Candidate set as in the relative branch; malformed % fails
+    // closed (A1).
+    const nspec = loaderNormalizedName(spec);
+    const candidates: string[] = [nspec];
+    let decoded: string | null = null;
+    if (spec.includes("%")) {
+      try {
+        decoded = decodeURIComponent(nspec);
+      } catch {
+        throw new Error(`hitsPartition: absolute specifier "${spec}" carries malformed percent-encoding and cannot be URL-decoded — fail-closed, round-12 A1 contract`);
+      }
+      if (decoded !== nspec) candidates.push(decoded);
+    }
+    const bases = decoded !== null && decoded !== nspec ? [nspec, decoded] : [nspec];
+    for (const base of bases) {
+      const qf = base.search(/[?#]/);
+      if (qf >= 0) {
+        const stripped = base.slice(0, qf);
+        if (stripped !== base && !candidates.includes(stripped)) candidates.push(stripped);
+      }
+    }
+    for (const cand of candidates) {
+      if (testResolvedAgainstIsland(cand, spec, fileDir)) return true;
+    }
+    return nameLoud();
   }
   // bare specifier naming a partition module directly (would only
   // resolve via path mapping, but a name match is loud enough) —
@@ -3565,9 +3661,59 @@ test("round-14h F-norm: URL-pipeline control-character obfuscation cannot hide a
     assert.ok(qf.ok, "15d-LIVE: query/fragment relative specs really load island bytes");
     assert.ok(!hitsPartition("./plain.js?x=1", tmp),
       "15d control: a query-carrying non-island relative stays a non-hit");
+    // Convergence audit CB-1 (2026-12-09): the transforms COMPOSE —
+    // percent-decode + query/fragment-strip in one specifier, and
+    // the same composition on the absolute literal arm (the file:
+    // arm composed via URL parsing all along; controls pinned).
+    writeFileSync(path.join(tmp, "cb1-probe.mjs"),
+      'const a = await import("./alias%2ejs?v=1");\nconst b = await import("./alias%2ejs#f");\nexport const ok = typeof a.computeMembership === "function" && typeof b.computeMembership === "function";\n');
+    const cb1 = (await import(pathToFileURL(path.join(tmp, "cb1-probe.mjs")).href)) as { ok: boolean };
+    assert.ok(cb1.ok, "CB-1-LIVE: composed decode+strip spellings really load island bytes");
+    for (const composed of ["./alias%2ejs?v=1", "./alias%2ejs#f", "./alias.js?v=%2e", "./alias.js?%2e"]) {
+      assert.ok(hitsPartition(composed, tmp), `CB-1: composed relative ${composed} is a hit`);
+    }
+    const absLink = path.join(tmp, "alias.js");
+    for (const composedAbs of [`${absLink.replace(".js", "%2ejs")}`, `${absLink}?v=1`, `${absLink}#f`, `${absLink.replace(".js", "%2ejs")}?v=1`]) {
+      assert.ok(hitsPartition(composedAbs, tmp), `CB-1: composed absolute ${composedAbs.slice(-24)} is a hit`);
+    }
+    assert.ok(!hitsPartition("./plain%2etxt?v=1", tmp), "CB-1 control: composed non-island stays a non-hit");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("convergence CB-2/CB-3/CB-4: extractor sees createRequire results, node:vm exec, and Worker construction as loader edges", () => {
+  const specs = (src: string): string[] => moduleRefsFromSource(src, "f.ts").flatMap((r) => r.spec !== undefined ? [r.spec] : []);
+  const flaggedEval = (src: string): boolean => moduleRefsFromSource(src, "f.ts").some((r) => r.evalLoader === true);
+  // CB-2: direct + renamed + member createRequire results classify literal specs.
+  for (const src of [
+    `import {createRequire} from "node:module"; const r = createRequire(import.meta.url); r("./x.js");`,
+    `import {createRequire as cr} from "node:module"; const r = cr(import.meta.url); r("./x.js");`,
+    `import M from "node:module"; const r = M.createRequire(import.meta.url); r("./x.js");`,
+  ]) {
+    assert.ok(specs(src).includes("./x.js"), `CB-2: createRequire result spec classified: ${src.slice(0, 60)}`);
+  }
+  // CB-2 control: nonliteral result calls flag nonliteral.
+  assert.ok(moduleRefsFromSource(`import {createRequire} from "node:module"; const r = createRequire(import.meta.url); r(someVar);`, "f.ts")
+    .some((r) => r.nonliteral === true), "CB-2: nonliteral createRequire-result call flags");
+  // CB-3: vm exec APIs flag evalLoader.
+  for (const src of [
+    `import vm from "node:vm"; vm.runInThisContext("1");`,
+    `import {compileFunction} from "node:vm"; compileFunction("return 1");`,
+    `import vm from "node:vm"; new vm.Script("1");`,
+  ]) {
+    assert.ok(flaggedEval(src), `CB-3: vm exec flags: ${src.slice(0, 60)}`);
+  }
+  // CB-4: Worker construction flags (eval:true and file forms).
+  for (const src of [
+    `import {Worker} from "node:worker_threads"; new Worker("code", {eval: true});`,
+    `import {Worker} from "node:worker_threads"; new Worker(new URL("./w.mjs", import.meta.url));`,
+    `import wt from "node:worker_threads"; new wt.Worker("./w.mjs");`,
+  ]) {
+    assert.ok(flaggedEval(src), `CB-4: Worker construction flags: ${src.slice(0, 60)}`);
+  }
+  // Controls: ordinary member calls with other names stay quiet.
+  assert.ok(!flaggedEval(`const o = { run() {} }; o.run();`), "CB control: unrelated member calls stay quiet");
 });
 
 // EXPLICIT per root and enforced by ONE helper that both the shipped
@@ -3843,10 +3989,10 @@ function policyNonliteralKind(r: ModuleRef): PolicyNonliteralKind | undefined {
  *  ledger; a probe was removed and the exemption must shrink too). */
 type PolicyExemption = { file: string; kind: PolicyNonliteralKind; count: number; reason: string };
 const POLICY_EXEMPT: ReadonlyArray<PolicyExemption> = [
-  { file: "test/partition-boundary.test.ts", kind: "nonliteral", count: 5,
-    reason: "tripwire self-test probes: import(spec)/import(url) with fixture-computed specs (symlink + F-norm live tests; +1 round-15c B-2 percent-encoded live probe; +1 round-15d query/fragment live probe — deliberate ledger amendments 2026-12-09)" },
-  { file: "test/partition-boundary.test.ts", kind: "eval", count: 1,
-    reason: "D-12.8 eval-family flag refs from the scanner's own probe fixtures (flag-only, reviewed: no island load)" },
+  { file: "test/partition-boundary.test.ts", kind: "nonliteral", count: 7,
+    reason: "tripwire self-test probes: import(spec)/import(url) with fixture-computed specs (symlink + F-norm live tests; +1 round-15c B-2 percent-encoded live probe; +1 round-15d query/fragment live probe; +1 convergence CB-2: the file's own live createRequire(...) fixture calls now classified by the extractor; +1 convergence CB-2 control probe string — deliberate ledger amendments 2026-12-09)" },
+  { file: "test/partition-boundary.test.ts", kind: "eval", count: 2,
+    reason: "D-12.8 eval-family flag refs from the scanner's own probe fixtures (flag-only, reviewed: no island load; +1 convergence CB-3: this file's vm.runInContext slice probe, now flagged by the vm exec-member rule — deliberate ledger amendment 2026-12-09)" },
 ];
 
 /** The policy scan for ONE source: violations for that file. Pure

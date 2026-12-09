@@ -1177,6 +1177,14 @@ Node would refuse, but it also cannot see runtime aliasing outside a
 file (D-12.6/D-12.7 classes) — those remain the classifier's
 accepted documented limits.
 
+Round-15e convergence audit (CB-5) adds `#imports` to that
+residual explicitly: a `#name` specifier resolves through the
+importing package's `imports` field and can land on the island
+(live-probed) while the classifier names-misses and the policy
+rejects only by shape (`#` is outside the allowed charset, so the
+composed tree stays safe). Same family as the B-1 bare-package
+residual above — documented, not silently covered.
+
 Suite after 15: partition-boundary 37/37; full suite 3978 pass /
 0 fail (14 pre-existing skips). Convergence loop: the ×2 CLEAN count
 restarts on the round-15 commit.
@@ -1383,3 +1391,60 @@ no-cross-import posture (scope.ts imports nothing; escapes/
 authorize/snapshot each carry a local helper) is deliberate, and
 each helper is one screen wide. Flagged for the step-6 wiring
 round, when the island gains its first real ingress.
+
+## Convergence round 1 (2026-12-09, two parallel fresh-context audits on `4dc1bce`) — FINDINGS, fixed same-round
+
+Both audits were kicked to earn CLEAN×1 toward the required CLEAN×2.
+Neither came back clean — the boundary audit (independent endpoint)
+filed CB-1..CB-5; the escape-fold arm's workers died on endpoint/
+provider failures (content-filter refusal, context overflow, silent
+exits) across three launches, so its two concrete leads (probes
+`.tre/delegation/converge-audit1/probes/escapes/p6d,p6e`) were
+adjudicated by the orchestrator directly. **The CLEAN count does
+not advance.** All findings below were independently re-probed
+before fixing; the confirmation round must re-earn CLEAN×1 on the
+fixed HEAD, then a second on byte-identical HEAD.
+
+- **CB-1 (MAJOR, classifier composition)**: the B-2 percent arm and
+  the 15d ?/# arm short-circuited instead of composing —
+  `./link%2ejs?v=1` decoded-then-stripped loads the island
+  (live-probed) but each arm alone missed; the absolute literal arm
+  tested neither transform. Fixed: candidate-set composition
+  {raw, normalized, decoded, qf-stripped, decoded+qf-stripped} in
+  BOTH branches, malformed % still fails closed. Live-pinned.
+- **CB-2 (MAJOR, extractor)**: direct in-file `createRequire`
+  results (`const r = createRequire(url); r(spec)`) were invisible
+  — only the `node:module` import ref existed (live island load,
+  zero policy refs). `collectRequireAliases` now derives
+  createRequire-result aliases (bare, renamed-import via
+  node:module binding pre-pass, member form) into the same alias
+  set `requireSpecOfCall` consumes. Live-pinned.
+- **CB-3 (MAJOR, extractor)**: `node:vm` execution APIs
+  (`runInThisContext`, `compileFunction`, `new Script`, bare
+  named-import forms) invisible. Flagged evalLoader by
+  member/bare-name match (fail-closed over-flag precedent).
+- **CB-4 (MAJOR, extractor)**: `worker_threads` Worker construction
+  (eval:true and URL/file forms) invisible. Flagged evalLoader.
+- **CB-5 (MINOR, docs)**: `#imports` resolution to the island was
+  neither documented nor covered by the B-1 residual. Recorded in
+  the round-15 residual paragraph (policy still rejects `#` by
+  shape; composed tree safe).
+- **CE-1 (MINOR, escapes mint agreement)**: the 15e mint-door
+  episodeId screen used `canonicalString` alone — `""` is
+  canonical — so act builders minted episodeId-"" acts against
+  malformed "" escapes (fold faults blocking; no verdict flip,
+  but door disagreement). Non-empty arm restored at all 4 mint
+  sites. (p6e's taskId-42 act: digest-valid but unpairable by
+  design of the record door — the act builder now refuses
+  non-string taskId at its own screen via demand+matching; the
+  fold never consumes it. Recorded, no separate fix needed
+  beyond CE-1's agreement pin.)
+
+Ledger: nonliteral 5→7, eval 1→2 (this file's own newly-visible
+deliberate probes — createRequire fixtures, vm slice probe, CB-2
+control string).
+
+Suite after convergence round 1 fixes: partition-boundary +
+partition-escapes 140/140; full suite via the commit gate.
+NEXT: confirmation audit (CLEAN×1) on this HEAD, then a second
+byte-identical round for CLEAN×2.

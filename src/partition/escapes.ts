@@ -4094,7 +4094,7 @@ export function buildEscapeEvent(
   const episodeId = demand(E, "episodeId", "envelope", "bad-envelope") as string;
   if (!isUlid(id)) throw new EscapeArgsError("bad-envelope", `id "${id}" is not a conforming ULID`);
   if (!canonicalNumber(ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number in the canonical domain");
-  if (!canonicalString(episodeId)) throw new EscapeArgsError("bad-envelope", "episodeId is required (canonical string domain)");
+  if (!canonicalString(episodeId) || episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required (non-empty, canonical string domain)");
   const readablePrefixView = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
   // audit-4c4 container-trap: an unscannable prefix answers NOTHING
   // about id freshness — the builder refuses (throws EscapeArgsError,
@@ -4380,7 +4380,7 @@ export function buildResolutionRecord(
   const episodeId = demand(E, "episodeId", "envelope", "bad-envelope") as string;
   if (!isUlid(id)) throw new EscapeArgsError("bad-envelope", `id "${id}" is not a conforming ULID`);
   if (!canonicalNumber(ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number in the canonical domain");
-  if (!canonicalString(episodeId)) throw new EscapeArgsError("bad-envelope", "episodeId is required (canonical string domain)");
+  if (!canonicalString(episodeId) || episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required (non-empty, canonical string domain)");
   const readablePrefixView = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
   // audit-4c4 container-trap: an unscannable prefix answers NOTHING
   // about id freshness — the builder refuses (throws EscapeArgsError,
@@ -4434,7 +4434,7 @@ export function buildWaiverRecord(
   const episodeId = demand(E, "episodeId", "envelope", "bad-envelope") as string;
   if (!isUlid(id)) throw new EscapeArgsError("bad-envelope", `id "${id}" is not a conforming ULID`);
   if (!canonicalNumber(ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number in the canonical domain");
-  if (!canonicalString(episodeId)) throw new EscapeArgsError("bad-envelope", "episodeId is required (canonical string domain)");
+  if (!canonicalString(episodeId) || episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required (non-empty, canonical string domain)");
   const readablePrefixView = readablePrefix(prefix); // audit-4c4: never dereference a non-record entry
   // audit-4c4 container-trap: an unscannable prefix answers NOTHING
   // about id freshness — the builder refuses (throws EscapeArgsError,
@@ -4469,7 +4469,7 @@ function requireFreshAct(envSnap: CarrierSnap, prefix: readonly EscapePrefixReco
   const channel = demand(envSnap, "channel", "envelope", "bad-envelope") as string;
   if (!isUlid(id)) throw new EscapeArgsError("bad-envelope", `act id "${id}" is not a conforming ULID`);
   if (!canonicalNumber(ts)) throw new EscapeArgsError("bad-envelope", "ts must be a finite number in the canonical domain");
-  if (!canonicalString(episodeId)) throw new EscapeArgsError("bad-envelope", "episodeId is required (canonical string domain)");
+  if (!canonicalString(episodeId) || episodeId === "") throw new EscapeArgsError("bad-envelope", "episodeId is required (non-empty, canonical string domain)");
   if (channel === "" || typeof channel !== "string" || !channel.startsWith("tty:")) throw new EscapeArgsError("bad-envelope", `channel "${typeof channel === "string" ? channel : String(typeof channel)}" is not a tty: confirmation channel`);
   // Round-15c audit E-4: a bare "tty:" (empty device) passed the
   // prefix screen above while the record door

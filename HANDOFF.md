@@ -1,3 +1,23 @@
+## 2026-12-09 — convergence round 1: boundary FINDINGS (CB-1..CB-5) + escapes CE-1, all fixed same-round — CLEAN count does NOT advance
+
+Two parallel fresh-context convergence audits on `4dc1bce` (the
+boundary arc; escape-fold cycle-18). Boundary auditor returned
+FINDINGS (CB-1 classifier transform composition; CB-2 createRequire-
+result extractor blindness; CB-3 node:vm exec invisibility; CB-4
+Worker invisibility; CB-5 #imports undocumented) — all independently
+re-probed by the orchestrator, all fixed + live-pinned (docs/22
+"Convergence round 1"). The escapes arm lost three workers to
+endpoint/provider failures (content-filter refusal on terra — quota
+now exhausted per owner instruction, context overflow on local
+qwen, silent exit on muse-ember); its two leads were adjudicated
+directly: CE-1 (mint doors lost the episodeId non-empty arm — fixed
+at 4 sites) and p6e (unpairable digest-valid act — record door
+refuses, fold never consumes; no verdict impact).
+
+**Convergence status: CLEAN×0.** Findings restart the count by
+definition. NEXT: confirmation audit (CLEAN×1) on this HEAD, then a
+second byte-identical round for CLEAN×2; then step 6.
+
 ## 2026-12-09 — round-15e solo audit: remaining arms (sparse group vectors, builder agreement, act envelopes, scope surrogates) — gate-verified before commit
 
 Solo re-audit of `c71522d`, probe-driven (`.tre/audit15e/`). The
