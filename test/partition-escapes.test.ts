@@ -3500,3 +3500,54 @@ test("convergence CE-1: mint doors refuse empty episodeId (act builders included
   const act = constructResolutionAct({ id: ulid("ACF9"), ts: 752, episodeId: EP, channel: TTY, sessionRef: null }, RES1, { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, note: "n" }, prefix0);
   assert.equal(act.episodeId, EP);
 });
+
+/* ============== convergence confirmation pins (LE-1/LE-2/LE-3) ==============
+ * Dead-mint agreement: act builders must not mint against shape-
+ * malformed escapes (LE-3), must screen payload taskId/authId as
+ * values (LE-1), and record doors must refuse totals over the
+ * canonical 1 MiB cap (LE-2) — the fold contained every case with a
+ * BLOCKING fault (no verdict flip), but mint/validator/fold-openability
+ * disagreed. All probes: .tre/delegation/converge-confirm2/probes/escapes/r1,r2. */
+
+test("convergence LE-1/LE-3: act builders refuse malformed escapes and illegal payload fields", () => {
+  const badEsc = { ...escapeAtCycle1()[0]!, paths: [] as string[] };
+  assert.throws(
+    () => constructResolutionAct({ id: ulid("ACFA"), ts: 760, episodeId: EP, channel: TTY, sessionRef: null }, RES1, { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, note: "n" }, [badEsc]),
+    (e: unknown) => e instanceof EscapeArgsError && (e as EscapeArgsError).code === "escape-malformed",
+    "resolution act refuses a malformed escape (paths=[])",
+  );
+  assert.throws(
+    () => constructWaiverAct({ id: ulid("ACFB"), ts: 761, episodeId: EP, channel: TTY, sessionRef: null }, WVR1, ESC1, [badEsc]),
+    (e: unknown) => e instanceof EscapeArgsError && (e as EscapeArgsError).code === "escape-malformed",
+    "waiver act refuses a malformed escape",
+  );
+  const numEsc = { ...escapeAtCycle1()[0]!, taskId: 42 as never };
+  assert.throws(
+    () => constructResolutionAct({ id: ulid("ACFC"), ts: 762, episodeId: EP, channel: TTY, sessionRef: null }, RES1, { escapeId: ESC1, taskId: 42 as never, decision: "accepted-widen", authId: AUTH_A, note: "n" }, [numEsc]),
+    (e: unknown) => e instanceof EscapeArgsError && (e as EscapeArgsError).code === "bad-field" && /taskId is required/.test((e as Error).message),
+    "payload taskId=42 refuses at its own screen (equality with malformed escape no longer mints)",
+  );
+  // Non-vacuity: clean prefix still mints both act kinds.
+  const okA = constructResolutionAct({ id: ulid("ACFD"), ts: 763, episodeId: EP, channel: TTY, sessionRef: null }, RES1, { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, note: "n" }, escapeAtCycle1());
+  assert.equal(okA.op, "scope-escape-resolution");
+});
+
+test("convergence LE-2: record doors refuse totals over the canonical 1 MiB cap", () => {
+  // Total-size shape: NO single field trips its own screen (each is
+  // canonical), but the whole record exceeds the 1 MiB digest cap.
+  const bigPaths = Array.from({ length: 40 }, () => "x".repeat(32 * 1024) + ".ts");
+  const base = escapeAtCycle1()[0]!;
+  assert.equal(validateEscapeRecord({ ...base, paths: bigPaths }).ok, false, "oversize-total escape record refuses at the door");
+  assert.throws(
+    () => buildEscapeEvent({ id: ulid("E5F6"), ts: 770, episodeId: EP }, { cycle: 1, taskId: TASK_A, authId: AUTH_A, evidenceRef: "ev", paths: bigPaths }, []),
+    (e: unknown) => e instanceof EscapeArgsError && /1 MiB/.test((e as Error).message),
+    "oversize-total mint refuses (was: minted, digestOf threw)",
+  );
+  const bigNote = "n".repeat(1024 * 1024 - 64);
+  assert.throws(
+    () => buildResolutionRecord({ id: RES1, ts: 771, episodeId: EP }, { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, authority: TTY, note: bigNote }, escapeAtCycle1()),
+    (e: unknown) => e instanceof EscapeArgsError && /1 MiB/.test((e as Error).message),
+    "oversize resolution record refuses",
+  );
+  assert.equal(validateEscapeRecord(base).ok, true, "non-vacuity: clean record validates");
+});

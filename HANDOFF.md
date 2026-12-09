@@ -1,3 +1,28 @@
+## 2026-12-09 — convergence confirmation round: KB-3/KB-4/KB-5 + LE-1/LE-2/LE-3 fixed — CLEAN count stays ×0
+
+Fresh workers (muse-ember boundary / qwen escapes) on `ee0b0ae`.
+Boundary worker died on turn budget with draft FINDINGS (LB-1..LB-4);
+escapes worker died twice on connection resets, relaunched fresh on
+muse-ember and returned FINDINGS (LE-1/LE-2/LE-3, all MINOR
+dead-mint agreement defects — verdict core probed clean). Every
+claim independently re-probed by the orchestrator from the retained
+probe outputs before fixing (docs/22 "Convergence confirmation
+round"):
+
+- **Boundary KB-3/KB-4/KB-5**: renamed vm/Worker import bindings +
+  `.call/.apply` exec chains silent; `Module#_compile` silent;
+  comma/assign-wrapped IIFE createRequire silent. All fixed in the
+  extractor (binding pre-pass, chain receivers, root unwrap) +
+  pinned. LB-1 (file: shapes) NOT reproduced — all hit.
+- **Escapes LE-1/LE-2/LE-3**: act builders screened payload
+  taskId/authId as values; refuse `escape-malformed` against
+  unopenable escapes (both builders); total-size screen at record
+  doors/mints on door snapshots (the cycle-9 getter pin caught a
+  carrier re-read in the first cut — moved onto snapshots).
+
+**Status: CLEAN×0.** NEXT: confirmation round on this HEAD
+(CLEAN×1), then byte-identical ×2. Endpoints: muse-ember/qwen only.
+
 ## 2026-12-09 — convergence confirmation attempt A: KB-1/KB-2 fixed (orchestrator-adjudicated); escapes arm clean solo — count stays ×0
 
 Workers on both endpoints died on infrastructure (turn budget,

@@ -175,6 +175,7 @@ export type EscapeArgsErrorCode =
   | "duplicate-record-id"
   | "escape-unknown"
   | "escape-consumed"
+  | "escape-malformed"
   | "bad-field"
   | "prefix-unscannable";
 
@@ -298,6 +299,24 @@ function canonicalNumber(v: unknown): boolean {
  * canonicalNumber: the canonizer itself is the oracle, a refusal is
  * a reported shape failure, never a throw out of a door.
  */
+/**
+ * Total canonical-size screen (convergence audit LE-2): fields are
+ * screened individually, but a record whose TOTAL canonical size
+ * exceeds the 1 MiB cap passed mint + validator while digestOf
+ * threw — minted records that cannot be digested for the ledger
+ * (the round-15d defect definition, per-record arm). The screen is
+ * the canonicalizer itself over the whole record (bounded: the
+ * 1 MiB cap refuses before any oversize allocation completes).
+ */
+function canonicalSizedRecord(rec: unknown): boolean {
+  try {
+    canonicalValue(rec);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function canonicalString(v: unknown): boolean {
   if (typeof v !== "string") return false;
   try {
@@ -358,6 +377,10 @@ function validateEscapeRecordInner(rec: unknown): { ok: boolean; errors: string[
     errors.push("paths entries must be non-empty strings in the canonical domain");
   }
   if (!canonicalString(r.evidenceRef) || r.evidenceRef === "") errors.push("evidenceRef is required (canonical string domain)");
+  if (errors.length === 0 && !canonicalSizedRecord({
+    kind: r.kind, schema: r.schema, id: r.id, ts: r.ts, episodeId: r.episodeId,
+    cycle: r.cycle, taskId: r.taskId, authId: r.authId, paths: r.paths, evidenceRef: r.evidenceRef,
+  })) errors.push("record exceeds the canonical 1 MiB total-size cap (convergence LE-2 — fields individually canonical, total undigestible)");
   return { ok: errors.length === 0, errors };
 }
 
@@ -418,6 +441,11 @@ function resolutionShapeErrors(rec: object): string[] {
     errors.push(`authority "${String(r.authority)}" is not a tty: owner authority in the canonical string domain (§14.7; docs/11:11022 requires authority:"tty:…")`);
   }
   if (!canonicalString(r.note)) errors.push("note must be a string in the canonical domain (advisory text, bytes bound by the act's noteDigest)");
+  if (errors.length === 0 && !canonicalSizedRecord({
+    kind: r.kind, schema: r.schema, id: r.id, ts: r.ts, episodeId: r.episodeId,
+    escapeId: r.escapeId, taskId: r.taskId, decision: r.decision, authId: r.authId,
+    authority: r.authority, note: r.note,
+  })) errors.push("record exceeds the canonical 1 MiB total-size cap (convergence LE-2)");
   return errors;
 }
 
@@ -646,6 +674,10 @@ function waiverShapeErrors(rec: object): string[] {
   if (!isOwnerAuthorityShape(r.authority) || !canonicalString(r.authority)) {
     errors.push(`authority "${String(r.authority)}" is not a tty: owner authority in the canonical string domain (REQUIRED on the waiver, records.ts:1902)`);
   }
+  if (errors.length === 0 && !canonicalSizedRecord({
+    kind: r.kind, schema: r.schema, id: r.id, ts: r.ts, episodeId: r.episodeId,
+    escapeId: r.escapeId, authority: r.authority,
+  })) errors.push("record exceeds the canonical 1 MiB total-size cap (convergence LE-2)");
   return errors;
 }
 
@@ -4229,6 +4261,13 @@ export function constructResolutionAct(
   // no string-note record; buildResolutionRecord refuses the same
   // note at ITS door). The two mint doors now agree: note is a string.
   if (!canonicalString(note)) throw new EscapeArgsError("bad-field", "note must be a string in the canonical domain (its bytes are bound by noteDigest)");
+  // Convergence audit LE-1 (2026-12-09): the payload fields are
+  // screened as values in their own right, not only by equality —
+  // against a MALFORMED escape carrying taskId=42 the equality
+  // passed and minted an illegal payload buildResolutionRecord
+  // refuses. Same screen as the record door.
+  if (!canonicalString(fTaskId) || fTaskId === "") throw new EscapeArgsError("bad-field", "taskId is required (non-empty canonical string, field-for-field with the escape record)");
+  if (!canonicalString(fAuthId) || fAuthId === "") throw new EscapeArgsError("bad-field", "authId is required (non-empty canonical string, field-for-field with the escape record)");
   const epPrefix = readable.records.filter((r) => raw_episode_of(r) === episodeId);
   const open = openEscapeAt(epPrefix, escapeId, pairEscapeActs(epPrefix));
   if (open === null) {
@@ -4237,6 +4276,12 @@ export function constructResolutionAct(
     const raw = epPrefix.find((r) => kindEqGuarded(r, "scope-escape", "constructResolutionAct") && idEqGuarded(r, escapeId, "constructResolutionAct"));
     throw new EscapeArgsError(raw === undefined ? "escape-unknown" : "escape-consumed", raw === undefined ? `escapeId "${escapeId}" names no scope-escape record in the prefix` : `escapeId "${escapeId}" is already consumed (one act, one record)`);
   }
+  // Convergence audit LE-3: an act minted against a shape-malformed
+  // escape can never consume (the fold never opens it — BLOCKING
+  // fault, no verdict flip, but a dead mint). Refuse here so the
+  // builder agrees with the fold's openability, not just openness.
+  const openShape = validateEscapeRecord(open);
+  if (!openShape.ok) throw new EscapeArgsError("escape-malformed", `escapeId "${escapeId}" names a malformed scope-escape record (${openShape.errors.join("; ")}) — no act can consume it`);
   if (fTaskId !== open.taskId) throw new EscapeArgsError("bad-field", `taskId "${String(fTaskId)}" != the escape's "${String(open.taskId)}"`);
   if (fAuthId !== open.authId) throw new EscapeArgsError("bad-field", `authId "${String(fAuthId)}" != the escape's "${String(open.authId)}"`);
   const payload: EscapeResolutionActPayload = {
@@ -4333,6 +4378,11 @@ export function constructWaiverAct(
     const raw = epPrefix.find((r) => kindEqGuarded(r, "scope-escape", "constructWaiverAct") && idEqGuarded(r, escapeId, "constructWaiverAct"));
     throw new EscapeArgsError(raw === undefined ? "escape-unknown" : "escape-consumed", raw === undefined ? `escapeId "${escapeId}" names no scope-escape record in the prefix` : `escapeId "${escapeId}" is already consumed (one act, one record)`);
   }
+  // Convergence audit LE-3 (waiver arm): same openability agreement
+  // as constructResolutionAct — a malformed escape can never be
+  // waived into consumption; refuse instead of minting a dead act.
+  const openShapeW = validateEscapeRecord(open);
+  if (!openShapeW.ok) throw new EscapeArgsError("escape-malformed", `escapeId "${escapeId}" names a malformed scope-escape record (${openShapeW.errors.join("; ")}) — no act can consume it`);
   const payload: EscapeWaiverActPayload = { escapeId };
   return {
     kind: "owner-act",

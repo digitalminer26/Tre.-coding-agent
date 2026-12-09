@@ -1497,3 +1497,62 @@ partition-escapes green (targeted run pre-commit).
 NEXT: independent confirmation round (CLEAN×1) on the fixed HEAD —
 fresh workers, endpoints muse-ember/qwen only — then a second
 byte-identical round for CLEAN×2.
+
+## Convergence confirmation round (2026-12-09, on `ee0b0ae`) — KB-3/KB-4/KB-5 fixed; escapes arm infra-lost twice
+
+Fresh-context workers (muse-ember boundary, qwen escapes per the
+owner's endpoint rule). The boundary worker died on turn budget with
+a draft FINDINGS verdict + five probe scripts; the orchestrator
+adjudicated every draft claim from the probe outputs (`p1`..`p5`
+under `.tre/delegation/converge-confirm2/probes/boundary/`, outputs
+re-run and retained). The escapes worker died twice on endpoint
+connection resets with no probes/verdict; relaunched fresh on
+muse-ember. **Findings restart the CLEAN count — still ×0.**
+
+Adjudication of the draft (LB-1..LB-4):
+- **LB-1 (classifier file: shapes) — NOT reproduced.** Every file:
+  form in p1/p2 hits (incl. composed %/?# via URL parsing); the one
+  miss is a mangled spec string that also fails live. Classifier arm
+  CLEAN as probed (relative/absolute/file: compositions all hit).
+- **KB-3 (MAJOR, extractor)**: renamed vm/Worker import bindings
+  (`{runInThisContext as ric}`, `{Worker as W}`) and `.call/.apply`
+  chains on exec members were silent (live loads, p3/p4/p5).
+  Fixed: node:vm/worker_threads binding pre-pass seeds the exec
+  local-name set; chain receivers checked against it + member
+  vocabulary.
+- **KB-4 (MAJOR, extractor)**: `Module#_compile` silent (live).
+  `_compile`/`_nodeModulePaths` member names flag evalLoader
+  (child_process node-spawn forms in the draft did NOT reproduce
+  as live island loads in p4 — status=1 both live and scan-quiet
+  is agreement, not a gap; no spawn flagging added).
+- **KB-5 (MAJOR, extractor)**: comma/assign-wrapped IIFE
+  createRequire results silent (live). Root unwrap now descends
+  comma/assignment right-sides syntactically.
+- Controls held: unrelated `.apply` chains stay quiet; D-12.6/
+  D-12.7/D-13.2 residuals behaved as documented (container/
+  destructure dataflow forms silent by decision, not re-filed).
+
+Escapes arm (relaunched fresh on muse-ember, rc=0): VERDICT
+FINDINGS — three MINORs (LE-1/LE-2/LE-3 = prior CE-2/CE-3/CE-4
+reproduced on ee0b0ae), all dead-mint agreement defects contained
+by BLOCKING fold faults (no verdict flip anywhere; the verdict
+core — consumption, identity, checker, duplicates, sparse,
+canonical screens — probed clean across r1-r4). Orchestrator
+re-probed each from the retained probe outputs, then fixed:
+- LE-1: constructResolutionAct screens payload taskId/authId as
+  values (non-empty canonical) before equality — equality with a
+  malformed escape no longer mints an illegal payload.
+- LE-3: both act builders shape-check the open escape
+  (validateEscapeRecord) and refuse `escape-malformed` — no dead
+  mints against unopenable escapes (incl. the surrogate-taskId
+  waiver asymmetry).
+- LE-2: total canonical-size screen at all three record doors +
+  mints (snapshot of screened values — the carrier is never
+  re-read; the cycle-9 getter-read pin caught the first cut and
+  the screen moved onto door snapshots). Act door correctly
+  unaffected (it digests only the note digest).
+Regression-pinned (LE-1/LE-3 + LE-2 tests).
+
+Suite: partition-boundary 40/40 (KB-3/4/5 pin added). Full gate at
+commit. NEXT: confirmation round on the fixed HEAD (CLEAN×1), then
+byte-identical ×2.

@@ -1188,6 +1188,19 @@ function requireSpecOfCall(call: ts.CallExpression, aliases: Set<string>, create
   // The call ROOT may be parenthesized, any depth: (require)(s), ((require))(s).
   // Round-12 audit finding 1: a single unwrap missed the nested form.
   while (ts.isParenthesizedExpression(fn)) fn = fn.expression;
+  // KB-5: the root may also be comma/assign-wrapped —
+  // `(0, createRequire(url))(spec)`, `(r = createRequire(url))(spec)`
+  // — the VALUE is still the inner call's result. Unwrap to the
+  // value-producing expression before classifying (syntactic only).
+  for (;;) {
+    if (ts.isBinaryExpression(fn) && (fn.operatorToken.kind === ts.SyntaxKind.CommaToken
+      || fn.operatorToken.kind === ts.SyntaxKind.EqualsToken)) {
+      fn = fn.right;
+      while (ts.isParenthesizedExpression(fn)) fn = fn.expression;
+      continue;
+    }
+    break;
+  }
   // Convergence audit KB-1 (2026-12-09): immediately-invoked
   // createRequire results — `createRequire(url)(spec)`,
   // `M.createRequire(url)(spec)`, renamed/computed forms — are
@@ -1200,6 +1213,20 @@ function requireSpecOfCall(call: ts.CallExpression, aliases: Set<string>, create
   if (ts.isCallExpression(fn) && chain.every((c) => c === "call" || c === "apply" || c === "bind")) {
     let inner: ts.Expression = fn.expression;
     while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
+    // KB-5 (convergence confirmation): comma/assign-wrapped callees
+    // — `(0, createRequire(url))(spec)`, `(r = createRequire(url))
+    // (spec)` — the VALUE is still the createRequire call result;
+    // unwrap comma (right operand) and assignment (right side)
+    // syntactically, same-file, no dataflow.
+    for (;;) {
+      if (ts.isBinaryExpression(inner) && (inner.operatorToken.kind === ts.SyntaxKind.CommaToken
+        || inner.operatorToken.kind === ts.SyntaxKind.EqualsToken)) {
+        inner = inner.right;
+        while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
+        continue;
+      }
+      break;
+    }
     const innerName =
       accessName(inner)?.name ?? (ts.isIdentifier(inner) ? inner.text : undefined);
     if (innerName === "createRequire" || createRequireNames.has(innerName ?? "")) {
@@ -1277,6 +1304,27 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
   // execute caller code; `Script` constructs a runnable script.
   // Member-name detection is fail-closed (see the visit site).
   const VM_EXEC_MEMBERS = new Set(["runInThisContext", "runInContext", "runInNewContext", "compileFunction", "Script"]);
+  // Convergence audit KB-3/KB-4 (2026-12-09): renamed imports of the
+  // vm exec functions / Worker constructor (`import {runInThisContext
+  // as ric} from "node:vm"`, `{Worker as W}`), `.call/.apply` chains on
+  // exec members, and node:module's compile API (`Module#_compile`,
+  // `module._compile` via createRequire("node:module")) are loader
+  // edges — member-name/binding-name matches flag them (the
+  // <x>.require fail-closed precedent).
+  const VM_MODULE_MEMBERS = new Set(["runInThisContext", "runInContext", "runInNewContext", "compileFunction", "Script", "Module", "SourceTextModule", "SyntheticModule", "_compile", "_nodeModulePaths"]);
+  const vmExecLocalNames = new Set<string>([...VM_EXEC_MEMBERS, "Worker"]);
+  const collectVmImportBindings = (nd: ts.Node): void => {
+    if (ts.isImportDeclaration(nd) && ts.isStringLiteralLike(nd.moduleSpecifier)
+        && (nd.moduleSpecifier.text === "node:vm" || nd.moduleSpecifier.text === "node:worker_threads")
+        && nd.importClause?.namedBindings !== undefined && ts.isNamedImports(nd.importClause.namedBindings)) {
+      for (const el of nd.importClause.namedBindings.elements) {
+        const imported = el.propertyName !== undefined ? el.propertyName.text : el.name.text;
+        if (VM_MODULE_MEMBERS.has(imported) || imported === "Worker") vmExecLocalNames.add(el.name.text);
+      }
+    }
+    ts.forEachChild(nd, collectVmImportBindings);
+  };
+  collectVmImportBindings(sf);
   // Flattened loader-mention rule (terra cycle-4 extension of D-12.8):
   // the FULL loader vocabulary, including `require` (whose CALL forms
   // the import rules already resolve, but whose non-call mentions —
@@ -1504,11 +1552,23 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
       const callee = unparen(n.expression);
       const member = ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee) ? memberNameOf(callee) : undefined;
       if (member !== undefined && VM_EXEC_MEMBERS.has(member)) flagEval();
+      if (member !== undefined && (member === "_compile" || member === "_nodeModulePaths")) flagEval();
       // Bare named-import forms (`import {compileFunction} from
       // "node:vm"; compileFunction(...)`, `new Script(...)`) — the
       // identifier itself is the vocabulary name.
       if (ts.isIdentifier(callee) && VM_EXEC_MEMBERS.has(callee.text)) flagEval();
       if (member === "Worker" || (ts.isIdentifier(callee) && callee.text === "Worker")) flagEval();
+      // KB-3: renamed import bindings + call/apply/bind chains on
+      // exec members (`vm.runInThisContext.apply(null, [code])`,
+      // `ric(...)` for `{runInThisContext as ric}`).
+      if (ts.isIdentifier(callee) && vmExecLocalNames.has(callee.text)) flagEval();
+      if (member === "call" || member === "apply" || member === "bind") {
+        const recv = (callee as ts.PropertyAccessExpression).expression;
+        const recvMember = ts.isPropertyAccessExpression(recv) || ts.isElementAccessExpression(recv) ? memberNameOf(recv) : undefined;
+        if (recvMember !== undefined && (VM_EXEC_MEMBERS.has(recvMember) || recvMember === "Worker" || recvMember === "_compile")) flagEval();
+        const recvId = unparen(recv);
+        if (ts.isIdentifier(recvId) && vmExecLocalNames.has(recvId.text)) flagEval();
+      }
     }
     if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) {
       if (n.moduleSpecifier !== undefined) {
@@ -4189,4 +4249,32 @@ test("convergence KB-1/KB-2: immediately-invoked createRequire results classify;
     "D-13.2 residual: function-returned loader stays untracked (documented)");
   assert.ok(!flaggedEval(`function run(f) { return f("1"); } run(vm.runInThisContext);`),
     "D-12.6 residual: param-passed loader stays untracked (documented)");
+});
+
+test("convergence KB-3/KB-4/KB-5: renamed vm/Worker imports, exec chains, Module compile, comma/assign IIFE createRequire all classify", () => {
+  const specs = (src: string): string[] => moduleRefsFromSource(src, "f.ts").flatMap((r) => r.spec !== undefined ? [r.spec] : []);
+  const flaggedEval = (src: string): boolean => moduleRefsFromSource(src, "f.ts").some((r) => r.evalLoader === true);
+  // KB-3: renamed import bindings + call/apply chains on exec members.
+  for (const src of [
+    `import {runInThisContext as ric} from "node:vm"; ric("1");`,
+    `import {Script as S} from "node:vm"; new S("1");`,
+    `import vm from "node:vm"; vm.runInThisContext.apply(null, ["1"]);`,
+    `import vm from "node:vm"; vm.compileFunction.call(null, "return 1");`,
+    `import {Worker as W} from "node:worker_threads"; new W("./w.mjs");`,
+  ]) {
+    assert.ok(flaggedEval(src), `KB-3: renamed/chained exec flags: ${src.slice(0, 70)}`);
+  }
+  // KB-4: Module compile API.
+  assert.ok(flaggedEval(`import {createRequire} from "node:module"; const r = createRequire(import.meta.url); const M = r("node:module"); const m = new M(".x.js"); m._compile("code", "./x.js");`),
+    "KB-4: Module#_compile flags");
+  // KB-5: comma/assign-wrapped IIFE createRequire results classify specs.
+  for (const src of [
+    `import {createRequire} from "node:module"; (0, createRequire(import.meta.url))("./x.js");`,
+    `import {createRequire} from "node:module"; let r; (r = createRequire(import.meta.url))("./x.js");`,
+    `import M from "node:module"; let r; (r = M.createRequire(import.meta.url))("./x.js");`,
+  ]) {
+    assert.ok(specs(src).includes("./x.js"), `KB-5: wrapped IIFE spec classified: ${src.slice(0, 70)}`);
+  }
+  // Controls: unrelated apply chains stay quiet.
+  assert.ok(!flaggedEval(`const o = { run(x) { return x; } }; o.run.apply(null, ["1"]);`), "KB control: unrelated .apply stays quiet");
 });

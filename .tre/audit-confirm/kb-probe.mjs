@@ -1,0 +1,24 @@
+import fs from "node:fs"; import path from "node:path"; import vm from "node:vm";
+import ts from "typescript";
+import { createRequire } from "node:module";
+const text = fs.readFileSync("dist/test/partition-boundary.test.js", "utf8");
+const start = Math.min(text.indexOf("function collectRequireAliases("), text.indexOf("function moduleRefsFromSource("));
+const end = text.indexOf("\ntest(", start);
+const env = { console, path, ts, createRequire, REPO: process.cwd() };
+vm.createContext(env);
+vm.runInContext(text.slice(start, end).replace(/export\s+/g, "").replace(/const PARTITION_(COMPILED_)?DIR =[^;]+;/g, "").replace(/const REPO =[^;]+;/g, ""), env);
+const show = (label, src) => {
+  const refs = env.moduleRefsFromSource(src, "f.ts");
+  console.log(label, JSON.stringify(refs.map(r => r.spec ?? (r.evalLoader ? "EVAL" : r.nonliteral ? "NONLIT" : "?"))));
+};
+show("vm renamed ric      ", `import {runInThisContext as ric} from "node:vm"; ric("1");`);
+show("vm renamed Script   ", `import {Script as S} from "node:vm"; new S("1");`);
+show("vm apply chain      ", `import vm from "node:vm"; vm.runInThisContext.apply(null, ["1"]);`);
+show("vm call chain       ", `import vm from "node:vm"; vm.compileFunction.call(null, "return 1");`);
+show("Worker renamed      ", `import {Worker as W} from "node:worker_threads"; new W("./w.mjs");`);
+show("Module _compile     ", `import {createRequire} from "node:module"; const r = createRequire(import.meta.url); const M = r("node:module"); const m = new M(".x.js"); m._compile("code", "./x.js");`);
+show("comma IIFE          ", `import {createRequire} from "node:module"; (0, createRequire(import.meta.url))("./x.js");`);
+show("assign IIFE         ", `import {createRequire} from "node:module"; let r; (r = createRequire(import.meta.url))("./x.js");`);
+show("member assign IIFE  ", `import M from "node:module"; let r; (r = M.createRequire(import.meta.url))("./x.js");`);
+show("ctrl plain vm       ", `import vm from "node:vm"; vm.runInThisContext("1");`);
+show("ctrl unrelated apply", `const o = {run(x){return x;}}; o.run.apply(null, ["1"]);`);
