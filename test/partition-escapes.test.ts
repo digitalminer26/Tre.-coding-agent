@@ -3601,3 +3601,17 @@ test("convergence NE-1: act envelope combined-size screen (episodeId+channel+ses
   const okA = constructWaiverAct({ id: ulid("ACG1"), ts: 801, episodeId: EP, channel: TTY, sessionRef: "small" }, WVR1, ESC1, prefix0);
   assert.equal(okA.op, "scope-escape-waiver", "non-vacuity: clean envelope mints");
 });
+
+test("convergence NE-1s: resolution act whole-record size screen (big taskId/authId + sessionRef refuses)", () => {
+  const bigTask = "t".repeat(600 * 1024);
+  const bigAuth = "a".repeat(400 * 1024);
+  const bigEsc = { ...escapeAtCycle1()[0]!, taskId: bigTask, authId: bigAuth };
+  assert.equal(validateEscapeRecord(bigEsc).ok, true, "the escape itself is valid + digestible (total < cap)");
+  assert.throws(
+    () => constructResolutionAct({ id: ulid("ACG2"), ts: 810, episodeId: EP, channel: TTY, sessionRef: "s".repeat(400 * 1024) }, RES1, { escapeId: ESC1, taskId: bigTask, decision: "accepted-widen", authId: bigAuth, note: "n" }, [bigEsc]),
+    (e: unknown) => e instanceof EscapeArgsError && /whole|total-size/.test((e as Error).message) && /exceeds/.test((e as Error).message),
+    "payload+envelope over cap refuses (was: minted undigestible act, fold closed CLEAN)",
+  );
+  const okAct = constructResolutionAct({ id: ulid("ACG3"), ts: 811, episodeId: EP, channel: TTY, sessionRef: null }, RES1, { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, note: "n" }, escapeAtCycle1());
+  assert.equal(okAct.op, "scope-escape-resolution", "non-vacuity: clean act mints");
+});

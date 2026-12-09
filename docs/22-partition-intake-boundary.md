@@ -1683,3 +1683,34 @@ claim from the retained probe outputs + fresh probes
 Suite: partition-boundary 44/44, partition-escapes 106/106.
 Full gate at commit. NEXT: confirmation on this HEAD (CLEAN×1),
 then byte-identical ×2.
+
+## Convergence confirmation (2026-12-09, on `768ac72`) — boundary clean (orchestrator-adjudicated); NE-1s fixed
+
+Workers: boundary (muse-ember, rc=3 turn budget — re-ran the prior
+round's NB probe suites, all claims re-verified OK, died before
+writing a verdict; its one new lead — relative-arm backslash —
+was checked by the orchestrator and does NOT reproduce: relative
+backslash specs fail live with ERR_INVALID_MODULE_SPECIFIER, so the
+classifier's silence agrees). Escapes (muse-ember, rc=0): VERDICT
+FINDINGS with one MINOR, NE-1s, reproduced + fixed below. Workers
+were solo-endpoint this round per the owner's Qwen instruction
+(Qwen unreliable: 3 infra losses; not used).
+
+- **NE-1s (escapes, MINOR)**: `constructResolutionAct` minted
+  whole-record-undigestible acts when payload taskId/authId
+  (copied from a valid large escape) + envelope strings exceeded
+  the 1 MiB cap — payloadDigest verified and the fold closed
+  CLEAN on an act that cannot be ledger-encoded. Both act
+  builders now screen the ASSEMBLED act with
+  `canonicalSizedRecord` before returning (the envelope-sum
+  pre-screen stays as the cheap first gate). Known accepted
+  edge: a 600K episodeId alone trips the combined budget though
+  the act would digest — fail-closed direction, worker-flagged
+  non-blocking.
+- **Boundary arm**: no new finding. NB-1..NB-6 fixes re-verified
+  by the worker's probe re-runs (p6 clean set: all OK) and the
+  suite (44/44). Container-dispatch residuals remain D-12.6.
+
+Suite: boundary 44/44, escapes 108/108 (targeted). Full gate at
+commit. **CLEAN×0 stands** (NE-1s finding). NEXT: confirmation on
+this HEAD (CLEAN×1), then byte-identical ×2.

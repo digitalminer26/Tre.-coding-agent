@@ -23,6 +23,21 @@ confirmation 1"):
 **Status: CLEAN×0.** NEXT: confirmation on this HEAD (CLEAN×1),
 then byte-identical ×2.
 
+## 2026-12-09 — convergence confirmation: NE-1s fixed; boundary clean — CLEAN count stays ×0
+
+Solo-endpoint round on `768ac72` (Qwen dropped per owner
+instruction after repeated infra losses). Boundary worker
+re-verified NB-1..NB-6 fixes green; its one new lead
+(relative-arm backslash) adjudicated not-a-gap (live loader
+refuses too). Escapes worker returned FINDINGS: NE-1s (payload
+arm of the size class — big taskId/authId + envelope minted
+undigestible acts the fold closed CLEAN on). Fixed via
+whole-act `canonicalSizedRecord` screens in both act builders +
+pin. Verdict core clean across ~70 cells.
+
+**Status: CLEAN×0.** NEXT: confirmation on this HEAD (CLEAN×1),
+then byte-identical ×2.
+
 ## 2026-12-09 — convergence confirmation 1: NB-1..NB-6 + NE-1 fixed (orchestrator-adjudicated from probe outputs) — CLEAN count stays ×0
 
 Workers on `fb80141` again died on infrastructure (boundary turn

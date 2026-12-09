@@ -4291,19 +4291,28 @@ export function constructResolutionAct(
     authId: fAuthId,
     noteDigest: digestOf(note as string),
   };
-  return {
-    kind: "owner-act",
+  const act = {
+    kind: "owner-act" as const,
     schema: ENVELOPE_SCHEMA,
     id,
     ts,
     episodeId,
-    op: "scope-escape-resolution",
+    op: "scope-escape-resolution" as const,
     payload,
     payloadDigest: ownerActPayloadDigest("scope-escape-resolution", payload),
     channel,
     sessionRef: sessionRef as string | null,
     effectRecordIds: Object.freeze([resolutionRecordId]),
   };
+  // Convergence NE-1s (payload arm): the WHOLE act must fit the
+  // canonical cap — big taskId/authId copied from a valid escape
+  // plus envelope strings can bust it while payloadDigest still
+  // verifies (the fold would close CLEAN on an unencodable act).
+  // Final screen on the assembled record (snapshot values only).
+  if (!canonicalSizedRecord(act)) {
+    throw new EscapeArgsError("bad-envelope", "act record exceeds the canonical 1 MiB total-size cap (payload + envelope budget)");
+  }
+  return act;
   });
 }
 
@@ -4384,19 +4393,26 @@ export function constructWaiverAct(
   const openShapeW = validateEscapeRecord(open);
   if (!openShapeW.ok) throw new EscapeArgsError("escape-malformed", `escapeId "${escapeId}" names a malformed scope-escape record (${openShapeW.errors.join("; ")}) — no act can consume it`);
   const payload: EscapeWaiverActPayload = { escapeId };
-  return {
-    kind: "owner-act",
+  const act = {
+    kind: "owner-act" as const,
     schema: ENVELOPE_SCHEMA,
     id,
     ts,
     episodeId,
-    op: "scope-escape-waiver",
+    op: "scope-escape-waiver" as const,
     payload,
     payloadDigest: ownerActPayloadDigest("scope-escape-waiver", payload),
     channel,
     sessionRef: sessionRef as string | null,
     effectRecordIds: Object.freeze([waiverRecordId]),
   };
+  // NE-1s (waiver arm): whole-act total-size screen, same as the
+  // resolution builder (payload is tiny here; envelope already
+  // screened — belt-and-suspenders on the assembled record).
+  if (!canonicalSizedRecord(act)) {
+    throw new EscapeArgsError("bad-envelope", "act record exceeds the canonical 1 MiB total-size cap (payload + envelope budget)");
+  }
+  return act;
   });
 }
 
