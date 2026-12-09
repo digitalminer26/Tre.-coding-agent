@@ -77,7 +77,7 @@ import { readdirSync, readFileSync, statSync, mkdtempSync, mkdirSync, writeFileS
 
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createRequire } from "node:module";
+import { createRequire, isBuiltin } from "node:module";
 import * as vm from "node:vm";
 import ts from "typescript";
 
@@ -3693,4 +3693,204 @@ test("audit F1-LIVE: Node really executes the symlinked importer's island import
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------
+// Round-15 STRICT IMPORT POLICY (owner decision 2026-12, option 1).
+//
+// What this layer is: a SPECIFIER-SHAPE allowlist over every module
+// ref the scanner sees. A hostile spelling (tab/LF/CR obfuscation,
+// data:/blob:/file:/http: URLs, ? # % controls, absolute paths,
+// mid-path "..") is REJECTED BY THE SHAPE RULE, before anyone has to
+// model how a loader would treat it. New hostile spellings are
+// rejected by construction — no per-shape case analysis, which is the
+// whack-a-mole this layer exists to end.
+//
+// What this layer is NOT: the whole boundary. An ALLOWED shape
+// (relative path, bare package, node: builtin) can still reach the
+// island through filesystem truth — symlinked dirs/files (S1/F1/
+// E2/E3/E5), package main-field chains, CJS candidates. Deciding
+// whether an allowed specifier resolves INTO the island remains the
+// classifier's job (hitsPartition/classifyImporter + their live
+// tests). The shipped guarantee is COMPOSED and needs BOTH layers
+// green:
+//     boundary = shape policy (this block)  AND  classifier
+//     resolution tests (S/E/F blocks).
+// Neither subsumes the other; do not read a green policy test as
+// boundary closure. (Audit F2, 2026-12.)
+//
+// The round-15 differential ORACLE is NOT wired here and is NOT
+// evidence in this test's favor: the oracle harness was audited
+// incomplete and is parked (~/.tre/parked-round-15-oracle-WIP.patch,
+// outside the repo — evidence, never a gate). This block must not be
+// widened, softened, or excused by citing it. (Audit F4, 2026-12.)
+//
+// Exemptions (audit F1, 2026-12): a spec-less ref (non-literal
+// loader, eval-family, loader-plausible dropped write) is permitted
+// ONLY as a (file, kind) entry with a PINNED EXACT COUNT. A fourth
+// dynamic probe, an eval added to a clean file, or a probe REMOVED
+// without updating the ledger — all fail the test. Loader-mention
+// refs are owned by the mention tripwire (terra cycle-5 F3) and are
+// not policy refs; eval-family refs have no spec (D-12.8 flags them
+// separately) and are governed here purely by count.
+// ---------------------------------------------------------------------
+
+const POLICY_NODE_BUILTINS = new Set([
+  "node:test", "node:assert", "node:assert/strict", "node:path", "node:path/posix",
+  "node:os", "node:fs", "node:fs/promises", "node:child_process", "node:crypto",
+  "node:url", "node:util", "node:http", "node:https", "node:stream", "node:module",
+  "node:process", "node:readline", "node:events", "node:buffer", "node:timers",
+  "node:timers/promises", "node:worker_threads", "node:net", "node:zlib",
+  "node:string_decoder", "node:tty", "node:vm", "node:async_hooks",
+  "node:perf_hooks", "node:dns", "node:querystring",
+]);
+
+/** Is this specifier allowed under the strict shape policy? Pure. */
+export function policyAllowsSpec(spec: string): boolean {
+  if (POLICY_NODE_BUILTINS.has(spec)) return true;
+  // Relative: a run of leading "./" / "../" segments (the importer's
+  // own subtree or its ancestors), then safe-char segments only. A
+  // ".." appearing AFTER a normal segment (e.g. "a/../../b") is not a
+  // permitted shape: it re-enters a path the prefix did not name.
+  const relMatch = /^((?:\.\.?\/)+)(.*)$/.exec(spec);
+  if (relMatch) {
+    const rest = relMatch[2] ?? "";
+    if (/^[A-Za-z0-9._\-/]+$/.test(rest) && !/(^|\/)\.\.?(\/|$)/.test(rest)) return true;
+    return false;
+  }
+  // Bare or @scope/bare, safe chars only, and NO "." or ".." segment
+  // (a bare spec with a traversal segment is not a package name).
+  if (/^(@[A-Za-z0-9._\-]+\/)?[A-Za-z0-9][A-Za-z0-9._\-]*(\/[A-Za-z0-9._\-]+)*$/.test(spec) && !/(^|\/)\.\.?(\/|$)/.test(spec)) return true;
+  return false;
+}
+
+/** The spec-less ref kinds the policy counts against exemptions. */
+type PolicyNonliteralKind = "nonliteral" | "eval" | "droppedWrite";
+function policyNonliteralKind(r: ModuleRef): PolicyNonliteralKind | undefined {
+  if (r.loaderMention) return undefined; // owned by the mention tripwire
+  if (!r.nonliteral) return undefined;
+  return r.evalLoader ? "eval" : r.droppedWrite ? "droppedWrite" : "nonliteral";
+}
+
+/** A pinned exemption: exactly `count` spec-less refs of `kind` are
+ *  permitted in `file` — no more (new loader), no fewer (stale
+ *  ledger; a probe was removed and the exemption must shrink too). */
+type PolicyExemption = { file: string; kind: PolicyNonliteralKind; count: number; reason: string };
+const POLICY_EXEMPT: ReadonlyArray<PolicyExemption> = [
+  { file: "test/partition-boundary.test.ts", kind: "nonliteral", count: 3,
+    reason: "tripwire self-test probes: import(spec)/import(url) with fixture-computed specs (symlink + F-norm live tests)" },
+  { file: "test/partition-boundary.test.ts", kind: "eval", count: 1,
+    reason: "D-12.8 eval-family flag refs from the scanner's own probe fixtures (flag-only, reviewed: no island load)" },
+];
+
+/** The policy scan for ONE source: violations for that file. Pure
+ *  over (text, fileName) — the SAME code path the shipped-tree test
+ *  and the fixture tests run. Exemption counts are consumed, so a
+ *  caller reusing one exemption entry across files cannot happen
+ *  (each entry is matched by `file`). */
+export function policyViolationsForSource(text: string, fileName: string, exempt: readonly PolicyExemption[]): string[] {
+  const out: string[] = [];
+  const seen = new Map<PolicyNonliteralKind, number>(); // kind -> refs seen in THIS file
+  for (const r of moduleRefsFromSource(text, fileName)) {
+    const nlKind = policyNonliteralKind(r);
+    if (nlKind !== undefined) {
+      seen.set(nlKind, (seen.get(nlKind) ?? 0) + 1);
+      continue;
+    }
+    if (r.spec === undefined) continue; // spec-less AND not policy-counted: none today; stay silent by contract
+    if (!policyAllowsSpec(r.spec)) out.push(`${fileName}: ${JSON.stringify(r.spec)} is outside the strict policy`);
+  }
+  // Compare EVERY observed spec-less kind against its pinned entry
+  // (default cap 0 — an unexempted kind is a violation), AND every
+  // entry for this file against its observed count (default 0 — an
+  // entry with no matching refs is stale). Both drift directions,
+  // per kind, per file.
+  const kinds = new Set<PolicyNonliteralKind>(seen.keys());
+  for (const e of exempt) if (e.file === fileName) kinds.add(e.kind);
+  for (const kind of kinds) {
+    const n = seen.get(kind) ?? 0;
+    const e = exempt.find((x) => x.file === fileName && x.kind === kind);
+    const cap = e?.count ?? 0;
+    if (n > cap) out.push(`${fileName}: ${n} ${kind} refs exceed the exemption pinned at ${cap} (a new loader call — review it or amend the ledger deliberately)`);
+    else if (e !== undefined && n < e.count) out.push(`${fileName}: ${n} ${kind} refs but the exemption is pinned at ${e.count} (stale ledger — shrink it with the code)`);
+  }
+  return out;
+}
+
+test("round-15 policy: the specifier allowlist accepts the permitted shapes and rejects every hostile one", () => {
+  // Accepts
+  for (const ok of ["node:path", "node:path/posix", "node:assert/strict", "./snapshot.js", "../src/types.js", "../../x/y.js", "../../../deep/z.js", "typescript", "@scope/pkg", "lodash/fp"]) {
+    assert.ok(policyAllowsSpec(ok), `policy must allow ${JSON.stringify(ok)}`);
+  }
+  // Rejects — every audited bypass shape, and each control class
+  const hostile = [
+    "/abs/path.js", "file:///x.js", "data:text/javascript,export{}", "blob:x", "https://e.com/x.js", "node:unlisted",
+    "./a?v=1", "./a#f", "./%61.js", "./a\tb.js", "./a\nb.js", "./a\rb.js", " ./a.js", "./a\u0000b.js",
+    "./a/../../b.js", "src/../secret.js", "a b", "par\ttition/x.js",
+  ];
+  for (const bad of hostile) {
+    assert.ok(!policyAllowsSpec(bad), `policy must reject ${JSON.stringify(bad)}`);
+  }
+});
+
+test("round-15 policy: every listed node: builtin is a REAL Node builtin (a typo'd name is a vacuous allowlist entry)", () => {
+  for (const b of POLICY_NODE_BUILTINS) {
+    assert.ok(isBuiltin(b), `POLICY_NODE_BUILTINS contains ${JSON.stringify(b)} which Node ${process.version} does not resolve as a builtin`);
+  }
+});
+
+test("round-15 policy: the scan path (policyViolationsForSource) rejects hostile refs end-to-end", () => {
+  // Hostile static specifier: caught by shape, no exemption possible.
+  assert.deepEqual(
+    policyViolationsForSource('import x from "data:text/javascript,export{}";\n', "f.ts", []),
+    ['f.ts: "data:text/javascript,export{}" is outside the strict policy']);
+  // Hostile dynamic import: same.
+  assert.deepEqual(
+    policyViolationsForSource('const m = await import("/abs/path.js");\n', "f.ts", []),
+    ['f.ts: "/abs/path.js" is outside the strict policy']);
+  // require reached through a file-local alias: seen by the SAME scan.
+  assert.ok(policyViolationsForSource('const r = require; r("file:///x.js");\n', "f.ts", [])
+    .some((v) => v.includes("file:///x.js")));
+  // Non-literal WITHOUT exemption: violation, by kind.
+  assert.deepEqual(
+    policyViolationsForSource("const m = await import(spec);\n", "f.ts", []),
+    ["f.ts: 1 nonliteral refs exceed the exemption pinned at 0 (a new loader call — review it or amend the ledger deliberately)"]);
+  // Non-literal WITH matching pinned count: clean, and the
+  // kind-specific count is checked (an eval entry does not excuse a
+  // plain nonliteral ref).
+  const one = [{ file: "f.ts", kind: "nonliteral" as const, count: 1, reason: "probe" }];
+  assert.deepEqual(policyViolationsForSource("const m = await import(spec);\n", "f.ts", one), []);
+  const evalLedger = [{ file: "f.ts", kind: "eval" as const, count: 1, reason: "probe" }];
+  assert.ok(policyViolationsForSource("const m = await import(spec);\n", "f.ts", evalLedger)
+    .some((v) => v.includes("nonliteral")));
+  // Count drift BOTH directions, and staleness fails too.
+  assert.ok(policyViolationsForSource("import(spec); import(spec2);\n", "f.ts", one)
+    .some((v) => v.includes("exceed the exemption pinned at 1")));
+  assert.ok(policyViolationsForSource("\n", "f.ts", one)
+    .some((v) => v.includes("stale ledger")));
+  // Loader-mention refs are NOT policy refs (terra cycle-5 F3 split).
+  assert.deepEqual(policyViolationsForSource('const h = { "require": 1 };\n', "f.ts", []), []);
+});
+
+test("round-15 policy: every import/require in the shipped tree is allowed or carries a pinned-count exemption (non-literal and eval kinds included, exact counts enforced)", () => {
+  const violations: string[] = [];
+  // The shared walk: required roots fail loud; scripts/ is optional.
+  const roots: Array<[string, boolean]> = [["src", false], ["test", false], ["scripts", true]];
+  let policyRefs = 0;
+  for (const [root, optional] of roots) {
+    for (const f of walk(path.join(REPO, root), SCAN_EXTS, optional)) {
+      const rel = path.relative(REPO, f).split(path.sep).join("/");
+      const text = readFileSync(f, "utf8");
+      violations.push(...policyViolationsForSource(text, rel, POLICY_EXEMPT));
+      policyRefs += moduleRefsFromSource(text, f).filter((r) => r.spec !== undefined || policyNonliteralKind(r) !== undefined).length;
+    }
+  }
+  // Every exemption must have been APPLICABLE (its file exists in the
+  // scanned set) — a stale entry pointing at a deleted/moved file is
+  // itself a violation.
+  const scannedFiles = new Set<string>();
+  for (const [root, optional] of roots) for (const f of walk(path.join(REPO, root), SCAN_EXTS, optional)) scannedFiles.add(path.relative(REPO, f).split(path.sep).join("/"));
+  for (const e of POLICY_EXEMPT) if (!scannedFiles.has(e.file)) violations.push(`POLICY_EXEMPT entry for ${JSON.stringify(e.file)} (${e.kind}) matches no scanned file — stale ledger`);
+  assert.ok(policyRefs > 1000, `policy scan saw only ${policyRefs} refs — a silently-broken scan (compare the PTA-1 scan) would let every violation pass`);
+  assert.deepEqual(violations, [], "strict policy violations — allow the shape or amend the pinned-count ledger deliberately");
 });

@@ -1100,3 +1100,67 @@ offenders (no import/require with a data:/blob: specifier in
 src/).
 Convergence loop: cycle 5 (a73eb8a) FINDINGS-E5+F-norm+F-data →
 14h; the ×2 CLEAN count restarts on the round-14h commit.
+
+## Round-15 (2026-12, owner audit) — STRICT SPECIFIER-SHAPE POLICY (option 1)
+
+Owner decision: instead of classifying every way a specifier can reach
+the island, the shipped tree ALLOWS only a small reviewable set of
+specifier shapes and fails closed on everything else:
+  - `node:` builtins from a CLOSED list, pinned non-vacuous (every
+    entry is checked against Node's real `isBuiltin` — a typo'd name
+    fails the gate, not the list);
+  - relative paths: a leading run of `./` / `../` segments (ANY depth
+    — owner option 1), then safe-char segments (`[A-Za-z0-9._-/]`)
+    only, and NO `.`/`..` segment after the leading run (a mid-path
+    `..` re-enters a path the prefix did not name);
+  - bare / `@scope/pkg` names, safe chars, no dot-segments;
+  - everything else — absolute paths, `file:`/`data:`/`blob:`/`http:`
+    URLs, `?` `#` `%` controls, whitespace and tab/LF/CR obfuscation,
+    NUL — rejected BY SHAPE, before anyone models loader behaviour.
+  New hostile spellings are rejected by construction: this is the
+  whack-a-mole terminator for the F-norm/F-data/E5 shape class.
+
+LAYERING (audit F2 — stated so a green policy test is never read as
+boundary closure): the policy is a SPECIFIER-SHAPE layer over every
+ref the scanner sees. An ALLOWED shape can still reach the island
+through filesystem truth (symlinked dirs/files S1/F1/E2/E3/E5,
+main-field chains, CJS candidates) — deciding that REMAINS the
+classifier's job. The shipped guarantee is composed:
+shape policy AND classifier resolution tests, both green, or the
+boundary is not pinned. Neither layer subsumes the other.
+
+EXEMPTIONS (audit F1 — the file-wide-blanket class is closed): a
+spec-less ref is permitted only as a (file, kind) ledger entry with a
+PINNED EXACT COUNT — kinds `nonliteral` / `eval` / `droppedWrite`.
+Both drift directions fail: a new dynamic probe overruns the cap; a
+removed probe leaves a stale ledger. Loader-mention refs stay owned by
+the mention tripwire (terra cycle-5 F3), not policy refs. Current
+ledger: this test file, 3 nonliteral (fixture-computed `import(spec)`
+live probes) + 1 eval (D-12.8 flag fixtures); everything else in the
+tree is literal and shape-checked. A stale entry naming a
+deleted/moved file fails too.
+
+SCAN-PATH PROOF (audit F3): the shipped-tree gate and the fixture
+tests run the SAME helper (`policyViolationsForSource`): hostile
+static/dynamic/alias-require specs, unexempted nonlitericals,
+count-drift both directions, kind-mismatched ledgers, and mention
+refs are each pinned end-to-end through the real extractor — a
+wiring regression that skips a ref class fails a fixture, not just
+the tree scan. The tree scan additionally asserts it saw >1000 refs
+(a silently-broken scan cannot pass green).
+
+ORACLE STATUS (audit F4): the round-15 differential oracle is NOT
+wired into any gate and must NEVER be cited to widen the policy or
+excuse a violation — it was audited incomplete and is parked outside the repo
+(~/.tre/parked-round-15-oracle-WIP.patch — evidence, never a gate).
+The policy stands on its own allowlist semantics.
+
+Residual (unchanged, documented): bare-spec path mapping (tsconfig
+paths) stays the accepted class; the policy rejects nothing that
+Node would refuse, but it also cannot see runtime aliasing outside a
+file (D-12.6/D-12.7 classes) — those remain the classifier's
+accepted documented limits.
+
+Suite after 15: partition-boundary 37/37; full suite 3978 pass /
+0 fail (14 pre-existing skips). Convergence loop: the ×2 CLEAN count
+restarts on the round-15 commit.
