@@ -1530,14 +1530,41 @@ function realpathExistingPrefix(p: string): string {
  *  (the live-proven channel); a loader with a wider search (or a
  *  tsconfig paths mapping) stays the accepted documented class. */
 /** Node's CJS load-candidate set for a resolved (no-extension-
- *  assumed) path, in loader order: exact, .js, .json, .node, then
- *  dir/index.{js,json,node}. A loader resolves what EXISTS, so
- *  these are the paths that can actually deliver module bytes for
- *  an extensionless spelling (E2, round-14e). */
+ *  assumed) path, per LIVE PROBES on the running Node (v20.20.2):
+ *  exact, .js, .json, .node; DIR loading — index.{js,json,node};
+ *  and package.json "main" (E3, round-14f: an alias dir with
+ *  {"main":"entry.js"} whose entry.js is a symlink into the island
+ *  loads island bytes — auditor cycle 3's shape). The main field
+ *  is followed EXACTLY ONE HOP: probes c2/c10 show a nested
+ *  package.json main is never resolved (throws), probe c3 shows a
+ *  broken main falls back to THAT dir's index.*, probe c5 shows an
+ *  absent main falls back to the outer index.*, probe c9 shows a
+ *  dir-symlink target's own main is skipped in favor of its
+ *  index. So the candidate set is: literal + extensions, outer
+ *  index.*, main target + extensions + main-dir index.*. A
+ *  relative spec whose package relies on "exports" throws
+ *  MODULE_NOT_FOUND (live-probed) — exports is NOT a relative
+ *  channel; documented residual. */
 function cjsLoadCandidates(resolved: string): string[] {
   const cands = [resolved, `${resolved}.js`, `${resolved}.json`, `${resolved}.node`];
   const idx = path.join(resolved, "index");
   cands.push(`${idx}.js`, `${idx}.json`, `${idx}.node`);
+  let main: unknown;
+  try {
+    const pkg = JSON.parse(readFileSync(path.join(resolved, "package.json"), "utf8")) as { main?: unknown };
+    main = pkg.main;
+  } catch {
+    main = undefined; // absent/malformed package.json: loader falls back to index.* (probe c5)
+  }
+  if (typeof main === "string" && main.length > 0) {
+    const m = path.resolve(resolved, main);
+    cands.push(m, `${m}.js`, `${m}.json`, `${m}.node`);
+    // main naming a bare DIRECTORY loads that dir's index.* (probe
+    // c12); a BROKEN main still falls back through the dir it names
+    // (probe c3), so the index candidates exist either way.
+    const mIdx = path.join(m, "index");
+    cands.push(`${mIdx}.js`, `${mIdx}.json`, `${mIdx}.node`);
+  }
   return cands;
 }
 
@@ -3077,6 +3104,87 @@ test("round-14e E2: an extensionless spec loading the island through a SYMLINK c
     writeFileSync(path.join(tmp, "normal.js"), "export const n = 1;\n");
     assert.ok(!hitsPartition("./normal", tmp),
       "E2d: an existing non-island candidate is not a hit");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("round-14f E3: a package dir whose main-field chain reaches the island through a symlink is a hit — live", () => {
+  // Auditor cycle-3 (gpt-6.1-terra on 1c401ba) MAJOR: `alias/` is a
+  // directory with `package.json {"main":"entry.js"}` and
+  // `entry.js -> dist/src/partition/snapshot.js`. Node's CJS loader
+  // follows the main field and loads island bytes through
+  // `createRequire('./alias')`; the pre-E3 scanner tested only the
+  // literal candidate set (exact, extensions, index.*) — none of
+  // which exist — and answered false. Fix: cjsLoadCandidates now
+  // models the loader EXACTLY as live-probed on this Node: the main
+  // field is followed one hop (main + extensions + main-dir
+  // index.*), nested package.json mains are never followed (throws),
+  // broken/absent mains fall back to index.*.
+  const tmp = mkdtempSync(path.join(REPO, ".symlink-e3-"));
+  try {
+    const compiledIsland = realpathSync(path.join(REPO, "dist", "src", "partition"));
+    // The auditor's exact shape: package dir, main names a symlink
+    // whose target is the island.
+    const pkg = path.join(tmp, "alias");
+    mkdirSync(pkg);
+    writeFileSync(path.join(pkg, "package.json"), '{ "main": "entry.js" }\n');
+    symlinkSync(path.join(compiledIsland, "snapshot.js"), path.join(pkg, "entry.js"), "file");
+    assert.ok(hitsPartition("./alias", tmp),
+      "E3: './alias' whose package.json main is a symlink into the island must be a hit (pre-fix: false)");
+    // LIVE: the loader really follows this chain.
+    const req = createRequire(path.join(tmp, "caller.cjs"));
+    assert.equal(typeof req("./alias").computeMembership, "function",
+      "E3-LIVE: Node loads the island through the main-field chain (the channel is real)");
+    // Single-hop variant (probe c12/c3 semantics): main names a
+    // BARE DIRECTORY whose index.js is an island symlink — the
+    // loader falls back to the named dir's index.* and loads.
+    const pkg2 = path.join(tmp, "alias2");
+    mkdirSync(path.join(pkg2, "sub"), { recursive: true });
+    writeFileSync(path.join(pkg2, "package.json"), '{ "main": "sub" }\n');
+    symlinkSync(path.join(compiledIsland, "snapshot.js"), path.join(pkg2, "sub", "index.js"), "file");
+    assert.ok(hitsPartition("./alias2", tmp),
+      "E3b: main naming a dir whose index.js links the island is a hit");
+    assert.equal(typeof req("./alias2").computeMembership, "function",
+      "E3b-LIVE: Node loads the island through main->dir->index.js (probe c12)");
+    // Control (probe c2/c10): a NESTED package.json main is NOT
+    // followed — the loader throws, nothing loads, so this is NOT
+    // a hit (and the scanner must not claim a channel the loader
+    // does not provide).
+    const pkg3 = path.join(tmp, "chain");
+    mkdirSync(path.join(pkg3, "inner"), { recursive: true });
+    writeFileSync(path.join(pkg3, "package.json"), '{ "main": "inner" }\n');
+    writeFileSync(path.join(pkg3, "inner", "package.json"), '{ "main": "deep" }\n');
+    symlinkSync(path.join(compiledIsland, "snapshot.js"), path.join(pkg3, "inner", "deep.js"), "file");
+    assert.ok(!hitsPartition("./chain", tmp),
+      "E3c: nested-main chains load nothing (loader throws — probe c2) and are not a hit");
+    assert.throws(() => req("./chain"),
+      "E3c-LIVE: the nested-main chain really throws — nothing loads, scanner agrees");
+    // Control (documented residual): an "exports"-only package is
+    // NOT a relative channel — the loader throws MODULE_NOT_FOUND
+    // (live-probed), so no hit is required.
+    const expPkg = path.join(tmp, "expkg");
+    mkdirSync(expPkg);
+    writeFileSync(path.join(expPkg, "package.json"), JSON.stringify({ exports: { ".": path.join(compiledIsland, "snapshot.js") } }) + "\n");
+    assert.ok(!hitsPartition("./expkg", tmp),
+      "E3d: exports-only package via RELATIVE spec throws (not a channel) — no hit required");
+    assert.throws(() => req("./expkg"),
+      "E3d-LIVE: relative require of an exports-only package throws");
+    // Control: a plain main-bearing package that never touches the
+    // island is not a hit (no over-flag for ordinary packages).
+    const okPkg = path.join(tmp, "normal");
+    mkdirSync(okPkg);
+    writeFileSync(path.join(okPkg, "package.json"), '{ "main": "n.js" }\n');
+    writeFileSync(path.join(okPkg, "n.js"), "export const n = 1;\n");
+    assert.ok(!hitsPartition("./normal", tmp),
+      "E3d: an ordinary main-field package is not a hit");
+    // Control: malformed package.json falls back to index.* (loader
+    // behavior) — still no hit when nothing island-adjacent exists.
+    const badPkg = path.join(tmp, "badjson");
+    mkdirSync(badPkg);
+    writeFileSync(path.join(badPkg, "package.json"), "{ not json");
+    assert.ok(!hitsPartition("./badjson", tmp),
+      "E3e: a malformed package.json falls back to index.* — no island, no hit");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

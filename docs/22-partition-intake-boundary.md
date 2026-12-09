@@ -900,3 +900,49 @@ Suite after E2: partition-boundary + step3-snapshot 79/79
 Convergence loop: cycle 1 (b4eca4e) FINDINGS-E1 → 14d; cycle 2
 (eff98f1) FINDINGS-E2 → 14e; the ×2 CLEAN count restarts on the
 round-14e commit.
+
+### Round-14f (auditor cycle 3 on 1c401ba) — E3: package.json "main" as a CJS load channel
+
+- **E3 (MAJOR, gpt-6.1-terra cycle 3) — a package dir whose
+  `package.json` "main" names a symlink into the island loads
+  island bytes while `hitsPartition` answers "no island".**
+  `alias/` with `{"main":"entry.js"}` and `entry.js ->
+  dist/src/partition/snapshot.js`: `createRequire('./alias')`
+  loads island code (the loader follows "main"), but
+  `cjsLoadCandidates` (round-14e) modeled only exact + extensions
+  + `index.*` — none of those exist — so every candidate test was
+  skipped and the scanner said no. Same structural lesson as E2
+  one layer deeper: the loader resolves what EXISTS *and what the
+  manifest NAMES*. Fix: `cjsLoadCandidates` now models the main
+  field exactly as LIVE-PROBED on this Node (v20.20.2, probe
+  matrix): main + its extensions + the main-dir's `index.*` are
+  candidates (main naming a bare dir loads that dir's index —
+  probe c12; a broken/absent main falls back to index.* — probes
+  c3/c5; a dir-symlink target's OWN main is skipped in favor of
+  its index — probe c9). The main field is followed **exactly one
+  hop**: a nested `package.json` main is never resolved (loader
+  throws — probes c2/c10), so no chain walk is needed and the
+  candidate set stays finite by construction. The auditor's own
+  cycle-loop shape is pinned as a control (E3c: loader throws,
+  nothing loads, no hit claimed) alongside the exports-only
+  control (E3d: a RELATIVE spec against an exports-only package
+  THROWS MODULE_NOT_FOUND — live-probed — so exports is not a
+  relative channel and no hit is required; matches the round-14e
+  triage where the exports-only sub-case failed to reproduce).
+  Tests "round-14f E3" (auditor shape + LIVE loader agreement ×2,
+  nested-main and exports controls, no-over-flag controls);
+  **mutation-checked**: deleting the main-candidate block in a
+  dist-only mutant fails E3 and ONLY E3. Documented residual
+  unchanged: loader-shaped resolution for this Node version only;
+  a tsconfig paths mapping / wider loader stays the accepted
+  class. Probes recorded in the round-14f transcript: the E2-era
+  assumption "main:'sub' → sub/index.js" was FALSE at the outer
+  hop (only via the named dir's own index fallback) — the model
+  was rebuilt from the loader's observed behavior, not memory.
+
+Suite after E3: partition-boundary + step3-snapshot 80/80
+(partition-boundary 31/31); full suite 3972 pass / 0 fail;
+real-repo tripwire still 0 offenders.
+Convergence loop: cycle 1 (b4eca4e) FINDINGS-E1 → 14d; cycle 2
+(eff98f1) FINDINGS-E2 → 14e; cycle 3 (1c401ba) FINDINGS-E3 → 14f;
+the ×2 CLEAN count restarts on the round-14f commit.
