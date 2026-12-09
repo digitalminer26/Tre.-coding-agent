@@ -57,6 +57,7 @@ import { readdirSync, readFileSync, statSync, mkdtempSync, mkdirSync, writeFileS
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import * as vm from "node:vm";
 import ts from "typescript";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -1551,10 +1552,22 @@ function cjsLoadCandidates(resolved: string): string[] {
   cands.push(`${idx}.js`, `${idx}.json`, `${idx}.node`);
   let main: unknown;
   try {
-    const pkg = JSON.parse(readFileSync(path.join(resolved, "package.json"), "utf8")) as { main?: unknown };
-    main = pkg.main;
-  } catch {
-    main = undefined; // absent/malformed package.json: loader falls back to index.* (probe c5)
+    const raw = readFileSync(path.join(resolved, "package.json"), "utf8");
+    try {
+      main = (JSON.parse(raw) as { main?: unknown }).main;
+    } catch {
+      main = undefined; // malformed JSON: loader falls back to index.* (probes c3/c5)
+    }
+  } catch (err) {
+    // E4 (auditor cycle 4, round-14g): ONLY absence is "no main".
+    // An EACCES/EIO/EPERM manifest is an UNREADABLE filesystem and
+    // must not answer "no island here" — the A1 fail-closed
+    // contract propagates it (the tripwire MAY crash loudly). The
+    // auditor reproduced this on f1061e6 with a filesystem seam
+    // (readable manifest -> hit; EACCES -> false).
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") throw err;
+    main = undefined;
   }
   if (typeof main === "string" && main.length > 0) {
     const m = path.resolve(resolved, main);
@@ -3185,6 +3198,58 @@ test("round-14f E3: a package dir whose main-field chain reaches the island thro
     writeFileSync(path.join(badPkg, "package.json"), "{ not json");
     assert.ok(!hitsPartition("./badjson", tmp),
       "E3e: a malformed package.json falls back to index.* — no island, no hit");
+    // E4 (auditor cycle 4, round-14g): an UNREADABLE manifest must
+    // NOT answer "no island". The pre-E4 catch-all dropped main on
+    // ANY readFileSync error, so EACCES on package.json silently
+    // hid a live main-symlink channel (auditor's vm-seam probe on
+    // f1061e6: readable -> hit, EACCES -> false). Reproduced here
+    // against the SAME compiled helper via a filesystem seam —
+    // uid-based chmod cannot simulate EACCES for the file owner,
+    // so the seam is the honest probe (the auditor's own channel).
+    const compiledHelper = readFileSync(path.join(REPO, "dist", "test", "partition-boundary.test.js"), "utf8");
+    const slice = compiledHelper.slice(
+      compiledHelper.indexOf("function realpathExistingPrefix("),
+      compiledHelper.indexOf("function zoneDirsReal("),
+    );
+    assert.ok(slice.length > 1000 && slice.includes("hitsPartition") && slice.includes("cjsLoadCandidates"),
+      "E4-setup: the helper slice extracted (realpathExistingPrefix..zoneDirsReal covers hitsPartition + cjsLoadCandidates)");
+    const island = path.join(REPO, "dist", "src", "partition");
+    const base = "/virtual";
+    const pkgDir = "/virtual/alias";
+    const env: Record<string, unknown> = {
+      path,
+      JSON, Set, Error, String, Number, Boolean, Array, Object,
+      PARTITION_DIR: path.join(REPO, "src", "partition"),
+      PARTITION_COMPILED_DIR: island,
+      realpathSync(p: string) {
+        if (p === `${pkgDir}/entry.js`) return path.join(island, "snapshot.js");
+        if ([base, pkgDir, env.PARTITION_DIR, island].includes(p)) return p;
+        const e: NodeJS.ErrnoException = Object.assign(new Error("missing"), { code: "ENOENT" });
+        throw e;
+      },
+      readFileSync(p: string) {
+        if (p !== `${pkgDir}/package.json`) {
+          const e: NodeJS.ErrnoException = Object.assign(new Error("missing"), { code: "ENOENT" });
+          throw e;
+        }
+        if (env.__deny) {
+          const e: NodeJS.ErrnoException = Object.assign(new Error("EACCES: permission denied, open manifest"), { code: "EACCES" });
+          throw e;
+        }
+        return '{ "main": "entry.js" }';
+      },
+      __deny: false,
+    };
+    vm.createContext(env);
+    vm.runInContext(slice, env);
+    const seamHits = env.hitsPartition as (spec: string, dir: string) => boolean;
+    assert.equal(seamHits("./alias", base), true,
+      "E4-setup: the seam reproduces the E3 channel (readable manifest -> hit)");
+    env.__deny = true;
+    assert.throws(() => seamHits("./alias", base),
+      (err: Error) => /EACCES|hitsPartition/.test(err.message),
+      "E4: an unreadable (EACCES) manifest must NOT answer 'no island' — fail loud (pre-E4: returned false)");
+    env.__deny = false;
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

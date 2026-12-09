@@ -943,6 +943,40 @@ round-14e commit.
 Suite after E3: partition-boundary + step3-snapshot 80/80
 (partition-boundary 31/31); full suite 3972 pass / 0 fail;
 real-repo tripwire still 0 offenders.
+
+- **round-14g — E4 (auditor cycle 4, on f1061e6): an unreadable
+  `package.json` was silently treated as absent.** The round-14f
+  manifest read caught EVERY `readFileSync` error and fell back to
+  `main = undefined`, so an `EACCES`/`EIO`/`EPERM` on the manifest
+  answered "no island here" — dropping the main-candidate while the
+  main-chain symlink it would have named still resolves into the
+  island. This contradicts the A1 fail-closed posture the same
+  function applies to candidate stat failures (E2: non-ENOENT/ENOTDIR
+  propagates). Auditor reproduced it with a `node:vm` filesystem-seam
+  probe over the compiled helper (readable manifest → `hitsPartition`
+  true; manifest EACCES → false). Fix: the manifest read now
+  distinguishes **absence** (ENOENT/ENOTDIR → `main = undefined`)
+  from **unreadability** (any other errno propagates — the tripwire
+  MAY crash loudly, per the A1 contract); malformed JSON is parsed
+  separately (SyntaxError is not an fs error) and still falls back
+  to `index.*` (probes c3/c5). Test "round-14f E3" extended with the
+  auditor's own seam: setup asserts the extracted helper slice
+  covers hitsPartition + cjsLoadCandidates, readable manifest → hit,
+  EACCES manifest → THROWS (pre-fix: returned false). chmod cannot
+  simulate EACCES for the file owner (uid 0 semantics), so the
+  vm-seam is the honest probe — same channel the auditor used.
+  **mutation-checked**: neutering the E4 guard in a dist-only mutant
+  (manifest catch-all restored) fails E3 and ONLY E3; restored tree
+  31/31. Note: cycle 4 completed unusually fast (~1 min) — the
+  transcript is genuine (HEAD f1061e6 checked, 80/80 compiled tests
+  run, live vm-seam reproduction printed), so the finding stands.
+
+Suite after E4: partition-boundary + step3-snapshot 80/80
+(partition-boundary 31/31); full suite 3972 pass / 0 fail (two
+consecutive clean runs; one earlier run had an unrelated 1-test
+flake that did not reproduce in three subsequent runs);
+real-repo tripwire still 0 offenders.
 Convergence loop: cycle 1 (b4eca4e) FINDINGS-E1 → 14d; cycle 2
 (eff98f1) FINDINGS-E2 → 14e; cycle 3 (1c401ba) FINDINGS-E3 → 14f;
-the ×2 CLEAN count restarts on the round-14f commit.
+cycle 4 (f1061e6) FINDINGS-E4 → 14g; the ×2 CLEAN count restarts
+on the round-14g commit.
