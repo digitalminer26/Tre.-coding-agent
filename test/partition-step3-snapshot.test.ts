@@ -1254,3 +1254,22 @@ test("round-15d: validator refuses surrogate id/baseCommit/computedOver and grou
     assert.equal(validatePartitionRecord(bad as never).ok, false, `surrogate refuses: ${JSON.stringify(bad).slice(0, 90)}`);
   }
 });
+
+/* ============== round-15e solo-audit pins (dense vectors + builder agreement) ============== */
+
+test("round-15e: sparse group/scope/member holes refuse (forEach/some skipped them; JSON spelled them refused)", () => {
+  const good = buildPartitionRecord(waveArgs({ id: "p-15e" }), [filed("f1"), filed("f2")], "f2").record;
+  assert.equal(validatePartitionRecord(good).ok, true, "non-vacuity: clean record validates");
+  const g0 = good.groups[0]!;
+  assert.equal(validatePartitionRecord({ ...good, groups: [g0, , g0] as never }).ok, false, "sparse group hole refuses");
+  assert.equal(validatePartitionRecord({ ...good, groups: [{ ...g0, scope: ["src/a.ts", , "src/b.ts"] }] } as never).ok, false, "sparse scope hole refuses");
+  assert.equal(validatePartitionRecord({ ...good, groups: [{ ...g0, members: ["f1", , "f2"] }] } as never).ok, false, "sparse member hole refuses");
+});
+
+test("round-15e: builder refuses surrogate taskId (builder/validator agreement)", () => {
+  assert.throws(
+    () => buildPartitionRecord({ ...waveArgs({ id: "p-15e2" }), taskId: SURR15D }, [filed("f1")], "f1"),
+    WaveStartArgsError,
+    "surrogate taskId refuses at construction (was: minted, then refused by its own validator)",
+  );
+});

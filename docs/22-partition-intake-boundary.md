@@ -1325,3 +1325,61 @@ and digest funnels on every screened field.
 Suite after 15d: targeted partition suites 226/226; full suite via
 the commit gate. Convergence: the ×2 CLEAN count restarts on the
 15d commit (a fix round, like every round before it).
+
+## Round-15e (2026-12-09, solo audit of round-15d) — remaining arms of the same classes
+
+Round-15d closed the canonical-domain class for the fields it
+enumerated; this pass probed the same classes in the places 15d did
+not reach. All confirmed live pre-fix (probes `.tre/audit15e/`),
+all fixed + regression-pinned:
+
+- **Sparse-hole class (E-1's family), new sites**: snapshot's group
+  validator looped `rec.groups.forEach` (holes SKIPPED silently —
+  a sparse groups array validated while its JSON spelling
+  refused), `g.scope.some(...)` (hole skipped — the screen 15d
+  added but with the hole-blind combinator), and `for (const m of
+  g.members)` (hole skipped). All three are indexed loops now
+  (dense-canonical helper; hole errors named). authorize's
+  construct additionally minted DUPLICATE retainedFindings its
+  own validator refuses — refused at construct now (the
+  builder/validator-agreement shape, same as below).
+- **Builder/validator agreement**: snapshot `buildPartitionRecord`
+  minted a surrogate `taskId` its own validator refuses (15d
+  screened the VALIDATOR's taskId; checkArgs screened only the
+  type). checkArgs now screens taskId's canonical domain.
+  authorize's validator gained the missing `taskId` type+domain
+  screen (a numeric taskId previously surfaced only as a
+  misdiagnosing scopeDigest mismatch).
+- **Act-envelope strings (authorize drop door)**: surrogate
+  episodeId/channel/sessionRef and numeric sessionRef all MINTED
+  (probe p2). canonicalStringToken screens added (sessionRef
+  undefined tolerated as before — the wire field is present-or-
+  null; undefined means absent in the JS carrier, refused only
+  when present-and-malformed... screened when neither null nor
+  undefined).
+- **Escapes mint envelopes**: surrogate episodeId minted-fail-open
+  as escape-unknown misdiagnosis (builder doors screened only
+  `episodeId === ""`); surrogate channel minted through
+  constructResolutionAct/constructWaiverAct (the E-4 shape door
+  lacked the canonical arm the record doors had just gained).
+  `isOwnerAuthorityShape` now CARRIES the canonical arm (one
+  shape, every call site); mint-door episodeId screens use
+  canonicalString (4 sites).
+- **scope.ts**: `validateScopeRef` admitted lone-surrogate entries
+  (`ok:true` — scope paths feed scopeDigest/partition digests,
+  which refuse them). New `lone-surrogate` error code with an
+  island-local surrogate test (scope.ts imports nothing — the
+  canon regex mirrored, noted in-code).
+
+Suite after 15e: targeted partition suites 286/286. Convergence:
+the ×2 CLEAN count restarts on the 15e commit.
+
+Residual honesty note: this class (door wider than encoding) has
+now been chased through escapes/snapshot/authorize/scope string,
+number, and density arms across rounds 15c–15e. The systematic
+terminator would be a single shared `canonical*` screen module
+imported by all doors — deferred: the partition island's
+no-cross-import posture (scope.ts imports nothing; escapes/
+authorize/snapshot each carry a local helper) is deliberate, and
+each helper is one screen wide. Flagged for the step-6 wiring
+round, when the island gains its first real ingress.

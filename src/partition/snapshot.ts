@@ -566,6 +566,11 @@ function checkArgs(args: WaveStartArgs): void {
   if (args.taskId !== undefined && args.taskId !== null && typeof args.taskId !== "string") {
     throw new WaveStartArgsError(`taskId must be a string or null (got ${typeof args.taskId})`);
   }
+  // Round-15e: a surrogate taskId minted a record the validator
+  // itself refuses — builder and door now agree.
+  if (typeof args.taskId === "string" && !canonicalTokenOk(args.taskId)) {
+    throw new WaveStartArgsError("taskId is outside the canonical string domain (lone surrogate)");
+  }
 }
 
 /**
@@ -983,14 +988,21 @@ export function closedWireShapeErrors(rec: PartitionRecord): string[] {
     }
   }
   if (safeIsArray(rec.groups)) {
-    rec.groups.forEach((g, i) => {
-      if (g === null || typeof g !== "object") return; // shape validator owns this case
+    // Round-15e: indexed loop — forEach SKIPS sparse group holes, so
+    // a hole validated silently while JSON (null) refused as not-an-object.
+    for (let i = 0; i < rec.groups.length; i++) {
+      const g = rec.groups[i];
+      if (!(i in rec.groups)) {
+        errors.push(`group[${i}] is a sparse hole (dense arrays only)`);
+        continue;
+      }
+      if (g === null || typeof g !== "object") continue; // shape validator owns this case
       for (const key of Object.keys(g)) {
         if (!PARTITION_GROUP_FIELDS.includes(key)) {
           errors.push(`wire shape: unknown field "${key}" on groups[${String(i)}]`);
         }
       }
-    });
+    }
   }
   return errors;
   } catch {
@@ -1265,6 +1277,18 @@ function canonicalTokenOk(v: unknown): boolean {
   }
 }
 
+/** Dense non-empty canonical strings (round-15e solo audit — the
+ * E-1 sparse-hole class): the indexed `in` test reaches holes that
+ * every/some/for-of skip. */
+function denseCanonicalStrings(v: readonly unknown[]): boolean {
+  for (let i = 0; i < v.length; i++) {
+    if (!(i in v)) return false;
+    const p = v[i];
+    if (typeof p !== "string" || p === "" || !canonicalTokenOk(p)) return false;
+  }
+  return true;
+}
+
 function validatePartitionRecordInner(rec: PartitionRecord, errors: string[]): void {
   // G5P-R10-2 fix (flash audit round-10 F2): the documented contract is
   // "never throws on a malformed record — returns {ok:false, errors}"
@@ -1313,7 +1337,14 @@ function validatePartitionRecordInner(rec: PartitionRecord, errors: string[]): v
     return;
   }
   const seen = new Map<string, number>();
-  rec.groups.forEach((g, i) => {
+  // Round-15e: indexed loop — forEach SKIPS sparse group holes, so
+  // a hole validated silently while JSON (null) refused as not-an-object.
+  for (let i = 0; i < rec.groups.length; i++) {
+    const g = rec.groups[i];
+    if (!(i in rec.groups)) {
+      errors.push(`group[${i}] is a sparse hole (dense arrays only)`);
+      continue;
+    }
     // G5P-R0 (pre-cycle audit F6) fix (audit cycle-1): a wire-malformed record must return
     // {ok:false, errors} — NEVER throw. The old body reached
     // `g.members`/`g.scope` before the array checks narrowed g (a
@@ -1334,8 +1365,11 @@ function validatePartitionRecordInner(rec: PartitionRecord, errors: string[]): v
       errors.push(`group[${i}].scope is not an array (an unscoped group records ["*"], never [])`);
     } else if (g.scope.length === 0) {
       errors.push(`group[${i}] has an empty scope (an unscoped group records ["*"], never [])`);
-    } else if (g.scope.some((s) => typeof s !== "string" || s === "" || !canonicalTokenOk(s))) {
-      errors.push(`group[${i}] scope has an empty/non-string entry outside the canonical string domain`);
+    } else if (!denseCanonicalStrings(g.scope)) {
+      // Round-15e solo audit: indexed loop — `.some()`/for-of skip
+      // sparse holes, so ["src/a.ts",, "src/b.ts"] validated ok
+      // while the same record over JSON (holes → null) refused.
+      errors.push(`group[${i}] scope has an empty/non-string/sparse entry outside the canonical string domain`);
     } else if (!(g.scope.length === 1 && g.scope[0] === "*")) {
       // G5P-R2-5 fix (audit round-3 F5): shape alone let a wire-valid
       // but semantically malformed scope through — "/absolute",
@@ -1351,7 +1385,12 @@ function validatePartitionRecordInner(rec: PartitionRecord, errors: string[]): v
       });
     }
     if (!membersOk) return; // malformed members is already an error; never iterate it
-    for (const m of g.members) {
+    for (let j = 0; j < g.members.length; j++) {
+      if (!(j in g.members)) {
+        errors.push(`group[${i}] has a sparse member hole (dense arrays only)`);
+        continue;
+      }
+      const m = g.members[j];
       if (typeof m !== "string" || m === "" || !canonicalTokenOk(m)) {
         errors.push(`group[${i}] has an empty or non-canonical member id`);
         continue;
@@ -1360,7 +1399,7 @@ function validatePartitionRecordInner(rec: PartitionRecord, errors: string[]): v
       if (prior !== undefined) errors.push(`finding ${m} appears in groups ${String(prior)} and ${String(i)}`);
       else seen.set(m, i);
     }
-  });
+  }
 }
 
 /* ============== log-then-act: dispatch needs its snapshot ========== */

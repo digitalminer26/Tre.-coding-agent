@@ -1,3 +1,33 @@
+## 2026-12-09 — round-15e solo audit: remaining arms (sparse group vectors, builder agreement, act envelopes, scope surrogates) — gate-verified before commit
+
+Solo re-audit of `c71522d`, probe-driven (`.tre/audit15e/`). The
+15c–15d classes kept surfacing in unenumerated arms; this pass
+probed the seams they didn't reach. All confirmed live pre-fix,
+all fixed + pinned (detail: docs/22 "Round-15e"):
+
+- **Snapshot validator sparse holes**: `groups.forEach`,
+  `scope.some()`, `for-of members` all skipped holes (validated
+  ok; JSON spelling refused). Indexed loops + dense screens.
+- **Builder/validator agreement**: snapshot builder minted
+  surrogate `taskId` its validator refuses — checkArgs screened;
+  authorize construct minted duplicate retainedFindings its
+  validator refuses — refused now; authorize validator gained
+  the missing `taskId` screen (was scopeDigest misdiagnosis).
+- **Drop-act envelope** (authorize): surrogate episodeId/
+  channel/sessionRef and numeric sessionRef all minted —
+  canonical screens added.
+- **Escapes mint envelopes**: surrogate episodeId misdiagnosed
+  escape-unknown; surrogate channel minted (E-4 shape lacked the
+  canonical arm). `isOwnerAuthorityShape` now carries it — one
+  shape, every call site.
+- **scope.ts**: `validateScopeRef` admitted lone-surrogate
+  entries (`lone-surrogate` code added, island-local test).
+
+Targeted suites 286/286. **NEXT unchanged:** fresh auditor
+CLEAN×2 on this HEAD (restarts here), escape-fold cycle-18,
+step 6. Docs/22 flags the systematic terminator (one shared
+canonical-screen module) for the step-6 wiring round.
+
 ## 2026-12-09 — round-15d solo audit: canonical-domain class completed (strings + groupIndex + dense arrays + classifier ?/#) — gate-verified before commit
 
 Solo re-audit of `740fd07` (the round-15c fixes), diff-first then

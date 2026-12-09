@@ -3453,3 +3453,25 @@ test("round-15d: escapes mint doors refuse surrogate fields; buildEscapeEvent ma
     "surrogate note refuses at the act door (digestOf would throw)",
   );
 });
+
+/* ============== round-15e solo-audit pins (mint-door envelope strings) ============== */
+
+test("round-15e: escapes mint doors refuse surrogate/non-string episodeId and surrogate channel", () => {
+  const prefix0 = escapeAtCycle1();
+  assert.throws(
+    () => buildEscapeEvent({ id: ulid("E5F4"), ts: 740, episodeId: SURR }, { cycle: 1, taskId: TASK_A, authId: AUTH_A, evidenceRef: "ev", paths: ["../x.ts"] }, []),
+    (e: unknown) => e instanceof EscapeArgsError && /canonical string domain/.test((e as Error).message),
+    "surrogate episodeId refuses at buildEscapeEvent",
+  );
+  assert.throws(
+    () => constructWaiverAct({ id: ulid("ACF6"), ts: 741, episodeId: "ep-1", channel: `tty:${SURR}`, sessionRef: null }, WVR1, ESC1, prefix0),
+    (e: unknown) => e instanceof EscapeArgsError && /owner-authority shape/.test((e as Error).message),
+    "surrogate channel refuses (isOwnerAuthorityShape carries the canonical arm)",
+  );
+  assert.throws(
+    () => constructWaiverAct({ id: ulid("ACF7"), ts: 742, episodeId: 42 as never, channel: TTY, sessionRef: null }, WVR1, ESC1, prefix0),
+    (e: unknown) => e instanceof EscapeArgsError && (e as EscapeArgsError).code === "bad-envelope",
+    "numeric episodeId refuses with the documented code (was: escape-unknown misdiagnosis)",
+  );
+});
+

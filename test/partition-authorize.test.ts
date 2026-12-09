@@ -777,3 +777,34 @@ test("round-15d: sparse/surrogate retainedFindings + effectiveScope refuse dense
     "surrogate episodeId refuses at construct (was a raw CanonError at the digest)",
   );
 });
+
+/* ============== round-15e solo-audit pins (construct/validator agreement + drop envelope) ============== */
+
+test("round-15e: construct refuses duplicate retainedFindings (was: minted what its validator refuses)", () => {
+  assert.throws(
+    () => constructDispatchAuthorization({ id: AUTH_ID_C, ts: 1710, episodeId: "ep-1", snapshotId: "snap-1", groupIndex: 0, retainedFindings: ["f1", "f1"], effectiveScope: ["src"] }),
+    (e: unknown) => e instanceof AuthorizationArgsError && /duplicate/.test((e as Error).message),
+    "duplicate retained ids refuse at construct",
+  );
+  const rec = constructDispatchAuthorization({ id: AUTH_ID_C, ts: 1711, episodeId: "ep-1", snapshotId: "snap-1", groupIndex: 0, retainedFindings: ["f1"], effectiveScope: ["src"] });
+  assert.equal(validateDispatchAuthorizationRecord({ ...rec, retainedFindings: ["f1", "f1"] }).ok, false, "validator agrees");
+  assert.equal(validateDispatchAuthorizationRecord({ ...rec, taskId: 123 as never }).ok, false, "numeric taskId refuses at its own screen (was: scopeDigest misdiagnosis)");
+  assert.equal(validateDispatchAuthorizationRecord({ ...rec, taskId: "bad\ud800x" }).ok, false, "surrogate taskId refuses");
+});
+
+test("round-15e: drop-act envelope screens canonical strings (episodeId/channel/sessionRef)", () => {
+  const rec = constructDispatchAuthorization({ id: AUTH_ID_B, ts: 1712, episodeId: "ep-1", snapshotId: "snap-1", groupIndex: 0, retainedFindings: ["f1"], effectiveScope: ["src"] });
+  const S = "bad\ud800id";
+  for (const env of [
+    { id: ACT_ID_1, ts: 1713, episodeId: S, channel: "tty:x", sessionRef: null },
+    { id: ACT_ID_2, ts: 1714, episodeId: "ep-1", channel: `tty:${S}`, sessionRef: null },
+    { id: ulid("AC16"), ts: 1715, episodeId: "ep-1", channel: "tty:x", sessionRef: S },
+    { id: ulid("AC15"), ts: 1716, episodeId: "ep-1", channel: "tty:x", sessionRef: 42 as never },
+  ]) {
+    assert.throws(
+      () => dropDispatchAuthorization(env, AUTH_ID_B, [rec]),
+      (e: unknown) => e instanceof AuthorizationArgsError && (e as AuthorizationArgsError).code === "bad-envelope",
+      `envelope refuses: ${JSON.stringify(env).slice(0, 60)}`,
+    );
+  }
+});

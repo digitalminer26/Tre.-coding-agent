@@ -552,6 +552,11 @@ export function constructDispatchAuthorization(fields: AuthorizationFields): Dis
   if (!denseCanonicalStrings(fields.retainedFindings)) {
     throw new AuthorizationArgsError("bad-envelope", "retainedFindings entries must be non-empty canonical strings (dense — no sparse holes)");
   }
+  // Round-15e: construct/validator agreement — duplicates refused
+  // here (the validator refuses them; minting them was the fork).
+  if (new Set(fields.retainedFindings).size !== fields.retainedFindings.length) {
+    throw new AuthorizationArgsError("bad-envelope", "retainedFindings contains duplicate ids");
+  }
   if (!denseCanonicalStrings(fields.effectiveScope)) {
     throw new AuthorizationArgsError("bad-envelope", "effectiveScope entries must be non-empty canonical strings (dense — no sparse holes)");
   }
@@ -709,6 +714,9 @@ export function validateDispatchAuthorizationRecord(
     errors.push("effectiveScope must be a non-empty array");
   } else if (!denseCanonicalStrings(r.effectiveScope)) {
     errors.push("effectiveScope entries must be non-empty canonical strings (dense — no sparse holes)");
+  }
+  if (r.taskId !== undefined && r.taskId !== null && (typeof r.taskId !== "string" || !canonicalStringToken(r.taskId))) {
+    errors.push("taskId must be a canonical string or null when present");
   }
   if (typeof r.scopeDigest !== "string" || !isSha256Hex(r.scopeDigest)) {
     errors.push("scopeDigest must be 64-char lowercase sha256 hex");
@@ -939,8 +947,11 @@ export function dropDispatchAuthorization(
   if (!isUlid(env.id)) {
     throw new AuthorizationArgsError("bad-envelope", `owner-act id "${env.id}" is not a conforming ULID`);
   }
-  if (env.episodeId === "" || env.channel === "") {
-    throw new AuthorizationArgsError("bad-envelope", "ts/episodeId/channel are required on the act envelope");
+  if (!canonicalStringToken(env.episodeId) || env.episodeId === "" || !canonicalStringToken(env.channel) || env.channel === "") {
+    throw new AuthorizationArgsError("bad-envelope", "ts/episodeId/channel are required on the act envelope (canonical string domain)");
+  }
+  if (env.sessionRef !== null && env.sessionRef !== undefined && !canonicalStringToken(env.sessionRef)) {
+    throw new AuthorizationArgsError("bad-envelope", "sessionRef must be a canonical string or null");
   }
   demandCanonicalTs(env.ts, "ts");
   if (prefix.some((r) => r.id === env.id)) {

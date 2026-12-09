@@ -83,7 +83,8 @@ export type ScopeRefErrorCode =
   | "empty-anchor"
   | "backslash-separator"
   | "drive-colon-segment"
-  | "root-canonicalization";
+  | "root-canonicalization"
+  | "lone-surrogate";
 
 export interface ScopeRefError {
   /** index of the offending entry in the array */
@@ -103,6 +104,11 @@ const GLOB_CHARS = /[*?[\]]/;
 export function validateScopeRef(entry: unknown): ScopeRefErrorCode | null {
   if (typeof entry !== "string") return "not-a-string";
   if (entry === "") return "empty-entry";
+  // Round-15e solo audit: a lone-surrogate entry canonicalizes to
+  // bytes tre-canonical-json/1 refuses (scope digests cover these
+  // paths) — the island-local surrogate test mirrors canon.ts's
+  // (no cross-module import; scope.ts stays import-free).
+  if (/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(entry)) return "lone-surrogate";
   // Absolute: leading '/' (POSIX) or a drive-letter form. The
   // contract says "no absolute paths" — the leading-separator test
   // is the POSIX reading; drive letters are refused under the same

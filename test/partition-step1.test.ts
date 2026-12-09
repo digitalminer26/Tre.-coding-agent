@@ -1646,3 +1646,12 @@ test("G5P-R13-2: a dropped allow clause is reported on the concrete branch too â
   assert.equal(clean.ok, true);
   assert.deepEqual(clean.excluded, [], "no dropped clause, no report");
 });
+const SURR = "bad\ud800id";
+
+test("round-15e: scopeRefs lone-surrogate entries refuse at validateScopeRef (lone-surrogate code)", () => {
+  assert.equal(validateScopeRef(SURR), "lone-surrogate");
+  assert.equal(validateScopeRef(`src/${SURR}`), "lone-surrogate");
+  assert.equal(validateScopeRef("src/a.ts"), null, "non-vacuity: clean ref passes");
+  assert.equal(validateScopeRefs([SURR]).ok, false);
+  assert.equal(validateScopeRefs(["src/a.ts"]).ok, true);
+});
