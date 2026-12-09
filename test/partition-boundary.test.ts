@@ -1646,18 +1646,31 @@ function refHitsPartition(spec: string, dirSpelled: string, dirReal: string): bo
  *  FILES in parallel). `fileReal` is realpathSync(walked file) (""
  *  when unreadable), `zones` the real zone dirs, `tree` the real
  *  scan-tree prefixes. Returns:
+ *   - "escapes-tree" → a real identity outside every scanned tree (fail closed, offender) — checked FIRST (see below)
  *   - "island"   → real location inside the partition island (exempt from the import check; eval check ran before)
  *   - "findings" → real location inside src/findings (pinned exception)
- *   - "escapes-tree" → a real identity outside every scanned tree (fail closed, offender)
- *   - null       → not exempt; the import refs decide. */
+ *   - null       → not exempt; the import refs decide.
+ *  PRECEDENCE (round-14d E1, auditor cycle-1 MAJOR): the escapes-tree
+ *  check RANKS ABOVE the zone exemptions. The old order tested the
+ *  zones first, so a zone directory that is itself a symlink to a
+ *  location outside every scanned tree made that outside location an
+ *  exempt zone — `src/partition -> /evil` blessed `/evil/**` as the
+ *  island, contradicting this file's own claim that real paths
+ *  leaving the repo tree are REFUSED, not exempted. An exemption can
+ *  only apply to bytes inside the scanned tree; "escapes the tree"
+ *  is a strictly louder verdict than "inside a zone", so it is
+ *  derived first, from the same inputs. (A zone that is a symlink
+ *  INSIDE the tree keeps working: its realpath is still under the
+ *  tree, and exemptions key on realpath, so files in it classify
+ *  normally.) */
 function classifyImporter(
   fileReal: string,
   zones: { partition: string; findings: string },
   trees: readonly string[],
 ): "island" | "findings" | "escapes-tree" | null {
+  if (fileReal !== "" && !trees.some((t) => inZone(fileReal, t))) return "escapes-tree"; // E1: outranks exemptions
   if (inZone(fileReal, zones.partition)) return "island";
   if (inZone(fileReal, zones.findings)) return "findings";
-  if (fileReal !== "" && !trees.some((t) => inZone(fileReal, t))) return "escapes-tree";
   return null;
 }
 
@@ -2908,6 +2921,70 @@ test("symlink audit S3: classifyImporter decides exemptions on the REAL location
     const osTmp = "/tmp/__tre_boundary_escape_probe__.ts";
     assert.equal(classifyImporter(osTmp, zones, trees), "escapes-tree",
       "S3d: a source whose bytes live outside the repo cannot be blessed by an in-repo spelling");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("round-14d E1: a zone dir that is itself a symlink OUTSIDE the scanned trees cannot exempt anything — escapes-tree outranks exemptions", () => {
+  // Auditor cycle-1 (gpt-6.1-terra, 2026-12) MAJOR: the old order
+  // tested the zone prefixes BEFORE the escapes-tree check, so
+  // `repo/src/partition -> /evil` (zoneDirsReal resolves to /evil)
+  // made every file under /evil classify as "island" — an exemption
+  // smuggled out of the tree, contradicting the ledger claim that a
+  // real path leaving the tree is REFUSED, not exempted. The fix is
+  // a precedence change in classifyImporter; this pin reproduces the
+  // auditor's exact scenario and would fail against the old order
+  // (mutation-checked by the pre-fix classification it names).
+  const tmp = mkdtempSync(path.join(REPO, ".symlink-e1-"));
+  try {
+    const treeRoot = path.join(tmp, "repo", "src");
+    const outside = path.join(tmp, "outside");
+    mkdirSync(treeRoot, { recursive: true });
+    mkdirSync(outside);
+    writeFileSync(path.join(outside, "evil.ts"), 'require("../partition/snapshot.js");\n');
+    symlinkSync(outside, path.join(treeRoot, "partition"), "dir"); // zone dir -> outside the tree
+    const treeReal = realpathSync(treeRoot);
+    // Inputs EXACTLY as the production loop derives them (zoneDirsReal:
+    // realpath of the zone dir; findings absent here -> spelled path).
+    const zones = {
+      partition: realpathSync(path.join(treeRoot, "partition")), // == outside
+      findings: path.join(treeRoot, "findings"), // absent zone: spelled fallback
+    };
+    const fileReal = realpathSync(path.join(treeRoot, "partition", "evil.ts"));
+    // Precondition: the fixture really is the auditor's shape — the
+    // zone resolves OUTSIDE every scanned tree (else this pin is void).
+    assert.ok(!inZone(fileReal, treeReal),
+      "E1 fixture precondition: the linked zone's real path is outside the scanned tree");
+    assert.ok(inZone(fileReal, zones.partition),
+      "E1 fixture precondition: the old zone-prefix test would have blessed it");
+    // THE contract: escapes-tree outranks the zone exemption.
+    assert.equal(classifyImporter(fileReal, zones, [treeReal]), "escapes-tree",
+      "E1: bytes outside the scanned tree are refused even when a zone dir real-resolves onto them (the pre-fix answer was 'island')");
+    // The findings zone gets no special treatment either: same shape.
+    const findingsLink = path.join(tmp, "repo", "findings-link-target");
+    mkdirSync(findingsLink);
+    writeFileSync(path.join(findingsLink, "note.ts"), "export const x = 1;\n");
+    symlinkSync(findingsLink, path.join(treeRoot, "findings"), "dir");
+    assert.equal(
+      classifyImporter(realpathSync(path.join(treeRoot, "findings", "note.ts")),
+        { partition: realpathSync(path.join(treeRoot, "partition")), findings: realpathSync(path.join(treeRoot, "findings")) },
+        [treeReal]),
+      "escapes-tree",
+      "E1b: the findings exemption cannot escape the tree either");
+    // CONTROL (no over-correction): a zone symlinked to a location
+    // INSIDE the tree still classifies "island" — the precedence fix
+    // must not disable legitimate linked zones.
+    const insideIsland = path.join(treeRoot, "real-island");
+    mkdirSync(insideIsland);
+    writeFileSync(path.join(insideIsland, "canon.ts"), "export const y = 1;\n");
+    symlinkSync(insideIsland, path.join(treeRoot, "alias-island"), "dir");
+    assert.equal(
+      classifyImporter(realpathSync(path.join(treeRoot, "alias-island", "canon.ts")),
+        { partition: realpathSync(path.join(treeRoot, "alias-island")), findings: path.join(treeRoot, "no-such-findings") },
+        [treeReal]),
+      "island",
+      "E1c: a zone whose real path is inside the tree keeps its exemption (no over-flag)");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

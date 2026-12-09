@@ -839,3 +839,32 @@ Findings from the 14b audit, all closed with mutation-checked tests:
 Suite: partition-boundary + step3-snapshot 77/77; full suite 3983
 tests, 3897 pass, 72 fail with a name-identical failure set to the
 pre-change baseline; tsc clean; quality gate green.
+
+### Round-14d (auditor cycle 1 on b4eca4e) — E1: exemption precedence over escapes-tree
+
+- **E1 (MAJOR, gpt-6.1-terra cycle 1) — a zone dir that is itself a
+  symlink OUTSIDE the scanned trees made its outside target an exempt
+  zone.** `classifyImporter` tested the island/findings prefixes
+  BEFORE the escapes-tree check, so `src/partition -> /evil` (and
+  `zoneDirsReal` resolving to `/evil`) classified every file under
+  `/evil` as "island" — an exemption smuggled out of the tree,
+  contradicting round-14 S3's own claim that a real path leaving the
+  tree is REFUSED, not exempted. Reproduced live (the auditor's
+  tmp-tree script against the shipped compiled classifier:
+  classification `island`). Fix is a precedence change, not a new
+  check: escapes-tree is derived FIRST from the same inputs —
+  an exemption can only apply to bytes inside the scanned tree.
+  No escape hatch either way: `zoneDirsReal`'s spelled fallback is
+  only for ENOENT/ENOTDIR (an absent zone yields no files), so no
+  shape remains where zone-first outranks tree-escape. Control
+  pinned (E1c): a zone symlink whose REAL path is inside the tree
+  keeps its exemption — the fix must not over-flag legitimate
+  linked zones. Test "round-14d E1" reproduces the auditor scenario
+  (with fixture preconditions asserted) + the findings-zone variant
+  (E1b); **mutation-checked**: restoring the old zone-first order in
+  a dist-only mutant fails E1 and ONLY E1 (S1–S4 stay green).
+
+Suite after E1: partition-boundary + step3-snapshot 78/78
+(partition-boundary 28/28); real-repo tripwire still 0 offenders.
+Convergence loop: cycle 1 (b4eca4e) = FINDINGS (E1); cycle 2 must
+PASS on the E1 fix commit for the ×2 count to start.
