@@ -79,6 +79,7 @@
  * record through the S5 writer exactly as `appendWaveStart` does.
  */
 import { canonicalValue, canonicalValueToken, CanonError, digestExcluding, sha256Hex, safeIsArray, isPlainObjectCarrier } from "./canon.js";
+import { areDenseCanonicalStrings as denseCanonicalStrings, isCanonicalNumber as canonicalNumberToken, isCanonicalString as canonicalStringToken } from "./screen.js";
 import {
   canonicalUnion,
   intersectAuthority,
@@ -222,15 +223,6 @@ function demandCanonicalTs(ts: number, what: string): void {
   }
 }
 
-/** Boolean form for the never-throws validator door (same screen). */
-function canonicalNumberToken(v: number): boolean {
-  try {
-    canonicalValueToken(v);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 /* =================== member disposition fold ======================== */
 
@@ -636,36 +628,7 @@ const AUTH_WIRE_FIELDS: readonly string[] = Object.freeze([
  * consumption) live in {@link authorizationStatus} /
  * {@link validateDropConsumption}, not in the shape.
  */
-/**
- * Canonical-string-domain boolean screen (round-15d solo audit —
- * the C-1/E-6 class extended to strings): a lone-surrogate string
- * passes every type screen yet tre-canonical-json/1 refuses it, so
- * a record carrying one validated here but could never be digested
- * (scopeDigest / ledger encoding). The canonizer itself is the
- * oracle; a refusal is a reported shape failure.
- */
-function canonicalStringToken(v: unknown): boolean {
-  if (typeof v !== "string") return false;
-  try {
-    canonicalValue(v);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
-/** Dense non-empty canonical strings (round-15d solo audit — the
- * E-1 sparse-hole class): `every`/`Set` skip holes, and a
- * lone-surrogate entry cannot be digested; the indexed `in` test
- * reaches both. */
-function denseCanonicalStrings(v: readonly unknown[]): boolean {
-  for (let i = 0; i < v.length; i++) {
-    if (!(i in v)) return false;
-    const p = v[i];
-    if (typeof p !== "string" || p === "" || !canonicalStringToken(p)) return false;
-  }
-  return true;
-}
 
 /**
  * Shape validation for a standing `dispatch-authorization` record —

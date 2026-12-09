@@ -114,6 +114,7 @@
  * pure fold. Ids and timestamps arrive in args (supervisor-minted).
  */
 import { digestOf, CanonError, canonicalValue, canonicalValueToken, sha256Hex, safeIsInstance, safeIsArray } from "./canon.js";
+import { areDenseCanonicalStrings as denseNonEmptyStrings, isCanonicalNumber as canonicalNumber, isCanonicalSized as canonicalSizedRecord, isCanonicalString as canonicalString, materializeDenseCanonicalStrings as materializeDenseStrings } from "./screen.js";
 import { ownerActPayloadDigest, OWNER_ACT_DIGEST_VERSION } from "./authorize.js";
 import type { AuthorizePrefixRecord } from "./authorize.js";
 import { ENVELOPE_SCHEMA, ESCAPE_DECISION_CLOSED_SET, isUlid, isSha256Hex } from "../findings/records.js";
@@ -237,95 +238,8 @@ const ESCAPE_WIRE_FIELDS: readonly string[] = Object.freeze([
   "evidenceRef",
 ]);
 
-/**
- * Dense non-empty-strings check for the `paths` evidence array
- * (round-15c audit E-1): `Array.prototype.every` SKIPS sparse holes,
- * so `[,,]` passed both `paths` doors as valid in memory — while the
- * SAME record over the PTA-1 JSON transport (holes become `null`) was
- * correctly refused, and `buildEscapeEvent` minted a record that only
- * became malformed after serialization. The indexed `in` test is the
- * only way a hole reaches the check (the checkerFaults sparse-slot
- * precedent, audit-5c4 R2): a hole is not a string.
- */
-function denseNonEmptyStrings(v: readonly unknown[]): boolean {
-  return materializeDenseStrings(v) !== null;
-}
 
-/**
- * Materializing form (round-15d solo audit): reads each element
- * EXACTLY ONCE into a fresh array — the mint door stores THESE
- * values, so a stateful element getter cannot pass the check with
- * one value and mint another (the cycle-21 one-touch guarantee,
- * extended from fields to array elements; previously the minted
- * record aliased the caller's live array).
- */
-function materializeDenseStrings(v: readonly unknown[]): string[] | null {
-  const out: string[] = [];
-  for (let i = 0; i < v.length; i++) {
-    if (!(i in v)) return null;
-    const p = v[i];
-    if (typeof p !== "string" || p === "" || !canonicalString(p)) return null;
-    out.push(p);
-  }
-  return out;
-}
 
-/**
- * Canonical-domain screen for envelope numbers (round-15c audit
- * E-6/C-1 class): a finite ts/cycle can still be outside the
- * `tre-canonical-json/1` closed form (1e21, 2^53, 1e-7) — the doors
- * admitted such records while the digest funnel refused them, so
- * the shape door was WIDER than the ledger encoding. Screened with
- * the canonizer itself (the snapshot.ts G5P-R3 precedent): a value
- * the canonicalizer refuses is a shape failure, reported — never a
- * thrown CanonError out of a never-throws door.
- */
-function canonicalNumber(v: unknown): boolean {
-  if (typeof v !== "number" || !Number.isFinite(v)) return false;
-  try {
-    canonicalValueToken(v);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Canonical-string-domain screen (round-15d solo audit — the E-6/C-1
- * class extended to strings): a lone-surrogate string passes every
- * type screen yet the canonicalizer refuses it (lone-surrogate), so
- * a record carrying one in taskId/paths/evidenceRef validated here
- * but could never be digested for the ledger. Same shape as
- * canonicalNumber: the canonizer itself is the oracle, a refusal is
- * a reported shape failure, never a throw out of a door.
- */
-/**
- * Total canonical-size screen (convergence audit LE-2): fields are
- * screened individually, but a record whose TOTAL canonical size
- * exceeds the 1 MiB cap passed mint + validator while digestOf
- * threw — minted records that cannot be digested for the ledger
- * (the round-15d defect definition, per-record arm). The screen is
- * the canonicalizer itself over the whole record (bounded: the
- * 1 MiB cap refuses before any oversize allocation completes).
- */
-function canonicalSizedRecord(rec: unknown): boolean {
-  try {
-    canonicalValue(rec);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function canonicalString(v: unknown): boolean {
-  if (typeof v !== "string") return false;
-  try {
-    canonicalValue(v);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 /**
  * Shape validation for the durable `scope-escape` event — the

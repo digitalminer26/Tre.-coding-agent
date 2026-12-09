@@ -1714,3 +1714,36 @@ were solo-endpoint this round per the owner's Qwen instruction
 Suite: boundary 44/44, escapes 108/108 (targeted). Full gate at
 commit. **CLEAN×0 stands** (NE-1s finding). NEXT: confirmation on
 this HEAD (CLEAN×1), then byte-identical ×2.
+
+## Structural round (2026-12-09, owner-approved) — terminators for the two whack-a-mole classes
+
+Two audit classes had become enumerative by construction (each
+round finding the same defect in a new arm). This round replaces
+per-site enumeration with single-source mechanisms:
+
+1. **Canonical screens (`src/partition/screen.ts`)**: the five
+   per-file copies of the canonical-domain screens (escapes ×3,
+   snapshot ×2, authorize ×3) collapse into one module —
+   `isCanonicalString`, `isCanonicalNumber`, `isCanonicalSized`,
+   `areDenseCanonicalStrings`, `materializeDenseCanonicalStrings`
+   — imported by all three door files. Doors keep per-field
+   policy (which fields, which messages); the domain test itself
+   exists once. `scope.ts` remains the documented island
+   exception (no imports beyond node:util); its local surrogate
+   test is pinned equivalent by the step1 suite + the new
+   equivalence pin. New fields/combinations inherit the screens
+   by construction instead of awaiting rediscovery.
+2. **Loader-builtin ledger**: every evalLoader-flagged use in the
+   shipped tree must appear in `POLICY_EXEMPT` with an exact
+   pinned count, asserted as its own named gate in both
+   directions (unpinned flag = failure naming the file; stale pin
+   = failure). The extractor still flags by spelling (its pins
+   keep the vocabulary honest), but silent passage is now
+   impossible for anything the extractor *does* see — and the
+   ledger makes the shipped tree's exec surface reviewable in
+   one place.
+
+Suite: partition-boundary 46/46 (incl. the ledger gate + screen
+equivalence pin), partition suites green targeted. Full gate at
+commit. NEXT: confirmation round on this HEAD (CLEAN×1), then
+byte-identical ×2.

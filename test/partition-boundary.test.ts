@@ -4758,3 +4758,79 @@ test("convergence NB-1: absolute backslash spellings classify like the ESM loade
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+/* ============== loader-builtin ledger (structural round) ==============
+ * The extractor's job is enumerative by construction (new syntactic
+ * loader spellings will always exist). The terminator is ledgering,
+ * not spelling-chasing: EVERY exec-flagged use in the shipped tree
+ * (evalLoader refs — vm exec, Worker, spawn -e, Module compile,
+ * Reflect.facade exec) must appear in POLICY_EXEMPT with an exact
+ * pinned count, and every pinned entry must still match observed
+ * reality. A new spelling that flags fails HERE with the file named
+ * (deliberate amendment required) instead of passing silently if the
+ * flag itself is ever missed by a future refactor — and a spelling
+ * that does NOT flag is caught by the extractor pins (KB/MB/NB
+ * series), whose controls keep the flag vocabulary honest. */
+
+test("loader ledger: every eval-flagged file in the shipped tree is pinned, every pin exact (both directions)", () => {
+  const roots: Array<[string, boolean]> = [["src", false], ["test", false], ["scripts", true]];
+  const observed = new Map<string, number>();
+  for (const [root, optional] of roots) {
+    for (const f of walk(path.join(REPO, root), SCAN_EXTS, optional)) {
+      const rel = path.relative(REPO, f).split(path.sep).join("/");
+      const text = readFileSync(f, "utf8");
+      let n = 0;
+      for (const r of moduleRefsFromSource(text, f)) {
+        if (policyNonliteralKind(r) === "eval") n++;
+      }
+      if (n > 0) observed.set(rel, n);
+    }
+  }
+  const pinned = new Map<string, number>();
+  for (const e of POLICY_EXEMPT) if (e.kind === "eval") pinned.set(e.file, e.count);
+  assert.ok(observed.size > 0, "loader ledger is non-vacuous (some exec-flagged use exists in the tree)");
+  assert.deepEqual([...observed.keys()].sort(), [...pinned.keys()].sort(),
+    "loader ledger drift: every eval-flagged file must be pinned and every pin must still flag (amend deliberately)");
+  for (const [file, n] of observed) {
+    assert.equal(pinned.get(file), n, `loader ledger count for ${file} must equal observed exec refs`);
+  }
+});
+
+test("structural: shared canonical screens agree with per-door behavior (equivalence pin)", async () => {
+  const screen = await import("../src/partition/screen.js");
+  const esc = await import("../src/partition/escapes.js");
+  const SURR = "bad\ud800id";
+  // isCanonicalString: type + domain
+  assert.equal(screen.isCanonicalString("ok"), true);
+  assert.equal(screen.isCanonicalString(SURR), false);
+  assert.equal(screen.isCanonicalString(42), false);
+  assert.equal(screen.isCanonicalString(""), true, "empty is canonical (non-empty is a door policy, not the screen)");
+  // isCanonicalNumber: domain edges
+  assert.equal(screen.isCanonicalNumber(0), true);
+  assert.equal(screen.isCanonicalNumber(2 ** 53 - 1), true);
+  assert.equal(screen.isCanonicalNumber(2 ** 53), false);
+  assert.equal(screen.isCanonicalNumber(1e21), false);
+  assert.equal(screen.isCanonicalNumber(Number.NaN), false);
+  // isCanonicalSized: total cap
+  assert.equal(screen.isCanonicalSized({ a: "x".repeat(1024 * 1024 - 16) }), true);
+  assert.equal(screen.isCanonicalSized({ a: "x".repeat(1024 * 1024 + 16) }), false);
+  assert.equal(screen.isCanonicalSized({ a: SURR }), false);
+  // dense strings: holes + surrogates + empties
+  assert.equal(screen.areDenseCanonicalStrings(["a", "b"]), true);
+  assert.equal(screen.areDenseCanonicalStrings(["a", , "b"] as unknown[]), false);
+  assert.equal(screen.areDenseCanonicalStrings([SURR]), false);
+  assert.equal(screen.areDenseCanonicalStrings([""]), false);
+  // materialize: read-once values, no aliasing (cycle-21 extension)
+  const src = ["first"];
+  let reads = 0;
+  Object.defineProperty(src, "0", { enumerable: true, configurable: true, get() { reads++; return reads === 1 ? "first" : "second"; } });
+  const mat = screen.materializeDenseCanonicalStrings(src);
+  assert.deepEqual(mat, ["first"]);
+  assert.equal(reads, 1);
+  assert.notEqual(mat, src);
+  // Equivalence with the escapes doors (the migration's contract):
+  const base = { kind: "scope-escape", schema: "tre-supervisor/1", id: "01ARZ3NDEKTSV4RRFFQ69G5FAV", ts: 100, episodeId: "ep-1", cycle: 1, taskId: "T1", authId: "A1", paths: ["../x.ts"], evidenceRef: "ev" } as never;
+  assert.equal(esc.validateEscapeRecord(base).ok, true);
+  assert.equal(esc.validateEscapeRecord({ ...(base as object), taskId: SURR } as never).ok, false);
+  assert.equal(screen.isCanonicalString(SURR), false, "door and shared screen agree on surrogates");
+});

@@ -23,6 +23,27 @@ confirmation 1"):
 **Status: CLEAN×0.** NEXT: confirmation on this HEAD (CLEAN×1),
 then byte-identical ×2.
 
+## 2026-12-09 — structural round: shared canonical screens + loader-builtin ledger (whack-a-mole terminators)
+
+Owner-approved structural response to the recurring audit classes
+(docs/22 "Structural round"):
+
+- **`src/partition/screen.ts`**: the canonical-domain screens
+  existed in five per-file copies (escapes/snapshot/authorize);
+  each audit round found the class in one more field/combination
+  the copying had missed. One module now: isCanonicalString,
+  isCanonicalNumber, isCanonicalSized, dense/materialize helpers.
+  All three door files migrated; scope.ts keeps its documented
+  island-local surrogate test, pinned equivalent.
+- **Loader ledger gate**: every evalLoader-flagged file in the
+  shipped tree must carry an exact POLICY_EXEMPT pin — asserted
+  named, both directions. New spellings the extractor catches
+  now fail loudly by file instead of passing if a flag regresses.
+
+Boundary 46/46 incl. both new gates. **Status: CLEAN×0** (count
+restarts on this HEAD regardless). NEXT: confirmation (CLEAN×1),
+then byte-identical ×2.
+
 ## 2026-12-09 — convergence confirmation: NE-1s fixed; boundary clean — CLEAN count stays ×0
 
 Solo-endpoint round on `768ac72` (Qwen dropped per owner

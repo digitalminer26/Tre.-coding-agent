@@ -94,6 +94,7 @@
  * `S5LogLike` seam, not through fs.
  */
 import { CanonError, canonicalValue, canonicalValueToken, digestOf, safeIsArray, safeIsInstance, isPlainObjectCarrier, describeThrownValue } from "./canon.js";
+import { areDenseCanonicalStrings as denseCanonicalStrings, isCanonicalSized as canonicalTokenOk } from "./screen.js";
 import { buildGroups, type GroupableFinding } from "./groups.js";
 import { validateScopeRef, validateScopeRefs } from "./scope.js";
 import {
@@ -1263,31 +1264,7 @@ export function validatePartitionRecord(rec: PartitionRecord): { ok: boolean; er
   }
 }
 
-/** Canonical-domain boolean screen (round-15c audit C-1): true iff
- * the canonizer accepts the value — the same screen checkArgs
- * applies at construction, as a reported wire fault here. Uses the
- * full value path (canonicalValueToken is number-only; the string
- * arm screens lone surrogates). */
-function canonicalTokenOk(v: unknown): boolean {
-  try {
-    canonicalValue(v);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
-/** Dense non-empty canonical strings (round-15e solo audit — the
- * E-1 sparse-hole class): the indexed `in` test reaches holes that
- * every/some/for-of skip. */
-function denseCanonicalStrings(v: readonly unknown[]): boolean {
-  for (let i = 0; i < v.length; i++) {
-    if (!(i in v)) return false;
-    const p = v[i];
-    if (typeof p !== "string" || p === "" || !canonicalTokenOk(p)) return false;
-  }
-  return true;
-}
 
 function validatePartitionRecordInner(rec: PartitionRecord, errors: string[]): void {
   // G5P-R10-2 fix (flash audit round-10 F2): the documented contract is
