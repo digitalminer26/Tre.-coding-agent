@@ -46,6 +46,27 @@
  * The scanner itself is pinned by negative tests below: a form the
  * scanner cannot see is a finding, not a blind spot.
  *
+ * Round-14h (auditor cycle 5, hitsPartition channel audit):
+ *   - E5: ABSOLUTE-path and file:-URL specifiers (plain, file://,
+ *     ?query, #fragment) resolve through a symlink into the island
+ *     and LOAD island bytes (live), but skipped the "." branch and
+ *     were judged by name only — `abs-link.js` hides "partition/".
+ *     hitsPartition now classifies every spec the way the loader
+ *     does (new URL, no base) and routes the absolute/file: class
+ *     through the same realpath machinery as the relative branch.
+ *   - F-norm: the WHATWG URL pipeline the loader runs strips
+ *     tab/LF/CR ANYWHERE and C0-or-blank at the ends, so obfuscated
+ *     spellings (`fi\tle:///…`, `" data:…`, tab-split absolute
+ *     paths) still LOAD island bytes while raw prefix regexes miss
+ *     them. Scheme tests go through new URL(spec).protocol and the
+ *     never-quiet name tests through loaderNormalizedName.
+ *   - F-data: data:/blob: specifiers are INLINE-CODE channels (the
+ *     specifier itself is executable source, live: tabbed data:
+ *     URLs load). Island semantics can be smuggled through a spec
+ *     the tripwire used to classify "not a path" — fail closed:
+ *     any data:/blob: spec (in any spelling the URL parser accepts)
+ *     is a hit.
+ *
  * It does NOT police which functions a known importer calls, nor whether
  * a caller's objects are getter-free — caller-derived-carrier detection
  * remains an audit question, per docs/22.
@@ -55,7 +76,7 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync, statSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, realpathSync } from "node:fs";
 
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import * as vm from "node:vm";
 import ts from "typescript";
@@ -1581,72 +1602,180 @@ function cjsLoadCandidates(resolved: string): string[] {
   return cands;
 }
 
-function hitsPartition(spec: string, fileDir: string): boolean {
-  if (spec.startsWith(".")) {
-    const resolved = path.resolve(fileDir, spec);
-    const dirs = [PARTITION_DIR, PARTITION_COMPILED_DIR];
-    for (const dir of dirs) {
-      if (resolved === dir || resolved.startsWith(dir + path.sep)) return true; // lexical hit stays loud
-    }
-    // Filesystem resolution of the spelled path and of the island
-    // dirs; a missing final component (extension-less spec) is fine
-    // because realpath runs on the nearest existing ancestor.
-    let resolvedTarget: string;
+/** The URL scheme the ESM loader would assign to a specifier, as
+ *  lowercased protocol (e.g. "file:"), or null when the spec is not
+ *  a URL (the relative/bare/posix-absolute class the loader resolves
+ *  against the importer). Round-14h audit F-norm: the RAW spec is a
+ *  bad basis for scheme tests — live-probed on this Node, the WHATWG
+ *  URL parser (which the loader uses) strips tab/LF/CR ANYWHERE in
+ *  the URL and leading/trailing C0-or-blank, and lowercases the
+ *  scheme, so import("fi\tle:///…"), import(" data:text/…"),
+ *  import("blob:\tok"), import("FILE:\t///…") and import("\r\n"+href)
+ *  all PARSE and (for file:/data:) LOAD island bytes, while raw
+ *  prefix regexes (/^(?:data|blob):/i, /^[A-Za-z][...]*:/) miss
+ *  every one of them. new URL(spec) with NO base reproduces the
+ *  loader's classification: relative "./x" and bare specs THROW
+ *  (live: they are not URLs until made absolute against the
+ *  importer) and everything scheme-shaped parses. Windows caveat:
+ *  "C:\x.js" parses to protocol "c:" (drive letter), never "file:"
+ *  (live-verified) — callers must keep the win32 isAbsolute
+ *  fallthrough so real win32 absolute paths reach the literal
+ *  channel instead of the scheme branch. */
+function loaderUrlProtocol(spec: string): string | null {
+  try {
+    return new URL(spec).protocol;
+  } catch {
+    return null; // not URL-shaped: relative/bare/posix-absolute class
+  }
+}
+/** The spec AS A URL-LOADED NAME: the control chars the URL pipeline
+ *  strips (tab/LF/CR anywhere, C0-or-blank at the ends), applied to
+ *  ANY spec so the never-quiet name test sees what a loader would
+ *  load. Live-probed (F-norm): an absolute spec with an embedded
+ *  tab ("/…/par\ttition/snapshot.js") LOADS island bytes because
+ *  the URL pipeline strips tab/LF/CR before resolution (live: the
+ *  loader looks for the STRIPPED name), while the RAW string hides
+ *  "partition/" from the name regex. The strip applies to RELATIVE
+ *  specs too (live: spec "./w\ti.js" against a file literally
+ *  named "w\ti.js" is ERR_MODULE_NOT_FOUND — the loader strips the
+ *  tab and looks for "wi.js"), so a relative spelling carrying a
+ *  tab can name the island without the raw resolve() seeing it. A
+ *  stripped match is a strict superset of a raw match: no ordinary
+ *  spec changes answer, obfuscated island names become loud. */
+function loaderNormalizedName(spec: string): string {
+  return spec.replace(/[\t\r\n]/g, "").replace(/[\x00-\x20]+$/g, "").replace(/^[\x00-\x20]+/g, "");
+}
+/** Realpath identity of the two island dirs (absent dir = nothing
+ *  to hit; any OTHER failure propagates — fail-closed, A1). */
+function islandReals(): string[] {
+  const reals: string[] = [];
+  for (const dir of [PARTITION_DIR, PARTITION_COMPILED_DIR]) {
     try {
-      resolvedTarget = realpathExistingPrefix(resolved);
+      reals.push(realpathSync(dir));
     } catch (err) {
-      // An unresolvable filesystem cannot answer "not the island".
-      throw new Error(`hitsPartition: filesystem resolution of "${spec}" (from ${fileDir}) failed (${(err as NodeJS.ErrnoException).code}) — a hit test must not answer "no" from an unreadable path (fail-closed, round-12 A1 contract)`);
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") continue; // island dir absent: nothing to hit
+      throw err;
     }
-    // E2 (auditor cycle 2, round-14e): an EXTENSIONLESS relative spec
-    // has no path for realpathExistingPrefix to test — but Node's
-    // CJS loader runs its OWN lookup (exact, .js, .json, .node,
-    // index.js/json/node) and each candidate may be a SYMLINK whose
-    // target is the island: `tmp/alias.js -> dist/src/partition/
-    // snapshot.js`, importer spells `./alias`, Node loads island
-    // bytes (live-proven E2-LIVE), the scanner checked `tmp/alias`
-    // and its parent and answered "no island here". Fix: test every
-    // CJS candidate's REAL identity too. A candidate that does not
-    // exist (ENOENT/ENOTDIR) is not a channel and is skipped — no
-    // over-flag for ordinary extensionless-relative code; ANY other
-    // realpath failure propagates (fail-closed, A1, unchanged).
-    // Documented residual: only Node's CJS candidate set is modeled
-    // (the live proven channel); a loader with a WIDER search (or a
-    // tsconfig paths mapping) stays the accepted documented class.
-    const reals: string[] = [];
-    for (const dir of dirs) {
-      try {
-        reals.push(realpathSync(dir));
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code === "ENOENT" || code === "ENOTDIR") continue; // island dir absent: nothing to hit
-        throw err;
-      }
+  }
+  return reals;
+}
+/** Does a RESOLVED (absolute, spelled as the loader spelled it)
+ *  path hit the island — lexically, by real identity of the
+ *  nearest existing prefix, or through any CJS load candidate's
+ *  real identity? Shared by the relative branch and the E5
+ *  absolute/URL channel so both carry the full E2/E3 machinery. */
+function testResolvedAgainstIsland(resolved: string, specForMsg: string, fileDir: string): boolean {
+  const dirs = [PARTITION_DIR, PARTITION_COMPILED_DIR];
+  for (const dir of dirs) {
+    if (resolved === dir || resolved.startsWith(dir + path.sep)) return true; // lexical hit stays loud
+  }
+  let resolvedTarget: string;
+  try {
+    resolvedTarget = realpathExistingPrefix(resolved);
+  } catch (err) {
+    // An unresolvable filesystem cannot answer "not the island".
+    throw new Error(`hitsPartition: filesystem resolution of "${specForMsg}" (from ${fileDir}) failed (${(err as NodeJS.ErrnoException).code}) — a hit test must not answer "no" from an unreadable path (fail-closed, round-12 A1 contract)`);
+  }
+  const reals = islandReals();
+  const testReal = (p: string): boolean => reals.some((real) => p === real || p.startsWith(real + path.sep));
+  if (testReal(resolvedTarget)) return true;
+  for (const cand of cjsLoadCandidates(resolved)) {
+    let candReal: string;
+    try {
+      candReal = realpathSync(cand); // requires the candidate to EXIST — absence is not a channel
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") continue;
+      throw err; // EACCES/ELOOP/…: cannot answer "not the island" (A1)
     }
-    const testReal = (p: string): boolean => reals.some((real) => p === real || p.startsWith(real + path.sep));
-    if (testReal(resolvedTarget)) return true;
-    for (const cand of cjsLoadCandidates(resolved)) {
-      let candReal: string;
-      try {
-        candReal = realpathSync(cand); // requires the candidate to EXIST — absence is not a channel
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code === "ENOENT" || code === "ENOTDIR") continue;
-        throw err; // EACCES/ELOOP/…: cannot answer "not the island" (A1)
-      }
-      if (testReal(candReal)) return true;
-    }
+    if (testReal(candReal)) return true;
+  }
+  return false;
+}
+function hitsPartition(spec: string, fileDir: string): boolean {
+  // F-data (auditor cycle 5, round-14h): data: and blob: are
+  // INLINE-CODE channels — the specifier itself carries executable
+  // source (live: import("da\tta:text/javascript,export const q=1")
+  // LOADS; the raw /^(?:data|blob):/i regex misses the tabbed
+  // spelling), and while an inline carrier cannot import the disk
+  // island, smuggling island SEMANTICS (a copy, a re-export, a
+  // reimplementation of the trusted surface) through a specifier
+  // the tripwire classifies as "not a path" is exactly the event
+  // the tripwire exists to make loud. Fail closed: any data:/blob:
+  // spec, in any obfuscated spelling the URL pipeline accepts, is
+  // a hit. Classification goes through loaderUrlProtocol so the
+  // strip/lowercase forms are covered (live: " data:…", "blob:\tok",
+  // "da\tta:…" all parse to their protocols).
+  const protoEarly = loaderUrlProtocol(spec);
+  if (protoEarly === "data:" || protoEarly === "blob:") return true;
+  if (spec.startsWith(".")) {
+    // F-norm (round-14h): the URL pipeline strips tab/LF/CR even
+    // from RELATIVE specs (live: the loader searches the STRIPPED
+    // name), so "./par\ttition/snapshot.js" from a fileDir whose
+    // stripped resolution is the island LOADS island bytes while
+    // the raw resolve() never sees "partition/". Test both the
+    // raw and the loader-normalized resolution — a superset, never
+    // quieter than before.
+    const raw = testResolvedAgainstIsland(path.resolve(fileDir, spec), spec, fileDir);
+    if (raw) return true;
+    const nspec = loaderNormalizedName(spec);
+    if (nspec !== spec) return testResolvedAgainstIsland(path.resolve(fileDir, nspec), spec, fileDir);
     return false;
   }
+  // bare / absolute / URL-shaped specifier. E5 (auditor cycle 5,
+  // round-14h): ABSOLUTE-path and file:-URL specifiers resolve
+  // through a symlink into the island and LOAD island bytes (live:
+  // plain abs path, file:// URL, ?query and #fragment variants of
+  // a tmp symlink onto dist/src/partition/snapshot.js all return
+  // computeMembership) — but they never took the "." branch, so
+  // the pre-E5 scanner judged them by NAME only: /tmp/x/abs-link.js
+  // hides "partition/" and answered "no island". Fix: classify the
+  // spec the way the loader does (loaderUrlProtocol — obfuscated
+  // schemes included, F-norm), and route the absolute/file-URL
+  // class through the SAME real-identity machinery as the
+  // relative branch. fileURLToPath after clearing ?query/#fragment
+  // (live: the loader loads with them present; they are module
+  // identity, not path). Windows caveat: "C:\x" parses to "c:" —
+  // win32 absolute paths skip the scheme branch (live: protocol
+  // "c:", never "file:") and reach the literal isAbsolute channel.
+  const nameLoud = () => /partition\//.test(loaderNormalizedName(spec)); // never-quiet name backstop, F-norm-stripped
+  const urlShaped = protoEarly !== null && !(process.platform === "win32" && path.isAbsolute(spec));
+  if (urlShaped && protoEarly === "file:") {
+    let p: string;
+    try {
+      const u = new URL(spec);
+      u.search = "";
+      u.hash = "";
+      p = fileURLToPath(u);
+    } catch (err) {
+      // A spec the classifier called file: but cannot be turned
+      // back into a path is an UNCLASSIFIABLE channel — A1: it
+      // must not answer "no".
+      throw new Error(`hitsPartition: file: URL "${spec}" failed path conversion (${(err as Error).message}) — fail-closed, round-12 A1 contract`);
+    }
+    return testResolvedAgainstIsland(p, spec, fileDir) || nameLoud();
+  }
+  if (!urlShaped && path.isAbsolute(loaderNormalizedName(spec))) {
+    // Plain absolute path spelling (posix "/…" or win32 "C:\…"):
+    // strip the controls the URL pipeline strips (live: tabbed
+    // absolute specs LOAD at the stripped path), then test.
+    return testResolvedAgainstIsland(loaderNormalizedName(spec), spec, fileDir) || nameLoud();
+  }
   // bare specifier naming a partition module directly (would only
-  // resolve via path mapping, but a name match is loud enough).
-  // Symlink audit: a bare spec has no fileDir anchor to resolve, so
-  // the name test is the contract; a path-mapped bare import that
-  // lands on the island WITHOUT naming "partition/" defeats it —
-  // documented residual in docs/22 (no node_modules resolution here;
-  // the repo has no such mapping today and adding one is a visible,
-  // reviewable tsconfig/package change).
-  return /partition\//.test(spec);
+  // resolve via path mapping, but a name match is loud enough) —
+  // and any non-file URL scheme (http:, node:, …): none of them
+  // reach a disk island path (live: they throw or load builtins),
+  // so the never-quiet name test is the contract. Symlink audit: a
+  // bare spec has no fileDir anchor to resolve, so the name test is
+  // the contract; a path-mapped bare import that lands on the
+  // island WITHOUT naming "partition/" defeats it — documented
+  // residual in docs/22 (no node_modules resolution here; the repo
+  // has no such mapping today and adding one is a visible,
+  // reviewable tsconfig/package change). F-norm (round-14h): the
+  // name test runs on loaderNormalizedName(spec), so a tab-split
+  // "par\ttition/…" no longer hides from it.
+  return nameLoud();
 }
 
 /** Canonical (realpath) identity of a scanned file, for EXEMPTION
@@ -3219,6 +3348,9 @@ test("round-14f E3: a package dir whose main-field chain reaches the island thro
     const env: Record<string, unknown> = {
       path,
       JSON, Set, Error, String, Number, Boolean, Array, Object,
+      URL, // round-14h: loaderUrlProtocol / the file:-URL channel
+      fileURLToPath, // round-14h: file: spec -> path for the real-identity test
+      process, // round-14h: process.platform for the win32 drive-letter guard
       PARTITION_DIR: path.join(REPO, "src", "partition"),
       PARTITION_COMPILED_DIR: island,
       realpathSync(p: string) {
@@ -3255,7 +3387,123 @@ test("round-14f E3: a package dir whose main-field chain reaches the island thro
   }
 });
 
-// Audit F3 + round-14c (2026-12): the link-free pin. Optionality is
+test("round-14h E5: ABSOLUTE-path and file:-URL specifiers resolving through a symlink into the island are hits — live", async () => {
+  // Auditor cycle-5 MAJOR (F-E5): tmp/abs-link.js -> dist/src/
+  // partition/snapshot.js. import(absolutePath), import(
+  // pathToFileURL(link).href), import(href+"?v=1") and import(
+  // href+"#frag") ALL load island bytes (live below), but the
+  // pre-E5 scanner judged non-"." specs by NAME only — the link
+  // name hides "partition/" — and answered "no island". Fix: the
+  // absolute/plain-URL class goes through the same realpath + CJS
+  // candidate machinery as the relative branch (via
+  // testResolvedAgainstIsland), classified by loaderUrlProtocol so
+  // obfuscated scheme spellings land in the same channel (F-norm).
+  const tmp = mkdtempSync(path.join(REPO, ".abs-e5-"));
+  try {
+    const compiledIsland = realpathSync(path.join(REPO, "dist", "src", "partition"));
+    const link = path.join(tmp, "abs-link.js");
+    symlinkSync(path.join(compiledIsland, "snapshot.js"), link, "file");
+    const href = pathToFileURL(link).href;
+    assert.ok(hitsPartition(link, REPO),
+      "E5: plain absolute spec whose path real-resolves into the island is a hit (pre-fix: name-only, false)");
+    assert.ok(hitsPartition(href, REPO),
+      "E5b: file:// URL spec is a hit through the same channel");
+    assert.ok(hitsPartition(`${href}?v=1`, REPO),
+      "E5c: file:// URL with ?query is a hit (loader loads with query present)");
+    assert.ok(hitsPartition(`${href}#frag`, REPO),
+      "E5d: file:// URL with #fragment is a hit (loader loads with fragment present)");
+    // LIVE: the loader really loads island bytes through every
+    // spelling above — the scanner's answer must match the loader.
+    const probes = [link, href, `${href}?v=1`, `${href}#frag`];
+    for (const spec of probes) {
+      const m = (await import(spec)) as { computeMembership?: unknown };
+      assert.equal(typeof m.computeMembership, "function",
+        `E5-LIVE: Node loads the island through ${JSON.stringify(spec)}`);
+    }
+    // Control (no over-flag): an absolute spec to an ordinary file
+    // outside the island is not a hit.
+    const normal = path.join(tmp, "normal.js");
+    writeFileSync(normal, "export const n = 1;\n");
+    assert.ok(!hitsPartition(normal, REPO),
+      "E5e: an absolute non-island file is not a hit");
+    assert.ok(!hitsPartition(pathToFileURL(normal).href, REPO),
+      "E5f: a file:// URL to a non-island file is not a hit");
+    // Control: a bare http(s) spec is not a disk-island channel —
+    // the loader never reaches a path (live: it fails); the
+    // name-only backstop applies unchanged.
+    assert.ok(!hitsPartition("https://example.com/x.js", REPO),
+      "E5g: an https: spec is not a hit (no disk channel, name not loud)");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("round-14h F-norm: URL-pipeline control-character obfuscation cannot hide an island load from the scanner", async () => {
+  // Auditor cycle-5 MAJOR (F-norm): the loader feeds every
+  // URL-shaped spec through the WHATWG URL parser, which strips
+  // tab/LF/CR ANYWHERE and leading/trailing C0-or-blank and
+  // lowercases the scheme. Live-probed on this Node (and re-pinned
+  // live below): lead-space, lead-CRLF, tabbed-scheme, uppercase-
+  // with-tab, tabs-after-authority and tab-split ABSOLUTE forms of
+  // a symlink into the island all LOAD island bytes, while every
+  // raw prefix regex misses them. The scanner classifies by
+  // new URL(spec).protocol (loaderUrlProtocol) and tests never-
+  // quiet names on loaderNormalizedName(spec) — obfuscated spellings
+  // land in the same channels as their raw forms.
+  const tmp = mkdtempSync(path.join(REPO, ".fnorm-14h-"));
+  try {
+    const compiledIsland = realpathSync(path.join(REPO, "dist", "src", "partition"));
+    const link = path.join(tmp, "abs-link.js");
+    symlinkSync(path.join(compiledIsland, "snapshot.js"), link, "file");
+    const href = pathToFileURL(link).href;
+    // Relative-form proof (live below): a directory symlink plus a
+    // tab INSIDE the spelled dir name — the URL pipeline strips the
+    // tab and the relative resolution lands on the island.
+    symlinkSync(compiledIsland, path.join(tmp, "partlink"), "dir");
+    // Every form is [label, spec, islandTagged]: islandTagged means
+    // the LIVE loader must answer computeMembership:function.
+    const normForms: Array<[string, string, boolean]> = [
+      ["lead-space URL", ` ${href}`, true],
+      ["lead-CRLF URL", `\r\n${href}`, true],
+      ["tabbed scheme", href.replace("file:", "fi\tle:"), true],
+      ["uppercase + tab after scheme", href.replace("file:", "FILE:\t"), true],
+      ["tabs after authority", href.replace("///", "//\t/\t/"), true],
+      ["tab-split absolute path", link.replace("abs-link", "abs-\tlink"), true],
+      ["bare split URL scheme", href.replace("file://", "file\t://"), true],
+      ["lead-space data URL", ' data:text/javascript,export const obf = 1;', true],
+      ["tabbed data scheme", "da\tta:text/javascript,export const obf = 2;", true],
+      ["uppercase blob", "BLOB:something", false], // hit by protocol; blob: loads nothing (throws, live)
+      ["tab-split bare name", "par\ttition/snapshot.js", false], // loader throws (no anchor); raw name test missed it (F-norm)
+    ];
+    for (const [label, spec, island] of normForms) {
+      assert.ok(hitsPartition(spec, tmp),
+        `F-norm: ${label} (${JSON.stringify(spec).slice(0, 60)}) must be a hit (raw-regex scanner: false)`);
+      if (island) {
+        // LIVE: the loader really loads island/inline bytes through
+        // this obfuscated spelling — the scanner claim is pinned
+        // against the loader, not against my reading of the spec.
+        const m = (await import(spec)) as { computeMembership?: unknown; obf?: unknown };
+        const loaded = typeof m.computeMembership === "function" || m.obf !== undefined;
+        assert.ok(loaded, `F-norm-LIVE: ${label} must actually load (${JSON.stringify(spec).slice(0, 60)})`);
+      }
+    }
+    // Relative-branch strip: importer dir = tmp, spelling
+    // "./part\tlink/snapshot.js" — strip -> ./partlink/snapshot.js
+    // -> the dir symlink -> island bytes (live-probed).
+    assert.ok(hitsPartition("./part\tlink/snapshot.js", tmp),
+      "F-norm: tab-split RELATIVE spec through a symlinked dir is a hit (raw resolve hides partition/)");
+    writeFileSync(path.join(tmp, "rel-probe.mjs"),
+      'const m = await import("./part\\u0009link/snapshot.js");\nexport const ok = typeof m.computeMembership === "function";\n');
+    const rel = (await import(pathToFileURL(path.join(tmp, "rel-probe.mjs")).href)) as { ok: boolean };
+    assert.ok(rel.ok, "F-norm-LIVE: the tab-split relative spec really loads island bytes (see rel-probe source)");
+    // Control: ordinary obfuscation-free non-island specs unchanged.
+    assert.ok(!hitsPartition("./normal-relative", tmp),
+      "F-norm: an ordinary relative non-hit stays a non-hit");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 // EXPLICIT per root and enforced by ONE helper that both the shipped
 // S4 pin and its own tests call, so a wiring regression (a required
 // root wrongly tolerated, or a nested failure swallowed) fails the

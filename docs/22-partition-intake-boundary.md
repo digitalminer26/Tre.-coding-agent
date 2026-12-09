@@ -980,3 +980,123 @@ Convergence loop: cycle 1 (b4eca4e) FINDINGS-E1 → 14d; cycle 2
 (eff98f1) FINDINGS-E2 → 14e; cycle 3 (1c401ba) FINDINGS-E3 → 14f;
 cycle 4 (f1061e6) FINDINGS-E4 → 14g; the ×2 CLEAN count restarts
 on the round-14g commit.
+
+- **round-14h — E5 (auditor cycle 5, on a73eb8a): ABSOLUTE-path
+  specifiers bypassed every filesystem channel.** The pre-E5
+  `specPathChannels`/`hitsPartition` applied identity/candidate
+  resolution ONLY to "."-prefixed specs; an absolute-path specifier
+  — plain, `file://` URL, or with a `?query`/`#fragment` suffix —
+  addresses the very same filesystem but fell to the bare name
+  regex. Auditor's live repro: `hitsPartition(absLink)===false`
+  while `require(absLink)` and `import(…abs…)` return the island
+  module. Fix: `specPathChannels` returns BOTH loader channels for
+  any non-bare spec, each live-probed on this Node (v20.20.2):
+  - **CJS literal channel** — `path.resolve(fileDir, spec)` (an
+    absolute spec resolves in place). CJS treats `?query` LITERALLY
+    (`require('/abs/link.js?v=1')` is MODULE_NOT_FOUND unless a
+    file is literally named `link.js?v=1` — probed), so no strip
+    happens here.
+  - **ESM URL channel** — `fileURLToPath(new URL(spec,
+    pathToFileURL(path.join(fileDir, "_"))))`: WHATWG-URL
+    resolution strips `?query`/`#fragment` and percent-decodes,
+    reproducing the ESM loader exactly for PATH-addressed specs
+    (probed: `…?v=1`, `…#f`, `/abs/link.js?v=1`, `l%69nk.js`,
+    `file:///…` all load through a symlink named `link.js`; plain
+    absolute + suffixes live-pinned in the test). The base uses a
+    placeholder FILENAME so relativity anchors at `fileDir`. A
+    PURE `#fragment` spec never takes a channel: it fails the
+    "."/absolute gate and stays the bare class — `#` specifiers
+    are package **imports-map** entries (not path fragments), so
+    a mapped `#frag` landing on the island is the SAME accepted
+    residual as tsconfig paths, not a file channel (round-14h
+    audit correction: the earlier claim that pure fragments
+    resolve to the inert placeholder was wrong — they are filtered
+    upstream).
+  - `file:`-scheme specs go through `fileURLToPath(new URL(spec))`
+    (loader normalization). A malformed `file:` URL throws at LOAD
+    time, so it yields no channel. CJS on this Node has **no**
+    `file://` channel (`require('file:///…')` is
+    MODULE_NOT_FOUND — live-probed, now pinned as a test control);
+    the real channel is the ESM one and the scanner testing it is
+    the conservative superset the never-quiet doctrine wants.
+    Foreign schemes (https:,
+    node:) yield no file channel — but a non-relative spec that
+    NAMES `partition/` stays a hit under the never-quiet doctrine
+    (pinned as E5d, since the doctrine predates E5).
+    **`data:`/`blob:` are NOT foreign-filesystem schemes — they
+    are INLINE-CODE channels** (round-14h audit F-data): the
+    specifier itself carries (data:) or brokers (blob:) a module
+    whose OWN imports the scanner does not model. Live-probed on
+    this Node: a `data:text/javascript,` module whose encoded body
+    re-exports through an absolute `file:` URL to the island
+    symlink LOADS island bytes, and the outer spec need not
+    contain `partition/` — neither the file channels nor the
+    never-quiet name regex can see it. Per the A1 fail-closed
+    doctrine an unmodelable channel that CAN reach the island is
+    a HIT, not an exemption (same posture as the D-12.8
+    eval-family flag). `hitsPartition` now answers `data:`/`blob:`
+    (case-insensitive prefix) as a hit BEFORE any channel logic;
+    pinned by E5-F-data (setup asserts the outer spec contains no
+    `partition/`, so the pin is not vacuous; LIVE import of the
+    data: module proves island bytes load). The shipped tree has
+    no import/require with a data:/blob: specifier (only SSE
+    wire-frame `data:` payloads, which are not specifiers), so
+    the tripwire stays at 0 offenders. Windows
+    drive-letter paths (`C:\…`) match the scheme regex but parse as
+    protocol `c:` — a win32 guard keeps them on the literal
+    channel; on POSIX they are inert literals.
+  The vm-seam env (round-14g) gained `URL`, `process`,
+  `fileURLToPath`, `pathToFileURL` so the ESM-URL channel does not
+  silently degrade behind its try/catch in the extracted helper.
+  Test "round-14h E5": contract asserts for plain-absolute,
+  `file://`, `?query`, `#fragment`, both-suffixes, and
+  percent-encoded spellings through one island symlink; LIVE loader
+  agreement (CJS require of the plain absolute; ESM import of the
+  plain absolute with `?v=1` and `#frag2` — the auditor's original
+  repro shapes — plus `file://` bare and `?v=1`); LIVE control that
+  CJS `require(file://URL)` THROWS MODULE_NOT_FOUND on this Node
+  (round-14h audit: there is no CJS URL channel); controls —
+  absolute non-island file, nonexistent
+  absolute path, bare spec, foreign schemes — all stay non-hits.
+  **F-norm (round-14h audit) — the loader's URL pipeline strips
+  tab/LF/CR from ANYWHERE in a specifier before path resolution,
+  so raw-text regexes miss obfuscated spellings that still LOAD
+  island bytes.** Live-probed on this Node: `import("./par\ttition/
+  snapshot.js")`, an ABSOLUTE path with a tab inside `partition`
+  (`<abs>/par\ttition/snapshot.js` LOADS island bytes), and a
+  tabbed bare `par\ttition/snapshot.js` all resolve to the island
+  while `/partition\//.test(spec)` sees nothing. The raw-tab
+  relative path is also an inert literal on disk (no file is
+  literally named `par	t.js`), so ONLY the scanner's normalization
+  closes the gap. Fix: `loaderNormalizedName(spec)` applies the
+  ESM strip (`[\t\r\n]` removed anywhere + leading/trailing
+  C0-or-blank trimmed, per the WHATWG URL/path-spec pipeline) and
+  EVERY never-quiet name test now runs on the normalized string —
+  both the scheme/class branch and the relative branch (`nspec`).
+  The E3 whitespace doctrine is NOT regressed: the strip models
+  loader behavior (what the loader strips, the scanner may test);
+  E3's rule was that the SCANNER must not strip whitespace it
+  ADDS to its own view beyond the loader's pipeline — pinned by
+  the E3 tests staying green. Pinned by "round-14h F-norm": a
+  form table (relative tab/LF/CR mid-split, leading/trailing
+  strips, uppercase schemes, bare tab-split) with per-form
+  loader-agreement via live `import()` probes (each form either
+  LOADS island bytes AND is a scanner hit, or throws AND stays a
+  non-hit — no divergence), plus the tabbed-absolute live LOAD.
+  **mutation battery (5 mutations, each reverted in isolation,
+  in-repo file backup/restore — NOT `git checkout`)**: (M1) F-data
+  guard back to raw-regex scheme test → caught (F-norm/F-data form
+  table fails); (M2) nameLoud back to raw `spec` → caught (bare
+  tab-split form); (M3) relative-branch `nspec` → raw → caught;
+  (M4) file:-URL channel removed → caught (E5 + F-norm); (M5)
+  plain-absolute channel removed → caught (E5 + F-norm).
+  Residual unchanged: bare-spec path mapping (tsconfig paths)
+  stays the accepted documented class; a `data:` body's own
+  imports stay unmodeled (the channel itself is failed-closed on).
+
+Suite after 14h: partition-boundary 33/33; full suite 3974 pass /
+0 fail (14 pre-existing skips); real-repo tripwire still 0
+offenders (no import/require with a data:/blob: specifier in
+src/).
+Convergence loop: cycle 5 (a73eb8a) FINDINGS-E5+F-norm+F-data →
+14h; the ×2 CLEAN count restarts on the round-14h commit.
