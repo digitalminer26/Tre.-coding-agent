@@ -3551,3 +3551,42 @@ test("convergence LE-2: record doors refuse totals over the canonical 1 MiB cap"
   );
   assert.equal(validateEscapeRecord(base).ok, true, "non-vacuity: clean record validates");
 });
+
+/* ============== convergence confirmation pins (ME-1/ME-3) ==============
+ * ME-1: record builders minted against shape-malformed escapes
+ * (dead mints — fold faults them blocking, no verdict flip).
+ * ME-3: oversize sessionRef/channel minted acts whose whole-record
+ * digest throws (acts are ledger records too). Probes:
+ * .tre/delegation/converge-c1/probes/escapes/p1,p4. */
+
+test("convergence ME-1: record builders refuse malformed escapes (escape-malformed)", () => {
+  const badEsc = { ...escapeAtCycle1()[0]!, paths: [] as string[] };
+  assert.throws(
+    () => buildResolutionRecord({ id: RES1, ts: 780, episodeId: EP }, { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, authority: TTY, note: "n" }, [badEsc]),
+    (e: unknown) => e instanceof EscapeArgsError && (e as EscapeArgsError).code === "escape-malformed",
+    "resolution record refuses a malformed escape",
+  );
+  assert.throws(
+    () => buildWaiverRecord({ id: WVR1, ts: 781, episodeId: EP }, { escapeId: ESC1, authority: TTY }, [badEsc]),
+    (e: unknown) => e instanceof EscapeArgsError && (e as EscapeArgsError).code === "escape-malformed",
+    "waiver record refuses a malformed escape",
+  );
+  const okR = buildResolutionRecord({ id: RES1, ts: 782, episodeId: EP }, { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, authority: TTY, note: "n" }, escapeAtCycle1());
+  assert.equal(okR.kind, "scope-escape-resolution", "non-vacuity: clean prefix mints");
+});
+
+test("convergence ME-3: act envelopes screen oversize sessionRef/channel (ledger-encodable acts only)", () => {
+  const big = "x".repeat(700 * 1024);
+  assert.throws(
+    () => constructWaiverAct({ id: ulid("ACFE"), ts: 790, episodeId: EP, channel: TTY, sessionRef: big }, WVR1, ESC1, escapeAtCycle1()),
+    (e: unknown) => e instanceof EscapeArgsError && /sessionRef exceeds/.test((e as Error).message),
+    "oversize sessionRef refuses at the act door",
+  );
+  assert.throws(
+    () => constructWaiverAct({ id: ulid("ACFF"), ts: 791, episodeId: EP, channel: `tty:${big}`, sessionRef: null }, WVR1, ESC1, escapeAtCycle1()),
+    (e: unknown) => e instanceof EscapeArgsError && /channel exceeds/.test((e as Error).message),
+    "oversize channel refuses at the act door",
+  );
+  const ok = constructWaiverAct({ id: ulid("ACF0"), ts: 792, episodeId: EP, channel: TTY, sessionRef: "small" }, WVR1, ESC1, escapeAtCycle1());
+  assert.equal(ok.sessionRef, "small", "non-vacuity: clean envelope mints");
+});

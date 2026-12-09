@@ -1,3 +1,22 @@
+## 2026-12-09 — convergence confirmation 1: KB-6 + ME-1/ME-3 fixed — CLEAN count stays ×0
+
+Fresh swapped workers on `cbac723` (boundary→Qwen hit the
+wall-clock cap with no probes; escapes→Muse Ember hit turn budget
+with 8 complete probes). Orchestrator adjudicated from probe
+outputs + fresh probes (docs/22 "Convergence confirmation 1"):
+
+- **KB-6**: `Reflect.apply` on vm exec values and node-spawn
+  inline-code (`-e`) were silent live loaders — both flag now
+  (spawn arm `-e`-scoped; seven fixture sites ledger-pinned
+  deliberately). LB-1 file: shapes NOT reproduced.
+- **ME-1/ME-3** (escapes, MINORs): record builders minted against
+  malformed escapes; oversize sessionRef/channel minted
+  undigestible acts. Both fixed + pinned; verdict core clean
+  across the full sweep.
+
+**Status: CLEAN×0.** NEXT: confirmation on this HEAD (CLEAN×1),
+then byte-identical ×2 — muse-ember/qwen only.
+
 ## 2026-12-09 — convergence confirmation round: KB-3/KB-4/KB-5 + LE-1/LE-2/LE-3 fixed — CLEAN count stays ×0
 
 Fresh workers (muse-ember boundary / qwen escapes) on `ee0b0ae`.

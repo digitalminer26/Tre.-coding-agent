@@ -4455,6 +4455,15 @@ export function buildResolutionRecord(
   // audit-4c4 container-trap: the self-validation extends the SANITIZED view (spreading the raw carrier re-fires its traps); the container-fault refusal above already covers an unscannable scan.
   const v = validateResolution(rec, [...readablePrefixView.records, rec]);
   if (!v.ok) throw new EscapeArgsError("bad-field", v.errors.join("; "));
+  // Convergence audit ME-1 (2026-12-09): the record builders must
+  // agree with the fold's openability like the act builders (LE-3) —
+  // a resolution minted against a shape-malformed escape can never
+  // consume. Shape-check the referenced escape before returning.
+  const escRec = readablePrefixView.records.find((r) => kindEqGuarded(r, "scope-escape", "buildResolutionRecord") && idEqGuarded(r, rec.escapeId, "buildResolutionRecord"));
+  if (escRec !== undefined) {
+    const escShape = validateEscapeRecord(escRec);
+    if (!escShape.ok) throw new EscapeArgsError("escape-malformed", `escapeId "${rec.escapeId}" names a malformed scope-escape record (${escShape.errors.join("; ")}) — no record can consume it`);
+  }
   return rec;
   });
 }
@@ -4505,6 +4514,12 @@ export function buildWaiverRecord(
   // audit-4c4 container-trap: same sanitized self-validation as the resolution builder.
   const v = validateWaiver(rec, [...readablePrefixView.records, rec]);
   if (!v.ok) throw new EscapeArgsError("bad-field", v.errors.join("; "));
+  // Convergence audit ME-1 (waiver arm): same openability agreement.
+  const escRecW = readablePrefixView.records.find((r) => kindEqGuarded(r, "scope-escape", "buildWaiverRecord") && idEqGuarded(r, rec.escapeId, "buildWaiverRecord"));
+  if (escRecW !== undefined) {
+    const escShapeW = validateEscapeRecord(escRecW);
+    if (!escShapeW.ok) throw new EscapeArgsError("escape-malformed", `escapeId "${rec.escapeId}" names a malformed scope-escape record (${escShapeW.errors.join("; ")}) — no record can consume it`);
+  }
   return rec;
   });
 }
@@ -4531,6 +4546,24 @@ function requireFreshAct(envSnap: CarrierSnap, prefix: readonly EscapePrefixReco
   // builders share the refusal.
   const sessionRef = demand(envSnap, "sessionRef", "envelope", "bad-envelope");
   if (sessionRef !== null && !canonicalString(sessionRef)) throw new EscapeArgsError("bad-envelope", "sessionRef must be a canonical string or null");
+  // Convergence audit ME-3: the act is a ledger record too — an
+  // oversize sessionRef/channel mints an act whose whole-record
+  // canonical size exceeds the cap (digestOf throws; payloadDigest
+  // still verifies, the fold still consumes — but the act cannot
+  // be ledger-encoded). Screen the envelope strings' byte sizes
+  // against a reserve for the rest of the act (ids, payload,
+  // digests) — snapshot values only, never a carrier re-read.
+  const envelopeStringBytes = (v: unknown): number => {
+    if (typeof v !== "string") return 0;
+    try { return Buffer.byteLength(JSON.stringify(v), "utf8"); }
+    catch { return v.length + 2; }
+  };
+  if (envelopeStringBytes(sessionRef) > 512 * 1024) {
+    throw new EscapeArgsError("bad-envelope", "sessionRef exceeds the canonical 1 MiB total-size cap (act envelope budget)");
+  }
+  if (envelopeStringBytes(channel) > 512 * 1024) {
+    throw new EscapeArgsError("bad-envelope", "channel exceeds the canonical 1 MiB total-size cap (act envelope budget)");
+  }
   // cycle-8 terra audit finding 2: the act builder hands in the
   // pass's scan so the carrier is touched ONCE (the envelope checks
   // above never touch the carrier).

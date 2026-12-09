@@ -1556,3 +1556,38 @@ Regression-pinned (LE-1/LE-3 + LE-2 tests).
 Suite: partition-boundary 40/40 (KB-3/4/5 pin added). Full gate at
 commit. NEXT: confirmation round on the fixed HEAD (CLEAN×1), then
 byte-identical ×2.
+
+## Convergence confirmation 1 (2026-12-09, on `cbac723`) — FINDINGS, fixed same-round; escapes verdict core clean
+
+Fresh workers (boundary→Qwen, escapes→Muse Ember, swapped): the
+boundary worker hit the wall-clock cap with no probes; the escapes
+worker hit its turn budget with 8 complete probe scripts (p1–p8).
+The orchestrator adjudicated both arms from the probe outputs +
+fresh probes — every claim below was re-run before fixing.
+
+- **KB-6 (boundary, extractor)**: `Reflect.apply(vm.runInThisContext,
+  …)` executes live (probed 42) and `child_process` spawns of node
+  itself with inline code (`-e`/`--eval`) were silent. Both flag
+  evalLoader now (spawn arm is -e-scoped: script-path spawns — the
+  repo's legitimate test fixtures — stay quiet; seven `-e` fixture
+  sites gained pinned-count ledger entries, deliberate). The
+  draft's LB-1 (file: classifier shapes) did NOT reproduce — all
+  hit. `Reflect.construct(Worker, …)` verified non-live on Node 20
+  (recorded in-code, not flagged).
+- **ME-1 (escapes, MINOR)**: `buildResolutionRecord`/
+  `buildWaiverRecord` minted against shape-malformed escapes —
+  dead mints (fold faults blocking; no verdict flip). Both now
+  refuse `escape-malformed`, mirroring LE-3's act-door check.
+- **ME-3 (escapes, MINOR)**: oversize `sessionRef`/`channel`
+  minted acts whose whole-record digest throws (acts are ledger
+  records; payloadDigest still verified). Envelope string budget
+  screen in `requireFreshAct` (snapshot values only).
+- **Verdict core clean** across the full sweep (p3/p6/p7: consumption,
+  identity, checker/recompute, duplicates, sparse, canonical,
+  one-touch read counts all as designed; the one "stateful prefix
+  id: MINTED dup reads=1" cell is belt territory — a stateful
+  prefix carrier, PTA-1-exempt by decision).
+
+Suite: partition-boundary 41/41, partition-escapes 106/106
+(targeted). Full gate at commit. **CLEAN×0 stands.** NEXT:
+confirmation round on this HEAD (CLEAN×1), then byte-identical ×2.

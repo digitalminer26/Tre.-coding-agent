@@ -1304,6 +1304,9 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
   // execute caller code; `Script` constructs a runnable script.
   // Member-name detection is fail-closed (see the visit site).
   const VM_EXEC_MEMBERS = new Set(["runInThisContext", "runInContext", "runInNewContext", "compileFunction", "Script"]);
+  // child_process spawn-family member names (KB-6): execFile/spawn
+  // of process.execPath loads code; other commands are data.
+  const SPAWN_MEMBERS = new Set(["execFile", "execFileSync", "spawn", "spawnSync", "fork"]);
   // Convergence audit KB-3/KB-4 (2026-12-09): renamed imports of the
   // vm exec functions / Worker constructor (`import {runInThisContext
   // as ric} from "node:vm"`, `{Worker as W}`), `.call/.apply` chains on
@@ -1553,6 +1556,52 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
       const member = ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee) ? memberNameOf(callee) : undefined;
       if (member !== undefined && VM_EXEC_MEMBERS.has(member)) flagEval();
       if (member !== undefined && (member === "_compile" || member === "_nodeModulePaths")) flagEval();
+      // Convergence confirmation KB-6 (2026-12-09): Reflect.apply on
+      // an exec value executes it (`Reflect.apply(vm.runInThisContext,
+      // null, [code])` — live-probed 42) and child_process spawns of
+      // node itself load code (`execFileSync(process.execPath,
+      // ["-e", code])` — live-probed). Both are same-file syntactic
+      // loader edges: Reflect.apply whose first argument is an exec
+      // member/binding flags; spawn-family calls whose command is
+      // process.execPath (member or the execPath() form) flag.
+      // Reflect.construct(Worker, …) does NOT live-load on Node 20
+      // (probed: "#<Object> is not a constructor") — not flagged,
+      // recorded here so the asymmetry is deliberate, not a miss.
+      if (ts.isCallExpression(n) && member === "apply") {
+        const recv = (callee as ts.PropertyAccessExpression).expression;
+        const recvId = unparen(recv);
+        if (ts.isIdentifier(recvId) && recvId.text === "Reflect") {
+          const target = n.arguments[0];
+          if (target !== undefined) {
+            const t = unparen(target);
+            const tMember = ts.isPropertyAccessExpression(t) || ts.isElementAccessExpression(t) ? memberNameOf(t) : undefined;
+            if ((tMember !== undefined && (VM_EXEC_MEMBERS.has(tMember) || tMember === "Worker" || tMember === "_compile"))
+              || (ts.isIdentifier(t) && (VM_EXEC_MEMBERS.has(t.text) || vmExecLocalNames.has(t.text) || EVAL_NAMES.has(t.text) || evalAliases.has(t.text)))) {
+              flagEval();
+            }
+          }
+        }
+      }
+      // KB-6 spawn arm: spawning node WITH INLINE CODE (`-e`/`--eval`
+      // in the options/args) executes code — the loader edge. Spawning
+      // node on a SCRIPT PATH (the repo's own test fixtures do this
+      // legitimately) is data, not a loader edge: the script path is
+      // classified by the island checks like any other ref when it is
+      // a literal. Bare and member callee forms both count.
+      const spawnInline = (): boolean => {
+        const args = n.arguments ?? [];
+        const cmd = args[0] !== undefined ? unparen(args[0]) : undefined;
+        const cmdMember = cmd !== undefined && (ts.isPropertyAccessExpression(cmd) || ts.isElementAccessExpression(cmd)) ? memberNameOf(cmd) : undefined;
+        const isNode = cmdMember === "execPath" || (cmd !== undefined && ts.isIdentifier(cmd) && cmd.text === "execPath");
+        if (!isNode) return false;
+        const argvArg = args[1];
+        if (argvArg === undefined) return false;
+        const a = unparen(argvArg);
+        if (!ts.isArrayLiteralExpression(a)) return false;
+        return a.elements.some((el) => ts.isStringLiteralLike(el) && (el.text === "-e" || el.text === "--eval" || el.text === "-p" || el.text === "--print"));
+      };
+      if (member !== undefined && SPAWN_MEMBERS.has(member) && spawnInline()) flagEval();
+      if (ts.isIdentifier(callee) && SPAWN_MEMBERS.has(callee.text) && spawnInline()) flagEval();
       // Bare named-import forms (`import {compileFunction} from
       // "node:vm"; compileFunction(...)`, `new Script(...)`) — the
       // identifier itself is the vocabulary name.
@@ -4105,6 +4154,25 @@ const POLICY_EXEMPT: ReadonlyArray<PolicyExemption> = [
     reason: "tripwire self-test probes: import(spec)/import(url) with fixture-computed specs (symlink + F-norm live tests; +1 round-15c B-2 percent-encoded live probe; +1 round-15d query/fragment live probe; +1 convergence CB-2: the file's own live createRequire(...) fixture calls now classified by the extractor; +1 convergence CB-2 control probe string — deliberate ledger amendments 2026-12-09)" },
   { file: "test/partition-boundary.test.ts", kind: "eval", count: 2,
     reason: "D-12.8 eval-family flag refs from the scanner's own probe fixtures (flag-only, reviewed: no island load; +1 convergence CB-3: this file's vm.runInContext slice probe, now flagged by the vm exec-member rule — deliberate ledger amendment 2026-12-09)" },
+  // Convergence KB-6 (2026-12-09): node-spawn inline-code fixtures —
+  // each spawns `node --input-type=module -e <fixture script>` to run
+  // a probe in a child process (reviewed: the inline code is the
+  // test's own fixture text, no island load; script-path spawns stay
+  // unflagged by the -e arm). One pinned eval ref each, deliberate.
+  { file: "test/cli.test.ts", kind: "eval", count: 1,
+    reason: "KB-6: spawnSync(process.execPath, [--input-type=module, -e, code]) fixture (reviewed: own probe script, no island load)" },
+  { file: "test/findings-s5log.test.ts", kind: "eval", count: 1,
+    reason: "KB-6: spawn(process.execPath, -e fixture) (reviewed: own probe, no island load)" },
+  { file: "test/partition-escapes.test.ts", kind: "eval", count: 1,
+    reason: "KB-6: spawnSync(process.execPath, [--input-type=module, -e, script]) fixture (reviewed: own probe, no island load)" },
+  { file: "test/restart.test.ts", kind: "eval", count: 1,
+    reason: "KB-6: spawnSync(process.execPath, [--input-type=module, -e, code]) fixture (reviewed: own probe, no island load)" },
+  { file: "test/session.test.ts", kind: "eval", count: 1,
+    reason: "KB-6: spawn(process.execPath, [--input-type=module, -e, script]) fixture (reviewed: own probe, no island load)" },
+  { file: "test/subtask-tool.test.ts", kind: "eval", count: 1,
+    reason: "KB-6: spawn(process.execPath, [--input-type=module, -e, childSrc]) fixture (reviewed: own probe, no island load)" },
+  { file: "test/tui-prod-env.test.tsx", kind: "eval", count: 1,
+    reason: "KB-6: spawnSync(process.execPath, [-e, code]) fixture (reviewed: own probe, no island load)" },
 ];
 
 /** The policy scan for ONE source: violations for that file. Pure
@@ -4277,4 +4345,14 @@ test("convergence KB-3/KB-4/KB-5: renamed vm/Worker imports, exec chains, Module
   }
   // Controls: unrelated apply chains stay quiet.
   assert.ok(!flaggedEval(`const o = { run(x) { return x; } }; o.run.apply(null, ["1"]);`), "KB control: unrelated .apply stays quiet");
+});
+
+test("convergence KB-6: Reflect.apply on exec values and node-spawn inline code flag; script-path spawns stay quiet", () => {
+  const flaggedEval = (src: string): boolean => moduleRefsFromSource(src, "f.ts").some((r) => r.evalLoader === true);
+  assert.ok(flaggedEval(`import vm from "node:vm"; Reflect.apply(vm.runInThisContext, null, ["1"]);`), "KB-6: Reflect.apply(vm exec) flags");
+  assert.ok(flaggedEval(`import {execFileSync} from "node:child_process"; execFileSync(process.execPath, ["-e", "x"]);`), "KB-6: execFileSync(node, -e) flags");
+  assert.ok(flaggedEval(`import {spawn} from "node:child_process"; spawn(process.execPath, ["--eval", "x"]);`), "KB-6: spawn(node, --eval) flags");
+  assert.ok(!flaggedEval(`import {spawnSync} from "node:child_process"; spawnSync(process.execPath, ["script.mjs"]);`),
+    "KB-6 control: script-path spawn is data, not a loader edge (the repo fixtures' legitimate form)");
+  assert.ok(!flaggedEval(`const o = { run(x) { return x; } }; Reflect.apply(o.run, null, ["1"]);`), "KB-6 control: Reflect.apply on unrelated member stays quiet");
 });
