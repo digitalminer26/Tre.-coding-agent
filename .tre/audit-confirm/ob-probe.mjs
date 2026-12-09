@@ -1,0 +1,22 @@
+import fs from "node:fs"; import path from "node:path"; import vm from "node:vm";
+import ts from "typescript";
+import { createRequire } from "node:module";
+const text = fs.readFileSync("dist/test/partition-boundary.test.js", "utf8");
+const start = Math.min(text.indexOf("function unparenSafe("), text.indexOf("function moduleRefsFromSource("));
+const end = text.indexOf("\ntest(", start);
+const env = { console, path, ts, createRequire, REPO: process.cwd() };
+vm.createContext(env);
+vm.runInContext(text.slice(start, end).replace(/export\s+/g, "").replace(/const PARTITION_(COMPILED_)?DIR =[^;]+;/g, "").replace(/const REPO =[^;]+;/g, ""), env);
+const show = (label, src) => {
+  const refs = env.moduleRefsFromSource(src, "f.ts");
+  console.log(label, JSON.stringify(refs.map(r => r.spec ?? (r.evalLoader ? "EVAL" : r.nonliteral ? "NONLIT" : "?"))));
+};
+show("optional-chain req    ", `require?.("./x.js");`);
+show("optional-member vm    ", `import vm from "node:vm"; vm?.runInThisContext?.("1");`);
+show("tagged require        ", "require`./x.js`;");
+show("seq-in-arg            ", `const r = require; r((0, "./x.js"));`);
+show("new vm.Script via alias", `import vm from "node:vm"; const S = vm.Script; new S("1");`);
+show("apply via Reflect2    ", `import vm from "node:vm"; Reflect.apply(vm.runInThisContext, null, ["1"]);`);
+show("destructured-assign cr ", `import {createRequire} from "node:module"; let cr; ({cr} = {cr: createRequire}); const r = cr(import.meta.url); r("./x.js");`);
+show("forin destructure req ", `for (const k in {r: require}) { k; }`);
+show("ctrl plain require    ", `const x = require("./x.js");`);

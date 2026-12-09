@@ -1795,3 +1795,34 @@ from the retained outputs + fresh probes
 Suite: partition-boundary 47/47, partition-escapes 108/108
 (targeted). Full gate at commit. NEXT: confirmation on this HEAD
 (CLEAN×1), then byte-identical ×2.
+
+## Convergence confirmation (2026-12-09, on `2dab777`) — OB-1 fixed; escapes clean (worker probes re-run)
+
+Sequential muse-ember workers (Qwen dropped): boundary
+turn-budget death after re-verifying the NB suites green (its
+one new lead, relative-arm backslash, adjudicated not-a-gap —
+the loader refuses relative backslash live); escapes turn-budget
+death with batches 0-2 complete in the prior round's status file
++ probes d1-d4/b1-b3 retained. Orchestrator adjudicated from the
+probe outputs + fresh probes. **Boundary finding OB-1 restarts
+the count — still ×0.**
+
+- **OB-1 (boundary, extractor)**: destructure-assignment of the
+  createRequire function (`let cr; ({cr} = {cr: createRequire})`)
+  invisible (live load). Assignment-expression binding patterns
+  (parsed as object literals in assignment position) now bind
+  their createRequire-valued locals. Tagged-template require
+  verified non-loading (agreement, pinned as control).
+- **Escapes arm clean**: mint matrix (every door × every field
+  screen refuses typed; malformed-escape arms refuse), verdict
+  matrix (123 checks: consumption/identity/checker/duplicates/
+  sparse/foreign all as designed; the one FAIL — duck-typed
+  invalidIds Set-like — adjudicated NOT-A-DEFECT: honored by
+  design, skip faults per record, verdict blocks), belt (zero
+  raw escapes, one-touch snapshots verified). NE-1s/ME/LE/CE
+  arms verified holding on this HEAD via the worker's re-runs +
+  orchestrator spot checks.
+
+Suite: boundary 48/48, escapes 108/108 (targeted). Full gate at
+commit. NEXT: confirmation on this HEAD (CLEAN×1), then
+byte-identical ×2.

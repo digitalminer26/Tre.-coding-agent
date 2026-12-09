@@ -63,6 +63,23 @@ Boundary 46/46 incl. both new gates. **Status: CLEAN×0** (count
 restarts on this HEAD regardless). NEXT: confirmation (CLEAN×1),
 then byte-identical ×2.
 
+## 2026-12-09 — convergence confirmation: OB-1 fixed; escapes clean — CLEAN count stays ×0
+
+Workers on `2dab777` (muse-ember only, sequential) again died on
+turn budgets with evidence retained. Adjudicated from probes
+(docs/22 "Convergence confirmation"):
+
+- **OB-1**: destructure-assignment of the createRequire function
+  invisible (live load) — assignment patterns bind now; tagged-
+  template require verified non-loading (control pinned).
+  Relative-backslash lead adjudicated not-a-gap (loader refuses).
+- **Escapes clean**: mint + verdict matrices green on this HEAD
+  (worker batches 0-2 + orchestrator belt re-run: 0 suspects,
+  0 raw escapes; duck-Set invalidIds adjudicated by-design).
+
+**Status: CLEAN×0.** NEXT: confirmation on this HEAD (CLEAN×1),
+then byte-identical ×2.
+
 ## 2026-12-09 — convergence confirmation: NE-1s fixed; boundary clean — CLEAN count stays ×0
 
 Solo-endpoint round on `768ac72` (Qwen dropped per owner

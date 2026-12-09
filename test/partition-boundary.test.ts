@@ -410,6 +410,36 @@ function collectRequireAliases(sf: ts.SourceFile): RequireGather {
       // same fixpoint visit, so alias chains through it converge.
       else if (ts.isIdentifier(n.name) && isCreateRequireCall(n.initializer)) add(n.name.text);
     }
+    // OB-1 (convergence confirmation): destructure-assignment of
+    // the createRequire function itself —
+    // `let cr; ({cr} = {cr: createRequire})` — the pattern binds
+    // syntactically (same-file, no dataflow). NOTE: in an assignment
+    // expression TS parses the left as an ObjectLiteralExpression
+    // (shorthand properties), not a BindingPattern — handle both.
+    if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken
+      && (ts.isObjectBindingPattern(n.left) || ts.isObjectLiteralExpression(n.left))) {
+      const lhsProps: ts.Node[] = ts.isObjectBindingPattern(n.left)
+        ? [...n.left.elements]
+        : [...n.left.properties];
+      const rhs = unparenSafe(n.right);
+      if (ts.isObjectLiteralExpression(rhs)) {
+        for (const prop of rhs.properties) {
+          if (!ts.isPropertyAssignment(prop) || !ts.isIdentifier(prop.name) || !isCreateRequireValue(prop.initializer)) continue;
+          const propKey = prop.name.text;
+          for (const el of lhsProps) {
+            if (ts.isBindingElement(el)) {
+              if (!ts.isIdentifier(el.name)) continue;
+              const key = el.propertyName !== undefined
+                ? (ts.isIdentifier(el.propertyName) ? el.propertyName.text : ts.isStringLiteralLike(el.propertyName) ? el.propertyName.text : undefined)
+                : el.name.text;
+              if (key === propKey) createRequireNames.add(el.name.text);
+            } else if (ts.isShorthandPropertyAssignment(el) && el.name.text === propKey) {
+              createRequireNames.add(el.name.text);
+            }
+          }
+        }
+      }
+    }
     // MB-1: assignment-after-declaration (`let r; r = require` /
     // `r = createRequire(u)`) — same-file syntactic binding.
     // NB-2 (convergence confirmation 1): assigning the createRequire
@@ -4954,4 +4984,11 @@ test("convergence NB-1..NB-6: wrapper callees, deep .require chains, CJS destruc
   // unrelated deep chains stay quiet.
   assert.equal(moduleRefsFromSource('function f43(){const o43={r43:42};const {r43}=o43;r43("../partition/canon.js")} function g43(){const o43={r43:require}}', "probe.ts").length, 0,
     "NB control: sibling-scope container does not leak (round-12 pin)");
+});
+
+test("convergence OB-1: destructure-assignment of createRequire binds; tagged-template require does not load (agreement)", () => {
+  const specs = (src: string): string[] => moduleRefsFromSource(src, "f.ts").flatMap((r) => r.spec !== undefined ? [r.spec] : []);
+  assert.ok(specs(`import {createRequire} from "node:module"; let cr; ({cr} = {cr: createRequire}); const r = cr(import.meta.url); r("./x.js");`).includes("./x.js"),
+    "OB-1: destructure-assigned createRequire classifies");
+  assert.deepEqual(specs("require`./x.js`;"), [], "OB-1 control: tagged-template require is not a load (live ERR_INVALID_ARG_TYPE) and stays unflagged — agreement");
 });
