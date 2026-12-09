@@ -1,3 +1,53 @@
+## 2026-12-09 — partition boundary arc: cycle-22 PTA-1 + owner audit rounds 14→15 LANDED — HEAD `c2e5dda` (pushed, remote == HEAD; suite 3978 pass / 0 fail / 14 skips)
+
+This entry closes the HANDOFF gap between `b85a2c6` (12-07, entry below)
+and current HEAD — 8 commits, the authoritative record being
+**docs/22-partition-intake-boundary.md** (sections "Round-14" through
+"Round-15"), which carries per-round findings, live pins, and the
+mutation batteries. Chain:
+- `3a275c2` — cycle-22 terra arc: PTA-1 parsed-input trust statement
+  + island-wide carrier belt (single-read screening, safe-class tests,
+  decisions D1–D3), round-9/12 boundary tripwire scanner, meta-cycle-6
+  M1/M2 descriptor-API bypass fixes.
+- Rounds 14/14b/14c (`b4eca4e`): symlink-identity class +
+  affectedNorm double-read hardening (realpath-based hit/exemption
+  decisions, walk cycle guard, per-root optionality).
+- Auditor cycles 1–5 on the intake/classifier (`eff98f1` E1 escapes-tree
+  precedence, `1c401ba` E2 extensionless CJS candidates, `f1061e6` E3
+  package.json-main load channel, `a73eb8a` E4 unreadable manifest must
+  not answer "no island", `11dcff9` E5 absolute-path/file:-URL symlink
+  channels + F-norm URL-pipeline control-char obfuscation + F-data
+  data:/blob: inline code). Each live-pinned with a mutation battery;
+  the ×2 CLEAN convergence count restarts at every finding round.
+- Round-15 (`c2e5dda`, owner decision "option 1"): **strict
+  specifier-shape allowlist** `policyAllowsSpec` in
+  test/partition-boundary.test.ts — closed `node:` builtin list
+  (pinned non-vacuous against Node's real `isBuiltin`), relative
+  `./`/`../` any-depth safe-chars with no dot-segment after the
+  prefix, bare/`@scope` names, everything else rejected BY SHAPE
+  (whack-a-mole terminator for the F-norm/F-data/E5 class).
+  Spec-less refs (eval/droppedWrite/nonliteral) tracked with
+  (file, kind, pinned-exact-count) exemptions — drift fails both
+  directions. Scan extracted to `policyViolationsForSource` shared by
+  the shipped-tree gate and end-to-end fixture tests (audit F3);
+  composed shape-AND-classifier guarantee documented (audit F2).
+  Mutation battery M1–M5 all caught. The round-13 differential
+  oracle is parked OUTSIDE the repo
+  (`~/.tre/parked-round-15-oracle-WIP.patch`) — evidence, never a
+  gate, never citable to widen the policy (audit F4).
+
+**Convergence status:** partition-boundary suite 37/37 at `c2e5dda`;
+no CLEAN×2 claimed for the round-14h/15 HEAD — the auditor CLEAN×2
+count restarts there and must be re-earned on byte-identical HEADs.
+Escape-fold step-5 convergence (cycle-18 CLEAN×2, from the entry below
+above) also remains open.
+
+**NEXT:** (1) next independent auditor round on the current HEAD
+(partition intake/classifier/policy) — CLEAN×2 required; (2) escape
+fold cycle-18 on step-5 HEAD per previous entry; (3) step 6
+(`escape-gate.ts`) unchanged, including the docs/22 "wiring
+obligation" for `canonicalizePartitionInput` at first real ingress.
+
 ## 2026-12-07 — G5 STEPS 3–5 COMPLETE — step 3 `canon.ts`+`snapshot.ts` (audit rounds R1–R13 through `fec830f`), step 4 `authorize.ts` (`a6efd6c`, 5-round adversarial audit) + step-4 hardening chain through `1c7a6fa`, step 5 `escapes.ts` (`70e20ae`) with escape-fold audit cycles 1–17 (`75ac9a6`→`49d2a4d`→`6ab0316`→cycle-16 fix→cycle-17 fix, this HEAD; cycle-13 CLEAN on `68e2a01`, cycle-14/15/16/17 FINDINGS→fixes `49d2a4d`/`6ab0316`/cycle-16 commit/this commit); NEXT = cycle-18 convergence audit on THIS HEAD (CLEAN×2 on byte-identical HEAD closes step 5), then step 6 (`escape-gate.ts`)
 
 - **Step 3 (`b9ea735` → `fec830f`, audit rounds R9–R13 + round-3 fixes):**
