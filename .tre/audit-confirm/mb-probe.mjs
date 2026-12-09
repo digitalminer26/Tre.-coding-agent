@@ -1,0 +1,28 @@
+import fs from "node:fs"; import path from "node:path"; import vm from "node:vm";
+import ts from "typescript";
+import { createRequire } from "node:module";
+const text = fs.readFileSync("dist/test/partition-boundary.test.js", "utf8");
+const start = Math.min(text.indexOf("function wrapperCandidates("), text.indexOf("function collectRequireAliases("), text.indexOf("function moduleRefsFromSource("));
+const end = text.indexOf("\ntest(", start);
+const env = { console, path, ts, createRequire, REPO: process.cwd() };
+vm.createContext(env);
+vm.runInContext(text.slice(start, end).replace(/export\s+/g, "").replace(/const PARTITION_(COMPILED_)?DIR =[^;]+;/g, "").replace(/const REPO =[^;]+;/g, ""), env);
+const show = (label, src) => {
+  const refs = env.moduleRefsFromSource(src, "f.ts");
+  console.log(label, JSON.stringify(refs.map(r => r.spec ?? (r.evalLoader ? "EVAL" : r.nonliteral ? "NONLIT" : "?"))));
+};
+show("MB-1 ternary CR      ", `import {createRequire} from "node:module"; const r = true ? createRequire(import.meta.url) : null; r("./x.js");`);
+show("MB-1 logical CR      ", `import {createRequire} from "node:module"; const r = createRequire(import.meta.url) || null; r("./x.js");`);
+show("MB-1 assign CR       ", `import {createRequire} from "node:module"; let r; r = createRequire(import.meta.url); r("./x.js");`);
+show("MB-1 ternary require ", `const r = true ? require : null; r("./x.js");`);
+show("MB-2 destructure CR  ", `import * as M from "node:module"; const {createRequire: cr2} = M; const r = cr2(import.meta.url); r("./x.js");`);
+show("MB-3 Reflect req     ", `Reflect.apply(require, null, ["./x.js"]);`);
+show("MB-3 Reflect alias   ", `import {createRequire} from "node:module"; const r = createRequire(import.meta.url); Reflect.apply(r, null, ["./x.js"]);`);
+show("MB-4 ternary vm alias", `import vm from "node:vm"; const f = true ? vm.runInThisContext : null; f("1");`);
+show("MB-4 destructure vm  ", `import vm from "node:vm"; const {runInThisContext: ric} = vm; ric("1");`);
+show("MB-5 Module._load    ", `import {createRequire} from "node:module"; const r = createRequire(import.meta.url); const M = r("node:module"); M._load("./x.js");`);
+show("MB-5 SourceTextModule", `import vm from "node:vm"; new vm.SourceTextModule("code");`);
+show("MB-6 spawn node str  ", `import {spawnSync} from "node:child_process"; spawnSync("node", ["-e", "x"]);`);
+show("MB-6 exec shell node ", `import {execSync} from "node:child_process"; execSync("node -e x");`);
+show("ctrl spawn script    ", `import {spawnSync} from "node:child_process"; spawnSync(process.execPath, ["script.mjs"]);`);
+show("ctrl plain require   ", `const x = require("./x.js");`);

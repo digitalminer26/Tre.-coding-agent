@@ -1591,3 +1591,45 @@ fresh probes — every claim below was re-run before fixing.
 Suite: partition-boundary 41/41, partition-escapes 106/106
 (targeted). Full gate at commit. **CLEAN×0 stands.** NEXT:
 confirmation round on this HEAD (CLEAN×1), then byte-identical ×2.
+
+## Convergence confirmation 1 (2026-12-09, on `3ecc63b`) — MB-1..MB-6 found (orchestrator-adjudicated), fixed; escapes arm infra-lost, solo-verified
+
+Workers again died on infrastructure (boundary turn-budget with a
+complete draft verdict in its log + 7 probe scripts under the prior
+round's probes dir; escapes wall-clock cap with no probes). The
+orchestrator adjudicated every draft claim from the retained probe
+outputs and fresh probes (`.tre/audit-confirm/{mb,own-boundary,
+own-escapes}-*.mjs`). **Findings restart the count — still ×0.**
+
+- **MB-1 (MAJOR, extractor)**: wrapper-hidden require/createRequire
+  aliases — ternary/logical/??/comma/assign-after-decl initializers
+  were invisible (live loads). Both alias collectors now unwrap
+  wrapper candidates (any arm qualifies, fail-closed).
+- **MB-2 (MAJOR, extractor)**: destructure-renamed createRequire
+  bindings (`const {createRequire: cr2} = M`) invisible. Key-named
+  destructure bindings collect regardless of source provenance.
+- **MB-3 (MAJOR, extractor)**: `Reflect.apply(requireOrAlias, …)`
+  unclassified — now classified like `require.apply` (spec from
+  the args array).
+- **MB-4 (MAJOR, extractor)**: wrapper/renamed eval-alias bindings
+  (ternary vm aliases, destructure-renamed ric/W/S, assign-after-
+  decl) invisible. `bindsEvalValue` unwraps wrappers; the pre-pass
+  collects destructure-renamed exec bindings + assignments.
+- **MB-5 (MAJOR, extractor)**: `Module._load` (all spellings) and
+  `new vm.SourceTextModule` member form silent. Added to the exec
+  vocabulary at member-call, chain, and Reflect sites.
+  (`SyntheticModule` is not a constructor on Node 20 — probed,
+  deprioritized with `_load`.)
+- **MB-6 (MAJOR, extractor)**: `spawnSync("node", ["-e", …])`
+  string-command and shell-string `exec("node -e …")` silent.
+  Both flag (inline-code tokens only; script-path spawns stay
+  quiet — the shipped fixtures' legitimate form, controls pinned).
+  `Reflect.construct(Worker, …)` verified non-live on Node 20.
+- **Escapes arm**: worker lost (rc=124, no probes). Solo sweep on
+  the fixed HEAD: ME-1/ME-3/LE-1/LE-3 arms refuse correctly,
+  controls mint, fold verdicts correct — no new escapes finding.
+  (Orchestrator evidence, not an independent verdict.)
+
+Suite: partition-boundary 42/42, partition-escapes 106/106.
+Full gate at commit. NEXT: confirmation round on this HEAD
+(CLEAN×1), then byte-identical ×2.

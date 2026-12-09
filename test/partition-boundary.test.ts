@@ -312,20 +312,85 @@ type DroppedWrite = { reason: string; value?: ts.Expression; getter?: ts.Node };
  *  unmodelling-drop records, and the plausibility verdict (evaluated by
  *  the CALLER — after the fixpoints converge — on each record). */
 type RequireGather = { names: Set<string>; dropped: DroppedWrite[]; plausible: (rec: DroppedWrite) => boolean; createRequireNames: Set<string> };
+/**
+ * Wrapper unwrap for alias classification (convergence MB-1/MB-4):
+ * conditional (`c ? a : b`), logical (`a && b`, `a ?? b`, `a || b`),
+ * comma (right operand), and assignment (right side) expressions
+ * carry their value syntactically — a loader value in ANY arm is a
+ * loader value (fail-closed over-flag: the unchosen arm may be the
+ * live one). Returns ALL candidate value expressions (parens
+ * transparent at every level).
+ */
+function wrapperCandidates(e: ts.Expression): ts.Expression[] {
+  let x = e;
+  while (ts.isParenthesizedExpression(x)) x = x.expression;
+  if (ts.isConditionalExpression(x)) return [...wrapperCandidates(x.whenTrue), ...wrapperCandidates(x.whenFalse)];
+  if (ts.isBinaryExpression(x)) {
+    const k = x.operatorToken.kind;
+    if (k === ts.SyntaxKind.CommaToken || k === ts.SyntaxKind.EqualsToken) return wrapperCandidates(x.right);
+    if (k === ts.SyntaxKind.AmpersandAmpersandToken || k === ts.SyntaxKind.BarBarToken || k === ts.SyntaxKind.QuestionQuestionToken) {
+      return [...wrapperCandidates(x.left), ...wrapperCandidates(x.right)];
+    }
+  }
+  return [x];
+}
+
 function collectRequireAliases(sf: ts.SourceFile): RequireGather {
   const names = new Set<string>(["require"]);
   const add = (name: string) => { names.add(name); };
   const isRequireExpr = (e: ts.Expression): boolean => {
-    while (ts.isParenthesizedExpression(e)) e = e.expression; // const r = (require) — round-12 terra C3
-    return (ts.isIdentifier(e) && (e.text === "require" || names.has(e.text))) ||
-      (ts.isPropertyAccessExpression(e) && e.name.text === "require") ||
-      (ts.isElementAccessExpression(e) && e.argumentExpression !== undefined
-        && ts.isStringLiteralLike(e.argumentExpression) && e.argumentExpression.text === "require");
+    // MB-1: wrappers (ternary/logical/comma/assign) — any candidate
+    // arm that is a require expression qualifies (fail-closed).
+    return wrapperCandidates(e).some((c) =>
+      (ts.isIdentifier(c) && (c.text === "require" || names.has(c.text))) ||
+      (ts.isPropertyAccessExpression(c) && c.name.text === "require") ||
+      (ts.isElementAccessExpression(c) && c.argumentExpression !== undefined
+        && ts.isStringLiteralLike(c.argumentExpression) && c.argumentExpression.text === "require"));
+  };
+  // MB-2: binding elements whose key (or shorthand name) is
+  // createRequire, in a destructure whose source is a require/
+  // createRequire expression — the local names join the
+  // createRequire binding set.
+  const collectRenamedCreateRequireBindings = (pattern: ts.BindingPattern): void => {
+    pattern.elements.forEach((el) => {
+      if (!ts.isBindingElement(el)) return;
+      if (ts.isArrayBindingPattern(el.name) || ts.isObjectBindingPattern(el.name)) {
+        collectRenamedCreateRequireBindings(el.name);
+        return;
+      }
+      if (!ts.isIdentifier(el.name)) return;
+      const key = el.propertyName !== undefined ? keyTextOf(el.propertyName) : el.name.text;
+      if (key === "createRequire") createRequireNames.add(el.name.text);
+    });
+  };
+  const keyTextOf = (pn: ts.PropertyName | undefined): string | undefined => {
+    if (pn === undefined) return undefined;
+    if (ts.isIdentifier(pn)) return pn.text;
+    if (ts.isStringLiteralLike(pn)) return pn.text;
+    if (ts.isComputedPropertyName(pn) && ts.isStringLiteralLike(pn.expression)) return pn.expression.text;
+    if (ts.isNumericLiteral(pn)) return pn.text;
+    return undefined;
   };
   const visit = (n: ts.Node): void => {
+    // MB-2 (independent of the chain below — collectDestructured
+    // would otherwise claim every binding pattern first):
+    // key-named-createRequire destructure bindings collect
+    // regardless of source provenance (the require-destructure
+    // precedent: key match is syntactic, fail-closed).
+    if (ts.isVariableDeclaration(n) && n.initializer !== undefined
+      && (ts.isArrayBindingPattern(n.name) || ts.isObjectBindingPattern(n.name))) {
+      collectRenamedCreateRequireBindings(n.name);
+    }
     if (ts.isVariableDeclaration(n) && n.initializer !== undefined) {
       if (ts.isIdentifier(n.name) && isRequireExpr(n.initializer)) add(n.name.text);
       else if (ts.isArrayBindingPattern(n.name) || ts.isObjectBindingPattern(n.name)) collectDestructured(n.name, n.initializer);
+      // Convergence audit MB-2 (2026-12-09): destructure-renamed
+      // createRequire bindings — `const {createRequire: cr2} = M`
+      // (default-import member), `const {createRequire} =
+      // require("node:module")`, and destructure of a createRequire
+      // CALL result's sibling... the binding NAME (or its key) is
+      // createRequire: collect as a createRequire local name so
+      // `cr2(url)(spec)` and `const r = cr2(url)` classify.
       // Convergence audit CB-2 (2026-12-09): `const r =
       // createRequire(import.meta.url); r(spec)` is an in-file loader
       // edge exactly like `const r = require` — the createRequire
@@ -338,6 +403,12 @@ function collectRequireAliases(sf: ts.SourceFile): RequireGather {
       // literal specs and flags nonliteral ones. Runs inside the
       // same fixpoint visit, so alias chains through it converge.
       else if (ts.isIdentifier(n.name) && isCreateRequireCall(n.initializer)) add(n.name.text);
+    }
+    // MB-1: assignment-after-declaration (`let r; r = require` /
+    // `r = createRequire(u)`) — same-file syntactic binding.
+    if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken
+      && ts.isIdentifier(n.left)) {
+      if (isRequireExpr(n.right) || isCreateRequireCall(n.right)) add(n.left.text);
     }
     ts.forEachChild(n, visit);
   };
@@ -366,6 +437,10 @@ function collectRequireAliases(sf: ts.SourceFile): RequireGather {
   };
   collectImportBindings(sf);
   const isCreateRequireCall = (e: ts.Expression): boolean => {
+    // MB-1: wrapper candidates (ternary/logical/comma/assign arms).
+    return wrapperCandidates(e).some((c) => isCreateRequireCallDirect(c));
+  };
+  const isCreateRequireCallDirect = (e: ts.Expression): boolean => {
     let x = unwrapExpr(e);
     if (!ts.isCallExpression(x)) return false;
     let callee: ts.Expression = x.expression;
@@ -1443,6 +1518,11 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
   // untracked — the accepted D-12.6 posture, not a new residual.
   const evalAliases = new Set<string>();
   const bindsEvalValue = (init: ts.Expression): boolean => {
+    // MB-4 (convergence confirmation): wrapper-hidden bindings —
+    // ternary/logical/comma/assign arms carry the value
+    // syntactically; any arm binding an eval-family value aliases.
+    const wrapped = wrapperCandidates(init);
+    if (wrapped.length > 1) return wrapped.some((c) => bindsEvalValue(c));
     const e = unparen(init);
     // KB-2: the bare Worker constructor value (`const W = Worker`)
     // binds like `.constructor` — invoking the alias constructs a
@@ -1461,7 +1541,7 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
       // binding one aliases the loader. `Worker` as a bare identifier
       // value binds too (handled in the identifier arm via
       // evalAliases membership once seeded below).
-      if (VM_EXEC_MEMBERS.has(key) || key === "Worker") return true;
+      if (VM_EXEC_MEMBERS.has(key) || key === "Worker" || key === "_load" || key === "SourceTextModule" || key === "SyntheticModule") return true;
       // ANY `.constructor` is Function-capable once invoked — audit
       // finding 1: grouped `((() => {}).constructor)(...)` and aliased
       // `const C = f.constructor; C(...)` must not escape.
@@ -1475,6 +1555,32 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
       if (ts.isVariableDeclaration(nd) && ts.isIdentifier(nd.name) && nd.initializer !== undefined
           && !evalAliases.has(nd.name.text) && bindsEvalValue(nd.initializer)) {
         evalAliases.add(nd.name.text); changed = true;
+      }
+      // MB-4: destructure-renamed exec bindings (`const {runInThisContext:
+      // ric} = vm`, CJS `const {Worker: W} = require(...)`, dynamic-
+      // import destructure) — key-named exec members alias their
+      // locals; assignment-after-decl (`let f; f = vm.runInThisContext`)
+      // binds like a declaration (MB-1 analogue on the eval side).
+      if (ts.isVariableDeclaration(nd) && nd.initializer !== undefined
+          && (ts.isArrayBindingPattern(nd.name) || ts.isObjectBindingPattern(nd.name))) {
+        const collectRenamed = (pattern: ts.BindingPattern): void => {
+          pattern.elements.forEach((el) => {
+            if (!ts.isBindingElement(el)) return;
+            if (ts.isArrayBindingPattern(el.name) || ts.isObjectBindingPattern(el.name)) { collectRenamed(el.name); return; }
+            if (!ts.isIdentifier(el.name) || evalAliases.has(el.name.text)) return;
+            const key = el.propertyName !== undefined
+              ? (ts.isIdentifier(el.propertyName) ? el.propertyName.text : ts.isStringLiteralLike(el.propertyName) ? el.propertyName.text : undefined)
+              : el.name.text;
+            if (key !== undefined && (VM_EXEC_MEMBERS.has(key) || key === "Worker" || key === "_load" || key === "SourceTextModule" || key === "_compile")) {
+              evalAliases.add(el.name.text); changed = true;
+            }
+          });
+        };
+        collectRenamed(nd.name);
+      }
+      if (ts.isBinaryExpression(nd) && nd.operatorToken.kind === ts.SyntaxKind.EqualsToken
+          && ts.isIdentifier(nd.left) && !evalAliases.has(nd.left.text) && bindsEvalValue(nd.right)) {
+        evalAliases.add(nd.left.text); changed = true;
       }
       ts.forEachChild(nd, pre);
     };
@@ -1555,7 +1661,7 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
       const callee = unparen(n.expression);
       const member = ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee) ? memberNameOf(callee) : undefined;
       if (member !== undefined && VM_EXEC_MEMBERS.has(member)) flagEval();
-      if (member !== undefined && (member === "_compile" || member === "_nodeModulePaths")) flagEval();
+      if (member !== undefined && (member === "_compile" || member === "_nodeModulePaths" || member === "_load" || member === "SourceTextModule" || member === "SyntheticModule")) flagEval();
       // Convergence confirmation KB-6 (2026-12-09): Reflect.apply on
       // an exec value executes it (`Reflect.apply(vm.runInThisContext,
       // null, [code])` — live-probed 42) and child_process spawns of
@@ -1570,6 +1676,30 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
       if (ts.isCallExpression(n) && member === "apply") {
         const recv = (callee as ts.PropertyAccessExpression).expression;
         const recvId = unparen(recv);
+        // MB-3: Reflect.apply(requireValue, thisArg, [spec]) is the
+        // require.apply edge through the Reflect facade — classify
+        // the spec from the args array like require.apply does.
+        if (ts.isIdentifier(recvId) && recvId.text === "Reflect") {
+          const target0 = n.arguments[0];
+          if (target0 !== undefined) {
+            const t0 = unparen(target0);
+            const isRequireTarget =
+              (ts.isIdentifier(t0) && (t0.text === "require" || requireAliases.has(t0.text))) ||
+              (ts.isPropertyAccessExpression(t0) && t0.name.text === "require") ||
+              (ts.isElementAccessExpression(t0) && t0.argumentExpression !== undefined
+                && ts.isStringLiteralLike(t0.argumentExpression) && t0.argumentExpression.text === "require");
+            if (isRequireTarget) {
+              const arrArg = n.arguments[2];
+              if (arrArg !== undefined && ts.isArrayLiteralExpression(unparen(arrArg))) {
+                const first = (unparen(arrArg) as ts.ArrayLiteralExpression).elements[0];
+                if (first !== undefined && ts.isStringLiteralLike(first)) refs.push({ spec: first.text, nonliteral: false });
+                else refs.push({ nonliteral: true });
+              } else {
+                refs.push({ nonliteral: true });
+              }
+            }
+          }
+        }
         if (ts.isIdentifier(recvId) && recvId.text === "Reflect") {
           const target = n.arguments[0];
           if (target !== undefined) {
@@ -1592,7 +1722,8 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
         const args = n.arguments ?? [];
         const cmd = args[0] !== undefined ? unparen(args[0]) : undefined;
         const cmdMember = cmd !== undefined && (ts.isPropertyAccessExpression(cmd) || ts.isElementAccessExpression(cmd)) ? memberNameOf(cmd) : undefined;
-        const isNode = cmdMember === "execPath" || (cmd !== undefined && ts.isIdentifier(cmd) && cmd.text === "execPath");
+        const isNode = cmdMember === "execPath" || (cmd !== undefined && ts.isIdentifier(cmd) && cmd.text === "execPath")
+          || (cmd !== undefined && ts.isStringLiteralLike(cmd) && (cmd.text === "node" || cmd.text.endsWith("/node")));
         if (!isNode) return false;
         const argvArg = args[1];
         if (argvArg === undefined) return false;
@@ -1602,6 +1733,20 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
       };
       if (member !== undefined && SPAWN_MEMBERS.has(member) && spawnInline()) flagEval();
       if (ts.isIdentifier(callee) && SPAWN_MEMBERS.has(callee.text) && spawnInline()) flagEval();
+      // MB-6: shell-string exec — `exec("node -e …")` / `execSync("node
+      // --eval …")` run inline code through the shell; the string
+      // literal form is syntactic (no shell parsing beyond the -e
+      // token). Script-path shell strings stay quiet.
+      {
+        const execMember = member ?? (ts.isIdentifier(callee) ? callee.text : undefined);
+        if (execMember === "exec" || execMember === "execSync") {
+          const cmd = n.arguments?.[0];
+          if (cmd !== undefined) {
+            const c = unparen(cmd);
+            if (ts.isStringLiteralLike(c) && /(^|[\s;&|])node\s+(-e|--eval|-p|--print)(\s|$)/.test(c.text)) flagEval();
+          }
+        }
+      }
       // Bare named-import forms (`import {compileFunction} from
       // "node:vm"; compileFunction(...)`, `new Script(...)`) — the
       // identifier itself is the vocabulary name.
@@ -4355,4 +4500,40 @@ test("convergence KB-6: Reflect.apply on exec values and node-spawn inline code 
   assert.ok(!flaggedEval(`import {spawnSync} from "node:child_process"; spawnSync(process.execPath, ["script.mjs"]);`),
     "KB-6 control: script-path spawn is data, not a loader edge (the repo fixtures' legitimate form)");
   assert.ok(!flaggedEval(`const o = { run(x) { return x; } }; Reflect.apply(o.run, null, ["1"]);`), "KB-6 control: Reflect.apply on unrelated member stays quiet");
+});
+
+test("convergence MB-1..MB-6: wrapper-hidden aliases, destructure-renames, Reflect.apply(require), _load/SourceTextModule, string-command spawns all classify", () => {
+  const specs = (src: string): string[] => moduleRefsFromSource(src, "f.ts").flatMap((r) => r.spec !== undefined ? [r.spec] : []);
+  const flaggedEval = (src: string): boolean => moduleRefsFromSource(src, "f.ts").some((r) => r.evalLoader === true);
+  // MB-1: wrapper-hidden require/createRequire aliases (any arm).
+  for (const src of [
+    `import {createRequire} from "node:module"; const r = true ? createRequire(import.meta.url) : null; r("./x.js");`,
+    `import {createRequire} from "node:module"; const r = createRequire(import.meta.url) || null; r("./x.js");`,
+    `import {createRequire} from "node:module"; let r; r = createRequire(import.meta.url); r("./x.js");`,
+    `const r = true ? require : null; r("./x.js");`,
+  ]) {
+    assert.ok(specs(src).includes("./x.js"), `MB-1: wrapper alias spec classified: ${src.slice(0, 70)}`);
+  }
+  // MB-2: destructure-renamed createRequire bindings.
+  assert.ok(specs(`import * as M from "node:module"; const {createRequire: cr2} = M; const r = cr2(import.meta.url); r("./x.js");`).includes("./x.js"),
+    "MB-2: destructure-renamed createRequire classifies");
+  // MB-3: Reflect.apply on require values classifies the spec.
+  assert.ok(specs(`Reflect.apply(require, null, ["./x.js"]);`).includes("./x.js"), "MB-3: Reflect.apply(require) classifies");
+  assert.ok(specs(`import {createRequire} from "node:module"; const r = createRequire(import.meta.url); Reflect.apply(r, null, ["./x.js"]);`).includes("./x.js"),
+    "MB-3: Reflect.apply(cr-result) classifies");
+  // MB-4: wrapper/renamed eval aliases flag.
+  for (const src of [
+    `import vm from "node:vm"; const f = true ? vm.runInThisContext : null; f("1");`,
+    `import vm from "node:vm"; const {runInThisContext: ric} = vm; ric("1");`,
+    `import {Worker} from "node:worker_threads"; let W; W = Worker; new W("./w.mjs");`,
+  ]) {
+    assert.ok(flaggedEval(src), `MB-4: wrapper/renamed eval alias flags: ${src.slice(0, 70)}`);
+  }
+  // MB-5: Module._load + SourceTextModule member forms flag.
+  assert.ok(flaggedEval(`import {createRequire} from "node:module"; const r = createRequire(import.meta.url); const M = r("node:module"); M._load("./x.js");`), "MB-5: Module._load flags");
+  assert.ok(flaggedEval(`import vm from "node:vm"; new vm.SourceTextModule("code");`), "MB-5: vm.SourceTextModule flags");
+  // MB-6: string-command node spawn + shell-string exec flag inline code.
+  assert.ok(flaggedEval(`import {spawnSync} from "node:child_process"; spawnSync("node", ["-e", "x"]);`), "MB-6: spawnSync('node', -e) flags");
+  assert.ok(flaggedEval(`import {execSync} from "node:child_process"; execSync("node -e x");`), "MB-6: execSync shell node -e flags");
+  assert.ok(!flaggedEval(`import {spawnSync} from "node:child_process"; spawnSync(process.execPath, ["script.mjs"]);`), "MB-6 control: script-path spawn stays quiet");
 });

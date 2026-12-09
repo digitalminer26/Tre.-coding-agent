@@ -1,3 +1,28 @@
+## 2026-12-09 — convergence confirmation 1: MB-1..MB-6 fixed (orchestrator-adjudicated) — CLEAN count stays ×0
+
+Workers on `3ecc63b` again died on infrastructure (boundary turn
+budget with a complete draft verdict over 7 retained probe scripts;
+escapes wall-clock cap with none). Orchestrator adjudicated from
+the probe outputs + fresh probes (docs/22 "Convergence
+confirmation 1"):
+
+- **MB-1/MB-2/MB-4**: wrapper-hidden (ternary/logical/comma/
+  assign-after-decl) and destructure-renamed require/
+  createRequire/vm/Worker aliases were invisible to both alias
+  collectors — wrapper unwrap + renamed-binding collection added.
+- **MB-3**: `Reflect.apply(requireOrAlias, …)` unclassified —
+  classifies like `require.apply` now.
+- **MB-5**: `Module._load` + `vm.SourceTextModule` silent — exec
+  vocabulary extended.
+- **MB-6**: string-command `spawnSync("node", ["-e",…])` and
+  shell-string `exec("node -e …")` silent — inline-code token
+  arms flag; script-path spawns stay quiet (controls pinned).
+- **Escapes arm**: solo sweep clean on the fixed HEAD (ME/LE arms
+  refuse, controls mint) — orchestrator evidence only.
+
+**Status: CLEAN×0.** NEXT: confirmation on this HEAD (CLEAN×1),
+then byte-identical ×2.
+
 ## 2026-12-09 — convergence confirmation 1: KB-6 + ME-1/ME-3 fixed — CLEAN count stays ×0
 
 Fresh swapped workers on `cbac723` (boundary→Qwen hit the
