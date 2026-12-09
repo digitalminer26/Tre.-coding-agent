@@ -1512,7 +1512,35 @@ function realpathExistingPrefix(p: string): string {
  *  realpathed — so the comparison happens on real paths. The lexical
  *  answer is kept as an OR so a path-form that only matches
  *  lexically (bare-style spellings on a foreign fs) stays loud: the
- *  test is `lexical || resolved`, never-quiet in both directions. */
+ *  test is `lexical || resolved`, never-quiet in both directions.
+ *  Round-14e E2 (auditor cycle 2): an EXTENSIONLESS relative spec
+ *  has no testable path at all — Node instead runs its OWN CJS
+ *  lookup (exact, .js, .json, .node, then dir/index.*) and every
+ *  candidate may be a SYMLINK onto the island: `alias.js ->
+ *  dist/src/partition/snapshot.js`, spelled `./alias`, Node loads
+ *  island bytes while the scanner realpath'd `alias` and its parent
+ *  and answered "no island" (live repro in the round-14e ledger).
+ *  The loader resolves what EXISTS, so real-identity tests on the
+ *  spelled path structurally cannot see this channel. Fix: every
+ *  CJS candidate's realpath is tested against the island too
+ *  (cjsLoadCandidates below). Missing candidates (ENOENT/ENOTDIR)
+ *  are skipped — ordinary extensionless imports stay unpunished —
+ *  and any other realpath failure PROPAGATES (fail-closed, A1).
+ *  Documented residual: only Node's CJS candidate set is modeled
+ *  (the live-proven channel); a loader with a wider search (or a
+ *  tsconfig paths mapping) stays the accepted documented class. */
+/** Node's CJS load-candidate set for a resolved (no-extension-
+ *  assumed) path, in loader order: exact, .js, .json, .node, then
+ *  dir/index.{js,json,node}. A loader resolves what EXISTS, so
+ *  these are the paths that can actually deliver module bytes for
+ *  an extensionless spelling (E2, round-14e). */
+function cjsLoadCandidates(resolved: string): string[] {
+  const cands = [resolved, `${resolved}.js`, `${resolved}.json`, `${resolved}.node`];
+  const idx = path.join(resolved, "index");
+  cands.push(`${idx}.js`, `${idx}.json`, `${idx}.node`);
+  return cands;
+}
+
 function hitsPartition(spec: string, fileDir: string): boolean {
   if (spec.startsWith(".")) {
     const resolved = path.resolve(fileDir, spec);
@@ -1530,19 +1558,43 @@ function hitsPartition(spec: string, fileDir: string): boolean {
       // An unresolvable filesystem cannot answer "not the island".
       throw new Error(`hitsPartition: filesystem resolution of "${spec}" (from ${fileDir}) failed (${(err as NodeJS.ErrnoException).code}) — a hit test must not answer "no" from an unreadable path (fail-closed, round-12 A1 contract)`);
     }
+    // E2 (auditor cycle 2, round-14e): an EXTENSIONLESS relative spec
+    // has no path for realpathExistingPrefix to test — but Node's
+    // CJS loader runs its OWN lookup (exact, .js, .json, .node,
+    // index.js/json/node) and each candidate may be a SYMLINK whose
+    // target is the island: `tmp/alias.js -> dist/src/partition/
+    // snapshot.js`, importer spells `./alias`, Node loads island
+    // bytes (live-proven E2-LIVE), the scanner checked `tmp/alias`
+    // and its parent and answered "no island here". Fix: test every
+    // CJS candidate's REAL identity too. A candidate that does not
+    // exist (ENOENT/ENOTDIR) is not a channel and is skipped — no
+    // over-flag for ordinary extensionless-relative code; ANY other
+    // realpath failure propagates (fail-closed, A1, unchanged).
+    // Documented residual: only Node's CJS candidate set is modeled
+    // (the live proven channel); a loader with a WIDER search (or a
+    // tsconfig paths mapping) stays the accepted documented class.
+    const reals: string[] = [];
     for (const dir of dirs) {
-      let real: string;
       try {
-        real = realpathSync(dir);
+        reals.push(realpathSync(dir));
       } catch (err) {
-        // A missing island dir is "no island to hit" ONLY when the
-        // lexical test above already missed (an alternate tree with
-        // no compiled island, e.g.); ENOENT/ENOTDIR only.
         const code = (err as NodeJS.ErrnoException).code;
-        if (code === "ENOENT" || code === "ENOTDIR") continue;
+        if (code === "ENOENT" || code === "ENOTDIR") continue; // island dir absent: nothing to hit
         throw err;
       }
-      if (resolvedTarget === real || resolvedTarget.startsWith(real + path.sep)) return true;
+    }
+    const testReal = (p: string): boolean => reals.some((real) => p === real || p.startsWith(real + path.sep));
+    if (testReal(resolvedTarget)) return true;
+    for (const cand of cjsLoadCandidates(resolved)) {
+      let candReal: string;
+      try {
+        candReal = realpathSync(cand); // requires the candidate to EXIST — absence is not a channel
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "ENOTDIR") continue;
+        throw err; // EACCES/ELOOP/…: cannot answer "not the island" (A1)
+      }
+      if (testReal(candReal)) return true;
     }
     return false;
   }
@@ -2985,6 +3037,46 @@ test("round-14d E1: a zone dir that is itself a symlink OUTSIDE the scanned tree
         [treeReal]),
       "island",
       "E1c: a zone whose real path is inside the tree keeps its exemption (no over-flag)");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("round-14e E2: an extensionless spec loading the island through a SYMLINK candidate is a hit — the CJS candidate set is tested, live", () => {
+  // Auditor cycle-2 (gpt-6.1-terra on eff98f1) MAJOR: `alias.js ->
+  // dist/src/partition/snapshot.js`, importer spec `./alias`. Node
+  // (createRequire) resolves `./alias` -> alias.js -> island bytes;
+  // the pre-E2 scanner realpath'd `alias` (missing) and its parent
+  // and answered false — an unflagged island load through a purely
+  // relative live specifier. The fix tests every CJS load candidate
+  // (cjsLoadCandidates) against the island. Mutation-pin: pre-E2
+  // this returns false at the first assert.
+  const tmp = mkdtempSync(path.join(REPO, ".symlink-e2-"));
+  try {
+    const compiledIsland = realpathSync(path.join(REPO, "dist", "src", "partition"));
+    const link = path.join(tmp, "alias.js");
+    symlinkSync(path.join(compiledIsland, "snapshot.js"), link, "file");
+    // Contract: the extensionless spelling IS a hit (candidate
+    // alias.js real-resolves onto the island).
+    assert.ok(hitsPartition("./alias", tmp),
+      "E2: './alias' whose .js candidate is a symlink into the island must be a hit (pre-fix: false)");
+    // And the extensioned spelling (the exact candidate itself).
+    assert.ok(hitsPartition("./alias.js", tmp),
+      "E2b: the extensioned spelling is a hit through the same channel");
+    // LIVE: Node really loads island code through exactly this spec
+    // — the scanner's answer must match the loader, not the string.
+    const req = createRequire(path.join(tmp, "caller.cjs"));
+    assert.equal(typeof req("./alias").computeMembership, "function",
+      "E2-LIVE: Node loads the island through the extensionless symlinked candidate (the channel is real)");
+    // Control (no over-flag): an ordinary extensionless spec whose
+    // candidates simply don't exist is NOT a hit — absence is not a
+    // channel.
+    assert.ok(!hitsPartition("./ghost", tmp),
+      "E2c: a spec with no existing candidate stays a non-hit (extensionless is not illegal)");
+    // Control: a regular non-island file candidate is not a hit.
+    writeFileSync(path.join(tmp, "normal.js"), "export const n = 1;\n");
+    assert.ok(!hitsPartition("./normal", tmp),
+      "E2d: an existing non-island candidate is not a hit");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

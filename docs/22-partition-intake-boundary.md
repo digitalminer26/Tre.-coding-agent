@@ -868,3 +868,35 @@ Suite after E1: partition-boundary + step3-snapshot 78/78
 (partition-boundary 28/28); real-repo tripwire still 0 offenders.
 Convergence loop: cycle 1 (b4eca4e) = FINDINGS (E1); cycle 2 must
 PASS on the E1 fix commit for the ×2 count to start.
+
+### Round-14e (auditor cycle 2 on eff98f1) — E2: extensionless CJS candidates as an island load channel
+
+- **E2 (MAJOR, gpt-6.1-terra cycle 2) — an extensionless relative
+  spec can load island bytes through a SYMLINKED candidate while
+  `hitsPartition` answers "no island".** `realpathExistingPrefix`
+  tests the spelled path (and its nearest existing ancestor), but
+  for `./alias` nothing is spelled at `alias` — Node runs its own
+  CJS lookup (exact, `.js`, `.json`, `.node`, `index.*`) and
+  `alias.js` is a symlink onto the island. Live-proven against the
+  shipped compiled scanner AND the loader in the auditor's repro
+  (scanner false / node loaded `computeMembership`); re-proven here
+  independently. Structural lesson: the loader resolves what
+  EXISTS — real-identity tests on the SPELLED path can never see
+  this channel; the candidate set itself must be tested. Fix:
+  `hitsPartition` now realpath-tests every CJS load candidate
+  (`cjsLoadCandidates`, loader order) against the island. A missing
+  candidate (ENOENT/ENOTDIR) is not a channel and is skipped —
+  ordinary extensionless imports stay unpunished (pinned, E2c/d) —
+  and any other realpath failure PROPAGATES (A1 fail-closed,
+  unchanged). Documented residual: only Node's CJS candidate set is
+  modeled (the live-proven channel); a wider loader search or a
+  tsconfig paths mapping stays the accepted documented class.
+  Tests "round-14e E2" (contract + LIVE loader agreement + two
+  no-over-flag controls); **mutation-checked**: deleting the
+  candidate loop in a dist-only mutant fails E2 and ONLY E2.
+
+Suite after E2: partition-boundary + step3-snapshot 79/79
+(partition-boundary 30/30); real-repo tripwire still 0 offenders.
+Convergence loop: cycle 1 (b4eca4e) FINDINGS-E1 → 14d; cycle 2
+(eff98f1) FINDINGS-E2 → 14e; the ×2 CLEAN count restarts on the
+round-14e commit.
