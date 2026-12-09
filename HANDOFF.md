@@ -23,6 +23,28 @@ confirmation 1"):
 **Status: CLEAN×0.** NEXT: confirmation on this HEAD (CLEAN×1),
 then byte-identical ×2.
 
+## 2026-12-09 — convergence confirmation 1: NB-1..NB-6 + NE-1 fixed (orchestrator-adjudicated from probe outputs) — CLEAN count stays ×0
+
+Workers on `fb80141` again died on infrastructure (boundary turn
+budget with complete probes + draft verdict; escapes turn budget
+with probes b1/b2). Orchestrator adjudicated every claim from the
+retained outputs + fresh probes (docs/22 "Convergence
+confirmation 1"):
+
+- **NB-1**: absolute backslash specs load via ESM, classifier
+  missed — slash-normalized candidates.
+- **NB-2..NB-6**: fn-itself assignment, default-param/static-field
+  bindings, comma/index callee roots, `new require`,
+  `Reflect.construct(require)`, for-of destructure, spawn concat/
+  renamed bindings — all silent live loaders, all fixed + pinned.
+  Container-dispatch reads (getter/Map/Proxy) adjudicated
+  D-12.6-documented, not filed.
+- **NE-1** (escapes): act-envelope combined-size screen.
+- Verdict core clean; prior suites green on this HEAD.
+
+**Status: CLEAN×0.** NEXT: confirmation on this HEAD (CLEAN×1),
+then byte-identical ×2.
+
 ## 2026-12-09 — convergence confirmation 1: KB-6 + ME-1/ME-3 fixed — CLEAN count stays ×0
 
 Fresh swapped workers on `cbac723` (boundary→Qwen hit the

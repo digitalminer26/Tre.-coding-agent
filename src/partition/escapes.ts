@@ -4564,6 +4564,17 @@ function requireFreshAct(envSnap: CarrierSnap, prefix: readonly EscapePrefixReco
   if (envelopeStringBytes(channel) > 512 * 1024) {
     throw new EscapeArgsError("bad-envelope", "channel exceeds the canonical 1 MiB total-size cap (act envelope budget)");
   }
+  // Convergence confirmation NE-1 (escapes b1 probe): the SUM —
+  // episodeId + channel + sessionRef each pass their own screens
+  // but together bust the 1 MiB whole-record cap (minted act whose
+  // digest throws). Screen the envelope total against the cap
+  // minus a reserve for ids/payload/digests.
+  {
+    const total = envelopeStringBytes(episodeId) + envelopeStringBytes(channel) + envelopeStringBytes(sessionRef);
+    if (total > 512 * 1024) {
+      throw new EscapeArgsError("bad-envelope", "act envelope exceeds the canonical 1 MiB total-size cap (combined episodeId/channel/sessionRef budget)");
+    }
+  }
   // cycle-8 terra audit finding 2: the act builder hands in the
   // pass's scan so the carrier is touched ONCE (the envelope checks
   // above never touch the carrier).

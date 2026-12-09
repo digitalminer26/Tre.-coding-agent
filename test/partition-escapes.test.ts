@@ -3590,3 +3590,14 @@ test("convergence ME-3: act envelopes screen oversize sessionRef/channel (ledger
   const ok = constructWaiverAct({ id: ulid("ACF0"), ts: 792, episodeId: EP, channel: TTY, sessionRef: "small" }, WVR1, ESC1, escapeAtCycle1());
   assert.equal(ok.sessionRef, "small", "non-vacuity: clean envelope mints");
 });
+
+test("convergence NE-1: act envelope combined-size screen (episodeId+channel+sessionRef sum over cap refuses)", () => {
+  const prefix0 = escapeAtCycle1();
+  assert.throws(
+    () => constructWaiverAct({ id: ulid("ACG0"), ts: 800, episodeId: "e".repeat(600 * 1024), channel: `tty:${"x".repeat(510 * 1024)}`, sessionRef: "s".repeat(510 * 1024) }, WVR1, ESC1, prefix0),
+    (e: unknown) => e instanceof EscapeArgsError && /combined/.test((e as Error).message),
+    "combined envelope over cap refuses (each field alone under its screen)",
+  );
+  const okA = constructWaiverAct({ id: ulid("ACG1"), ts: 801, episodeId: EP, channel: TTY, sessionRef: "small" }, WVR1, ESC1, prefix0);
+  assert.equal(okA.op, "scope-escape-waiver", "non-vacuity: clean envelope mints");
+});

@@ -311,7 +311,7 @@ type DroppedWrite = { reason: string; value?: ts.Expression; getter?: ts.Node };
 /** collectRequireAliases' bundle: the alias-name set, the gathered
  *  unmodelling-drop records, and the plausibility verdict (evaluated by
  *  the CALLER — after the fixpoints converge — on each record). */
-type RequireGather = { names: Set<string>; dropped: DroppedWrite[]; plausible: (rec: DroppedWrite) => boolean; createRequireNames: Set<string> };
+type RequireGather = { names: Set<string>; dropped: DroppedWrite[]; plausible: (rec: DroppedWrite) => boolean; createRequireNames: Set<string>; staticRequireFields: Set<string> };
 /**
  * Wrapper unwrap for alias classification (convergence MB-1/MB-4):
  * conditional (`c ? a : b`), logical (`a && b`, `a ?? b`, `a || b`),
@@ -321,6 +321,12 @@ type RequireGather = { names: Set<string>; dropped: DroppedWrite[]; plausible: (
  * live one). Returns ALL candidate value expressions (parens
  * transparent at every level).
  */
+function unparenSafe(e: ts.Expression): ts.Expression {
+  let x = e;
+  while (ts.isParenthesizedExpression(x)) x = x.expression;
+  return x;
+}
+
 function wrapperCandidates(e: ts.Expression): ts.Expression[] {
   let x = e;
   while (ts.isParenthesizedExpression(x)) x = x.expression;
@@ -406,9 +412,51 @@ function collectRequireAliases(sf: ts.SourceFile): RequireGather {
     }
     // MB-1: assignment-after-declaration (`let r; r = require` /
     // `r = createRequire(u)`) — same-file syntactic binding.
+    // NB-2 (convergence confirmation 1): assigning the createRequire
+    // FUNCTION itself (`let cr; cr = createRequire; cr(u)(spec)`)
+    // joins the createRequire binding set, mirroring renamed imports.
     if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken
       && ts.isIdentifier(n.left)) {
       if (isRequireExpr(n.right) || isCreateRequireCall(n.right)) add(n.left.text);
+      const rv = unwrapExpr(n.right);
+      if (ts.isIdentifier(rv) && createRequireNames.has(rv.text)) createRequireNames.add(n.left.text);
+      else if (ts.isPropertyAccessExpression(rv) && rv.name.text === "createRequire") createRequireNames.add(n.left.text);
+    }
+    // NB-5 (convergence confirmation 1): for-of binding patterns —
+    // `for (const [[r]] of [[require]])` binds r to the require
+    // value syntactically (the iterable literal's elements are the
+    // bindings' sources). Route through the same destructure
+    // collector with the iterated expression as the initializer.
+    if ((ts.isForOfStatement(n) || ts.isForInStatement(n))
+      && ts.isVariableDeclarationList(n.initializer)) {
+      for (const d of n.initializer.declarations) {
+        if (ts.isArrayBindingPattern(d.name) || ts.isObjectBindingPattern(d.name)) {
+          collectDestructured(d.name, n.expression);
+        }
+      }
+    }
+    // NB-2: default-parameter and static-field bindings
+    // (`function f(r = require)`, `class C { static r = require }`)
+    // are same-file syntactic bindings — the value is written in
+    // this file, no dataflow. NOTE: a default-param name shadows in
+    // scope only; the alias set is file-wide (the collector's
+    // existing over-approximate posture — fail-closed).
+    if (ts.isParameter(n) && ts.isIdentifier(n.name) && n.initializer !== undefined) {
+      if (isRequireExpr(n.initializer) || isCreateRequireCall(n.initializer)) add(n.name.text);
+    }
+    // NB-5 scoped: a STATIC class field bound to a require value
+    // (`class C { static r = require }`) records the PAIR
+    // "C.r" — bare field names must not enter the file-wide alias
+    // set (the round-12 sibling-scope pin: a same-named container
+    // field in another scope must not leak). Object-literal
+    // PropertyAssignment keeps the name-based posture below via
+    // the container machinery, not here.
+    if (ts.isPropertyDeclaration(n) && ts.isIdentifier(n.name) && n.initializer !== undefined
+      && n.parent !== undefined && ts.isClassDeclaration(n.parent) && n.parent.name !== undefined
+      && n.modifiers?.some((m) => m.kind === ts.SyntaxKind.StaticKeyword)) {
+      if (isRequireExpr(n.initializer) || isCreateRequireCall(n.initializer)) {
+        staticRequireFields.add(`${n.parent.name.text}.${n.name.text}`);
+      }
     }
     ts.forEachChild(n, visit);
   };
@@ -423,6 +471,8 @@ function collectRequireAliases(sf: ts.SourceFile): RequireGather {
   // exporting it) in a pre-pass, so `cr(...)` recognizes too. A
   // same-named local from another module is the residual family.
   const createRequireNames = new Set<string>(["createRequire"]);
+  // NB-5: "ClassName.fieldName" pairs for static require fields.
+  const staticRequireFields = new Set<string>();
   const collectImportBindings = (n: ts.Node): void => {
     if (ts.isImportDeclaration(n) && ts.isStringLiteralLike(n.moduleSpecifier)
         && n.moduleSpecifier.text === "node:module" && n.importClause?.namedBindings !== undefined
@@ -1215,7 +1265,7 @@ function collectRequireAliases(sf: ts.SourceFile): RequireGather {
     ts.forEachChild(n, sweepAccessors);
   };
   sweepAccessors(sf);
-  return { names, dropped: droppedWrites, plausible, createRequireNames };
+  return { names, dropped: droppedWrites, plausible, createRequireNames, staticRequireFields };
 }
 
 /** If this call expression's callee chain unwraps to a require edge
@@ -1234,7 +1284,7 @@ function collectRequireAliases(sf: ts.SourceFile): RequireGather {
  *  Indirect eval (`(0,eval)`, `eval.call`) is NOT residual here — the
  *  D-12.8 reference detector flags it; only the D-12.6 cross-file and
  *  D-12.7 computed-name classes remain. */
-function requireSpecOfCall(call: ts.CallExpression, aliases: Set<string>, createRequireNames: ReadonlySet<string> = new Set()): ModuleRef | undefined {
+function requireSpecOfCall(call: ts.CallExpression, aliases: Set<string>, createRequireNames: ReadonlySet<string> = new Set(), staticRequireFields: ReadonlySet<string> = new Set()): ModuleRef | undefined {
   let fn: ts.Expression = call.expression;
   const chain: string[] = [];
   // A string-literal computed access (require["call"]) is the SAME
@@ -1259,6 +1309,31 @@ function requireSpecOfCall(call: ts.CallExpression, aliases: Set<string>, create
     if (a === undefined) break;
     chain.push(a.name); // outermost first: require.call => ["call"]; module.require => ["require"]
     fn = a.inner;
+  }
+  // NB-5 (convergence confirmation 1): index-access call roots —
+  // `[require][0](spec)`, `[r][0](spec)` — the invoked value is the
+  // array literal's element at the literal index (syntactic).
+  {
+    let root = fn;
+    while (ts.isParenthesizedExpression(root)) root = root.expression;
+    if (ts.isElementAccessExpression(root) && ts.isArrayLiteralExpression(unparenSafe(root.expression))) {
+      const arr = unparenSafe(root.expression) as ts.ArrayLiteralExpression;
+      const idx = root.argumentExpression;
+      if (idx !== undefined && ts.isNumericLiteral(idx)) {
+        const el = arr.elements[Number(idx.text)];
+        if (el !== undefined) {
+          fn = unparenSafe(el);
+          // re-walk access chain from the element (e.g. [require.call][0](...))
+          for (;;) {
+            const a2 = accessName(fn);
+            if (a2 === undefined) break;
+            chain.push(a2.name);
+            fn = a2.inner;
+          }
+          while (ts.isParenthesizedExpression(fn)) fn = fn.expression;
+        }
+      }
+    }
   }
   // The call ROOT may be parenthesized, any depth: (require)(s), ((require))(s).
   // Round-12 audit finding 1: a single unwrap missed the nested form.
@@ -1335,10 +1410,17 @@ function requireSpecOfCall(call: ts.CallExpression, aliases: Set<string>, create
   // fail-closed over-flag: in this repo `.require` members are
   // CJS-require; for a review tripwire a false offender beats a miss).
   const rootIsRequire =
-    (ts.isIdentifier(fn) && aliases.has(fn.text)) || chain.includes("require");
+    (ts.isIdentifier(fn) && aliases.has(fn.text)) || chain.includes("require")
+    // NB-5: `C.r(spec)` where C's static field r bound a require
+    // value in-file — chain root is the class identifier, outermost
+    // member is the field name (scoped pair, no bare-name leak).
+    || (ts.isIdentifier(fn) && chain.length > 0 && staticRequireFields.has(`${fn.text}.${chain[chain.length - 1]}`));
   if (!rootIsRequire) return undefined;
-  // Every chain member must be require- or function-application vocabulary.
-  if (!chain.every((c) => c === "require" || c === "call" || c === "apply" || c === "bind")) return undefined;
+  // Every chain member must be require- or function-application
+  // vocabulary — except the outermost member when it is a tracked
+  // static require field (NB-5 pair above).
+  if (!chain.every((c, i) => c === "require" || c === "call" || c === "apply" || c === "bind"
+    || (i === chain.length - 1 && ts.isIdentifier(fn) && staticRequireFields.has(`${fn.text}.${c}`)))) return undefined;
   const usesApply = chain.includes("apply");
   const usesBind = chain.includes("bind");
   const usesCall = chain.includes("call");
@@ -1391,6 +1473,21 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
   // <x>.require fail-closed precedent).
   const VM_MODULE_MEMBERS = new Set(["runInThisContext", "runInContext", "runInNewContext", "compileFunction", "Script", "Module", "SourceTextModule", "SyntheticModule", "_compile", "_nodeModulePaths"]);
   const vmExecLocalNames = new Set<string>([...VM_EXEC_MEMBERS, "Worker"]);
+  // NB-6: renamed spawn-family import bindings (`{spawnSync as ss}`)
+  // — same binding pre-pass shape as the vm names.
+  const spawnLocalNames = new Set<string>([...SPAWN_MEMBERS]);
+  const collectSpawnBindings = (nd: ts.Node): void => {
+    if (ts.isImportDeclaration(nd) && ts.isStringLiteralLike(nd.moduleSpecifier)
+        && nd.moduleSpecifier.text === "node:child_process"
+        && nd.importClause?.namedBindings !== undefined && ts.isNamedImports(nd.importClause.namedBindings)) {
+      for (const el of nd.importClause.namedBindings.elements) {
+        const imported = el.propertyName !== undefined ? el.propertyName.text : el.name.text;
+        if (SPAWN_MEMBERS.has(imported)) spawnLocalNames.add(el.name.text);
+      }
+    }
+    ts.forEachChild(nd, collectSpawnBindings);
+  };
+  collectSpawnBindings(sf);
   const collectVmImportBindings = (nd: ts.Node): void => {
     if (ts.isImportDeclaration(nd) && ts.isStringLiteralLike(nd.moduleSpecifier)
         && (nd.moduleSpecifier.text === "node:vm" || nd.moduleSpecifier.text === "node:worker_threads")
@@ -1658,7 +1755,29 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
     // reviewable false offender, never a silent miss). Bare
     // `Worker(...)` calls (global Worker constructor form) count too.
     if (ts.isCallExpression(n) || ts.isNewExpression(n)) {
-      const callee = unparen(n.expression);
+      let callee = unparen(n.expression);
+      // NB-3 (convergence confirmation 1): comma/assign-wrapped
+      // callees — `(0, vm.runInThisContext)(code)` — the VALUE is
+      // the right operand; unwrap syntactically (KB-5 precedent).
+      for (;;) {
+        if (ts.isBinaryExpression(callee) && (callee.operatorToken.kind === ts.SyntaxKind.CommaToken
+          || callee.operatorToken.kind === ts.SyntaxKind.EqualsToken)) {
+          callee = unparen(callee.right);
+          continue;
+        }
+        break;
+      }
+      // NB-3: index-access call roots — `[vm.runInThisContext][0](code)`,
+      // `[require][0](spec)`: the invoked value is the array literal's
+      // element (an exec/require value), read syntactically.
+      if (ts.isElementAccessExpression(callee) && ts.isArrayLiteralExpression(unparen(callee.expression))) {
+        const arr = unparen(callee.expression) as ts.ArrayLiteralExpression;
+        const idx = callee.argumentExpression;
+        if (idx !== undefined && ts.isNumericLiteral(idx)) {
+          const el = arr.elements[Number(idx.text)];
+          if (el !== undefined) callee = unparen(el);
+        }
+      }
       const member = ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee) ? memberNameOf(callee) : undefined;
       if (member !== undefined && VM_EXEC_MEMBERS.has(member)) flagEval();
       if (member !== undefined && (member === "_compile" || member === "_nodeModulePaths" || member === "_load" || member === "SourceTextModule" || member === "SyntheticModule")) flagEval();
@@ -1669,6 +1788,40 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
       // ["-e", code])` — live-probed). Both are same-file syntactic
       // loader edges: Reflect.apply whose first argument is an exec
       // member/binding flags; spawn-family calls whose command is
+      // NB-4 (convergence confirmation 1): `new require(spec)`
+      // constructs the module (live-probed loads) and
+      // `Reflect.construct(require, [spec])` likewise — both are
+      // require edges. (Reflect.construct(Worker, …) does NOT
+      // live-load on Node 20 — asymmetry recorded above.)
+      if (ts.isNewExpression(n)) {
+        const rq = requireSpecOfCall(n as unknown as ts.CallExpression, requireAliases, reqRes.createRequireNames, reqRes.staticRequireFields);
+        if (rq !== undefined) refs.push(rq);
+      }
+      if (ts.isCallExpression(n) && member === "construct") {
+        const recvC = (callee as ts.PropertyAccessExpression).expression;
+        const recvIdC = unparen(recvC);
+        if (ts.isIdentifier(recvIdC) && recvIdC.text === "Reflect") {
+          const target = n.arguments[0];
+          if (target !== undefined) {
+            const t = unparen(target);
+            const isRequireTarget =
+              (ts.isIdentifier(t) && (t.text === "require" || requireAliases.has(t.text))) ||
+              (ts.isPropertyAccessExpression(t) && t.name.text === "require") ||
+              (ts.isElementAccessExpression(t) && t.argumentExpression !== undefined
+                && ts.isStringLiteralLike(t.argumentExpression) && t.argumentExpression.text === "require");
+            if (isRequireTarget) {
+              const arrArg = n.arguments[1];
+              if (arrArg !== undefined && ts.isArrayLiteralExpression(unparen(arrArg))) {
+                const first = (unparen(arrArg) as ts.ArrayLiteralExpression).elements[0];
+                if (first !== undefined && ts.isStringLiteralLike(first)) refs.push({ spec: first.text, nonliteral: false });
+                else refs.push({ nonliteral: true });
+              } else {
+                refs.push({ nonliteral: true });
+              }
+            }
+          }
+        }
+      }
       // process.execPath (member or the execPath() form) flag.
       // Reflect.construct(Worker, …) does NOT live-load on Node 20
       // (probed: "#<Object> is not a constructor") — not flagged,
@@ -1729,10 +1882,28 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
         if (argvArg === undefined) return false;
         const a = unparen(argvArg);
         if (!ts.isArrayLiteralExpression(a)) return false;
-        return a.elements.some((el) => ts.isStringLiteralLike(el) && (el.text === "-e" || el.text === "--eval" || el.text === "-p" || el.text === "--print"));
+        return a.elements.some((el) => {
+          const u = unparen(el);
+          if (ts.isStringLiteralLike(u)) return u.text === "-e" || u.text === "--eval" || u.text === "-p" || u.text === "--print";
+          // NB-6: concatenated flags (`"-" + "e"`) — fold string-
+          // literal concatenations syntactically (only literal leaves
+          // fold; any non-literal operand leaves the value unknown,
+          // and the flag test simply does not fire on this element).
+          const fold = (x: ts.Node): string | undefined => {
+            const xu = unparen(x as ts.Expression);
+            if (ts.isStringLiteralLike(xu)) return xu.text;
+            if (ts.isBinaryExpression(xu) && xu.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+              const l = fold(xu.left); const r = fold(xu.right);
+              return l !== undefined && r !== undefined ? l + r : undefined;
+            }
+            return undefined;
+          };
+          const folded = fold(u);
+          return folded === "-e" || folded === "--eval" || folded === "-p" || folded === "--print";
+        });
       };
       if (member !== undefined && SPAWN_MEMBERS.has(member) && spawnInline()) flagEval();
-      if (ts.isIdentifier(callee) && SPAWN_MEMBERS.has(callee.text) && spawnInline()) flagEval();
+      if (ts.isIdentifier(callee) && (SPAWN_MEMBERS.has(callee.text) || spawnLocalNames.has(callee.text)) && spawnInline()) flagEval();
       // MB-6: shell-string exec — `exec("node -e …")` / `execSync("node
       // --eval …")` run inline code through the shell; the string
       // literal form is syntactic (no shell parsing beyond the -e
@@ -1853,7 +2024,7 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
         // introduced outside the file (params, createRequire stored
         // under another name) and computed global lookups are not
         // tracked — no dataflow analysis here, only local unwrapping.
-      const req = requireSpecOfCall(n, requireAliases, reqRes.createRequireNames);
+      const req = requireSpecOfCall(n, requireAliases, reqRes.createRequireNames, reqRes.staticRequireFields);
         if (req !== undefined) refs.push(req);
       }
     }
@@ -2187,6 +2358,18 @@ function hitsPartition(spec: string, fileDir: string): boolean {
       if (qf >= 0) {
         const stripped = base.slice(0, qf);
         if (stripped !== base && !candidates.includes(stripped)) candidates.push(stripped);
+      }
+    }
+    // Convergence NB-1 (2026-12-09): the ESM loader treats `\` as a
+    // path separator in absolute spellings (WHATWG URL parsing —
+    // live-probed: "/tmp\\alias.js" loads the island file, CJS does
+    // not). Test the slash-normalized spelling of every candidate;
+    // a superset-of-hits arm (POSIX filenames with literal
+    // backslashes over-flag — the tripwire posture).
+    for (const base of [...candidates]) {
+      if (base.includes("\\")) {
+        const slashed = base.replace(/\\/g, "/");
+        if (!candidates.includes(slashed)) candidates.push(slashed);
       }
     }
     for (const cand of candidates) {
@@ -4536,4 +4719,42 @@ test("convergence MB-1..MB-6: wrapper-hidden aliases, destructure-renames, Refle
   assert.ok(flaggedEval(`import {spawnSync} from "node:child_process"; spawnSync("node", ["-e", "x"]);`), "MB-6: spawnSync('node', -e) flags");
   assert.ok(flaggedEval(`import {execSync} from "node:child_process"; execSync("node -e x");`), "MB-6: execSync shell node -e flags");
   assert.ok(!flaggedEval(`import {spawnSync} from "node:child_process"; spawnSync(process.execPath, ["script.mjs"]);`), "MB-6 control: script-path spawn stays quiet");
+});
+
+test("convergence NB-1..NB-6: backslash classifier, wrapper/assign/default-param/static aliases, index roots, Reflect.construct(require), spawn concat/renamed forms", () => {
+  const specs = (src: string): string[] => moduleRefsFromSource(src, "f.ts").flatMap((r) => r.spec !== undefined ? [r.spec] : []);
+  const flaggedEval = (src: string): boolean => moduleRefsFromSource(src, "f.ts").some((r) => r.evalLoader === true);
+  // NB-2: fn-itself assignment + default-param + static-field require bindings.
+  assert.ok(specs(`import {createRequire} from "node:module"; let cr; cr = createRequire; const r = cr(import.meta.url); r("./x.js");`).includes("./x.js"), "NB-2: cr = createRequire fn assignment");
+  assert.ok(specs(`function f(r = require) { return r("./x.js"); }`).includes("./x.js"), "NB-2: default-param require");
+  assert.ok(specs(`class C { static r = require; } C.r("./x.js");`).includes("./x.js"), "NB-2/NB-5: static-field require member call");
+  // NB-3: comma callee + index roots in the exec arm.
+  assert.ok(flaggedEval(`import vm from "node:vm"; (0, vm.runInThisContext)("1");`), "NB-3: comma-wrapped vm callee");
+  assert.ok(flaggedEval(`import vm from "node:vm"; [vm.runInThisContext][0]("1");`), "NB-3: index-root vm callee");
+  assert.ok(specs(`[require][0]("./x.js");`).includes("./x.js"), "NB-5: index-root require");
+  assert.ok(specs(`for (const [[r]] of [[require]]) { r("./x.js"); }`).includes("./x.js"), "NB-5: for-of destructure require");
+  // NB-4: new require + Reflect.construct(require).
+  assert.ok(specs(`new require("./x.js");`).includes("./x.js"), "NB-4: new require");
+  assert.ok(specs(`Reflect.construct(require, ["./x.js"]);`).includes("./x.js"), "NB-4: Reflect.construct(require)");
+  // NB-6: spawn concat flags + renamed bindings; script-path control quiet.
+  assert.ok(flaggedEval(`import {spawnSync} from "node:child_process"; spawnSync(process.execPath, ["-" + "e", "x"]);`), "NB-6: concat -e flag");
+  assert.ok(flaggedEval(`import {spawnSync as ss} from "node:child_process"; ss(process.execPath, ["-e", "x"]);`), "NB-6: renamed spawn binding");
+  assert.ok(!flaggedEval(`import {spawnSync} from "node:child_process"; spawnSync(process.execPath, ["script.mjs"]);`), "NB-6 control: script-path spawn quiet");
+});
+
+test("convergence NB-1: absolute backslash spellings classify like the ESM loader (live pin in F-norm block)", () => {
+  // The live pin (real ESM import of an absolute-backslash spec
+  // loading through a symlink) lives in the round-14h F-norm test;
+  // here the classifier half is pinned against a symlinked island.
+  const tmp = mkdtempSync(path.join(REPO, ".nb1-"));
+  try {
+    const compiledIsland = realpathSync(path.join(REPO, "dist", "src", "partition"));
+    const link = path.join(tmp, "alias.js");
+    symlinkSync(path.join(compiledIsland, "snapshot.js"), link, "file");
+    assert.equal(hitsPartition(`${tmp}\\alias.js`, tmp), true, "NB-1: absolute backslash spec is a hit");
+    assert.equal(hitsPartition(`${tmp}/alias.js`, tmp), true, "NB-1 control: forward-slash absolute is a hit");
+    assert.equal(hitsPartition(`${tmp}\\plain.js`, tmp), false, "NB-1 control: backslash non-island stays a non-hit");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

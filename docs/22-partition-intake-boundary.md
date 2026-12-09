@@ -1633,3 +1633,53 @@ own-escapes}-*.mjs`). **Findings restart the count — still ×0.**
 Suite: partition-boundary 42/42, partition-escapes 106/106.
 Full gate at commit. NEXT: confirmation round on this HEAD
 (CLEAN×1), then byte-identical ×2.
+
+## Convergence confirmation 1 (2026-12-09, on `fb80141`) — FINDINGS, fixed same-round; boundary worker infra-lost, escapes worker budget-lost with probes
+
+Workers (boundary→muse-ember rc=3 turn budget with 7 probe scripts
++ draft verdict in log; escapes→qwen rc=3 turn budget with probes
+b1/b2, verdict unwritten). Orchestrator adjudicated every draft
+claim from the retained probe outputs + fresh probes
+(`.tre/audit-confirm/{nb,nb2,own-boundary,own-escapes}-*.mjs`).
+**Findings restart the count — still ×0.**
+
+- **NB-1 (boundary, classifier)**: absolute backslash specs load
+  via ESM (live-probed) while the classifier answered false.
+  Slash-normalized candidates added in the absolute arm.
+- **NB-2 (MAJOR, extractor)**: fn-itself assignment (`cr =
+  createRequire`), default-param and static-field require
+  bindings invisible. All three bind syntactically now
+  (static fields as scoped Class.field pairs — the round-12
+  sibling-scope pin caught a bare-name leak in the first cut).
+- **NB-3 (MAJOR, extractor)**: comma-wrapped callees
+  (`(0, vm.runInThisContext)(…)`) and index-access roots
+  (`[vm.runInThisContext][0](…)`, `[require][0](…)`) invisible.
+  Callee unwrap added in both arms.
+- **NB-4 (MAJOR, extractor)**: `new require(spec)` and
+  `Reflect.construct(require, [spec])` invisible (live loads).
+  Both classify now. (Reflect.construct(Worker) verified non-live
+  on Node 20 — unchanged.)
+- **NB-5 (MAJOR, extractor)**: for-of destructure bindings
+  (`for (const [[r]] of [[require]])`) invisible — routed through
+  the destructure collector.
+- **NB-6 (MAJOR, extractor)**: spawn argv concatenation
+  (`"-" + "e"`) and renamed spawn bindings (`{spawnSync as ss}`)
+  silent — literal-fold for flag tokens + binding pre-pass.
+  String-command spawns (from confirmation attempt) re-verified.
+- **Adjudicated residuals (not filed)**: container-dispatch reads
+  (getter object `o.f()`, `Map.get`, Proxy get, `__proto__`
+  literal read-back) — runtime dispatch, the D-12.6 no-dataflow
+  class (the droppedWrite machinery covers container *writes*;
+  computed read-back is its documented limit). Bare for-of
+  iteration (`for (const r of [require])`) same class.
+- **NE-1 (escapes, MINOR)**: act-envelope SUM — episodeId+channel+
+  sessionRef each under their screens but jointly over the 1 MiB
+  cap minted undigestible acts. Combined-envelope screen in
+  `requireFreshAct`. (Worker's b1/b2 probes; verified post-fix.)
+- **Escapes verdict core**: prior suites re-run green on this
+  HEAD per the worker; solo sweep (confirmation A) stands. No new
+  verdict finding this round beyond NE-1.
+
+Suite: partition-boundary 44/44, partition-escapes 106/106.
+Full gate at commit. NEXT: confirmation on this HEAD (CLEAN×1),
+then byte-identical ×2.
