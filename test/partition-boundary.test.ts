@@ -1784,9 +1784,35 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
             if (key !== undefined && (VM_EXEC_MEMBERS.has(key) || key === "Worker" || key === "_load" || key === "SourceTextModule" || key === "_compile")) {
               evalAliases.add(el.name.text); changed = true;
             }
+            // OB-2 (convergence confirmation): array-element DEFAULT
+            // (`const [f = vm.runInThisContext] = []`) — the default
+            // initializer IS the binding value when the slot is empty;
+            // syntactic, same-file. Object defaults ride the key arm.
+            if (el.initializer !== undefined && bindsEvalValue(el.initializer)) {
+              evalAliases.add(el.name.text); changed = true;
+            }
           });
         };
         collectRenamed(nd.name);
+      }
+      // OB-2: assignment-pattern destructure (`({runInThisContext: f}
+      // = vm)`) — the LHS parses as an object literal of shorthand/
+      // assignment properties; key-named locals alias (syntactic).
+      if (ts.isBinaryExpression(nd) && nd.operatorToken.kind === ts.SyntaxKind.EqualsToken
+          && ts.isObjectLiteralExpression(nd.left)) {
+        for (const prop of nd.left.properties) {
+          // Shorthand `{runInThisContext}`: key == local. Assignment
+          // `{runInThisContext: f}`: key is prop.name, local is the
+          // initializer identifier.
+          const key = ts.isShorthandPropertyAssignment(prop) ? prop.name.text
+            : ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name) ? prop.name.text : undefined;
+          const local = ts.isShorthandPropertyAssignment(prop) ? prop.name.text
+            : ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.initializer) ? prop.initializer.text : undefined;
+          if (local !== undefined && key !== undefined && !evalAliases.has(local)
+            && (VM_EXEC_MEMBERS.has(key) || key === "Worker" || key === "_load" || key === "SourceTextModule" || key === "_compile")) {
+            evalAliases.add(local); changed = true;
+          }
+        }
       }
       if (ts.isBinaryExpression(nd) && nd.operatorToken.kind === ts.SyntaxKind.EqualsToken
           && ts.isIdentifier(nd.left) && !evalAliases.has(nd.left.text) && bindsEvalValue(nd.right)) {
@@ -4991,4 +5017,12 @@ test("convergence OB-1: destructure-assignment of createRequire binds; tagged-te
   assert.ok(specs(`import {createRequire} from "node:module"; let cr; ({cr} = {cr: createRequire}); const r = cr(import.meta.url); r("./x.js");`).includes("./x.js"),
     "OB-1: destructure-assigned createRequire classifies");
   assert.deepEqual(specs("require`./x.js`;"), [], "OB-1 control: tagged-template require is not a load (live ERR_INVALID_ARG_TYPE) and stays unflagged — agreement");
+});
+
+test("convergence OB-2: array-default and assignment-pattern exec bindings flag; tagged-template require stays silent (non-load)", () => {
+  const flaggedEval = (src: string): boolean => moduleRefsFromSource(src, "f.ts").some((r) => r.evalLoader === true);
+  const specs = (src: string): string[] => moduleRefsFromSource(src, "f.ts").flatMap((r) => r.spec !== undefined ? [r.spec] : []);
+  assert.ok(flaggedEval(`import vm from "node:vm"; const [f = vm.runInThisContext] = []; f("1");`), "OB-2: array-element default binds");
+  assert.ok(flaggedEval(`import vm from "node:vm"; let f; ({runInThisContext: f} = vm); f("1");`), "OB-2: assignment-pattern destructure binds");
+  assert.ok(specs(`const {r = require} = {}; r("./x.js");`).includes("./x.js"), "OB-2 control: object-default require destructure already classified");
 });

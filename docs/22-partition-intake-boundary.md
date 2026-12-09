@@ -1826,3 +1826,31 @@ the count — still ×0.**
 Suite: boundary 48/48, escapes 108/108 (targeted). Full gate at
 commit. NEXT: confirmation on this HEAD (CLEAN×1), then
 byte-identical ×2.
+
+## Convergence confirmation (2026-12-09, on `72c403b`) — OB-2 fixed; escapes clean
+
+Boundary worker died rc=3 (budget) after re-running prior probe
+suites green; escapes worker died rc=3 with batches complete in
+logs (verdict unwritten). Orchestrator adjudicated from retained
+outputs + fresh probes (`.tre/audit-confirm/ob2-probe.mjs`).
+**Boundary OB-2 restarts the count — still ×0.**
+
+- **OB-2 (boundary, extractor)**: array-element default bindings
+  (`const [f = vm.runInThisContext] = []`) and assignment-pattern
+  destructures (`({runInThisContext: f} = vm)`) invisible to the
+  eval-alias pre-pass (live exec). Both bind now (default-
+  initializer arm + assignment-pattern arm; TS parses assignment
+  LHS patterns as object literals — handled). The worker's other
+  GAP rows adjudicate to documented residuals: param binding
+  (D-12.6), computed concat keys (D-12.7), index-array/object-
+  member/Map/Reflect.get reads (container dispatch, D-12.6),
+  tagged-template vm (non-loading, agreement).
+- **Escapes arm clean on this HEAD**: worker batches (mint matrix,
+  verdict matrix 123 checks, belt) re-run green; its one open
+  cell traced to a probe-side effect-id mismatch (its own log
+  debug), not a product defect. NE-1 envelope-sum + ME/LE/CE arms
+  verified refusing.
+
+Suite: boundary 49/49, escapes 108/108 (targeted). Full gate at
+commit. NEXT: confirmation on this HEAD (CLEAN×1), then
+byte-identical ×2.

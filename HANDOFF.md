@@ -63,6 +63,23 @@ Boundary 46/46 incl. both new gates. **Status: CLEAN×0** (count
 restarts on this HEAD regardless). NEXT: confirmation (CLEAN×1),
 then byte-identical ×2.
 
+## 2026-12-09 — convergence confirmation: OB-2 fixed; escapes clean — CLEAN count stays ×0
+
+Workers on `72c403b` (muse-ember sequential) died on turn budgets
+with evidence retained. Adjudicated from probes (docs/22
+"Convergence confirmation"):
+
+- **OB-2**: array-element default bindings and assignment-pattern
+  destructures invisible to the eval-alias pre-pass — both bind
+  now (assignment LHS parses as object literal; handled).
+  Worker's other GAP rows adjudicate to D-12.6/D-12.7 residuals.
+- **Escapes clean**: mint/verdict/belt matrices green on this
+  HEAD (worker batches + orchestrator re-runs; its one open cell
+  was a probe-side id mismatch, traced in its own log).
+
+**Status: CLEAN×0.** NEXT: confirmation on this HEAD (CLEAN×1),
+then byte-identical ×2.
+
 ## 2026-12-09 — convergence confirmation: OB-1 fixed; escapes clean — CLEAN count stays ×0
 
 Workers on `2dab777` (muse-ember only, sequential) again died on
