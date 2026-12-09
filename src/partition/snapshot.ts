@@ -298,12 +298,47 @@ export interface Membership {
   readonly malformed: readonly { id: string; reason: "invalid-scope-refs" | "invalid-affected-norm" | "unknown-update-to" | "ghost-finding-id" | "invalid-route" | "invalid-finding-id" | "unreadable-carrier" }[];
 }
 
-/** R6 shape check: null (pure-code) or {doc:string, anchor:string,…}. */
-function isValidAffectedNorm(v: unknown): boolean {
-  if (v === null || v === undefined) return true;
-  if (!isPlainObjectCarrier(v)) return false;
-  const o = v as Record<string, unknown>;
-  return typeof o.doc === "string" && typeof o.anchor === "string";
+/** The captured state of one affectedNorm read. `invalid` records the
+ *  refusal DECISION so no later pass ever touches the carrier again;
+ *  `value` is a fresh plain copy of the fields as CAPTURED. */
+type NormSnap = { state: "valid"; value: { doc: string; anchor: string } | null } | { state: "invalid" };
+
+/**
+ * affectedNorm: each field read AT MOST ONCE, and only while it can
+ * still change the verdict (an invalid doc never reads anchor), decided
+ * on the captured values. Symlink-audit companion fix (2026-12, carrier TOCTOU
+ * class): the previous form validated through isValidAffectedNorm
+ * (one read of doc/anchor) and then RE-READ the live carrier to
+ * build the copy — a stateful getter returned the validated value to
+ * the check and a different value to the copy — and on the invalid
+ * path stored the RAW carrier so membershipFromSnapshot re-tested
+ * (and re-read getters of) a value the screen had already refused.
+ * Now: one capture per field; validation consumes the locals; the
+ * snapshot contains no live reference to the carrier on ANY path.
+ * A THROWING getter propagates exactly as before (into
+ * computeMembership's trap handler → unreadable-carrier fault) —
+ * the trap contract is unchanged, only the double read is gone.
+ */
+function readNormOnce(v: unknown): NormSnap {
+  // undefined normalizes to null here exactly as the old consumer
+  // expression `(s.affectedNorm ?? null)` did — one normalization,
+  // at capture time.
+  if (v === null || v === undefined) return { state: "valid", value: null };
+  if (!isPlainObjectCarrier(v)) return { state: "invalid" };
+  const o = v as { doc: unknown; anchor: unknown };
+  // SHORT-CIRCUIT PIN (audit F2, 2026-12): a shape check must never
+  // touch a field it no longer needs. Reading anchor AFTER doc already
+  // failed the check turned a clean per-record refusal
+  // (invalid-affected-norm) into a whole-scan trap (unreadable-carrier,
+  // NO members) when the refused carrier carried a hostile anchor
+  // getter — the old eager two-read. Contract: each field is read AT
+  // MOST once, and only when its value can still change the verdict;
+  // an invalid doc refuses without ever consulting anchor.
+  const doc = o.doc; // THE read. Validation and the copy below use
+  if (typeof doc !== "string") return { state: "invalid" }; // anchor untouched
+  const anchor = o.anchor; // these locals — the carrier is never touched again.
+  if (typeof anchor !== "string") return { state: "invalid" };
+  return { state: "valid", value: { doc, anchor } };
 }
 
 /**
@@ -345,10 +380,10 @@ interface Snap {
   to: unknown;
   route: unknown;
   scopeRefs: unknown;
-  affectedNorm: unknown;
+  affectedNorm: NormSnap | undefined;
 }
 
-/* One log-order read of every carrier field, each exactly once. Pure
+/* One log-order read of every carrier field, each at most once. Pure
  * reads: no decision is made here, so a trap cannot leave a decision
  * half-applied. */
 function snapshotPrefix(prefix: readonly PrefixRecord[], faults: MalformedFault[]): Snap[] {
@@ -383,15 +418,6 @@ function snapshotPrefix(prefix: readonly PrefixRecord[], faults: MalformedFault[
     }
   }
   return snap;
-}
-
-// affectedNorm is read ONCE into a plain {doc, anchor} copy (or the
-// raw invalid value, which the screen rejects).
-function readNormOnce(v: unknown): unknown {
-  if (v === null || v === undefined) return v;
-  if (!isValidAffectedNorm(v)) return v;
-  const o = v as { doc: unknown; anchor: unknown };
-  return { doc: o.doc, anchor: o.anchor };
 }
 
 function membershipFromSnapshot(snap: readonly Snap[], malformed: MalformedFault[]): Membership {
@@ -445,7 +471,13 @@ function membershipFromSnapshot(snap: readonly Snap[], malformed: MalformedFault
       malformed.push({ id: fid, reason: "invalid-scope-refs" });
       continue;
     }
-    if (!isValidAffectedNorm(s.affectedNorm)) {
+    // The affectedNorm DECISION and its VALUE come from the single
+    // capture in snapshotPrefix — no carrier is re-read here (audit
+    // 2026-12: the old form re-ran isValidAffectedNorm on whatever the
+    // snapshot stored, which for the invalid path was the LIVE carrier,
+    // letting a getter change answers between validation passes).
+    const norm = s.affectedNorm;
+    if (norm === undefined || norm.state === "invalid") {
       malformed.push({ id: fid, reason: "invalid-affected-norm" });
       continue;
     }
@@ -454,7 +486,7 @@ function membershipFromSnapshot(snap: readonly Snap[], malformed: MalformedFault
     memberInputs.push({
       id: fid,
       scopeRefs: [...vr.refs],
-      affectedNorm: (s.affectedNorm ?? null) as AffectedNorm | null,
+      affectedNorm: norm.value,
     });
   }
   return { memberIds, excluded, malformed, memberInputs };

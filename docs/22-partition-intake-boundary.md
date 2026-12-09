@@ -688,3 +688,154 @@ the D-12.8 test pin the behavior, not the loop.
 Full suite after F1–F7 + M1/M2: 3955 pass / 0 fail / 14 skipped
 (19/19 in partition-boundary incl. the new M1/M2 rows and the parity
 test); quality gate green; real-repo scan still 0 offenders.
+
+## Round-14 (2026-12, owner audit) — the SYMLINK-IDENTITY class and the affectedNorm double-read
+
+Audit of `3a275c2` (partition-boundary scanner + changed `src/partition/*`)
+found three defects, all instances of ONE class: **a path-based decision
+made on a SPELLING instead of the REAL location** (and, in the island,
+one value-based decision made on a value RE-READ off a live carrier).
+Fixed as a class, each pin wired anti-whack-a-mole (a contract function
+or an exactly-once getter pin, never a single-probe patch).
+
+- **DEFECT S1 (BLOCKER) — `hitsPartition` was lexical.** A relative
+  specifier was `path.resolve`d against a non-realpath'd dir and
+  prefix-compared to the island dirs, so `src/x -> partition` with
+  `import "../x/snapshot.js"` loaded the island at RUNTIME while the
+  scanner answered "no island here". Fixed: the resolved path is now
+  also tested through `realpathExistingPrefix` (realpath of the
+  NEAREST EXISTING ANCESTOR — extension-less specs are fine; a
+  non-ENOENT realpath failure PROPAGATES, fail-closed per the
+  round-12 A1 contract), and BOTH island dirs are realpathed for the
+  comparison. The lexical answer stays as an OR (never-quiet in either
+  direction). Live-proven (S1-LIVE): `createRequire` loads the island
+  through the very link the old code missed. **Residual (documented,
+  bounded):** a BARE specifier that lands on the island via path
+  mapping without naming `partition/` — no node_modules resolution
+  here; creating such a mapping is a visible tsconfig/package change.
+- **DEFECT S2 (MAJOR) — `walk()` did not terminate on symlink loops**
+  (`src/a/self -> src/a`; stat follows links, so the walk recursed
+  forever), and content behind two links was yielded twice. Fixed with
+  a visited-REALPATH set threaded through the recursion (seam
+  extended: `WalkFs.realpath`, so fakes cannot silently disable the
+  guard — same lesson as round-12 A1). Contract: every REAL directory
+  is walked EXACTLY ONCE per walk; a link is never an exclusion (a
+  tree reachable only through a link is still scanned — pinned).
+- **DEFECT S3 (MAJOR) — the tripwire exemptions keyed on the walked
+  spelling** (`file.startsWith(PARTITION_DIR)`, `rel.startsWith
+  ("src/findings/")`). Defeated BOTH ways: a symlink inside the island
+  pointing at outside code was blessed; an exempt file reached through
+  a linked dir was reported. Fixed by `classifyImporter` (pure
+  function; real-location identity ONLY — `zoneDirsReal` + `realTree`,
+  ENOENT zone = spelled-path fallback which can never grant an
+  exemption since an absent dir yields no files) used by BOTH the
+  PTA-1 and the mention tripwire, plus a loud `escapes-tree` offender:
+  a scanned file whose REAL path leaves the repo tree breaks every
+  path-based review and is refused, not exempted. S4 pins the shipped
+  tree link-free so walked spellings and real identities coincide.
+- **DEFECT N1-N4 (MAJOR, island) — `affectedNorm` was read TWICE.**
+  `readNormOnce` validated through `isValidAffectedNorm` (one read of
+  `doc`/`anchor`) and then RE-READ the live carrier to build the copy
+  (a stateful getter answers the check one way and the copy another),
+  and on the invalid path stored the RAW carrier so Pass 2
+  re-ran the shape check over it (more getter touches, and a refused
+  carrier re-entered). Fixed: capture `doc`/`anchor` at most once into
+  locals, decide from the locals, and carry the DECISION
+  (`NormSnap = valid{value} | invalid`) into Pass 2 — the snapshot
+  holds NO live carrier reference on any path, and `undefined → null`
+  normalizes once at capture (same consumer-visible values as before).
+  A throwing getter keeps the old trap contract (unreadable-carrier,
+  no members) with the throw as the carrier's LAST touch. Pinned N1-N4
+  with per-field Get counts per path: the member path and the
+  validate-narrow/swap path read both fields exactly once (N1 counts
+  both; N2 was later strengthened to count BOTH flipping getters, so
+  the swap is pinned dead for anchor as well as doc); refusal
+  and trap paths read each field AT MOST once — an invalid (or
+  throwing) `doc` refuses/traps without `anchor` ever being read
+  (the round-14b short-circuit), so `anchor`'s Get-count there is
+  0-or-1 depending on where the shape failed.
+
+Suite after the round: partition-boundary 24/24; step3-snapshot 48/48
+(4 new N-tests); full `node --test dist/test/*.test.js` failure set is
+BYTE-IDENTICAL to the pre-change baseline (72 env-dependent failures —
+sandbox-blocked git/home operations; zero partition tests among them);
+quality gate green (deps/quality/contract/G1 all OK).
+
+### Round-14b (same owner audit, reviewer pass) — residual identity gaps closed
+
+The reviewer pass over the round-14 diff found four residuals, all in
+the same class (identity established on the wrong thing, or a loud
+rule quietly silenced):
+
+- **F1 (MAJOR) — refs were resolved from the WALKED dir, not the
+  loader's dir.** The loop passed `dirname(walked file)` to
+  `hitsPartition`, but Node resolves a relative specifier against the
+  REAL file's dir; a symlinked FILE at an inside spelling had its
+  island import checked from a dir the loader never uses. Fixed:
+  `fileIdentity` (fileReal/dirSpelled/dirReal) + `refHitsPartition`
+  checks BOTH dirs (OR — the real dir matches the loader, the spelled
+  dir keeps the lexical form loud; never-quiet both ways). Pinned F1
+  (identity + OR semantics on a tmp tree) and F1-LIVE (createRequire
+  proves the loader really loads through such a link).
+- **F2 (MAJOR) — an eager second read escalated a per-record refusal
+  into a scan-wide trap.** The capture read `anchor` even after `doc`
+  already failed the shape check; a refused carrier with a hostile
+  anchor getter turned `invalid-affected-norm` (one record) into
+  `unreadable-carrier` (NO members for the whole prefix). Fixed: the
+  shape check SHORT-CIRCUITS — a field is read at most once and only
+  while it can still change the verdict. N3's pin updated (anchor
+  Gets: 0 on the doc-invalid path) and a new pin added (test
+  "audit F2"): hostile-anchor
+  refusal stays per-record, other findings keep membership.
+- **F3 (MAJOR) — the link-free pin swallowed every scan error.** The
+  S4 loop's bare `catch {}` passed the test when a NESTED dir was
+  unreadable — coverage silently partial. Fixed: `scanLinksForTest`
+  is a fail-loud helper (injectable readdir); the caller tolerates
+  ONLY ENOENT/ENOTDIR whose `path` IS the optional root; nested or
+  permission failures abort the pin. Pinned F3a/b/c (nested EACCES
+  propagates, nested ENOENT propagates, absent root is the one
+  tolerated shape).
+- **F4 (MINOR) — identity errors were silently converted to ""/the
+  spelled path.** `realpathSync(file)` catch-all → `""` bypassed the
+  escapes-tree check; `realTree`'s catch-all blessed a spelled prefix
+  the tree's real identity contradicts. Fixed in `fileIdentity` and
+  `realTree`: ENOENT/ENOTDIR only for the absent/vanished case, every
+  other failure propagates.
+
+Suite after 14b: partition-boundary 27/27 (3 new: F1, F1-LIVE, F3);
+step3-snapshot 49/49 (hostile-anchor pin added — "audit F2", N3 re-pinned);
+full suite 3982 tests, failure set unchanged from the same 72-failure
+env baseline; quality gate green.
+
+### Round-14c (audit of 14b) — fixture discrimination, explicit optionality, verified baseline
+
+Findings from the 14b audit, all closed with mutation-checked tests:
+
+- **F1 fixture did not discriminate.** The sibling-dir fixture let the
+  spec hit from BOTH the spelled and the real dir, so dropping the
+  real-dir check still passed. Rebuilt: real importer at depth 3, link
+  at depth 1, and the test asserts the precondition (spec MISSES from
+  the spelled dir, HITS from the real dir). The per-file decision was
+  extracted into `importOffendersFor` so the test runs the PRODUCTION
+  code path, not a copy. F1-LIVE now executes the symlinked importer
+  under Node and checks the scanner's real-dir hit agrees.
+  Mutation check: removing the `dirReal` check makes F1 fail.
+- **S4 tolerated absent required roots.** The same catch accepted
+  ENOENT for `src`, `scripts` and `test`. Now `S4_ROOTS` declares
+  optionality explicitly (src/test required, scripts optional), and
+  the S4 pin and its tests call the same `collectLinksForRoots`.
+  F3a–e cover nested EACCES/ENOENT, absent required root, absent
+  optional root, and a required-root EACCES. F3-wiring pins the flags.
+  Mutation check: tolerating any absent root makes F3 fail.
+- **"Failure set unchanged" was asserted, not shown.** The baseline
+  was regenerated on the pre-change tree (`git stash`, build, run) and
+  compared by name: 72 failures on each side, empty symmetric
+  difference. The earlier entry's claim is now backed by that diff.
+- **"Exactly once" wording** corrected to "at most once, only while it
+  can change the verdict" in `snapshot.ts` and the 14/14b entries.
+  The walk-visit "EXACTLY ONCE" (a real directory is walked once) is
+  correct and unchanged.
+
+Suite: partition-boundary + step3-snapshot 77/77; full suite 3983
+tests, 3897 pass, 72 fail with a name-identical failure set to the
+pre-change baseline; tsc clean; quality gate green.

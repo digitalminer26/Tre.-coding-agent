@@ -1085,3 +1085,93 @@ test("G5P-R12-T1: disposition updates are episode-agnostic over the log prefix (
   assert.deepEqual(m3.memberIds, ["f-late"], "a pre-filing update never closes");
   assert.deepEqual(m3.malformed, [{ id: "u-pre", reason: "ghost-finding-id" }]);
 });
+
+// ── Symlink-audit companion (2026-12): affectedNorm single-capture pin ──
+// The carrier-TOCTOU CLASS fix: readNormOnce used to validate through
+// isValidAffectedNorm (one read of doc/anchor) and then RE-READ the
+// live carrier to build the copy; the invalid path stored the RAW
+// carrier so Pass 2's isValidAffectedNorm re-tested it (more getter
+// touches). Now every field is captured at most ONCE and the
+// decision travels with the capture. Mechanically: at most ONE Get
+// per field, only when the field can still change the verdict
+// (audit F2 short-circuit: invalid doc never reads anchor), on EVERY
+// path (member, invalid-refusal, trap) — a passing check may never
+// swap the value that reaches memberInputs, and a refused carrier is
+// never re-touched.
+test("symlink-audit N1: affectedNorm doc/anchor are each Get-exactly-once on the member path (capture feeds validation AND grouping)", () => {
+  let docReads = 0, anchorReads = 0;
+  const norm = {
+    get doc() { docReads++; return "docs/g.md"; },
+    get anchor() { anchorReads++; return "h1"; },
+  };
+  const m = computeMembership([filed("f-n1", "code-fix", ["src/a.ts"], norm as never)]);
+  assert.deepEqual(m.memberIds, ["f-n1"], "a well-shaped norm is still a member");
+  assert.deepEqual(m.memberInputs[0]!.affectedNorm, { doc: "docs/g.md", anchor: "h1" }, "the CAPTURED value groups");
+  assert.equal(docReads, 1, "N1: doc was read AT MOST ONCE (= 1 on the member path) across the whole membership pass (validate and copy share the capture)");
+  assert.equal(anchorReads, 1, "N1: anchor likewise");
+});
+
+test("symlink-audit N2: a stateful norm getter cannot pass the shape check and swap the grouped value (validate-narrow/pass-wide is dead)", () => {
+  let docReads = 0, anchorReads = 0;
+  const norm = {
+    // first read satisfies the screen; a later read would differ —
+    // the old copy step would have taken the swapped value.
+    get doc() { docReads++; return docReads === 1 ? "docs/real.md" : "docs/NOT-CAPTURED.md"; },
+    get anchor() { anchorReads++; return anchorReads === 1 ? "a1" : "ANCHOR-NOT-CAPTURED"; },
+  };
+  const m = computeMembership([filed("f-n2", "code-fix", ["src/a.ts"], norm as never)]);
+  assert.deepEqual(m.memberIds, ["f-n2"]);
+  assert.deepEqual(m.memberInputs[0]!.affectedNorm, { doc: "docs/real.md", anchor: "a1" },
+    "the grouped norm is the FIRST capture — a flipping getter contributes nothing after its one read");
+  assert.equal(docReads, 1, "N2: the flip is unreachable — the getter ran once, so there IS no second answer");
+  assert.equal(anchorReads, 1, "N2: anchor is counted on the SAME path as doc (audit 2026-12: the flip must be dead for BOTH fields, not just the one the test happened to count)");
+});
+
+test("symlink-audit N3: a malformed norm carrier is refused from the CAPTURED decision and never re-touched by Pass 2", () => {
+  let docTouches = 0, anchorTouches = 0;
+  const bad = {
+    get doc() { docTouches++; return 42; }, // non-string: shape refusal
+    get anchor() { anchorTouches++; return "a"; },
+  };
+  const m = computeMembership([filed("f-n3", "code-fix", ["src/a.ts"], bad as never)]);
+  assert.deepEqual(m.memberIds, [], "malformed norm never joins");
+  assert.deepEqual(m.malformed, [{ id: "f-n3", reason: "invalid-affected-norm" }]);
+  assert.equal(docTouches, 1, "N3: doc got ONE Get — the capture decides the refusal alone");
+  assert.equal(anchorTouches, 0, "N3 (audit F2): an invalid doc refuses WITHOUT reading anchor — a check must not touch a field that cannot change the verdict");
+});
+
+test("symlink-audit N4: a throwing doc getter keeps the trap contract (unreadable-carrier, no members) with the getter as its LAST touch", () => {
+  let reads = 0;
+  const norm = {
+    get doc(): never { reads++; throw new Error("once"); },
+    anchor: "a",
+  };
+  const m = computeMembership([filed("f-n4", "code-fix", ["src/a.ts"], norm as never)]);
+  assert.ok(m.malformed.some((x) => x.reason === "unreadable-carrier"), "the trap is reported fail-closed");
+  assert.deepEqual(m.memberIds, [], "a trapped scan yields no members");
+  assert.equal(reads, 1, "N4: the throwing read is terminal — the carrier is never re-entered");
+});
+
+test("audit F2: a refused carrier with a HOSTILE anchor stays a per-record refusal — it must never poison the whole scan", () => {
+  // The eager two-read regression this pins: doc already failed the
+  // shape check, then reading anchor (a hostile getter) threw and the
+  // WHOLE prefix became unreadable-carrier with no members — a
+  // per-record malformed finding escalated to a scan-wide DoS. The
+  // short-circuit refuses from the doc capture alone; anchor is never
+  // touched, the refusal stays `invalid-affected-norm` on THAT record,
+  // and every other finding keeps its membership.
+  let anchorTouches = 0;
+  const hostile = {
+    doc: 42, // non-string: shape refusal at capture
+    get anchor(): never { anchorTouches++; throw new Error("hostile"); },
+  };
+  const m = computeMembership([
+    filed("f-f2-bad", "code-fix", ["src/a.ts"], hostile as never),
+    filed("f-f2-good", "code-fix", ["src/b.ts"], { doc: "d", anchor: "a" }),
+  ]);
+  assert.deepEqual(m.malformed, [{ id: "f-f2-bad", reason: "invalid-affected-norm" }],
+    "F2: the refusal is per-record and keeps its TRUE reason — never escalated to unreadable-carrier");
+  assert.deepEqual(m.memberIds, ["f-f2-good"],
+    "F2: a hostile getter on a REFUSED field cannot cancel other findings' membership");
+  assert.equal(anchorTouches, 0, "F2: the anchor getter was never reached — the verdict was decided without it");
+});

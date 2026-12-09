@@ -52,10 +52,11 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync, statSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { readdirSync, readFileSync, statSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, realpathSync } from "node:fs";
 
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
 import ts from "typescript";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -112,10 +113,48 @@ const SKIP_PATHS = new Set([
 export interface WalkFs {
   readdir: (dir: string) => string[];
   stat: (p: string) => { isDirectory(): boolean };
+  /** Real-path of an existing path (symlinks resolved). The loop
+   *  guard below needs it, and the symlink-bypass regression tests
+   *  inject fakes — so it is part of the seam, not a hidden global:
+   *  a fake that could not answer it would silently disable the
+   *  guard, which is exactly the fail-silent class round-12 A1
+   *  closed for readdir/stat. */
+  realpath: (p: string) => string;
 }
-const REAL_FS: WalkFs = { readdir: (d) => readdirSync(d), stat: (p) => statSync(p) };
+const REAL_FS: WalkFs = {
+  readdir: (d) => readdirSync(d),
+  stat: (p) => statSync(p),
+  realpath: (p) => realpathSync(p),
+};
 
-function* walk(dir: string, exts: Set<string> = SCAN_EXTS, optional = false, fs: WalkFs = REAL_FS): Generator<string> {
+function* walk(
+  dir: string,
+  exts: Set<string> = SCAN_EXTS,
+  optional = false,
+  fs: WalkFs = REAL_FS,
+  visited?: Set<string>,
+): Generator<string> {
+  // Cycle guard (symlink class, audit 2026-12): `src/x -> src` is a
+  // directory a naive walk descends forever (stat FOLLOWS symlinks),
+  // and a `link -> /somewhere` dir makes content reachable under two
+  // paths. Contract: every REAL directory is walked exactly once per
+  // walk; a re-encounter is the same content, not new content, so
+  // skipping the second visit hides nothing, while walking once means
+  // a symlinked tree is still SCANNED (a link is not an exclusion).
+  // realpath failure at the ROOT respects `optional` exactly like a
+  // readdir failure; mid-walk realpath runs only after a successful
+  // stat, so its only realistic failure (ENOENT race) skips the
+  // entry and any other error propagates (A1 contract, extended).
+  if (visited === undefined) {
+    visited = new Set();
+    try {
+      visited.add(fs.realpath(dir));
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (optional && (code === "ENOENT" || code === "ENOTDIR")) return;
+      throw err;
+    }
+  }
   let entries: string[];
   try {
     entries = fs.readdir(dir);
@@ -138,8 +177,19 @@ function* walk(dir: string, exts: Set<string> = SCAN_EXTS, optional = false, fs:
       if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
       throw err;
     }
-    if (st.isDirectory()) yield* walk(p, exts, false, fs); // nested dirs are NEVER optional
-    else if (exts.has(path.extname(p))) yield p; // includes .d.ts (D1a=A)
+    if (st.isDirectory()) {
+      const key = (() => {
+        try {
+          return fs.realpath(p);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined; // vanished race
+          throw err;
+        }
+      })();
+      if (key === undefined || visited.has(key)) continue; // vanished, or a REAL dir already walked
+      visited.add(key);
+      yield* walk(p, exts, false, fs, visited); // nested dirs are NEVER optional
+    } else if (exts.has(path.extname(p))) yield p; // includes .d.ts (D1a=A)
   }
 }
 
@@ -1425,18 +1475,238 @@ const PARTITION_DIR = path.join(REPO, "src", "partition");
 // dist/src/partition, which a script importing directly is the same trip.
 const PARTITION_COMPILED_DIR = path.join(REPO, "dist", "src", "partition");
 
-/** Does a (relative or bare) specifier name the partition island? */
+/** Resolve a path through the real filesystem WITHOUT requiring the
+ *  final component to exist: realpath the NEAREST EXISTING ANCESTOR
+ *  (the island dirs themselves always exist, so the walk terminates
+ *  at worst at the fs root) and re-append the missing tail. A
+ *  non-ENOENT failure PROPAGATES — a hit test that silently answers
+ *  "no" when it cannot see the filesystem is the fail-silent class
+ *  (round-12 A1), and here "no" means "not a partition import".
+ *  This is what closes the symlink class in hitsPartition: an
+ *  on-disk `src/x -> partition` (or a symlinked dist island) resolves
+ *  to the REAL island location whatever the spelled path says. */
+function realpathExistingPrefix(p: string): string {
+  let tail: string[] = [];
+  let cur = p;
+  for (;;) {
+    try {
+      const rp = realpathSync(cur);
+      return tail.length === 0 ? rp : path.join(rp, ...tail);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") throw err;
+      const parent = path.dirname(cur);
+      if (parent === cur) return p; // reached the root without resolving: nothing exists; degenerate
+      tail.unshift(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+/** Does a (relative or bare) specifier name the partition island?
+ *  Symlink-bypass audit (owner directive 2026-12): the lexical
+ *  resolve+startsWith test was defeated by `src/isl -> partition`
+ *  (importer spells `../isl/snapshot.js`, Node loads the island, the
+ *  lexical string never matches). Resolution now goes through the
+ *  REAL filesystem — both the importer's dir and the island dirs are
+ *  realpathed — so the comparison happens on real paths. The lexical
+ *  answer is kept as an OR so a path-form that only matches
+ *  lexically (bare-style spellings on a foreign fs) stays loud: the
+ *  test is `lexical || resolved`, never-quiet in both directions. */
 function hitsPartition(spec: string, fileDir: string): boolean {
   if (spec.startsWith(".")) {
     const resolved = path.resolve(fileDir, spec);
-    for (const dir of [PARTITION_DIR, PARTITION_COMPILED_DIR]) {
-      if (resolved === dir || resolved.startsWith(dir + path.sep)) return true;
+    const dirs = [PARTITION_DIR, PARTITION_COMPILED_DIR];
+    for (const dir of dirs) {
+      if (resolved === dir || resolved.startsWith(dir + path.sep)) return true; // lexical hit stays loud
+    }
+    // Filesystem resolution of the spelled path and of the island
+    // dirs; a missing final component (extension-less spec) is fine
+    // because realpath runs on the nearest existing ancestor.
+    let resolvedTarget: string;
+    try {
+      resolvedTarget = realpathExistingPrefix(resolved);
+    } catch (err) {
+      // An unresolvable filesystem cannot answer "not the island".
+      throw new Error(`hitsPartition: filesystem resolution of "${spec}" (from ${fileDir}) failed (${(err as NodeJS.ErrnoException).code}) — a hit test must not answer "no" from an unreadable path (fail-closed, round-12 A1 contract)`);
+    }
+    for (const dir of dirs) {
+      let real: string;
+      try {
+        real = realpathSync(dir);
+      } catch (err) {
+        // A missing island dir is "no island to hit" ONLY when the
+        // lexical test above already missed (an alternate tree with
+        // no compiled island, e.g.); ENOENT/ENOTDIR only.
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "ENOTDIR") continue;
+        throw err;
+      }
+      if (resolvedTarget === real || resolvedTarget.startsWith(real + path.sep)) return true;
     }
     return false;
   }
   // bare specifier naming a partition module directly (would only
   // resolve via path mapping, but a name match is loud enough).
+  // Symlink audit: a bare spec has no fileDir anchor to resolve, so
+  // the name test is the contract; a path-mapped bare import that
+  // lands on the island WITHOUT naming "partition/" defeats it —
+  // documented residual in docs/22 (no node_modules resolution here;
+  // the repo has no such mapping today and adding one is a visible,
+  // reviewable tsconfig/package change).
   return /partition\//.test(spec);
+}
+
+/** Canonical (realpath) identity of a scanned file, for EXEMPTION
+ *  decisions. A walked path is only the spelling the directory
+ *  listing produced; a symlink makes it disagree with where the
+ *  bytes actually live, so an exemption keyed on the walked path
+ *  fails in BOTH directions (audit 2026-12): a file outside the
+ *  exempt zone reached through a linked directory would be blessed,
+ *  and a genuinely exempt file reached through a linked directory
+ *  would be reported. realpath is computed per candidate zone dir
+ *  (which always exist here); if the zone dir itself is unreadable
+ *  the REAL failure propagates rather than silently answering
+ *  "exempt" or "not exempt". */
+function zoneDirsReal(): { partition: string; compiled: string; findings: string } {
+  const real = (dir: string): string => {
+    try {
+      return realpathSync(dir);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") return dir; // zone absent: identity is the spelled path (walk never yields files under an absent dir, so no false exemption is possible)
+      throw err;
+    }
+  };
+  return {
+    partition: real(PARTITION_DIR),
+    compiled: real(PARTITION_COMPILED_DIR),
+    findings: real(path.join(REPO, "src", "findings")),
+  };
+}
+
+function inZone(fileReal: string, zoneReal: string): boolean {
+  return fileReal === zoneReal || fileReal.startsWith(zoneReal + path.sep);
+}
+
+/** Real prefix of a repo subtree (falls back to the spelled path when
+ *  absent — an absent tree yields no files, so the fallback can never
+ *  grant an exemption). Audit F4 (2026-12): only ENOENT/ENOTDIR mean
+ *  "tree absent"; any OTHER realpath failure propagates — a scan that
+ *  cannot establish the tree's real identity must not proceed on the
+ *  spelled path (the spelled prefix would silently bless an escapes-
+ *  tree importer). */
+function realTree(sub: string): string {
+  const p = path.join(REPO, sub);
+  try { return realpathSync(p); } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return p;
+    throw err;
+  }
+}
+
+/** Audit F1+F4 (2026-12): the REAL identity of one scanned file.
+ *  - fileReal: "" ONLY for ENOENT/ENOTDIR (vanishing race); every
+ *    other realpath error PROPAGATES (audit F4 — "" bypasses the
+ *    escapes-tree check, so it is reserved for "the file is gone",
+ *    never for "the filesystem is unreadable").
+ *  - dirReal: the directory Node's loader actually resolves RELATIVE
+ *    specifiers against (the real file's dir, not the spelled one —
+ *    audit F1: a symlinked file at `src/alias.ts -> ../evil/outside.ts`
+ *    resolves `../src/partition/snapshot.js` from the REAL dir; the
+ *    old code passed dirname(walked-path) and checked a different
+ *    file than the loader would load).
+ *  - dirSpelled: kept for the lexical OR (never-quiet). */
+function fileIdentity(file: string): { fileReal: string; dirSpelled: string; dirReal: string } {
+  const dirSpelled = path.dirname(file);
+  let fileReal = "";
+  try {
+    fileReal = realpathSync(file);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") throw err;
+  }
+  return { fileReal, dirSpelled, dirReal: fileReal === "" ? dirSpelled : path.dirname(fileReal) };
+}
+
+/** Audit F1: a relative ref is checked from BOTH the spelled dir and
+ *  the real dir (OR) — the loader resolves from the real dir, but the
+ *  lexical spelled form stays loud too; never-quiet in both
+ *  directions. Identical dirs collapse to one check. */
+function refHitsPartition(spec: string, dirSpelled: string, dirReal: string): boolean {
+  if (hitsPartition(spec, dirSpelled)) return true;
+  if (dirReal !== dirSpelled) return hitsPartition(spec, dirReal);
+  return false;
+}
+
+/** The PTA-1 exemption decision for one scanned file, as a pure
+ *  function so BOTH directions of the symlink-identity class are
+ *  testable against a tmp tree (planting links inside src/ would
+ *  race the concurrently-running tripwire tests — node runs test
+ *  FILES in parallel). `fileReal` is realpathSync(walked file) (""
+ *  when unreadable), `zones` the real zone dirs, `tree` the real
+ *  scan-tree prefixes. Returns:
+ *   - "island"   → real location inside the partition island (exempt from the import check; eval check ran before)
+ *   - "findings" → real location inside src/findings (pinned exception)
+ *   - "escapes-tree" → a real identity outside every scanned tree (fail closed, offender)
+ *   - null       → not exempt; the import refs decide. */
+function classifyImporter(
+  fileReal: string,
+  zones: { partition: string; findings: string },
+  trees: readonly string[],
+): "island" | "findings" | "escapes-tree" | null {
+  if (inZone(fileReal, zones.partition)) return "island";
+  if (inZone(fileReal, zones.findings)) return "findings";
+  if (fileReal !== "" && !trees.some((t) => inZone(fileReal, t))) return "escapes-tree";
+  return null;
+}
+
+/** The PTA-1 per-file decision, extracted so the production loop and
+ *  the regression fixtures run the SAME code (audit F1 round: a
+ *  fixture that re-implements the check can pass while the wiring
+ *  regresses). Pure over (file, zones, trees); returns offender lines
+ *  for that file, [] when clean. */
+function importOffendersFor(
+  file: string,
+  rel: string,
+  zones: { partition: string; findings: string; compiled?: string },
+  trees: readonly string[],
+): string[] {
+  const offenders: string[] = [];
+  const fileRefs = moduleRefsFromSource(readFileSync(file, "utf8"), file);
+  // D-12.8 applies to EVERY scanned file, including the island and the
+  // findings exception — the import-boundary exemptions do not cover
+  // eval-family loads, which are not partition imports at all.
+  if (fileRefs.some((r) => r.evalLoader)) {
+    offenders.push(`${rel}: eval-family loader reference (eval/Function) — D-12.8: flagged by owner decision; a reviewer must verify it cannot load the island`);
+  }
+  // Exemptions are decided on the file's REAL location (classifyImporter).
+  const id = fileIdentity(file);
+  const cls = classifyImporter(id.fileReal, zones, trees);
+  if (cls === "island" || cls === "findings") return offenders;
+  if (cls === "escapes-tree") {
+    offenders.push(`${rel}: scanned file's real path is OUTSIDE the repository tree (${id.fileReal}) — a symlinked source breaks every path-based exemption; remove the link`);
+    return offenders;
+  }
+  for (const ref of fileRefs) {
+    if (ref.evalLoader) continue; // already reported above
+    // Terra cycle-5 F3: a loaderMention ref is spec-less by
+    // construction — owned by the flattened-mention tripwire.
+    if (ref.loaderMention) continue;
+    if (ref.nonliteral) {
+      offenders.push(ref.droppedWrite
+        ? `${rel}: loader-plausible write the boundary scanner could not model (fail-closed Step A, terra cycle-4 F6 — a reviewer must verify it cannot smuggle the island at runtime)`
+        : `${rel}: nonliteral dynamic import/require specifier (could name the island at runtime — refuse fail closed)`);
+      continue;
+    }
+    if (refHitsPartition(ref.spec!, id.dirSpelled, id.dirReal)) {
+      // Type edges are the docs/22 §D1 owner decision; runtime edges are
+      // never a flip — they are always offenders.
+      if (ref.typeOnly && !TYPE_EDGES_FAIL_CLOSED) continue;
+      offenders.push(`${rel}: ${ref.typeOnly ? "TYPE-only" : "RUNTIME"} import "${ref.spec}"`);
+    }
+  }
+  return offenders;
 }
 
 test("PTA-1 tripwire: only src/findings/* and tests import src/partition/*", () => {
@@ -1448,41 +1718,7 @@ test("PTA-1 tripwire: only src/findings/* and tests import src/partition/*", () 
   for (const [root, exts, optional] of roots) {
     for (const file of walk(root, exts, optional)) {
       const rel = path.relative(REPO, file).split(path.sep).join("/");
-      const fileRefs = moduleRefsFromSource(readFileSync(file, "utf8"), file);
-      // D-12.8 applies to EVERY scanned file, including the island and the
-      // findings exception — the import-boundary exemptions do not cover
-      // eval-family loads, which are not partition imports at all.
-      if (fileRefs.some((r) => r.evalLoader)) {
-        offenders.push(`${rel}: eval-family loader reference (eval/Function) — D-12.8: flagged by owner decision; a reviewer must verify it cannot load the island`);
-      }
-      if (file.startsWith(PARTITION_DIR + path.sep)) continue; // the island itself
-      if (rel.startsWith("src/findings/")) continue; // pinned exception
-      for (const ref of fileRefs) {
-        if (ref.evalLoader) continue; // already reported above
-        // Terra cycle-5 F3: a loaderMention ref is spec-less by
-        // construction — it is NOT an import/require specifier and is
-        // owned by the flattened-mention tripwire (with its bless list
-        // + drift check). Reporting it here would make the documented
-        // bless path useless: the owner-approved triple could suppress
-        // the mention tripwire but not this one, so a mention-only
-        // file could never pass. Loud twice is fine (both tripwires
-        // see it); UNSUPPRESSABLE is not.
-        if (ref.loaderMention) continue;
-        if (ref.nonliteral) {
-          offenders.push(ref.droppedWrite
-            ? `${rel}: loader-plausible write the boundary scanner could not model (fail-closed Step A, terra cycle-4 F6 — a reviewer must verify it cannot smuggle the island at runtime)`
-            : `${rel}: nonliteral dynamic import/require specifier (could name the island at runtime — refuse fail closed)`);
-          continue;
-        }
-        if (hitsPartition(ref.spec!, path.dirname(file))) {
-          // Type edges are the docs/22 §D1 owner decision; the default
-          // is fail closed, and the message says WHICH kind of coupling
-          // was found so the owner flips the RIGHT dial (runtime edges
-          // are never a flip — they are always offenders).
-          if (ref.typeOnly && !TYPE_EDGES_FAIL_CLOSED) continue;
-          offenders.push(`${rel}: ${ref.typeOnly ? "TYPE-only" : "RUNTIME"} import "${ref.spec}"`);
-        }
-      }
+      offenders.push(...importOffendersFor(file, rel, zoneDirsReal(), [realTree("src"), realTree("scripts")]));
     }
   }
   assert.deepEqual(
@@ -2056,6 +2292,7 @@ test("round-12 A1: walk fails LOUD on an unreadable dir or a missing required ro
     const deniedFs: WalkFs = {
       readdir: (d) => { if (d === denied) throw eacces; return REAL_FS.readdir(d); },
       stat: (p) => REAL_FS.stat(p),
+      realpath: (p) => REAL_FS.realpath(p),
     };
     mkdirSync(denied);
     assert.throws(() => [...walk(tmp, SCAN_EXTS, false, deniedFs)], (e: NodeJS.ErrnoException) => e.code === "EACCES",
@@ -2064,6 +2301,7 @@ test("round-12 A1: walk fails LOUD on an unreadable dir or a missing required ro
     const statDeniedFs: WalkFs = {
       readdir: (d) => REAL_FS.readdir(d),
       stat: (p) => { if (p === denied) throw Object.assign(new Error("EACCES"), { code: "EACCES" }); return REAL_FS.stat(p); },
+      realpath: (p) => REAL_FS.realpath(p),
     };
     assert.throws(() => [...walk(tmp, SCAN_EXTS, false, statDeniedFs)], (e: NodeJS.ErrnoException) => e.code === "EACCES",
       "an unstatable entry must abort the walk unless the error is ENOENT");
@@ -2466,8 +2704,16 @@ test("flattened loader-mention rule (D-12.8 extension): loader-vocabulary mentio
     for (const file of walk(root, exts, optional)) {
       const rel = path.relative(REPO, file).split(path.sep).join("/");
       const fileRefs = moduleRefsFromSource(readFileSync(file, "utf8"), file);
-      if (file.startsWith(PARTITION_DIR + path.sep)) continue; // the island itself
-      if (rel.startsWith("src/findings/")) continue; // pinned exception
+      // Symlink-identity audit (2026-12): exemptions on REAL location
+      // (same contract as the PTA-1 loop above — see classifyImporter).
+      const zones = zoneDirsReal();
+      const id = fileIdentity(file);
+      const cls = classifyImporter(id.fileReal, zones, [realTree("src"), realTree("scripts")]);
+      if (cls === "island" || cls === "findings") continue;
+      if (cls === "escapes-tree") {
+        offenders.push(`${rel}: scanned file's real path is OUTSIDE the repository tree (${id.fileReal}) — a symlinked source breaks every path-based exemption; remove the link`);
+        continue;
+      }
       for (const ref of fileRefs) {
         if (!ref.loaderMention) continue;
         const bi = LOADER_MENTION_BLESSED.findIndex(
@@ -2525,5 +2771,336 @@ test("terra cycle-5 F3: a blessed mention cannot be defeated by PTA-1 — loader
   // shipped tree guard (probe leakage)
   for (const file of walk(path.join(REPO, "src"), SCAN_EXTS, false)) {
     assert.ok(!path.basename(file).startsWith("__f3-"), "probe leaked: " + file);
+  }
+});
+
+// ── Symlink class (audit 2026-12) ──────────────────────────────────────
+// A walk path is a SPELLING; a symlink makes it disagree with where
+// the bytes live. Every path-based decision in this file (hit tests,
+// exemptions, the walk itself) was lexical and therefore defeated in
+// BOTH directions. Tests live on tmp trees OUTSIDE the scan roots —
+// planting links under src/ would race the repo-wide tripwires (node
+// runs test FILES in parallel), and the repo-wide guarantee is that
+// the shipped tree is link-free, pinned below.
+test("symlink audit S1: hitsPartition resolves through the filesystem — an island symlink dir and a symlinked island both HIT", () => {
+  const tmp = mkdtempSync(path.join(REPO, ".symlink-s1-"));
+  try {
+    // (a) importer dir with `isl -> src/partition` (relative link):
+    // the spec spells ./isl/… — lexical miss, filesystem hit.
+    const imp = path.join(tmp, "importer");
+    mkdirSync(imp);
+    symlinkSync(path.join(REPO, "src", "partition"), path.join(imp, "isl"), "dir");
+    assert.ok(hitsPartition("./isl/snapshot.js", imp),
+      "S1a: a symlinked directory INTO the island must hit whatever the spelled path says");
+    // (b) island reached through an OUTER symlink: spellings live
+    // under ./link/ while the resolution lands in the real island.
+    const outer = path.join(tmp, "outer");
+    mkdirSync(outer);
+    const realSub = path.join(REPO, "src", "partition");
+    const link = path.join(outer, "link");
+    symlinkSync(realSub, link, "dir");
+    assert.ok(hitsPartition("./link/snapshot.js", outer),
+      "S1b: a symlink to the island hit-tests via the real path");
+    // (c) no false positive: `misc -> src/findings` importing within
+    // its real target must NOT hit the island.
+    symlinkSync(path.join(REPO, "src", "findings"), path.join(imp, "misc"), "dir");
+    assert.ok(!hitsPartition("./misc/s5log.js", imp),
+      "S1c: a symlink to a NON-island dir must not hit (real target decides)");
+    // (d) the island dir itself, spelled through a chain that
+    // includes a nonexistent tail (extension-less spec): resolution
+    // runs on the nearest existing ancestor.
+    assert.ok(hitsPartition("./link/scope", outer),
+      "S1d: a missing final component still resolves through the nearest existing ancestor");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("symlink audit S1-LIVE: the spelled-specifier bypass is real at RUNTIME — Node loads the island through the link the scanner used to miss", () => {
+  // Proves S1a was a genuine bypass, not a hypothetical: the same
+  // spelled specifier executed as a CJS body actually loads an
+  // island module. The link is ABSOLUTE (a relative link target is
+  // resolved against the LINK's own dir, not cwd), and points at
+  // the compiled island — the runtime bytes Node actually loads.
+  const tmp = mkdtempSync(path.join(REPO, ".symlink-s1live-"));
+  try {
+    symlinkSync(path.join(REPO, "dist", "src", "partition"), path.join(tmp, "isl"), "dir");
+    const fakeReq = createRequire(path.join(tmp, "probe.cjs"));
+    const loaded = fakeReq("./isl/canon.js");
+    assert.ok(loaded && typeof loaded === "object" && Object.keys(loaded).length > 0,
+      "S1-LIVE: the island actually loaded through the symlinked dir — a lexical-only hit test would have answered 'no island here'");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("symlink audit S2: walk terminates on symlink loops, yields linked content EXACTLY ONCE (a link is not an exclusion; a loop is not a second scan)", () => {
+  const tmp = mkdtempSync(path.join(REPO, ".symlink-s2-"));
+  try {
+    const a = path.join(tmp, "a");
+    mkdirSync(a);
+    writeFileSync(path.join(a, "x.ts"), 'import { z } from "../../src/partition/snapshot.js";\nexport const x = 1;\n');
+    symlinkSync(a, path.join(a, "self"), "dir"); // a/self -> a  (in-tree loop)
+    symlinkSync(a, path.join(tmp, "b"), "dir");  // b -> a       (sibling duplicate)
+    // Pre-fix this walk recursed forever (a/self/a/self/…) — the
+    // guard must terminate AND the real dir's content appear once,
+    // whichever spelling readdir produced first.
+    const files = [...walk(tmp)];
+    const xs = files.filter((f) => path.basename(f) === "x.ts");
+    assert.equal(xs.length, 1, `S2: content behind symlinked dirs is yielded exactly once regardless of spellings; got ${xs.length}`);
+    // A link-only tree is still SCANNED (visited-once never means
+    // "skip the link"): a root whose ONLY entry is a symlink to an
+    // outside dir must yield the outside content.
+    const root2 = mkdtempSync(path.join(REPO, ".symlink-s2b-"));
+    const outside = mkdtempSync(path.join(REPO, ".symlink-s2c-"));
+    try {
+      writeFileSync(path.join(outside, "hidden.ts"), 'export const h = 1;\n');
+      symlinkSync(outside, path.join(root2, "only-link"), "dir");
+      const got = [...walk(root2)];
+      assert.ok(got.some((f) => path.basename(f) === "hidden.ts"),
+        "S2b: content reachable ONLY through a symlinked dir is walked (a link is not an exclusion)");
+    } finally {
+      rmSync(root2, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("symlink audit S3: classifyImporter decides exemptions on the REAL location, both defeat directions close", () => {
+  const tmp = mkdtempSync(path.join(REPO, ".symlink-s3-"));
+  try {
+    const realIsland = realpathSync(path.join(REPO, "src", "partition"));
+    const realFindings = realpathSync(path.join(REPO, "src", "findings"));
+    const zones = { partition: realIsland, findings: realFindings };
+    // The tripwire's trees are its scan roots; this scenario scans
+    // tmp too, so the "outside the island" file is inside A scanned
+    // tree (classification null — its refs decide), not escapes-tree.
+    const trees = [realpathSync(path.join(REPO, "src")), realpathSync(path.join(REPO, "scripts")), realpathSync(tmp)];
+    // (a) DEFEAT-2a: a symlink INSIDE the island pointing at an
+    // outside file — lexically "island", really not: NOT exempt.
+    const outside = path.join(tmp, "evil.ts");
+    writeFileSync(outside, 'import { x } from "../src/partition/snapshot.js";\n');
+    assert.equal(classifyImporter(outside, zones, trees), null,
+      "S3a: an island-spelled file with a real location outside the island gets NO exemption (its refs decide)");
+    // hitsPartition must see its island import (../-spelled): loud.
+    assert.ok(hitsPartition("../src/partition/snapshot.js", path.dirname(outside)),
+      "S3a: and the import from the outside file into the island IS a hit");
+    // (b) DEFEAT-2b: a real findings importer reached through a
+    // linked dir — really exempt even though the walk spelling is odd.
+    const findingsFile = path.join(realFindings, "s5log.ts");
+    assert.ok(statSync(findingsFile).isFile(), "S3b fixture: a real src/findings file exists");
+    assert.equal(classifyImporter(findingsFile, zones, trees), "findings",
+      "S3b: a genuinely exempt file keeps its exemption under any spelling of its REAL location");
+    // (c) island identity through a linked dir (first defeat of the
+    // old lexical exemption): walked rel is NOT island-shaped but the
+    // real location is -> exempt.
+    const linkedHome = path.join(tmp, "linked-home");
+    mkdirSync(linkedHome);
+    const link = path.join(linkedHome, "isl");
+    symlinkSync(path.join(REPO, "src", "partition"), link, "dir");
+    const islandFile = path.join(link, "canon.ts");
+    assert.equal(classifyImporter(realpathSync(islandFile), zones, trees), "island",
+      "S3c: a file REALLY inside the island is exempt however it was reached");
+    // (d) escapes-tree: a real identity in no scanned tree -> loud,
+    // fail-closed, never a silent exemption.
+    const osTmp = "/tmp/__tre_boundary_escape_probe__.ts";
+    assert.equal(classifyImporter(osTmp, zones, trees), "escapes-tree",
+      "S3d: a source whose bytes live outside the repo cannot be blessed by an in-repo spelling");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// Audit F3 + round-14c (2026-12): the link-free pin. Optionality is
+// EXPLICIT per root and enforced by ONE helper that both the shipped
+// S4 pin and its own tests call, so a wiring regression (a required
+// root wrongly tolerated, or a nested failure swallowed) fails the
+// test that exercises the real caller.
+//   - required roots (src, test): ANY failure propagates — a missing
+//     source tree means the pin scanned nothing, which is a failure.
+//   - optional roots (scripts): ONLY ENOENT/ENOTDIR whose error path
+//     IS the root itself is tolerated (scripts/ may legitimately not
+//     exist). Nested failures always propagate.
+function scanLinksForTest(
+  root: string,
+  rd: (d: string) => ReadonlyArray<{ name: string; isSymbolicLink(): boolean; isDirectory(): boolean }> = (d) => readdirSync(d, { withFileTypes: true }),
+): string[] {
+  const links: string[] = [];
+  const rec = (d: string): void => {
+    for (const e of rd(d)) {
+      const p = path.join(d, e.name);
+      if (e.isSymbolicLink()) links.push(p);
+      else if (e.isDirectory() && !SKIP_PATHS.has(p)) rec(p);
+    }
+  };
+  rec(root);
+  return links;
+}
+
+/** The S4 caller, parameterised so the tests drive the SAME code.
+ *  `roots` maps each root to its optionality; returns the offending
+ *  links, or throws per the contract above. */
+function collectLinksForRoots(
+  base: string,
+  roots: ReadonlyArray<{ rel: string; optional: boolean }>,
+  rd?: Parameters<typeof scanLinksForTest>[1],
+): string[] {
+  const links: string[] = [];
+  for (const { rel, optional } of roots) {
+    const p = path.join(base, rel);
+    try {
+      links.push(...scanLinksForTest(p, rd));
+    } catch (err) {
+      const e = err as NodeJS.ErrnoException;
+      const absentRoot = (e.code === "ENOENT" || e.code === "ENOTDIR") && e.path === p;
+      if (optional && absentRoot) continue;
+      throw err;
+    }
+  }
+  return links;
+}
+
+const S4_ROOTS: ReadonlyArray<{ rel: string; optional: boolean }> = [
+  { rel: "src", optional: false },
+  { rel: "test", optional: false },
+  { rel: "scripts", optional: true },
+];
+
+test("symlink audit S4: the shipped scan tree is link-free (the tripwires' walked-spelling coverage is complete)", () => {
+  // walk() FOLLOWS symlinked dirs (scanning linked content exactly
+  // once), so a planted link cannot hide content — but a file-type
+  // symlink could impersonate an exempt location if its real target
+  // is elsewhere. classifyImporter closes that at decision time; this
+  // pins the repo itself link-free, so walked spellings and real
+  // identities coincide.
+  const links = collectLinksForRoots(REPO, S4_ROOTS);
+  assert.deepEqual(links, [], `symlinked sources break path-based review identity (S1-S3): ${links.join(", ")}`);
+});
+
+test("audit F3: required roots fail LOUD on ANY error; optional roots tolerate ONLY an absent root itself", () => {
+  const tmp = mkdtempSync(path.join(REPO, ".symlink-f3-"));
+  try {
+    mkdirSync(path.join(tmp, "a", "b"), { recursive: true });
+    mkdirSync(path.join(tmp, "req"));
+    const nestedDenied = path.join(tmp, "a", "b");
+    const eaccesNested = Object.assign(new Error("EACCES"), { code: "EACCES", path: nestedDenied });
+    const rdNestedDenied: Parameters<typeof scanLinksForTest>[1] = (d) => {
+      if (d === nestedDenied) throw eaccesNested;
+      return readdirSync(d, { withFileTypes: true });
+    };
+    // F3a: a NESTED permission failure aborts even an OPTIONAL root.
+    assert.throws(() => collectLinksForRoots(tmp, [{ rel: "a", optional: true }], rdNestedDenied),
+      (e: NodeJS.ErrnoException) => e.code === "EACCES",
+      "F3a: a nested EACCES must abort the pin, optional root or not");
+    // F3b: a NESTED ENOENT (race) also aborts, optional root or not.
+    const enoentNested = Object.assign(new Error("ENOENT"), { code: "ENOENT", path: nestedDenied });
+    const rdNestedNoent: Parameters<typeof scanLinksForTest>[1] = (d) => {
+      if (d === nestedDenied) throw enoentNested;
+      return readdirSync(d, { withFileTypes: true });
+    };
+    assert.throws(() => collectLinksForRoots(tmp, [{ rel: "a", optional: true }], rdNestedNoent),
+      (e: NodeJS.ErrnoException) => e.code === "ENOENT",
+      "F3b: a nested ENOENT aborts — only an absent ROOT is tolerated");
+    // F3c: a REQUIRED root that is absent fails (not tolerated).
+    assert.throws(() => collectLinksForRoots(tmp, [{ rel: "no-such-required", optional: false }]),
+      (e: NodeJS.ErrnoException) => e.code === "ENOENT",
+      "F3c: a missing REQUIRED root must fail — the pin would otherwise scan nothing and pass");
+    // F3d: an absent OPTIONAL root is tolerated (the one legitimate case).
+    assert.deepEqual(collectLinksForRoots(tmp, [{ rel: "no-such-optional", optional: true }]), [],
+      "F3d: an absent optional root contributes no links and does not fail");
+    // F3e: a permission failure at a REQUIRED root's top level propagates.
+    const rootDenied = path.join(tmp, "req");
+    const eaccesRoot = Object.assign(new Error("EACCES"), { code: "EACCES", path: rootDenied });
+    const rdRootDenied: Parameters<typeof scanLinksForTest>[1] = (d) => {
+      if (d === rootDenied) throw eaccesRoot;
+      return readdirSync(d, { withFileTypes: true });
+    };
+    assert.throws(() => collectLinksForRoots(tmp, [{ rel: "req", optional: false }], rdRootDenied),
+      (e: NodeJS.ErrnoException) => e.code === "EACCES",
+      "F3e: EACCES at a required root aborts the pin");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("audit F3-wiring: the shipped S4 roots declare src/test REQUIRED and scripts OPTIONAL (a wrong flag fails here)", () => {
+  const req = S4_ROOTS.filter((r) => !r.optional).map((r) => r.rel).sort();
+  const opt = S4_ROOTS.filter((r) => r.optional).map((r) => r.rel).sort();
+  assert.deepEqual(req, ["src", "test"], "F3-wiring: src and test are required");
+  assert.deepEqual(opt, ["scripts"], "F3-wiring: scripts is the only optional root");
+});
+
+test("audit F1: a SYMLINKED FILE importer is checked from its REAL dir — production helper, fixture where ONLY the real dir hits", () => {
+  // Residual F1 defeat: the loop passed dirname(WALKED PATH) to the
+  // hit test, but Node resolves a relative specifier from the REAL
+  // file's dir. The fixture is built so the same specifier string
+  // reaches the island ONLY from the real dir (the two dirs sit at
+  // different depths). The assertions run the PRODUCTION per-file
+  // helper (importOffendersFor), so a wiring regression that drops
+  // dirReal fails here, not just in a re-implemented check.
+  const tmp = mkdtempSync(path.join(REPO, ".symlink-f1-"));
+  try {
+    const realDir = path.join(tmp, "a", "b", "real"); // depth 3 below tmp
+    const spellDir = path.join(tmp, "spell");          // depth 1
+    mkdirSync(realDir, { recursive: true });
+    mkdirSync(spellDir);
+    const islandCompiled = path.join(REPO, "dist", "src", "partition", "canon.js");
+    const spec = path.relative(realDir, islandCompiled).split(path.sep).join("/");
+    const relSpec = spec.startsWith(".") ? spec : "./" + spec;
+    // The real importer imports the island through that spec.
+    const realImporter = path.join(realDir, "importer.cjs");
+    writeFileSync(realImporter, `module.exports = require(${JSON.stringify(relSpec)});\n`);
+    // The spelled path is a symlink INSIDE an unrelated dir.
+    const link = path.join(spellDir, "alias.cjs");
+    symlinkSync(realImporter, link, "file");
+    // Fixture precondition: the spec misses from the spelled dir and
+    // hits from the real dir — otherwise the test proves nothing.
+    assert.equal(hitsPartition(relSpec, spellDir), false,
+      "F1 fixture: the spec must MISS from the spelled dir (else this test cannot discriminate)");
+    assert.equal(hitsPartition(relSpec, realDir), true,
+      "F1 fixture: the spec must HIT from the real dir");
+    // Production helper, walked through the symlink.
+    const rel = path.relative(REPO, link).split(path.sep).join("/");
+    const trees = [realTree("src"), realTree("scripts"), realpathSync(tmp)];
+    const offenders = importOffendersFor(link, rel, zoneDirsReal(), trees);
+    assert.ok(offenders.some((o) => o.includes(`RUNTIME import "${relSpec}"`)),
+      `F1: the production scan must flag the island import reached through the symlinked importer; got ${JSON.stringify(offenders)}`);
+    // The identity itself: the link's real file and resolution dir.
+    const id = fileIdentity(link);
+    assert.equal(id.fileReal, realImporter, "F1: identity of a linked file is its target");
+    assert.equal(id.dirReal, realDir, "F1: resolution dir is the target's dir");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("audit F1-LIVE: Node really executes the symlinked importer's island import — the scanner's real-dir hit matches the loader", () => {
+  // Runtime proof: the same fixture as F1, actually executed. The
+  // loader resolves the importer's relative spec from the REAL dir
+  // (where the bytes are), so the island loads; the scanner's hit is
+  // computed from that same dir.
+  const tmp = mkdtempSync(path.join(REPO, ".symlink-f1live-"));
+  try {
+    const realDir = path.join(tmp, "a", "b", "real");
+    const spellDir = path.join(tmp, "spell");
+    mkdirSync(realDir, { recursive: true });
+    mkdirSync(spellDir);
+    const islandCompiled = path.join(REPO, "dist", "src", "partition", "canon.js");
+    const spec = path.relative(realDir, islandCompiled).split(path.sep).join("/");
+    const relSpec = spec.startsWith(".") ? spec : "./" + spec;
+    const realImporter = path.join(realDir, "importer.cjs");
+    writeFileSync(realImporter, `module.exports = require(${JSON.stringify(relSpec)});\n`);
+    const link = path.join(spellDir, "alias.cjs");
+    symlinkSync(realImporter, link, "file");
+    const req = createRequire(path.join(spellDir, "probe.cjs"));
+    const loaded = req(link) as unknown;
+    assert.ok(loaded && typeof loaded === "object" && Object.keys(loaded as object).length > 0,
+      "F1-LIVE: executing the symlinked importer loads the island through the real dir's resolution");
+    assert.equal(hitsPartition(relSpec, realDir), true,
+      "F1-LIVE: the scanner's hit from the loader's resolution dir agrees with the runtime load");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
   }
 });
