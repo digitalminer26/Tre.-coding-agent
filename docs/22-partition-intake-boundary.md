@@ -1933,3 +1933,36 @@ fixed. **Findings restart the finite count — still ×0.**
 
 Suite targeted 253/253. Full gate at commit. NEXT: finite
 confirmation on this HEAD (CLEAN×1), then byte-identical ×2.
+
+## Finite confirmation (2026-12-09, on `4e9e857`) — GE-1/GE-2/GE-3 fixed
+
+Finite-track worker (muse-ember, rc=0, complete verdict) returned
+FINDINGS — three MINOR agreement defects, all in
+`authorize.ts` (the door the FE round's snapshot/escapes fixes had
+not covered for these arms). Orchestrator reproduced each from
+the retained probes (`p4-repro.mjs`) before fixing. **Finite
+count stays ×0.**
+
+- **GE-1**: `dropDispatchAuthorization` minted acts with
+  `sessionRef: undefined` (explicit or missing key) that canon
+  refuses — undigestible dead mints that still pair clean.
+  Undefined now refuses typed (escapes posture).
+- **GE-2**: drop envelope sums (episodeId+channel+sessionRef,
+  each under its screen, jointly over cap) minted undigestible
+  acts. Assembled-act `isCanonicalSized` screen (the NE-1s fix,
+  authorize arm).
+- **GE-3**: `constructDispatchAuthorization` leaked raw
+  `CanonError(over-cap)` on retained+scope totals over cap
+  instead of its typed refusal — caught at the digest and
+  rethrown `AuthorizationArgsError("non-canonical")`. (Belt-only:
+  no invalid record minted either way.)
+- Clean areas (worker-verified): FE-1/FE-2/FE-3 regressions hold;
+  escapes mint/verdict matrices clean incl. whole-act digests;
+  authorize validator/pairing arms (taskId binds into scopeDigest;
+  getter-array flip refuses at digest); belt: no raw escapes of
+  minted values (GE-3's CanonError was the sole raw throw, now
+  typed).
+
+Suite targeted 206/206. Full gate at commit. NEXT: finite
+confirmation on this HEAD (CLEAN×1), then byte-identical ×2.
+Extractor remains frozen (hardening findings only).

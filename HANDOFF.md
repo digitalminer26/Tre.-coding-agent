@@ -63,6 +63,19 @@ Boundary 46/46 incl. both new gates. **Status: CLEAN×0** (count
 restarts on this HEAD regardless). NEXT: confirmation (CLEAN×1),
 then byte-identical ×2.
 
+## 2026-12-09 — finite confirmation: GE-1/GE-2/GE-3 fixed (authorize arms) — finite CLEAN×0
+
+Finite worker on `4e9e857` returned FINDINGS (complete verdict,
+rc=0): three MINOR agreement defects in authorize.ts the FE
+round hadn't covered — drop door minted undefined-sessionRef and
+envelope-sum-undigestible acts (GE-1/GE-2), construct leaked raw
+CanonError on total overflow (GE-3). All reproduced, fixed,
+pinned (docs/22 "Finite confirmation"). Verdict core + mint
+matrices clean; belt clean apart from GE-3's now-typed throw.
+
+**NEXT:** finite confirmation on this HEAD (CLEAN×1), then
+byte-identical ×2. Extractor stays frozen.
+
 ## 2026-12-09 — finite-component confirmation: FE-1/FE-2/FE-3 fixed — finite CLEAN×0
 
 Finite track only (extractor frozen per the gate decision).

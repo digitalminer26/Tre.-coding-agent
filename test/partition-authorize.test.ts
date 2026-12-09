@@ -827,3 +827,29 @@ test("finite FE-3: constructDispatchAuthorization refuses non-array retainedFind
     "numeric effectiveScope refuses typed",
   );
 });
+
+/* ============== finite confirmation pins (GE-1/GE-2/GE-3) ============== */
+
+test("finite GE-1/GE-2: drop door refuses undefined sessionRef and oversize envelope sums typed", () => {
+  const rec = constructDispatchAuthorization({ id: AUTH_ID_B, ts: 1720, episodeId: "ep-1", snapshotId: "snap-1", groupIndex: 0, retainedFindings: ["f1"], effectiveScope: ["src"] });
+  assert.throws(
+    () => dropDispatchAuthorization({ id: ACT_ID_1, ts: 1721, episodeId: "ep-1", channel: "tty:x", sessionRef: undefined as never }, AUTH_ID_B, [rec]),
+    (e: unknown) => e instanceof AuthorizationArgsError && /sessionRef/.test((e as Error).message),
+    "GE-1: undefined sessionRef refuses typed (was: minted undigestible act)",
+  );
+  assert.throws(
+    () => dropDispatchAuthorization({ id: ACT_ID_2, ts: 1722, episodeId: "e".repeat(600 * 1024), channel: `tty:${"c".repeat(600 * 1024)}`, sessionRef: null }, AUTH_ID_B, [rec]),
+    (e: unknown) => e instanceof AuthorizationArgsError && /total-size/.test((e as Error).message),
+    "GE-2: envelope sum over cap refuses typed",
+  );
+  const ok = dropDispatchAuthorization({ id: ulid("AC17"), ts: 1723, episodeId: "ep-1", channel: "tty:x", sessionRef: null }, AUTH_ID_B, [rec]);
+  assert.equal(ok.op, "dispatch-authorization-drop", "non-vacuity: clean drop mints");
+});
+
+test("finite GE-3: construct total-size overflow refuses typed non-canonical (never raw CanonError)", () => {
+  assert.throws(
+    () => constructDispatchAuthorization({ id: AUTH_ID_C, ts: 1724, episodeId: "ep-1", snapshotId: "snap-1", groupIndex: 0, retainedFindings: ["f".repeat(600 * 1024)], effectiveScope: ["s".repeat(600 * 1024)] }),
+    (e: unknown) => e instanceof AuthorizationArgsError && (e as AuthorizationArgsError).code === "non-canonical",
+    "GE-3: oversize totals refuse typed (was: raw CanonError escape)",
+  );
+});

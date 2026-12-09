@@ -79,7 +79,7 @@
  * record through the S5 writer exactly as `appendWaveStart` does.
  */
 import { canonicalValue, canonicalValueToken, CanonError, digestExcluding, sha256Hex, safeIsArray, isPlainObjectCarrier } from "./canon.js";
-import { areDenseCanonicalStrings as denseCanonicalStrings, isCanonicalNumber as canonicalNumberToken, isCanonicalString as canonicalStringToken } from "./screen.js";
+import { areDenseCanonicalStrings as denseCanonicalStrings, isCanonicalNumber as canonicalNumberToken, isCanonicalSized, isCanonicalString as canonicalStringToken } from "./screen.js";
 import {
   canonicalUnion,
   intersectAuthority,
@@ -580,7 +580,19 @@ export function constructDispatchAuthorization(fields: AuthorizationFields): Dis
   // never digested (it is the excluded member) and is then replaced
   // with the computed value — the standing record carries exactly
   // one scopeDigest, the one bound to its own id.
-  const digest = digestExcluding(record as unknown as Record<string, unknown>, "scopeDigest");
+  // GE-3 (finite confirmation): total-size overflow at the digest
+  // refuses TYPED (the door's contract is AuthorizationArgsError —
+  // a raw CanonError escape breaks "a throw means no record, ever"
+  // discipline; cf. FE-2 snapshot builder).
+  let digest: string;
+  try {
+    digest = digestExcluding(record as unknown as Record<string, unknown>, "scopeDigest");
+  } catch (e) {
+    if (e instanceof CanonError && e.code === "over-cap") {
+      throw new AuthorizationArgsError("non-canonical", "authorization record exceeds the canonical 1 MiB total-size cap");
+    }
+    throw e;
+  }
   record.scopeDigest = digest;
   return record;
 }
@@ -913,7 +925,10 @@ export function dropDispatchAuthorization(
   if (!canonicalStringToken(env.episodeId) || env.episodeId === "" || !canonicalStringToken(env.channel) || env.channel === "") {
     throw new AuthorizationArgsError("bad-envelope", "ts/episodeId/channel are required on the act envelope (canonical string domain)");
   }
-  if (env.sessionRef !== null && env.sessionRef !== undefined && !canonicalStringToken(env.sessionRef)) {
+  // GE-1 (finite confirmation): undefined (explicit or missing
+  // key) refuses typed — the minted act must never carry an
+  // unencodable sessionRef (escapes requireFreshAct posture).
+  if (env.sessionRef !== null && !canonicalStringToken(env.sessionRef)) {
     throw new AuthorizationArgsError("bad-envelope", "sessionRef must be a canonical string or null");
   }
   demandCanonicalTs(env.ts, "ts");
@@ -937,19 +952,27 @@ export function dropDispatchAuthorization(
     );
   }
   const payload: DispatchAuthorizationDropPayload = { authorizationId };
-  return {
-    kind: "owner-act",
+  const act = {
+    kind: "owner-act" as const,
     schema: ENVELOPE_SCHEMA,
     id: env.id,
     ts: env.ts,
     episodeId: env.episodeId,
-    op: "dispatch-authorization-drop",
+    op: "dispatch-authorization-drop" as const,
     payload,
     payloadDigest: ownerActPayloadDigest("dispatch-authorization-drop", payload),
     channel: env.channel,
-    sessionRef: env.sessionRef,
+    sessionRef: env.sessionRef as string | null,
     effectRecordIds: [authorizationId],
   };
+  // GE-2 (finite confirmation): whole-act total-size screen — the
+  // drop door's NE-1/ME-3 sibling arms (episodeId+channel+
+  // sessionRef sums) minted undigestible acts whose payloadDigest
+  // still verified. Screen the assembled act, typed refusal.
+  if (!isCanonicalSized(act)) {
+    throw new AuthorizationArgsError("bad-envelope", "drop act record exceeds the canonical 1 MiB total-size cap (payload + envelope budget)");
+  }
+  return act;
 }
 
 /* =============== the fail-closed path predicate ====================== */

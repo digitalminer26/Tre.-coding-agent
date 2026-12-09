@@ -1,0 +1,10 @@
+const auth = await import("../../dist/src/partition/authorize.js");
+const U = (n) => "01ARZ3NDEKTSV4RRFFQ69G5F" + String(n).padStart(2, "0");
+const rec = auth.constructDispatchAuthorization({id:U(1),ts:100,episodeId:"ep-1",snapshotId:"s1",groupIndex:0,retainedFindings:["f1"],effectiveScope:["src"]});
+const show = (label, fn) => { try { const r = fn(); console.log(label, "MINTED"); } catch(e){ console.log(label, "REFUSED", e.name, e.code ?? "", String(e.message).slice(0,100)); } };
+show("GE-1 sessRef undefined ", () => auth.dropDispatchAuthorization({id:U(2),ts:100,episodeId:"ep-1",channel:"tty:x",sessionRef:undefined}, U(1), [rec]));
+show("GE-1 sessRef missing   ", () => auth.dropDispatchAuthorization({id:U(3),ts:100,episodeId:"ep-1",channel:"tty:x"}, U(1), [rec]));
+show("GE-2 ep600k+chan600k   ", () => auth.dropDispatchAuthorization({id:U(4),ts:100,episodeId:"e".repeat(600*1024),channel:"tty:"+"c".repeat(600*1024),sessionRef:null}, U(1), [rec]));
+show("GE-2 ctrl small        ", () => auth.dropDispatchAuthorization({id:U(5),ts:100,episodeId:"ep-1",channel:"tty:x",sessionRef:null}, U(1), [rec]));
+show("GE-3 retained600+scope600", () => auth.constructDispatchAuthorization({id:U(6),ts:100,episodeId:"ep-1",snapshotId:"s1",groupIndex:0,retainedFindings:["f".repeat(600*1024)],effectiveScope:["s".repeat(600*1024)]}));
+show("GE-3 ctrl clean        ", () => auth.constructDispatchAuthorization({id:U(7),ts:100,episodeId:"ep-1",snapshotId:"s1",groupIndex:0,retainedFindings:["f1"],effectiveScope:["src"]}));
