@@ -23,6 +23,25 @@ confirmation 1"):
 **Status: CLEAN×0.** NEXT: confirmation on this HEAD (CLEAN×1),
 then byte-identical ×2.
 
+## 2026-12-09 — convergence confirmation: NB-1..NB-6 fixed — CLEAN count stays ×0
+
+Workers on `9cf7508` (muse-ember only, sequential per owner
+instruction) died on turn budget; adjudicated from retained
+probes + fresh probes (docs/22 "Convergence confirmation"):
+
+- **NB-1..NB-6**: wrapper callees, deep-root `.require` chains
+  (`process.mainModule.require`), CJS-destructure spawn renames,
+  container-stored createRequire members, for-of/index roots,
+  spawn concat/renamed bindings — all silent live loaders, all
+  fixed + pinned. Container-dispatch reads adjudicated
+  D-12.6-documented, not filed.
+- **Escapes arm clean** on worker probes + solo verification
+  (ME/LE arms refuse, verdict core correct, identity poisoning
+  fails closed).
+
+**Status: CLEAN×0.** NEXT: confirmation on this HEAD (CLEAN×1),
+then byte-identical ×2.
+
 ## 2026-12-09 — structural round: shared canonical screens + loader-builtin ledger (whack-a-mole terminators)
 
 Owner-approved structural response to the recurring audit classes

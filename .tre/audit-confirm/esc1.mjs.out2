@@ -1,0 +1,18 @@
+clean resolution         | states: resolved | faults: 0 | needsOwner: false | errors: 0
+clean waiver             | states: waived | faults: 0 | needsOwner: false | errors: 0
+double consumption       | states: open | faults: 1 | needsOwner: true | errors: 2
+res then waiver          | states: resolved | faults: 0 | needsOwner: false | errors: 1
+bare act (no record)     | states: open | faults: 0 | needsOwner: true | errors: 1
+bare record (no act)     | states: open | faults: 0 | needsOwner: true | errors: 1
+wrong taskId resolution  | states: open | faults: 0 | needsOwner: true | errors: 2
+double-divergent escapes | states: open | faults: 2 | needsOwner: true | errors: 2
+identical dup escape     | states: resolved | faults: 0 | needsOwner: false | errors: 1
+divergent dup + res(2nd) | states: open | faults: 1 | needsOwner: true | errors: 2
+=== mint agreement: episodeId siblings (CE-1 class) ===
+buildEscapeEvent ep=''       REFUSED bad-envelope escapes: episodeId is required (non-empty, canonical string domain)
+buildResolutionRecord ep=''  REFUSED bad-envelope escapes: episodeId is required (non-empty, canonical string domain)
+buildWaiverRecord ep=''      REFUSED bad-envelope escapes: episodeId is required (non-empty, canonical string domain)
+constructWaiverAct ep=''     REFUSED bad-envelope escapes: episodeId is required (non-empty, canonical string domain)
+buildEscapeEvent taskId=42   REFUSED bad-field escapes: taskId/authId/evidenceRef are required non-empty strings in the canonical domain
+constructResAct taskId=42    REFUSED bad-field escapes: taskId is required (non-empty canonical string, field-for-field with the escape record
+constructResAct authId=''    REFUSED bad-field escapes: authId is required (non-empty canonical string, field-for-field with the escape record

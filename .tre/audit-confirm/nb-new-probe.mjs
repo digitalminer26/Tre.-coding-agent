@@ -1,0 +1,23 @@
+import fs from "node:fs"; import path from "node:path"; import vm from "node:vm";
+import ts from "typescript";
+import { createRequire } from "node:module";
+const text = fs.readFileSync("dist/test/partition-boundary.test.js", "utf8");
+const start = Math.min(text.indexOf("function unparenSafe("), text.indexOf("function moduleRefsFromSource("));
+const end = text.indexOf("\ntest(", start);
+const env = { console, path, ts, createRequire, REPO: process.cwd() };
+vm.createContext(env);
+vm.runInContext(text.slice(start, end).replace(/export\s+/g, "").replace(/const PARTITION_(COMPILED_)?DIR =[^;]+;/g, "").replace(/const REPO =[^;]+;/g, ""), env);
+const show = (label, src) => {
+  const refs = env.moduleRefsFromSource(src, "f.ts");
+  console.log(label, JSON.stringify(refs.map(r => r.spec ?? (r.evalLoader ? "EVAL" : r.nonliteral ? "NONLIT" : "?"))));
+};
+show("NB-1 ternary callee   ", `(true ? require : null)("./x.js");`);
+show("NB-1 logical callee   ", `(require || null)("./x.js");`);
+show("NB-1 nullish callee   ", `(require ?? null)("./x.js");`);
+show("NB-1 ternary vm callee", `import vm from "node:vm"; (true ? vm.runInThisContext : null)("1");`);
+show("NB-2 mainModule.require", `process.mainModule.require("./x.js");`);
+show("NB-2 require.main.req  ", `require.main.require("./x.js");`);
+show("NB-3 CJS destructure ss", `const {spawnSync: ss} = require("node:child_process"); ss(process.execPath, ["-e", "x"]);`);
+show("NB-4 o.cr IIFE         ", `import {createRequire} from "node:module"; const o = {cr: createRequire}; o.cr(import.meta.url)("./x.js");`);
+show("NB-4 M.createRequire   ", `import M from "node:module"; M.createRequire(import.meta.url)("./x.js");`);
+show("ctrl plain require     ", `const x = require("./x.js");`);

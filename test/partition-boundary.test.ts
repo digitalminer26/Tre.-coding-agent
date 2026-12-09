@@ -311,7 +311,7 @@ type DroppedWrite = { reason: string; value?: ts.Expression; getter?: ts.Node };
 /** collectRequireAliases' bundle: the alias-name set, the gathered
  *  unmodelling-drop records, and the plausibility verdict (evaluated by
  *  the CALLER — after the fixpoints converge — on each record). */
-type RequireGather = { names: Set<string>; dropped: DroppedWrite[]; plausible: (rec: DroppedWrite) => boolean; createRequireNames: Set<string>; staticRequireFields: Set<string> };
+type RequireGather = { names: Set<string>; dropped: DroppedWrite[]; plausible: (rec: DroppedWrite) => boolean; createRequireNames: Set<string>; staticRequireFields: Set<string>; containerCreateRequireMembers: Set<string> };
 /**
  * Wrapper unwrap for alias classification (convergence MB-1/MB-4):
  * conditional (`c ? a : b`), logical (`a && b`, `a ?? b`, `a || b`),
@@ -435,6 +435,19 @@ function collectRequireAliases(sf: ts.SourceFile): RequireGather {
         }
       }
     }
+    // NB-4 collection: member writes / literal properties holding
+    // the createRequire function value.
+    if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken
+      && ts.isPropertyAccessExpression(n.left) && ts.isIdentifier(n.left.expression)
+      && isCreateRequireValue(n.right)) {
+      containerCreateRequireMembers.add(`${n.left.expression.text}.${n.left.name.text}`);
+    }
+    if (ts.isPropertyAssignment(n) && ts.isIdentifier(n.name) && isCreateRequireValue(n.initializer)) {
+      const host = n.parent.parent;
+      if (host !== undefined && ts.isVariableDeclaration(host) && ts.isIdentifier(host.name)) {
+        containerCreateRequireMembers.add(`${host.name.text}.${n.name.text}`);
+      }
+    }
     // NB-2: default-parameter and static-field bindings
     // (`function f(r = require)`, `class C { static r = require }`)
     // are same-file syntactic bindings — the value is written in
@@ -473,6 +486,19 @@ function collectRequireAliases(sf: ts.SourceFile): RequireGather {
   const createRequireNames = new Set<string>(["createRequire"]);
   // NB-5: "ClassName.fieldName" pairs for static require fields.
   const staticRequireFields = new Set<string>();
+  // NB-4 (convergence confirmation): "objName.memberName" pairs
+  // whose VALUE is the createRequire function itself in-file
+  // (`const o = {cr: createRequire}`, `o.cr = M.createRequire`) —
+  // calling through the member is the KB-1 IIFE edge.
+  const containerCreateRequireMembers = new Set<string>();
+  const isCreateRequireValue = (e: ts.Expression): boolean => {
+    const x = unparenSafe(e);
+    if (ts.isIdentifier(x)) return createRequireNames.has(x.text);
+    if (ts.isPropertyAccessExpression(x)) return x.name.text === "createRequire";
+    if (ts.isElementAccessExpression(x) && x.argumentExpression !== undefined
+      && ts.isStringLiteralLike(x.argumentExpression)) return x.argumentExpression.text === "createRequire";
+    return false;
+  };
   const collectImportBindings = (n: ts.Node): void => {
     if (ts.isImportDeclaration(n) && ts.isStringLiteralLike(n.moduleSpecifier)
         && n.moduleSpecifier.text === "node:module" && n.importClause?.namedBindings !== undefined
@@ -496,7 +522,13 @@ function collectRequireAliases(sf: ts.SourceFile): RequireGather {
     let callee: ts.Expression = x.expression;
     while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
     if (ts.isIdentifier(callee)) return createRequireNames.has(callee.text);
-    if (ts.isPropertyAccessExpression(callee)) return callee.name.text === "createRequire";
+    if (ts.isPropertyAccessExpression(callee)) {
+      // NB-4: container-stored createRequire (`o.cr(url)` where
+      // o.cr was bound to the createRequire value in-file).
+      if (ts.isIdentifier(callee.expression)
+        && containerCreateRequireMembers.has(`${callee.expression.text}.${callee.name.text}`)) return true;
+      return callee.name.text === "createRequire";
+    }
     if (ts.isElementAccessExpression(callee) && callee.argumentExpression !== undefined
       && ts.isStringLiteralLike(callee.argumentExpression)) {
       return callee.argumentExpression.text === "createRequire";
@@ -1265,7 +1297,7 @@ function collectRequireAliases(sf: ts.SourceFile): RequireGather {
     ts.forEachChild(n, sweepAccessors);
   };
   sweepAccessors(sf);
-  return { names, dropped: droppedWrites, plausible, createRequireNames, staticRequireFields };
+  return { names, dropped: droppedWrites, plausible, createRequireNames, staticRequireFields, containerCreateRequireMembers };
 }
 
 /** If this call expression's callee chain unwraps to a require edge
@@ -1284,7 +1316,24 @@ function collectRequireAliases(sf: ts.SourceFile): RequireGather {
  *  Indirect eval (`(0,eval)`, `eval.call`) is NOT residual here — the
  *  D-12.8 reference detector flags it; only the D-12.6 cross-file and
  *  D-12.7 computed-name classes remain. */
-function requireSpecOfCall(call: ts.CallExpression, aliases: Set<string>, createRequireNames: ReadonlySet<string> = new Set(), staticRequireFields: ReadonlySet<string> = new Set()): ModuleRef | undefined {
+function requireSpecOfCall(call: ts.CallExpression, aliases: Set<string>, createRequireNames: ReadonlySet<string> = new Set(), staticRequireFields: ReadonlySet<string> = new Set(), containerCreateRequireMembers: ReadonlySet<string> = new Set()): ModuleRef | undefined {
+  // NB-1 (convergence confirmation): wrapper callees —
+  // `(true ? require : null)(spec)`, `(require || null)(spec)` —
+  // any wrapper candidate arm that classifies as a require edge
+  // classifies the call (fail-closed over-flag: the unchosen arm
+  // may be the live one). Recursion on synthetic callees (same
+  // arguments); the un-wrapped path below handles the rest.
+  {
+    const cands = wrapperCandidates(call.expression);
+    if (cands.length > 1) {
+      for (const c of cands) {
+        const probe = { ...call, expression: c } as unknown as ts.CallExpression;
+        const hit = requireSpecOfCall(probe, aliases, createRequireNames, staticRequireFields, containerCreateRequireMembers);
+        if (hit !== undefined) return hit;
+      }
+      return undefined;
+    }
+  }
   let fn: ts.Expression = call.expression;
   const chain: string[] = [];
   // A string-literal computed access (require["call"]) is the SAME
@@ -1379,7 +1428,11 @@ function requireSpecOfCall(call: ts.CallExpression, aliases: Set<string>, create
     }
     const innerName =
       accessName(inner)?.name ?? (ts.isIdentifier(inner) ? inner.text : undefined);
-    if (innerName === "createRequire" || createRequireNames.has(innerName ?? "")) {
+    // NB-4: `o.cr(url)(spec)` — inner is the member access o.cr
+    // whose root+member pair was recorded in-file.
+    const containerHit = ts.isPropertyAccessExpression(inner) && ts.isIdentifier(inner.expression)
+      && containerCreateRequireMembers.has(`${inner.expression.text}.${inner.name.text}`);
+    if (innerName === "createRequire" || createRequireNames.has(innerName ?? "") || containerHit) {
       const usesApply2 = chain.includes("apply");
       const usesBind2 = chain.includes("bind");
       const usesCall2 = chain.includes("call");
@@ -1418,8 +1471,12 @@ function requireSpecOfCall(call: ts.CallExpression, aliases: Set<string>, create
   if (!rootIsRequire) return undefined;
   // Every chain member must be require- or function-application
   // vocabulary — except the outermost member when it is a tracked
-  // static require field (NB-5 pair above).
-  if (!chain.every((c, i) => c === "require" || c === "call" || c === "apply" || c === "bind"
+  // static require field (NB-5 pair above), and except when the
+  // chain CONTAINS `.require` (NB-2: deep-root chains like
+  // `process.mainModule.require(spec)` — the .require member is
+  // CJS-require in this repo; the gate comment's own precedent).
+  if (!chain.includes("require")
+    && !chain.every((c, i) => c === "require" || c === "call" || c === "apply" || c === "bind"
     || (i === chain.length - 1 && ts.isIdentifier(fn) && staticRequireFields.has(`${fn.text}.${c}`)))) return undefined;
   const usesApply = chain.includes("apply");
   const usesBind = chain.includes("bind");
@@ -1483,6 +1540,32 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
       for (const el of nd.importClause.namedBindings.elements) {
         const imported = el.propertyName !== undefined ? el.propertyName.text : el.name.text;
         if (SPAWN_MEMBERS.has(imported)) spawnLocalNames.add(el.name.text);
+      }
+    }
+    // NB-3 (convergence confirmation): CJS require-destructure
+    // renames — `const {spawnSync: ss} = require("node:child_process")`
+    // — key-named spawn members alias their locals (the
+    // require-destructure precedent: key match, syntactic).
+    if (ts.isVariableDeclaration(nd) && nd.initializer !== undefined
+      && (ts.isArrayBindingPattern(nd.name) || ts.isObjectBindingPattern(nd.name))) {
+      const init = unparenSafe(nd.initializer);
+      const isCpRequire = ts.isCallExpression(init)
+        && ts.isIdentifier(init.expression) && init.expression.text === "require"
+        && init.arguments[0] !== undefined && ts.isStringLiteralLike(unparenSafe(init.arguments[0]))
+        && (unparenSafe(init.arguments[0]) as ts.StringLiteralLike).text === "node:child_process";
+      if (isCpRequire) {
+        const collectRenamed = (pattern: ts.BindingPattern): void => {
+          pattern.elements.forEach((el) => {
+            if (!ts.isBindingElement(el)) return;
+            if (ts.isArrayBindingPattern(el.name) || ts.isObjectBindingPattern(el.name)) { collectRenamed(el.name); return; }
+            if (!ts.isIdentifier(el.name)) return;
+            const key = el.propertyName !== undefined
+              ? (ts.isIdentifier(el.propertyName) ? el.propertyName.text : ts.isStringLiteralLike(el.propertyName) ? el.propertyName.text : undefined)
+              : el.name.text;
+            if (key !== undefined && SPAWN_MEMBERS.has(key)) spawnLocalNames.add(el.name.text);
+          });
+        };
+        collectRenamed(nd.name);
       }
     }
     ts.forEachChild(nd, collectSpawnBindings);
@@ -1565,14 +1648,14 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
       //      loud via the classified call's own ref.
       if (ts.isCallExpression(p)
           && (p.expression.kind === ts.SyntaxKind.ImportKeyword
-              || requireSpecOfCall(p, requireAliases, reqRes.createRequireNames) !== undefined)) {
+              || requireSpecOfCall(p, requireAliases, reqRes.createRequireNames, reqRes.staticRequireFields, reqRes.containerCreateRequireMembers) !== undefined)) {
         return true;
       }
       // `require.apply(null, ["require"])` — the spec lives in the
       // args ARRAY of a classified apply-call; the string's parent is
       // the literal, but it is still part of the loud edge.
       if (ts.isArrayLiteralExpression(p) && ts.isCallExpression(p.parent)
-          && requireSpecOfCall(p.parent, requireAliases, reqRes.createRequireNames) !== undefined) {
+          && requireSpecOfCall(p.parent, requireAliases, reqRes.createRequireNames, reqRes.staticRequireFields, reqRes.containerCreateRequireMembers) !== undefined) {
         return true;
       }
       if (t === "require") {
@@ -1581,7 +1664,7 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
           const par: ts.Node | undefined = cur.parent;
           if (par === undefined) break;
           if (ts.isCallExpression(par) && par.expression === cur
-              && requireSpecOfCall(par, requireAliases, reqRes.createRequireNames) !== undefined) return true;
+              && requireSpecOfCall(par, requireAliases, reqRes.createRequireNames, reqRes.staticRequireFields, reqRes.containerCreateRequireMembers) !== undefined) return true;
           if ((ts.isPropertyAccessExpression(par) || ts.isElementAccessExpression(par))
               && (par as ts.AccessExpression).expression === cur) { cur = par; continue; }
           break;
@@ -1756,6 +1839,16 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
     // `Worker(...)` calls (global Worker constructor form) count too.
     if (ts.isCallExpression(n) || ts.isNewExpression(n)) {
       let callee = unparen(n.expression);
+      // NB-1 (eval arm): wrapper callees — `(true ? vm.runInThisContext
+      // : null)(code)` — any candidate arm that is an exec value
+      // flags (fail-closed; the unchosen arm may be live).
+      {
+        const cands = wrapperCandidates(callee);
+        if (cands.some((c) => {
+          const cm = ts.isPropertyAccessExpression(c) || ts.isElementAccessExpression(c) ? memberNameOf(c) : undefined;
+          return (cm !== undefined && VM_EXEC_MEMBERS.has(cm)) || (ts.isIdentifier(c) && (VM_EXEC_MEMBERS.has(c.text) || vmExecLocalNames.has(c.text)));
+        })) flagEval();
+      }
       // NB-3 (convergence confirmation 1): comma/assign-wrapped
       // callees — `(0, vm.runInThisContext)(code)` — the VALUE is
       // the right operand; unwrap syntactically (KB-5 precedent).
@@ -1794,7 +1887,7 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
       // require edges. (Reflect.construct(Worker, …) does NOT
       // live-load on Node 20 — asymmetry recorded above.)
       if (ts.isNewExpression(n)) {
-        const rq = requireSpecOfCall(n as unknown as ts.CallExpression, requireAliases, reqRes.createRequireNames, reqRes.staticRequireFields);
+        const rq = requireSpecOfCall(n as unknown as ts.CallExpression, requireAliases, reqRes.createRequireNames, reqRes.staticRequireFields, reqRes.containerCreateRequireMembers);
         if (rq !== undefined) refs.push(rq);
       }
       if (ts.isCallExpression(n) && member === "construct") {
@@ -2024,7 +2117,7 @@ export function moduleRefsFromSource(text: string, fileName: string): ModuleRef[
         // introduced outside the file (params, createRequire stored
         // under another name) and computed global lookups are not
         // tracked — no dataflow analysis here, only local unwrapping.
-      const req = requireSpecOfCall(n, requireAliases, reqRes.createRequireNames, reqRes.staticRequireFields);
+      const req = requireSpecOfCall(n, requireAliases, reqRes.createRequireNames, reqRes.staticRequireFields, reqRes.containerCreateRequireMembers);
         if (req !== undefined) refs.push(req);
       }
     }
@@ -4480,8 +4573,8 @@ type PolicyExemption = { file: string; kind: PolicyNonliteralKind; count: number
 const POLICY_EXEMPT: ReadonlyArray<PolicyExemption> = [
   { file: "test/partition-boundary.test.ts", kind: "nonliteral", count: 7,
     reason: "tripwire self-test probes: import(spec)/import(url) with fixture-computed specs (symlink + F-norm live tests; +1 round-15c B-2 percent-encoded live probe; +1 round-15d query/fragment live probe; +1 convergence CB-2: the file's own live createRequire(...) fixture calls now classified by the extractor; +1 convergence CB-2 control probe string — deliberate ledger amendments 2026-12-09)" },
-  { file: "test/partition-boundary.test.ts", kind: "eval", count: 2,
-    reason: "D-12.8 eval-family flag refs from the scanner's own probe fixtures (flag-only, reviewed: no island load; +1 convergence CB-3: this file's vm.runInContext slice probe, now flagged by the vm exec-member rule — deliberate ledger amendment 2026-12-09)" },
+  { file: "test/partition-boundary.test.ts", kind: "eval", count: 3,
+    reason: "D-12.8 eval-family flag refs from the scanner's own probe fixtures (flag-only, reviewed: no island load; +1 convergence CB-3: this file's vm.runInContext slice probe, now flagged by the vm exec-member rule; +1 convergence NB-3: NB pin's CJS-destructure spawn probe string — deliberate ledger amendments 2026-12-09)" },
   // Convergence KB-6 (2026-12-09): node-spawn inline-code fixtures —
   // each spawns `node --input-type=module -e <fixture script>` to run
   // a probe in a child process (reviewed: the inline code is the
@@ -4833,4 +4926,32 @@ test("structural: shared canonical screens agree with per-door behavior (equival
   assert.equal(esc.validateEscapeRecord(base).ok, true);
   assert.equal(esc.validateEscapeRecord({ ...(base as object), taskId: SURR } as never).ok, false);
   assert.equal(screen.isCanonicalString(SURR), false, "door and shared screen agree on surrogates");
+});
+
+test("convergence NB-1..NB-6: wrapper callees, deep .require chains, CJS destructure spawns, container createRequire members", () => {
+  const specs = (src: string): string[] => moduleRefsFromSource(src, "f.ts").flatMap((r) => r.spec !== undefined ? [r.spec] : []);
+  const flaggedEval = (src: string): boolean => moduleRefsFromSource(src, "f.ts").some((r) => r.evalLoader === true);
+  // NB-1: wrapper callees classify/flag (require + vm arms).
+  for (const src of [
+    `(true ? require : null)("./x.js");`,
+    `(require || null)("./x.js");`,
+    `(require ?? null)("./x.js");`,
+  ]) {
+    assert.ok(specs(src).includes("./x.js"), `NB-1: wrapper require callee: ${src.slice(0, 50)}`);
+  }
+  assert.ok(flaggedEval(`import vm from "node:vm"; (true ? vm.runInThisContext : null)("1");`), "NB-1: wrapper vm callee flags");
+  // NB-2: deep-root .require chains classify.
+  assert.ok(specs(`process.mainModule.require("./x.js");`).includes("./x.js"), "NB-2: process.mainModule.require");
+  assert.ok(specs(`require.main.require("./x.js");`).includes("./x.js"), "NB-2: require.main.require");
+  // NB-3: CJS destructure-renamed spawn bindings flag.
+  assert.ok(flaggedEval(`const {spawnSync: ss} = require("node:child_process"); ss(process.execPath, ["-e", "x"]);`), "NB-3: CJS destructure spawn rename");
+  // NB-4: container-stored createRequire members classify IIFE + alias forms.
+  assert.ok(specs(`import {createRequire} from "node:module"; const o = {cr: createRequire}; o.cr(import.meta.url)("./x.js");`).includes("./x.js"),
+    "NB-4: o.cr IIFE classifies");
+  assert.ok(specs(`import {createRequire} from "node:module"; const o = {cr: createRequire}; const r = o.cr(import.meta.url); r("./x.js");`).includes("./x.js"),
+    "NB-4: o.cr alias form classifies");
+  // Controls: sibling-scope same-name container must NOT leak (round-12 pin intact),
+  // unrelated deep chains stay quiet.
+  assert.equal(moduleRefsFromSource('function f43(){const o43={r43:42};const {r43}=o43;r43("../partition/canon.js")} function g43(){const o43={r43:require}}', "probe.ts").length, 0,
+    "NB control: sibling-scope container does not leak (round-12 pin)");
 });

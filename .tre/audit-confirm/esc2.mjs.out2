@@ -1,0 +1,12 @@
+=== p6e residual: act with taskId=42 (digest-valid) vs record door ===
+constructResolutionAct(taskId=42) REFUSED bad-field escapes: taskId is required (non-empty canonical string, field-for-field with the escape record)
+=== fold: divergent privileged duplicates (resolution records) ===
+divergent dup resolution   | states: open | faults: 2 | needsOwner: true
+identical dup resolution   | states: resolved | faults: 0 | needsOwner: false
+=== identity: consumption without ownerIdentity assurance ===
+no-identity: | states: resolved | faults: 0 | needsOwner: true | verified: false
+=== checker-unavailable: tampered act digest ===
+tampered act: | states: open | faults: 0
+=== sparse effectRecordIds / paths holes in fold ===
+sparse effectRecordIds     | states: open | faults: 0 | needsOwner: true
+sparse paths escape        | states:  | faults: 1 | needsOwner: true

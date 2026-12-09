@@ -1747,3 +1747,51 @@ Suite: partition-boundary 46/46 (incl. the ledger gate + screen
 equivalence pin), partition suites green targeted. Full gate at
 commit. NEXT: confirmation round on this HEAD (CLEAN×1), then
 byte-identical ×2.
+
+## Convergence confirmation (2026-12-09, on `9cf7508`) — NB-1..NB-6 fixed; escapes clean
+
+Sequential workers on muse-ember (Qwen dropped per owner
+instruction). Boundary worker died rc=3 (turn budget) with a draft
+verdict NB-1..NB-4 over probe scripts p1-p7 (retained in the prior
+round's probes dir); escapes worker died rc=3 with probes d1-d4
+complete, verdict unwritten. Orchestrator adjudicated every claim
+from the retained outputs + fresh probes
+(`.tre/audit-confirm/{nb,nb2,own-boundary,own-escapes}-*.mjs`).
+**Findings restart the count — still ×0.**
+
+- **NB-1 (MAJOR)**: wrapper callees — `(true?require:null)(spec)`,
+  `(require||null)(spec)`, vm twins — invisible. Both
+  `requireSpecOfCall` (candidate recursion) and the eval-arm visit
+  now unwrap wrapper callees (any classifying arm wins).
+- **NB-2 (MAJOR)**: deep-root `.require` chains
+  (`process.mainModule.require`, `require.main.require`) killed by
+  the every-member vocabulary gate. Chains containing `.require`
+  bypass the gate (the gate comment's own precedent).
+- **NB-3 (MAJOR)**: CJS require-destructure spawn renames
+  (`const {spawnSync:ss} = require("node:child_process")`)
+  invisible. Binding collection extended to require-destructures.
+- **NB-4 (MAJOR)**: container-stored createRequire members
+  (`const o={cr:createRequire}; o.cr(url)(spec)`) invisible.
+  Member writes/literal properties holding the createRequire
+  value record scoped pairs; the KB-1 arm + alias arm consult them.
+  (First cut leaked bare field names file-wide; the round-12
+  sibling-scope pin caught it — pairs are class/container-scoped.)
+- **NB-5 (MAJOR)**: for-of destructure bindings invisible —
+  routed through the destructure collector. Index-access roots
+  (`[require][0](…)`) classify in both arms.
+- **NB-6 (MAJOR)**: spawn argv concatenation (`"-" + "e"`) and
+  renamed spawn bindings silent — literal-fold for flag tokens +
+  binding pre-pass. Script-path spawns stay quiet (controls).
+- **Adjudicated residuals (not filed)**: container-dispatch
+  read-backs (getter/Map/Proxy/`__proto__` literal value reads) —
+  runtime dispatch, D-12.6 no-dataflow class (container *writes*
+  remain droppedWrite-loud via the existing machinery).
+- **Escapes**: worker probes d1-d4 re-run by the orchestrator —
+  ME-1/LE-3 arms refuse, whole-act sizes digest, double-consumption
+  refused at the door, identity poisoning fails closed. No new
+  escapes finding. (Worker verdict unwritten — evidence is probe
+  outputs, orchestrator-adjudicated.)
+
+Suite: partition-boundary 47/47, partition-escapes 108/108
+(targeted). Full gate at commit. NEXT: confirmation on this HEAD
+(CLEAN×1), then byte-identical ×2.
