@@ -2967,3 +2967,8 @@ Bracket fork/execSync forms trip; RegExp evidence is
 position-scoped with shadow revocation (sibling-span evidence
 evidences nothing; for-of transitively-bound RegExps count).
 Pins ZB-1/ZB-2. Inventory suite 64/64.
+
+## Step-9 audit cycle 17 (confirmatory) — ZC fixes
+
+Bracket spawnSync/execFile forms trip; default-initializer
+parameters shadow RegExp evidence. Pins ZC-1/ZC-2. Suite 66/66.

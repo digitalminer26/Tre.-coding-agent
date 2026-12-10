@@ -1,3 +1,9 @@
+## 2026-12-09 — step-9 audit cycle 17: ZC fixes (confirmatory)
+
+Bracket spawnSync/execFile + default-shadow revocation. Pins
+ZC-1/ZC-2; inventory 66/66. **NEXT:** final confirmatory read,
+then close-out judgment.
+
 ## 2026-12-09 — step-9 audit cycle 16: ZB fixes (confirmatory)
 
 Bracket spawn forms + position-scoped RegExp evidence. Pins
