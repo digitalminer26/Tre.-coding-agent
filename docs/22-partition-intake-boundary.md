@@ -2604,3 +2604,29 @@ scan by construction (never adopted/pruned-against); gitlinks
 behind faulted unexpanded subtrees refuse naming the hiding
 fault (fail-closed, diagnostic only); loadIsolated immutability
 is an adapter contract.
+
+## G5 step 8 — deferral lifecycle extension landed (2026-12-09)
+
+`src/partition/deferral.ts` extended in place (the step-1 minimal
+active-tail validator is preserved behavior-identical):
+generation-aware `resolveChain` (reset heads are generation
+roots; one per loop record), `stale-deferral-lineage` for
+superseded-tail citations, segmentation + `deferralRecordsSince`
+(the ONE cap counter), `deriveReceiptState` (open → deferred →
+terminal; frozen iff an undispositioned loop record names an
+active-generation tip — counting alone never freezes),
+`validateDeferralAppend` (the append door: receipt immutability,
+head/successor rules, strictly-later windows, frozen refusal,
+cap refusal, terminal-never-gains-successor), wire-shape
+builders for `submission-deferral`/`deferral-loop`, loop
+disposition shape validation (retired vocabulary refused) +
+fold (first valid disposition wins; second refuses),
+`settleForward` (early outcome settles all active windows;
+post-finalization forward settlement legal only pre-reset),
+and the GR-n clean inputs (`owedWorkInWindow`, `blocksClean`,
+`standingNotes` over DERIVED state; note range = [receipt
+window, settlement) — v15 carried-forward extends the tail,
+never the head; prior-generation notes superseded by reset).
+Boundary/quiesce consumption stays G3 (mapping Q5=A). Pins:
+every gr-l/gr-m/gr-n mapping vector in
+test/partition-deferral.test.ts. Suite 84/84 across step-1+8.

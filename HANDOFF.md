@@ -1,3 +1,12 @@
+## 2026-12-09 — G5 step 8 landed: deferral.ts extension (GR-l/m/n)
+
+Generations + reset heads + stale-lineage, the one-counter
+laundering cap with loop-record sole trigger, append door,
+settlement (early + forward), loop disposition fold, GR-n clean
+inputs. Step-1 behavior preserved (55/55); new suite 29 vectors
+(all gr-l/gr-m/gr-n names), combined 84/84. **NEXT:** 6-cycle
+audit of the step-8 surface (owner-set exit: ≤2 minors).
+
 ## 2026-12-09 — step-7 audit COMPLETE: 8 cycles, exit criteria met
 
 Eight cycles on the retention lane converged 2 blockers → clean:

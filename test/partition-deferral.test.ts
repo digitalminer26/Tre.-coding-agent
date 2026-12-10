@@ -1,0 +1,462 @@
+/**
+ * G5 step 8 — GR-l/m/n vectors for `src/partition/deferral.ts`
+ * (extension; the step-1 minimal validator lives in
+ * test/partition-step1.test.ts and still passes). Vector names
+ * verbatim from docs/audits/g5-implementation-mapping.md rows
+ * l/m/n. The contract home is docs/11 §14.14.5 (receipt
+ * lifecycle, chain linearity, generations, laundering cap,
+ * settlement, clean-predicate inputs).
+ *
+ * Serialized-transition races (gr-l-race-*) are pinned as
+ * APPEND-ORDER folds: the state machine consumes transitions in
+ * append order (first-admitted wins), and stale citations after
+ * a transition refuse — the mapping's "same critical section"
+ * claim is the S5 writer's lock (TA-5 precedent), not re-proven
+ * here; the fold semantics are what replay derives.
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  buildDeferralLoopRecord,
+  buildSubmissionDeferral,
+  blocksClean,
+  capVerdictForSuccessor,
+  deferralRecordsSince,
+  deriveReceiptState,
+  foldLoopDispositions,
+  owedWorkInWindow,
+  resolveChain,
+  segmentGenerations,
+  settleForward,
+  standingNotes,
+  validateActiveTailCitation,
+  validateDeferralAppend,
+  validateLoopDispositionShape,
+  type DeferralChainEntry,
+  type DeferralFoldEntry,
+  type DeferralLoopEntry,
+  type LoopDispositionEntry,
+} from "../src/partition/deferral.js";
+
+const EP = "ep-1";
+const SUB = "sub-1";
+const RCPT = "rcpt-1";
+
+const entry = (over: Partial<DeferralFoldEntry> & { id: string }): DeferralFoldEntry => {
+  const { id, receiptId, submissionId, deferralOf, episodeId, resetOfLoopId, windowOf, ...rest } = over;
+  return {
+    id,
+    receiptId: receiptId ?? RCPT,
+    submissionId: submissionId ?? SUB,
+    deferralOf: deferralOf ?? null,
+    episodeId: episodeId ?? EP,
+    resetOfLoopId: resetOfLoopId ?? null,
+    windowOf: windowOf ?? { cycle: 1, partitionId: null },
+    ...rest,
+  };
+};
+
+const chain3 = (): DeferralFoldEntry[] => [
+  entry({ id: "d1", deferralOf: null, windowOf: { cycle: 1, partitionId: null } }),
+  entry({ id: "d2", deferralOf: "d1", windowOf: { cycle: 2, partitionId: null } }),
+  entry({ id: "d3", deferralOf: "d2", windowOf: { cycle: 3, partitionId: null } }),
+];
+
+const loop1 = (over: Partial<DeferralLoopEntry> = {}): DeferralLoopEntry => ({
+  id: "loop-1", submissionId: SUB, chainTipId: "d3", limit: 4, receiptId: RCPT, episodeId: EP, ...over,
+});
+
+const disp = (over: Partial<LoopDispositionEntry> = {}): LoopDispositionEntry => ({
+  id: "act-1", loopRecordId: "loop-1", decision: "close-terminal-outcome", newWindowId: null, episodeId: EP, ...over,
+});
+
+/* ============================ lifecycle (GR-l) ============================ */
+
+test("gr-l-deferral-nonterminal-filed-xor-refused: deferral resolves nothing; terminal discharges the chain", () => {
+  const open = deriveReceiptState({ chain: [], loops: [], dispositions: [], terminal: null });
+  assert.deepEqual(open, { state: "open" });
+  const deferred = deriveReceiptState({ chain: chain3(), loops: [], dispositions: [], terminal: null });
+  assert.equal(deferred.state, "deferred", "a deferral is NONTERMINAL");
+  const settled = deriveReceiptState({
+    chain: chain3(), loops: [], dispositions: [],
+    terminal: { outcome: "filed", viaDeferralId: "d3" },
+  });
+  assert.deepEqual(settled, { state: "terminal", outcome: "filed", waived: false });
+});
+
+test("gr-l-branch-refused: two members naming one predecessor refuse; append door refuses the branch", () => {
+  const branched = [
+    entry({ id: "d1" }),
+    entry({ id: "d2", deferralOf: "d1" }),
+    entry({ id: "d2b", deferralOf: "d1" }),
+  ];
+  const r = resolveChain(branched, SUB, RCPT);
+  assert.equal(r.ok, false);
+  if (!r.ok) assert.equal(r.reason, "deferral-branch");
+  const cand = entry({ id: "d3", deferralOf: "d1", windowOf: { cycle: 5, partitionId: null } });
+  const a = validateDeferralAppend({
+    candidate: cand, entries: branched, loops: [], dispositions: [], receiptTerminal: false, maxConfirmingCycles: 10,
+  });
+  assert.equal(a.ok, false);
+  if (!a.ok) assert.equal(a.reason, "deferral-branch");
+});
+
+test("gr-l-cycle-backwards-refused: same-window and backwards-window successors refuse", () => {
+  const base = [entry({ id: "d1", windowOf: { cycle: 2, partitionId: null } })];
+  const same = entry({ id: "d2", deferralOf: "d1", windowOf: { cycle: 2, partitionId: null } });
+  const back = entry({ id: "d2", deferralOf: "d1", windowOf: { cycle: 1, partitionId: null } });
+  const fwd = entry({ id: "d2", deferralOf: "d1", windowOf: { cycle: 3, partitionId: null } });
+  const args = { entries: base, loops: [], dispositions: [], receiptTerminal: false, maxConfirmingCycles: 10 };
+  assert.deepEqual(validateDeferralAppend({ candidate: same, ...args }), { ok: false, reason: "same-window" });
+  assert.deepEqual(validateDeferralAppend({ candidate: back, ...args }), { ok: false, reason: "backwards-window" });
+  assert.deepEqual(validateDeferralAppend({ candidate: fwd, ...args }), { ok: true });
+});
+
+test("gr-l-terminal-never-gains-successor: append after terminal refuses", () => {
+  const cand = entry({ id: "d2", deferralOf: "d1", windowOf: { cycle: 2, partitionId: null } });
+  const v = validateDeferralAppend({
+    candidate: cand, entries: [entry({ id: "d1" })], loops: [], dispositions: [],
+    receiptTerminal: true, maxConfirmingCycles: 10,
+  });
+  assert.deepEqual(v, { ok: false, reason: "terminal-receipt" });
+});
+
+test("gr-l-early-terminal-discharges-chain: an early outcome naming the tail settles all windows", () => {
+  const chain = chain3();
+  const early = settleForward({
+    citation: { episodeId: EP, submissionId: SUB, receiptId: RCPT, viaDeferralId: "d3" },
+    entries: chain, alreadyTerminal: false, tailFinalized: false,
+  });
+  assert.deepEqual(early, { verdict: "settled", forward: false });
+  const mid = settleForward({
+    citation: { episodeId: EP, submissionId: SUB, receiptId: RCPT, viaDeferralId: "d2" },
+    entries: chain, alreadyTerminal: false, tailFinalized: false,
+  });
+  assert.equal(mid.verdict, "refused", "naming a non-tail while a tail is active refuses");
+});
+
+test("gr-l-forward-settlement-boundary-unchanged: post-finalization settlement is forward-only", () => {
+  const chain = chain3();
+  const fwd = settleForward({
+    citation: { episodeId: EP, submissionId: SUB, receiptId: RCPT, viaDeferralId: "d3" },
+    entries: chain, alreadyTerminal: false, tailFinalized: true,
+  });
+  assert.deepEqual(fwd, { verdict: "settled", forward: true });
+});
+
+test("gr-l-reset-supersedes-stale-citation: after a reset head, the old tail is stale lineage", () => {
+  const chain = [
+    ...chain3(),
+    entry({ id: "d4", deferralOf: null, resetOfLoopId: "loop-1", windowOf: { cycle: 5, partitionId: null } }),
+  ];
+  const stale = validateActiveTailCitation(
+    { episodeId: EP, submissionId: SUB, receiptId: RCPT, viaDeferralId: "d3" }, chain,
+  );
+  assert.equal(stale.ok, false);
+  if (!stale.ok) assert.equal(stale.reason, "stale-deferral-lineage");
+  const live = validateActiveTailCitation(
+    { episodeId: EP, submissionId: SUB, receiptId: RCPT, viaDeferralId: "d4" }, chain,
+  );
+  assert.equal(live.ok, true, "the reset head is the active tail");
+  const gens = segmentGenerations(chain);
+  assert.equal(gens.length, 2);
+  assert.equal(gens[1]!.tail.id, "d4");
+});
+
+test("gr-l-one-reset-head-per-loop: a second head naming the same loop refuses", () => {
+  const chain = [
+    ...chain3(),
+    entry({ id: "d4", deferralOf: null, resetOfLoopId: "loop-1", windowOf: { cycle: 5, partitionId: null } }),
+    entry({ id: "d5", deferralOf: null, resetOfLoopId: "loop-1", windowOf: { cycle: 6, partitionId: null } }),
+  ];
+  const r = resolveChain(chain, SUB, RCPT);
+  assert.equal(r.ok, false);
+  if (!r.ok) assert.equal(r.reason, "deferral-branch");
+});
+
+test("gr-l-reset-notes-historical-only: post-reset notes carry only the active generation", () => {
+  const chain = [
+    ...chain3(),
+    entry({ id: "d4", deferralOf: null, resetOfLoopId: "loop-1", windowOf: { cycle: 5, partitionId: null } }),
+  ];
+  const state = deriveReceiptState({ chain, loops: [loop1()], dispositions: [disp({ decision: "grant-new-window", newWindowId: "w-9" })], terminal: null });
+  assert.equal(state.state, "deferred");
+  const notes = standingNotes({ receipts: [{ submissionId: SUB, state, chain }], cycle: 5 });
+  assert.deepEqual(notes.map((n) => n.viaDeferralId), ["d4"], "only the active generation's tail is noted");
+  const early = standingNotes({ receipts: [{ submissionId: SUB, state, chain }], cycle: 2 });
+  assert.deepEqual(early, [], "prior-generation range does not leak into post-reset derivation");
+});
+
+test("gr-l-race-reset-vs-settlement-both-orders: first-admitted wins, stale second refuses", () => {
+  // Order 1: reset lands first → settlement naming old tail is stale.
+  const afterReset = [
+    ...chain3(),
+    entry({ id: "d4", deferralOf: null, resetOfLoopId: "loop-1", windowOf: { cycle: 5, partitionId: null } }),
+  ];
+  const s1 = settleForward({
+    citation: { episodeId: EP, submissionId: SUB, receiptId: RCPT, viaDeferralId: "d3" },
+    entries: afterReset, alreadyTerminal: false, tailFinalized: true,
+  });
+  assert.deepEqual(s1, { verdict: "refused", reason: "stale-deferral-lineage" });
+  // Order 2: settlement lands first → receipt terminal; a later
+  // grant-new-window disposition of the (discharged) loop refuses
+  // in the fold (second disposition / closed loop).
+  const fold = foldLoopDispositions({
+    loops: [loop1()],
+    dispositions: [
+      disp({ id: "act-1", decision: "close-terminal-outcome" }),
+      disp({ id: "act-2", decision: "grant-new-window", newWindowId: "w-9" }),
+    ],
+  });
+  assert.equal(fold.refused.length, 1, "second disposition of a closed loop refuses");
+  assert.equal(fold.states[0]!.disposition, "close-terminal-outcome");
+});
+
+test("gr-l-race-waiver-vs-drain-both-orders: waiver first makes any outcome refuse; outcome first makes waiver refuse", () => {
+  const waivedState = deriveReceiptState({
+    chain: chain3(), loops: [loop1()],
+    dispositions: [disp({ decision: "waive-receipt" })],
+    terminal: { outcome: "refused", viaDeferralId: "d3", waived: true },
+  });
+  assert.deepEqual(waivedState, { state: "terminal", outcome: "refused", waived: true });
+  const late = settleForward({
+    citation: { episodeId: EP, submissionId: SUB, receiptId: RCPT, viaDeferralId: "d3" },
+    entries: chain3(), alreadyTerminal: true, tailFinalized: false,
+  });
+  assert.deepEqual(late, { verdict: "refused", reason: "terminal-receipt" });
+  const fold = foldLoopDispositions({
+    loops: [loop1()],
+    dispositions: [
+      disp({ id: "act-1", decision: "waive-receipt" }),
+      disp({ id: "act-2", decision: "waive-receipt" }),
+    ],
+  });
+  assert.equal(fold.refused.length, 1, "waiving twice (second on a closed loop) refuses");
+});
+
+test("gr-l-race-successor-deferral-vs-boundary-append-same-lock: successor naming a non-tail append refuses (boundary-finalized window)", () => {
+  // The fold half of C5-F5: a successor whose deferralOf is not the
+  // active tail (the finalized window's tail moved) refuses.
+  const cand = entry({ id: "d4", deferralOf: "d1", windowOf: { cycle: 4, partitionId: null } });
+  const v = validateDeferralAppend({
+    candidate: cand, entries: chain3(), loops: [], dispositions: [], receiptTerminal: false, maxConfirmingCycles: 10,
+  });
+  assert.equal(v.ok, false);
+  if (!v.ok) assert.equal(v.reason, "deferral-branch");
+});
+
+test("gr-l-stalled-drain-bo-convert-finalizes-tail-unclean: forward settlement after tail finalization", () => {
+  const chain = chain3();
+  const fwd = settleForward({
+    citation: { episodeId: EP, submissionId: SUB, receiptId: RCPT, viaDeferralId: "d3" },
+    entries: chain, alreadyTerminal: false, tailFinalized: true,
+  });
+  assert.deepEqual(fwd, { verdict: "settled", forward: true });
+});
+
+test("gr-l-frozen-chain-finalizes-tail-unclean: frozen chain derives deferred+frozen, note persists", () => {
+  const chain = chain3();
+  const state = deriveReceiptState({ chain, loops: [loop1()], dispositions: [], terminal: null });
+  assert.equal(state.state, "deferred");
+  if (state.state === "deferred") {
+    assert.equal(state.frozen, true);
+    assert.equal(state.frozenLoopId, "loop-1");
+  }
+  const notes = standingNotes({ receipts: [{ submissionId: SUB, state, chain }], cycle: 3 });
+  assert.equal(notes[0]!.frozen, true);
+});
+
+test("gr-l-lineage-end-to-end: deferral→outcome chain checkable via active-tail citation", () => {
+  const chain = chain3();
+  const r = validateActiveTailCitation(
+    { episodeId: EP, submissionId: SUB, receiptId: RCPT, viaDeferralId: "d3" }, chain,
+  );
+  assert.equal(r.ok, true);
+  if (r.ok) assert.equal(r.tail.id, "d3");
+});
+
+/* ============================ laundering cap (GR-m) ============================ */
+
+test("gr-m-cap-is-records-since-reset-head: successor past maxConfirmingCycles+1 refuses", () => {
+  const chain = chain3(); // 3 records since gen-0 head
+  assert.deepEqual(capVerdictForSuccessor(chain, 2), { wouldExceed: true, recordsSinceReset: 3, limit: 3 });
+  assert.deepEqual(capVerdictForSuccessor(chain, 3), { wouldExceed: false, recordsSinceReset: 3, limit: 4 });
+  const cand = entry({ id: "d4", deferralOf: "d3", windowOf: { cycle: 4, partitionId: null } });
+  const v = validateDeferralAppend({
+    candidate: cand, entries: chain, loops: [], dispositions: [], receiptTerminal: false, maxConfirmingCycles: 2,
+  });
+  assert.deepEqual(v, { ok: false, reason: "cap-exceeded" });
+});
+
+test("gr-m-counter-per-generation: reset restarts the counter; prior generations never re-arm", () => {
+  const chain = [
+    ...chain3(),
+    entry({ id: "d4", deferralOf: null, resetOfLoopId: "loop-1", windowOf: { cycle: 5, partitionId: null } }),
+    entry({ id: "d5", deferralOf: "d4", windowOf: { cycle: 6, partitionId: null } }),
+  ];
+  assert.equal(deferralRecordsSince(chain), 2, "records since the reset head only");
+  // A loop frozen in gen 0 does not freeze gen 1 (race iii).
+  const state = deriveReceiptState({
+    chain, loops: [loop1()], dispositions: [disp({ decision: "grant-new-window", newWindowId: "w-9" })], terminal: null,
+  });
+  assert.equal(state.state, "deferred");
+  if (state.state === "deferred") assert.equal(state.frozen, false);
+});
+
+test("gr-m-loop-record-sole-trigger: counting alone never freezes; only the record does", () => {
+  const chain = chain3();
+  const noLoop = deriveReceiptState({ chain, loops: [], dispositions: [], terminal: null });
+  assert.equal(noLoop.state, "deferred");
+  if (noLoop.state === "deferred") assert.equal(noLoop.frozen, false, "over-cap chain without a loop record is NOT frozen");
+  const withLoop = deriveReceiptState({ chain, loops: [loop1()], dispositions: [], terminal: null });
+  if (withLoop.state === "deferred") assert.equal(withLoop.frozen, true);
+});
+
+test("gr-m-frozen-until-disposition: frozen chain refuses appends until disposition/exit", () => {
+  const cand = entry({ id: "d4", deferralOf: "d3", windowOf: { cycle: 4, partitionId: null } });
+  const frozen = validateDeferralAppend({
+    candidate: cand, entries: chain3(), loops: [loop1()], dispositions: [], receiptTerminal: false, maxConfirmingCycles: 10,
+  });
+  assert.deepEqual(frozen, { ok: false, reason: "frozen-chain" });
+  const directed = validateDeferralAppend({
+    candidate: cand, entries: chain3(), loops: [loop1()],
+    dispositions: [disp({ decision: "close-terminal-outcome" })],
+    receiptTerminal: false, maxConfirmingCycles: 10,
+  });
+  assert.equal(directed.ok, true, "a disposition unfreezes the chain for the directed drain");
+});
+
+test("gr-m-two-exits-only: terminal outcome or owner disposition are the only frozen exits", () => {
+  const fold = foldLoopDispositions({
+    loops: [loop1()],
+    dispositions: [disp({ decision: "waive-receipt" })],
+  });
+  assert.equal(fold.states[0]!.waived, true);
+  assert.equal(fold.states[0]!.disposition, "waive-receipt");
+  const state = deriveReceiptState({
+    chain: chain3(), loops: [loop1()],
+    dispositions: [disp({ decision: "waive-receipt" })],
+    terminal: { outcome: "refused", viaDeferralId: "d3", waived: true },
+  });
+  assert.deepEqual(state, { state: "terminal", outcome: "refused", waived: true });
+});
+
+test("gr-m-retired-vocabulary-refused: force-file/force-refuse/reset-chain-with-new-window refuse at the shape door", () => {
+  for (const decision of ["force-file", "force-refuse", "reset-chain-with-new-window", "force-waive", ""]) {
+    const v = validateLoopDispositionShape(disp({ decision }));
+    assert.equal(v.ok, false, `decision "${decision}" refused`);
+  }
+  assert.deepEqual(validateLoopDispositionShape(disp({ decision: "force-file" })), { ok: false, reason: "retired-vocabulary" });
+  assert.deepEqual(validateLoopDispositionShape(disp({ decision: "bogus" })), { ok: false, reason: "unknown-decision" });
+  assert.deepEqual(
+    validateLoopDispositionShape(disp({ decision: "grant-new-window", newWindowId: null })),
+    { ok: false, reason: "missing-new-window" },
+  );
+  assert.deepEqual(
+    validateLoopDispositionShape(disp({ decision: "waive-receipt", newWindowId: "w-1" })),
+    { ok: false, reason: "unexpected-new-window" },
+  );
+});
+
+/* ============================ clean predicate (GR-n) ============================ */
+
+test("gr-n-one-or-ten-block-clean: any deferred receipt blocks clean (derived state, never counts)", () => {
+  const deferred = deriveReceiptState({ chain: chain3(), loops: [], dispositions: [], terminal: null });
+  const receipts = [{ submissionId: SUB, state: deferred }];
+  assert.equal(blocksClean({ receipts }), true);
+  const ten = Array.from({ length: 10 }, (_, i) => ({ submissionId: `s${i}`, state: deferred }));
+  assert.equal(blocksClean({ receipts: ten }), true);
+  const settled = deriveReceiptState({
+    chain: chain3(), loops: [], dispositions: [], terminal: { outcome: "filed", viaDeferralId: "d3" },
+  });
+  assert.equal(blocksClean({ receipts: [{ submissionId: SUB, state: settled }] }), false);
+});
+
+test("gr-n-note-range-ends-at-receipt-window: no note before the receipt's window; note from its window onward", () => {
+  const chain = chain3();
+  const state = deriveReceiptState({ chain, loops: [], dispositions: [], terminal: null });
+  const at = (cycle: number) => standingNotes({ receipts: [{ submissionId: SUB, state, chain }], cycle });
+  assert.deepEqual(at(0), [], "a boundary before the receipt exists never carries the note");
+  assert.equal(at(1).length, 1, "note starts at the receipt's original window");
+  assert.equal(at(2).length, 1);
+  assert.equal(at(3).length, 1);
+  assert.deepEqual(owedWorkInWindow({ receipts: [{ submissionId: SUB, state, chain }], cycle: 0 }), []);
+  assert.deepEqual(owedWorkInWindow({ receipts: [{ submissionId: SUB, state, chain }], cycle: 2 }), [SUB]);
+});
+
+test("gr-n-note-persists-post-tail-finalization-clears-after-forward-settlement: persists, then clears after settlement", () => {
+  const chain = chain3();
+  // Tail finalized UNCLEAN without outcome: derived state stays deferred.
+  const postFinal = deriveReceiptState({ chain, loops: [loop1()], dispositions: [disp({ decision: "close-terminal-outcome" })], terminal: null });
+  assert.equal(postFinal.state, "deferred");
+  const atNext = standingNotes({ receipts: [{ submissionId: SUB, state: postFinal, chain }], cycle: 4 });
+  assert.equal(atNext.length, 1, "note still reported at the next boundary (carried forward)");
+  // Forward settlement lands: derived state terminal → note clears.
+  const settled = deriveReceiptState({
+    chain, loops: [loop1()], dispositions: [disp({ decision: "close-terminal-outcome" })],
+    terminal: { outcome: "filed", viaDeferralId: "d3" },
+  });
+  assert.equal(settled.state, "terminal");
+  assert.deepEqual(standingNotes({ receipts: [{ submissionId: SUB, state: settled, chain }], cycle: 5 }), []);
+});
+
+test("gr-n-standing-note-clears-after-outcome: terminal outcome clears the note at the next boundary", () => {
+  const chain = chain3();
+  const settled = deriveReceiptState({
+    chain, loops: [], dispositions: [], terminal: { outcome: "refused", viaDeferralId: "d3" },
+  });
+  assert.deepEqual(standingNotes({ receipts: [{ submissionId: SUB, state: settled, chain }], cycle: 4 }), []);
+  assert.equal(blocksClean({ receipts: [{ submissionId: SUB, state: settled }] }), false);
+});
+
+test("gr-n-reset-drops-prior-gen-note: post-reset boundaries carry only active-generation notes", () => {
+  const chain = [
+    ...chain3(),
+    entry({ id: "d4", deferralOf: null, resetOfLoopId: "loop-1", windowOf: { cycle: 5, partitionId: null } }),
+  ];
+  const state = deriveReceiptState({
+    chain, loops: [loop1()],
+    dispositions: [disp({ decision: "grant-new-window", newWindowId: "w-9" })],
+    terminal: null,
+  });
+  for (const cycle of [5, 6, 7]) {
+    const notes = standingNotes({ receipts: [{ submissionId: SUB, state, chain }], cycle });
+    assert.deepEqual(notes.map((n) => n.viaDeferralId), ["d4"], `cycle ${cycle}: only active-generation note`);
+  }
+});
+
+test("gr-n-rereceipt-rejected-reuses-original: a new receiptId for the same submission refuses", () => {
+  const cand = entry({ id: "d4", receiptId: "rcpt-NEW", deferralOf: "d3", windowOf: { cycle: 4, partitionId: null } });
+  const v = validateDeferralAppend({
+    candidate: cand, entries: chain3(), loops: [], dispositions: [], receiptTerminal: false, maxConfirmingCycles: 10,
+  });
+  assert.deepEqual(v, { ok: false, reason: "receipt-mismatch" });
+});
+
+test("gr-n-boundary-appendable-never-clean: deferred receipts derive unclean inputs (G5 half; verdict consumption is G3)", () => {
+  const chain = chain3();
+  const state = deriveReceiptState({ chain, loops: [], dispositions: [], terminal: null });
+  assert.equal(blocksClean({ receipts: [{ submissionId: SUB, state }] }), true);
+  assert.equal(owedWorkInWindow({ receipts: [{ submissionId: SUB, state, chain }], cycle: 3 }).length, 1);
+});
+
+/* ============================ builders ============================ */
+
+test("builders: wire shapes are exact; loop record carries the cap limit", () => {
+  const d = buildSubmissionDeferral({
+    envelope: { schema: "tre-supervisor/1", id: "x1", ts: 5, episodeId: EP },
+    receiptId: RCPT, submissionId: SUB, deferralOf: "d2", resetOfLoopId: null, windowCycle: 3, reason: "quota",
+  });
+  assert.deepEqual(d, {
+    kind: "submission-deferral", schema: "tre-supervisor/1", id: "x1", ts: 5, episodeId: EP,
+    receiptId: RCPT, submissionId: SUB, deferralOf: "d2", resetOfLoopId: null,
+    windowOf: { cycle: 3, partitionId: null }, reason: "quota",
+  });
+  const l = buildDeferralLoopRecord({
+    envelope: { schema: "tre-supervisor/1", id: "x2", ts: 6, episodeId: EP },
+    submissionId: SUB, chainTipId: "d3", limit: 4, receiptId: RCPT,
+  });
+  assert.equal(l.kind, "deferral-loop");
+  assert.equal(l.limit, 4);
+  assert.equal(l.chainTipId, "d3");
+});
