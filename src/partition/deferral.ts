@@ -344,23 +344,31 @@ export function resolveChain(
   submissionId: string,
   originalReceiptId?: string,
 ): { ok: true; chain: DeferralChainEntry[]; tail: DeferralChainEntry } | { ok: false; reason: "chain-broken" | "deferral-branch" | "chain-receipt-mismatch" | "duplicate-entry-id" | "mixed-episode" | "invalid-episode" } {
-  // Cycle-2 audit (P-M): the WHOLE view's ids must be unique — a
-  // duplicate anywhere forks the view (S5's unique-id invariant
-  // WITHIN this view; an ID also used by a non-deferral record is
-  // outside this module's scope — the log owner screens globally),
-  // and cross-submission duplicates shadow citations. Checked on the
-  // full view, not just this submission's filtered members.
   const snaps = snapshotEntries(entries);
   if (snaps === null) {
-    // Preserve the step-1 discrimination (pinned): an unusable
-    // episodeId anywhere reports invalid-episode; other
-    // malformations report chain-broken.
     const arr = snapArray(entries);
     if (arr !== null && arr.some((raw) => !isUsableEpisode(snapField(raw, "episodeId") as string))) {
       return { ok: false, reason: "invalid-episode" };
     }
     return { ok: false, reason: "chain-broken" };
   }
+  return resolveChainInternal(snaps, submissionId, originalReceiptId);
+}
+
+function resolveChainInternal(
+  snaps: readonly EntrySnap[],
+  submissionId: string,
+  originalReceiptId?: string,
+): { ok: true; chain: DeferralChainEntry[]; tail: DeferralChainEntry } | { ok: false; reason: "chain-broken" | "deferral-branch" | "chain-receipt-mismatch" | "duplicate-entry-id" | "mixed-episode" | "invalid-episode" } {
+  const entries = snaps as unknown as DeferralChainEntry[];
+  void entries;
+  // Cycle-2 audit (P-M): the WHOLE view's ids must be unique — a
+  // duplicate anywhere forks the view (S5's unique-id invariant
+  // WITHIN this view; an ID also used by a non-deferral record is
+  // outside this module's scope — the log owner screens globally),
+  // and cross-submission duplicates shadow citations. Checked on the
+  // full view, not just this submission's filtered members.
+  // (snapshots supplied by the caller — one read per door call)
   if (hasDuplicateEntryIds(snaps)) {
     return { ok: false, reason: "duplicate-entry-id" };
   }
@@ -397,7 +405,11 @@ export function resolveChain(
     if (e.deferralOf === null) {
       const rst = e.resetOfLoopId;
       if (rst !== null) {
-        // reset head: at most ONE per loop record (schema v16/v17)
+        // Reset head (cycle-5 TH-1): a reset SUPERSEDES a prior
+        // generation — the first member overall can never be a
+        // reset head (generation 0 has no resetOfLoopId by
+        // definition). At most ONE per loop record (v16/v17).
+        if (seen.size === 0) return { ok: false, reason: "chain-broken" };
         if (resetsSeen.has(rst)) return { ok: false, reason: "deferral-branch" };
         resetsSeen.add(rst);
       } else if (seen.size > 0) {
@@ -502,7 +514,10 @@ export function validateActiveTailCitation(
   if (cited.receiptId !== citRcpt) {
     return { ok: false, reason: "receipt-mismatch" };
   }
-  const chain = resolveChain(entries, citSub as string, citRcpt as string);
+  // Resolve over the SNAPSHOTS this door just took (cycle-5
+  // TH-2): a second read of the raw view could observe a
+  // different lineage than the one screened above.
+  const chain = resolveChainInternal(snaps, citSub as string, citRcpt as string);
   if (chain.ok === false) return { ok: false, reason: chain.reason };
   if (chain.tail.id !== cited.id) {
     // Step 8 (GR-l stale-direction invalidation): a cited record
@@ -1160,10 +1175,11 @@ export function buildSubmissionDeferral(args: BuildDeferralArgs): SubmissionDefe
   // One-touch envelope snapshot (cycle-3 TD-7): every envelope
   // field is read exactly once into locals before screening —
   // a changing getter cannot stamp an unscreened value.
-  const envSchema = snapField(args?.envelope, "schema");
-  const envTs = snapField(args?.envelope, "ts");
-  const envEp = snapField(args?.envelope, "episodeId");
-  const envId = snapField(args?.envelope, "id");
+  const envCarrier = snapField(args, "envelope");
+  const envSchema = snapField(envCarrier, "schema");
+  const envTs = snapField(envCarrier, "ts");
+  const envEp = snapField(envCarrier, "episodeId");
+  const envId = snapField(envCarrier, "id");
   demand(typeof envSchema === "string" && envSchema !== "", "envelope.schema must be a non-empty string");
   demand(typeof envTs === "number" && Number.isInteger(envTs) && envTs >= 0, "envelope.ts must be a nonnegative integer");
   demand(isUsableEpisode(envEp as string), "envelope.episodeId must be a non-blank string");
@@ -1209,10 +1225,11 @@ export function buildDeferralLoopRecord(args: {
   readonly limit: number;
   readonly receiptId: string;
 }): DeferralLoopRecord {
-  const envSchema = snapField(args?.envelope, "schema");
-  const envTs = snapField(args?.envelope, "ts");
-  const envEp = snapField(args?.envelope, "episodeId");
-  const envId = snapField(args?.envelope, "id");
+  const envCarrier = snapField(args, "envelope");
+  const envSchema = snapField(envCarrier, "schema");
+  const envTs = snapField(envCarrier, "ts");
+  const envEp = snapField(envCarrier, "episodeId");
+  const envId = snapField(envCarrier, "id");
   const lim = snapField(args, "limit");
   const bSubmissionId = snapField(args, "submissionId");
   const bChainTipId = snapField(args, "chainTipId");
@@ -1261,7 +1278,12 @@ export function settleForward(args: {
 }): SettlementVerdict {
   const alreadyTerminal = snapField(args, "alreadyTerminal") === true;
   if (alreadyTerminal) return { verdict: "refused", reason: "terminal-receipt" };
-  const check = validateActiveTailCitation(args.citation, args.entries);
+  const citationSnap = snapField(args, "citation");
+  const entriesSnap = snapField(args, "entries");
+  if (citationSnap === null || citationSnap === undefined || typeof citationSnap !== "object") {
+    return { verdict: "refused", reason: "chain-broken" };
+  }
+  const check = validateActiveTailCitation(citationSnap as TailCitation, entriesSnap as readonly DeferralChainEntry[]);
   if (check.ok === false) {
     // Preserve the step-1 door's discrimination verbatim
     // (cycle-2 E2#6): mismatch reasons are facts, not aliases.
@@ -1368,9 +1390,13 @@ export interface ReceiptCleanInput {
   readonly state: ReceiptDerivedState;
   readonly chain: readonly DeferralChainEntry[];
   /** The receipt's ORIGINAL window cycle (C3-F4 range head for
-   * generation 0). Absent ⇒ the active head's window (reset
-   * generations range from their head). */
-  readonly receiptWindowCycle?: number | null;
+   * generation 0) — REQUIRED (cycle-5 TH-4): absent/null means
+   * the range head is UNKNOWN and the receipt contributes no
+   * note (callers that minted the receipt know its window;
+   * silently substituting the first deferral's target window
+   * would drop the obligation's first window). Reset
+   * generations range from their head regardless. */
+  readonly receiptWindowCycle: number | null;
 }
 
 function cleanRangeLo(r: ReceiptCleanInput, chainSnaps: readonly EntrySnap[]): number | null {
@@ -1380,6 +1406,7 @@ function cleanRangeLo(r: ReceiptCleanInput, chainSnaps: readonly EntrySnap[]): n
   if (active.index === 0) {
     const rw = snapField(r, "receiptWindowCycle");
     if (typeof rw === "number" && Number.isInteger(rw) && rw >= 0) return rw;
+    return null;
   }
   const headSnap = chainSnaps.find((c) => c.id === active.head.id);
   // Malformed/absent head window: the range head is UNKNOWN —

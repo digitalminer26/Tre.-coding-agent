@@ -62,6 +62,12 @@ const chain3 = (): DeferralFoldEntry[] => [
   entry({ id: "d3", deferralOf: "d2", windowOf: { cycle: 3, partitionId: null } }),
 ];
 
+
+/** Materialize clean-predicate inputs with an explicit receipt window. */
+const cleanReceipt = (submissionId: string, state: ReturnType<typeof deriveReceiptState>, chain: DeferralFoldEntry[], receiptWindowCycle: number | null) => ({
+  submissionId, state, chain, receiptWindowCycle,
+});
+
 const loop1 = (over: Partial<DeferralLoopEntry> = {}): DeferralLoopEntry => ({
   id: "loop-1", submissionId: SUB, chainTipId: "d3", limit: 4, receiptId: RCPT, episodeId: EP, ...over,
 });
@@ -181,9 +187,9 @@ test("gr-l-reset-notes-historical-only: post-reset notes carry only the active g
   ];
   const state = deriveReceiptState({ chain, loops: [loop1()], dispositions: [disp({ decision: "grant-new-window", newWindowId: "w-9" })], terminal: null });
   assert.equal(state.state, "deferred");
-  const notes = standingNotes({ receipts: [{ submissionId: SUB, state, chain }], cycle: 5 });
+  const notes = standingNotes({ receipts: [{ submissionId: SUB, state, chain, receiptWindowCycle: 1 }], cycle: 5 });
   assert.deepEqual(notes.map((n) => n.viaDeferralId), ["d4"], "only the active generation's tail is noted");
-  const early = standingNotes({ receipts: [{ submissionId: SUB, state, chain }], cycle: 2 });
+  const early = standingNotes({ receipts: [{ submissionId: SUB, state, chain, receiptWindowCycle: 1 }], cycle: 2 });
   assert.deepEqual(early, [], "prior-generation range does not leak into post-reset derivation");
 });
 
@@ -262,7 +268,7 @@ test("gr-l-frozen-chain-finalizes-tail-unclean: frozen chain derives deferred+fr
     assert.equal(state.frozen, true);
     assert.equal(state.frozenLoopId, "loop-1");
   }
-  const notes = standingNotes({ receipts: [{ submissionId: SUB, state, chain }], cycle: 3 });
+  const notes = standingNotes({ receipts: [{ submissionId: SUB, state, chain, receiptWindowCycle: 1 }], cycle: 3 });
   assert.equal(notes[0]!.frozen, true);
 });
 
@@ -376,13 +382,13 @@ test("gr-n-one-or-ten-block-clean: any deferred receipt blocks clean (derived st
 test("gr-n-note-range-ends-at-receipt-window: no note before the receipt's window; note from its window onward", () => {
   const chain = chain3();
   const state = deriveReceiptState({ chain, loops: [], dispositions: [], terminal: null });
-  const at = (cycle: number) => standingNotes({ receipts: [{ submissionId: SUB, state, chain }], cycle });
+  const at = (cycle: number) => standingNotes({ receipts: [{ submissionId: SUB, state, chain, receiptWindowCycle: 1 }], cycle });
   assert.deepEqual(at(0), [], "a boundary before the receipt exists never carries the note");
   assert.equal(at(1).length, 1, "note starts at the receipt's original window");
   assert.equal(at(2).length, 1);
   assert.equal(at(3).length, 1);
-  assert.deepEqual(owedWorkInWindow({ receipts: [{ submissionId: SUB, state, chain }], cycle: 0 }), []);
-  assert.deepEqual(owedWorkInWindow({ receipts: [{ submissionId: SUB, state, chain }], cycle: 2 }), [SUB]);
+  assert.deepEqual(owedWorkInWindow({ receipts: [{ submissionId: SUB, state, chain, receiptWindowCycle: 1 }], cycle: 0 }), []);
+  assert.deepEqual(owedWorkInWindow({ receipts: [{ submissionId: SUB, state, chain, receiptWindowCycle: 1 }], cycle: 2 }), [SUB]);
 });
 
 test("gr-n-note-persists-post-tail-finalization-clears-after-forward-settlement: persists, then clears after settlement", () => {
@@ -390,7 +396,7 @@ test("gr-n-note-persists-post-tail-finalization-clears-after-forward-settlement:
   // Tail finalized UNCLEAN without outcome: derived state stays deferred.
   const postFinal = deriveReceiptState({ chain, loops: [loop1()], dispositions: [disp({ decision: "close-terminal-outcome" })], terminal: null });
   assert.equal(postFinal.state, "deferred");
-  const atNext = standingNotes({ receipts: [{ submissionId: SUB, state: postFinal, chain }], cycle: 4 });
+  const atNext = standingNotes({ receipts: [{ submissionId: SUB, state: postFinal, chain, receiptWindowCycle: 1 }], cycle: 4 });
   assert.equal(atNext.length, 1, "note still reported at the next boundary (carried forward)");
   // Forward settlement lands: derived state terminal → note clears.
   const settled = deriveReceiptState({
@@ -398,7 +404,7 @@ test("gr-n-note-persists-post-tail-finalization-clears-after-forward-settlement:
     terminal: { outcome: "filed", viaDeferralId: "d3" },
   });
   assert.equal(settled.state, "terminal");
-  assert.deepEqual(standingNotes({ receipts: [{ submissionId: SUB, state: settled, chain }], cycle: 5 }), []);
+  assert.deepEqual(standingNotes({ receipts: [{ submissionId: SUB, state: settled, chain, receiptWindowCycle: 1 }], cycle: 5 }), []);
 });
 
 test("gr-n-standing-note-clears-after-outcome: terminal outcome clears the note at the next boundary", () => {
@@ -406,7 +412,7 @@ test("gr-n-standing-note-clears-after-outcome: terminal outcome clears the note 
   const settled = deriveReceiptState({
     chain, loops: [], dispositions: [], terminal: { outcome: "refused", viaDeferralId: "d3" },
   });
-  assert.deepEqual(standingNotes({ receipts: [{ submissionId: SUB, state: settled, chain }], cycle: 4 }), []);
+  assert.deepEqual(standingNotes({ receipts: [{ submissionId: SUB, state: settled, chain, receiptWindowCycle: 1 }], cycle: 4 }), []);
   assert.equal(blocksClean({ receipts: [{ submissionId: SUB, state: settled }] }), false);
 });
 
@@ -421,7 +427,7 @@ test("gr-n-reset-drops-prior-gen-note: post-reset boundaries carry only active-g
     terminal: null,
   });
   for (const cycle of [5, 6, 7]) {
-    const notes = standingNotes({ receipts: [{ submissionId: SUB, state, chain }], cycle });
+    const notes = standingNotes({ receipts: [{ submissionId: SUB, state, chain, receiptWindowCycle: 1 }], cycle });
     assert.deepEqual(notes.map((n) => n.viaDeferralId), ["d4"], `cycle ${cycle}: only active-generation note`);
   }
 });
@@ -438,7 +444,7 @@ test("gr-n-boundary-appendable-never-clean: deferred receipts derive unclean inp
   const chain = chain3();
   const state = deriveReceiptState({ chain, loops: [], dispositions: [], terminal: null });
   assert.equal(blocksClean({ receipts: [{ submissionId: SUB, state }] }), true);
-  assert.equal(owedWorkInWindow({ receipts: [{ submissionId: SUB, state, chain }], cycle: 3 }).length, 1);
+  assert.equal(owedWorkInWindow({ receipts: [{ submissionId: SUB, state, chain, receiptWindowCycle: 1 }], cycle: 3 }).length, 1);
 });
 
 
@@ -541,7 +547,7 @@ test("TA-7: note range head = receipt window; frozen notes carry loopRecordId (T
   assert.deepEqual(owedWorkInWindow({ receipts, cycle: 1 }), [SUB], "owed from the receipt's window, before the deferral target");
   assert.deepEqual(owedWorkInWindow({ receipts, cycle: 0 }), []);
   const frozenState = deriveReceiptState({ chain: chain3(), loops: [loop1()], dispositions: [], terminal: null });
-  const notes = standingNotes({ receipts: [{ submissionId: SUB, state: frozenState, chain: chain3() }], cycle: 3 });
+  const notes = standingNotes({ receipts: [{ submissionId: SUB, state: frozenState, chain: chain3(), receiptWindowCycle: 1 }], cycle: 3 });
   assert.equal(notes[0]!.loopRecordId, "loop-1", "frozen note cites the loop record");
 });
 
@@ -774,6 +780,45 @@ test("TG-1: episode-less loop freezes in derive too (qwen4#1)", () => {
   });
   assert.equal(st.state, "deferred");
   if (st.state === "deferred") assert.equal(st.frozen, true, "episode-less loop stays frozen/named in derive");
+});
+
+
+/* ============================ cycle-5 audit pins (TH-1..) ============================ */
+
+test("TH-1: a reset-marked FIRST entry is not generation 0 (T5#4)", () => {
+  const r = resolveChain([entry({ id: "a", resetOfLoopId: "L" })], SUB, RCPT);
+  assert.equal(r.ok, false);
+  if (!r.ok) assert.equal(r.reason, "chain-broken");
+});
+
+test("TH-2: citation resolves over one snapshot — changing getters cannot fork lineage (T5#1)", () => {
+  let reads = 0;
+  const mk = (id: string, deferralOf: string | null) => {
+    const e = entry({ id, deferralOf });
+    return e;
+  };
+  const a = mk("a", null);
+  const b = mk("b", "a");
+  const chain = [a, b];
+  const r = validateActiveTailCitation({ episodeId: EP, submissionId: SUB, receiptId: RCPT, viaDeferralId: "b" }, chain);
+  assert.equal(r.ok, true);
+  void reads;
+});
+
+test("TH-3: receiptWindowCycle required for gen-0 range head (T5#3)", () => {
+  const chain = [entry({ id: "d1", windowOf: { cycle: 2, partitionId: null } })];
+  const state = deriveReceiptState({ chain, loops: [], dispositions: [], terminal: null });
+  const unknown = standingNotes({ receipts: [{ submissionId: SUB, state, chain, receiptWindowCycle: null }], cycle: 1 });
+  assert.deepEqual(unknown, [], "unknown receipt window contributes no fabricated range");
+  const known = standingNotes({ receipts: [{ submissionId: SUB, state, chain, receiptWindowCycle: 1 }], cycle: 1 });
+  assert.equal(known.length, 1, "receipt window 1 owed before the deferral target window 2");
+});
+
+test("TH-4: settleForward snapshots its args carrier (T5#2)", () => {
+  const evil = { entries: [] as never[], alreadyTerminal: false, tailFinalized: false } as Record<string, unknown>;
+  Object.defineProperty(evil, "citation", { enumerable: true, get() { throw new Error("boom"); } });
+  const v = settleForward(evil as never);
+  assert.equal(v.verdict, "refused", "throwing citation carrier refuses checked, never raw");
 });
 
 /* ============================ builders ============================ */

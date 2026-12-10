@@ -1,3 +1,9 @@
+## 2026-12-09 — step-8 audit cycle 5: TH fixes (ember clean)
+
+Citation one-snapshot resolution, args-carrier snapshots, gen-0
+reset grammar, required receipt window. Pins TH-1..TH-4; suite
+116/116. **NEXT:** cycle 6 (final) audit.
+
 ## 2026-12-09 — step-8 audit cycle 4: TF fixes (episode binding uniform)
 
 All cycle-4 classes fixed; pins TF-1..TF-3; suite 111/111.
