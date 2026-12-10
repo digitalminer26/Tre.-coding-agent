@@ -1,3 +1,12 @@
+## 2026-12-09 — step-7 audit COMPLETE: 8 cycles, exit criteria met
+
+Eight cycles on the retention lane converged 2 blockers → clean:
+final cycle ember clean, qwen clean, haiku 2 minors (both
+adjudicated designed fail-closed behavior). ≤2 minors, zero
+above, all lenses present — exit bar met. Surface frozen under
+step-6 terms (56 pins enforce per commit). **NEXT:** G5 step 8
+(`deferral.ts`, GR-l/m/n) when the owner says go.
+
 ## 2026-12-09 — step-7 audit cycle 6: SF fixes (qwen clean)
 
 Ember 5 minors + haiku 2 minors, all fixed (bundleCarrier removal,

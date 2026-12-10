@@ -2577,3 +2577,30 @@ fail-closed behavior; operator removes the corrupt artifact —
 and door-arg throws are the typed RetentionError channel, the
 same contract as every sibling door). Qwen: clean. Suite 56/56.
 Cycle 8 (final) confirms post-fix state.
+
+## Step-7 audit COMPLETE (2026-12-09) — 8 cycles, exit criteria met
+
+Eight fresh-context read-only cycles (terra/muse-ember/qwen
+lenses; haiku substituted where the ChatGPT pool was
+rate-limited) on the retention lane. Severity converged
+monotonically: cycle 1 (2 blockers + majors) → cycle 4 (ember
+0 majors) → cycle 5 (ember 0 majors, qwen clean) → cycle 8
+FINAL: ember clean, qwen clean, haiku 2 minors — both
+adjudicated designed behavior (standing non-closing bytes
+refuse fail-closed with the ref kept; operator removes the
+corrupt artifact — never silently overwritten; door-arg faults
+throw the typed RetentionError channel every sibling door uses).
+Exit bar (≤2 minors, zero above, all lenses present) MET.
+Surface frozen under step-6 terms: suites enforce invariants
+per commit (retention 56 pins across SA/SB/SC/SD/SE series +
+real-git differential); reopening requires a verdict-relevant
+defect (wrong closure verdict on honest carriers, forged tip
+identity accepted, ref pruned without a durable verified
+archive) or a pinned-invariant regression. Accepted residuals
+(documented at their pins): retry records carry the original
+closure's ts/verifiedAt (domain-screened; tuple+count+sha bind
+prune safety); gateId:"" records are invisible to the same-gate
+scan by construction (never adopted/pruned-against); gitlinks
+behind faulted unexpanded subtrees refuse naming the hiding
+fault (fail-closed, diagnostic only); loadIsolated immutability
+is an adapter contract.
