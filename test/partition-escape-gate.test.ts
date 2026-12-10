@@ -469,3 +469,32 @@ test("GA-2: snapshot-core throwing getters refuse as bad-authorization verdicts 
   assert.equal(v.verdict, "refuse");
   if (v.verdict === "refuse") assert.equal(v.reason, "bad-authorization");
 });
+
+/* ============== cycle-2 audit pins (IA-1..IA-6) ============== */
+
+test("IA-1: lying entry-array length refuses unreadable-delta (guardedLength cross-checks own-keys)", () => {
+  const lie = new Proxy([{ kind: "modify", path: "etc/passwd" }], {
+    get(t, p) { if (p === "length") return 0; return Reflect.get(t, p); },
+  });
+  const v = gateTaskDelta(gateArgs({ delta: { classify: () => lie as never } }));
+  assert.equal(v.verdict, "refuse", "IA-1: length lie cannot hide entries");
+  if (v.verdict === "refuse") assert.equal(v.reason, "unreadable-delta");
+});
+
+test("IA-2: wrong-kind authorization carriers refuse bad-authorization at both doors", () => {
+  const a = auth(["src/a.ts"], "A051");
+  const wrongKind = { ...a, kind: "totally-other-kind" };
+  const v = gateTaskDelta(gateArgs({ authorization: wrongKind as never }));
+  assert.equal(v.verdict, "refuse");
+  if (v.verdict === "refuse") assert.equal(v.reason, "bad-authorization");
+  const m = checkMergeResultScope([{ kind: "modify", path: "src/a.ts" }], [wrongKind as never]);
+  assert.equal(m.confined, false, "IA-2: wrong-kind participant grants nothing at merge");
+});
+
+test("IA-4: snapshot catches convert unconditionally (no examination of caught values)", () => {
+  const hostile = { ...auth(["src/a.ts"], "A052") };
+  Object.defineProperty(hostile, "schema", { enumerable: true, configurable: true, get() { throw new Error("boom"); } });
+  const v = gateTaskDelta(gateArgs({ authorization: hostile as never }));
+  assert.equal(v.verdict, "refuse");
+  if (v.verdict === "refuse") assert.equal(v.reason, "bad-authorization");
+});

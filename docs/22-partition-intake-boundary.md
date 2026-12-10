@@ -2298,3 +2298,32 @@ MINOR residuals, orchestrator-reproduced + fixed:
 
 Suite: escape-gate 26/26, ingress 9/9... targeted 37/37 with GA
 pins. Full gate at commit.
+
+## Step-6 audit cycle 2 (2026-12-09, on `c853afe`) — IA-1..IA-6 fixed
+
+Fresh audit (rc=0 complete verdict): CA fixes verified closed in
+gateTaskDelta; same classes survived in the merge predicate and
+at the remaining bare reads. All fixed + pinned
+(escape-gate 26→30, ingress 9→11 targeted cells at commit):
+
+- **IA-1 (BLOCKER)**: merge predicate verified the live carrier
+  then re-read its scope (the CA-1 fork, one door over) —
+  snapshot-first now, mirroring gateTaskDelta.
+- **IA-2**: snapshot forced `kind:"dispatch-authorization"` —
+  wrong-kind carriers verified and gated. Kind read + checked
+  before verification at both doors.
+- **IA-3**: ingress clock read #2 threw into the race catch and
+  was misattributed to the producer — converted at the wrapper
+  read (flag-and-throw, mid-stream clock refusal).
+- **IA-4**: snapshot catches examined caught values
+  (`instanceof EscapeGateError`) to decide — unconditional
+  conversion now (provenance by construction).
+- **IA-5 (docs)**: FA-round suite arithmetic corrected
+  (26+11=37 at that HEAD).
+- **IA-6 (class completion)**: `guardedLength` cross-checks the
+  own-keys index count (a lying length is a well-formed number —
+  only the keys cross-check catches it); applied at every capture
+  site the cycle-1 round left bare (entries container, parents,
+  participants, merge delta).
+
+NEXT: cycle 3 on this HEAD.

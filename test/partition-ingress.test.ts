@@ -174,3 +174,15 @@ test("GA-1: wrapper converts producer rejections itself (forged errors never pas
   );
   assert.equal(ing.inFlight, 0);
 });
+
+test("IA-3: mid-stream clock throw converts typed at the wrapper (never attributed to the producer)", async () => {
+  let calls = 0;
+  const ing = new PartitionIngress({ now: () => { calls++; if (calls === 1) return 1000; throw new Error("clock-boom"); } });
+  async function* gen() { yield enc('{"a":'); yield enc("1}"); }
+  await assert.rejects(
+    ing.ingest(gen()),
+    (e: unknown) => e instanceof TypeError && /clock threw mid-stream/.test((e as Error).message),
+    "IA-3: second-read clock throw converts to the clock refusal, not producer-threw",
+  );
+  assert.equal(ing.inFlight, 0);
+});

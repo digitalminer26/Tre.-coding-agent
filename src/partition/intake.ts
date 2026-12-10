@@ -405,6 +405,7 @@ export class PartitionIngress {
       // intake's finally terminates the source).
       const deadline = started + this.#deadlineMs;
       let expiryFlag = false;
+      let clockFlag = false;
       const self = this;
       const bounded: AsyncIterable<Uint8Array> = {
         [Symbol.asyncIterator]() {
@@ -413,7 +414,15 @@ export class PartitionIngress {
           return {
             async next(): Promise<IteratorResult<Uint8Array>> {
               if (finished) return { done: true, value: undefined as unknown as Uint8Array };
-              const now2 = self.#now();
+              let now2: unknown;
+              let clockThrew = false;
+              try { now2 = self.#now(); } catch { clockThrew = true; }
+              if (clockThrew) {
+                finished = true;
+                try { void Promise.resolve(inner.return?.()).catch(() => {}); } catch { /* best-effort */ }
+                clockFlag = true;
+                throw new TypeError("partition intake: the injected clock threw mid-stream — refused fail-closed");
+              }
               if (typeof now2 !== "number" || !Number.isFinite(now2)) {
                 finished = true;
                 try { void Promise.resolve(inner.return?.()).catch(() => {}); } catch { /* best-effort */ }
@@ -473,6 +482,9 @@ export class PartitionIngress {
         // identified by shape). OUR deadline abort is distinguishable
         // by provenance: `expired` was set by this wrapper before
         // throwing, so the substitution is safe (we know WE threw).
+        if (clockFlag) {
+          throw new TypeError("partition intake: the injected clock threw mid-stream — refused fail-closed");
+        }
         if (expiryFlag) {
           throw new TypeError("partition intake: deadline exceeded — refused fail-closed");
         }

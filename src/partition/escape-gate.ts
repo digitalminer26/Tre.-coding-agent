@@ -192,7 +192,17 @@ function guardedLength(v: unknown): number | null {
   try {
     if (!Array.isArray(v)) return null;
     const n = v.length;
-    return typeof n === "number" && Number.isInteger(n) && n >= 0 ? n : null;
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 0) return null;
+    // IA-1 completion: a LYING length (0 while entries exist) is a
+    // well-formed number the guard above accepts — cross-check
+    // against the own-keys index count (a real array's length
+    // equals its dense index count; sparse arrays were already
+    // refused by the dense screens at their doors).
+    let idxCount = 0;
+    for (const k of Object.keys(v)) {
+      if (/^(0|[1-9][0-9]*)$/.test(k)) idxCount++;
+    }
+    return idxCount === n ? n : null;
   } catch {
     return null;
   }
@@ -307,11 +317,12 @@ export function gateTaskDelta(args: {
       scopeCopy.push(el);
     }
     authScopeSnap = scopeCopy;
-  } catch (e) {
-    if (e instanceof EscapeGateError) {
-      return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: e.message };
-    }
-    throw e;
+  } catch {
+    // IA-4: unconditional conversion — never examine the caught
+    // value to decide its fate (provenance by construction; the
+    // only thrower inside is readField's own typed refusal, whose
+    // constant message is safe to surface via a fresh error).
+    return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: "authorization carrier is unreadable (throwing getter)" };
   }
   // GA-2 (audit-fa): the remaining core reads join the guarded
   // snapshot try — a throwing getter here refuses as a
@@ -336,11 +347,19 @@ export function gateTaskDelta(args: {
       // gate disagreement). Include the snapshot value verbatim.
       ...(authTaskId !== undefined ? { taskId: authTaskId } : {}),
     } as unknown as DispatchAuthorizationRecord;
-  } catch (e) {
-    if (e instanceof EscapeGateError) {
-      return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: e.message };
-    }
-    throw e;
+  } catch {
+    // IA-4: unconditional conversion — never examine the caught
+    // value to decide its fate (provenance by construction; the
+    // only thrower inside is readField's own typed refusal, whose
+    // constant message is safe to surface via a fresh error).
+    return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: "authorization carrier is unreadable (throwing getter)" };
+  }
+  // IA-2: the FORCED kind in the snapshot must not launder a
+  // wrong-kind carrier — the live kind must BE dispatch-authorization
+  // (read once, compared; mismatch refuses before verification).
+  const liveKind = readField(authorization, "kind", "authorization");
+  if (liveKind !== "dispatch-authorization") {
+    return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: `authorization kind ${safeShow(liveKind)} is not "dispatch-authorization"` };
   }
   if (!verifyScopeDigest(authSnapCore)) {
     return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: "authorization scopeDigest does not verify" };
@@ -379,8 +398,10 @@ export function gateTaskDelta(args: {
   // refuses unreadable-delta instead of hiding entries or raw-throwing.
   const entries: unknown[] = [];
   {
-    let len: number;
-    try { len = entriesArr.length; } catch {
+    // IA-1: captured via guardedLength — a lying length (Proxy
+    // reporting shorter) must not hide entries from the scan.
+    const len = guardedLength(entriesArr);
+    if (len === null) {
       return { verdict: "refuse", reason: "unreadable-delta", paths: [], evidenceRef: "delta entry array length is unreadable" };
     }
     for (let i = 0; i < len; i++) {
@@ -587,6 +608,7 @@ export function checkMergeResultScope(
         scopeDigest: readField(a, "scopeDigest", "authorization") as string,
         ...(taskIdLocal !== undefined ? { taskId: taskIdLocal } : {}),
       } as unknown as DispatchAuthorizationRecord;
+      if (readField(a, "kind", "authorization") !== "dispatch-authorization") continue;
       if (!verifyScopeDigest(snapCore)) continue;
       verifiedScopes.push(copy);
     } catch {

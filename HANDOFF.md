@@ -51,6 +51,18 @@ constructor examined foreign errors), snapshot taskId omission
 
 **NEXT:** cycle 3 on this HEAD.
 
+## 2026-12-09 — step-6 audit cycle 2: IA-1..IA-6 fixed (snapshot-first everywhere)
+
+Fresh audit of `c853afe` (complete verdict): CA fixes verified
+closed in gateTaskDelta; residuals fixed by class (docs/22
+"Step-6 audit cycle 2"): merge predicate snapshot-first (IA-1
+BLOCKER mirror), kind checked before verify (IA-2), clock read#2
+conversion (IA-3), unconditional catch conversion (IA-4),
+length-lie cross-check in guardedLength (IA-6 class completion),
+docs counts (IA-5).
+
+**NEXT:** cycle 3 on this HEAD.
+
 ## 2026-12-09 — step-6 audit cycle 1: CA-1..CA-14 fixed (snapshot-first discipline)
 
 Fresh audit of `fb089e8`: the SA snapshot fixes had moved the
