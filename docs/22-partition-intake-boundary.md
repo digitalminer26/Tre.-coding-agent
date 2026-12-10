@@ -2688,3 +2688,11 @@ screened-once carrier); fold episode binding fails closed when
 the loop's episode is absent; non-object windowOf snapshots as
 malformed (never silent null — note ranges stay fail-closed via
 blocksClean). Pins TE-1/TE-2. Suite 108/108.
+
+## Step-8 audit cycle 4 (2026-12-09) — TF-1..TF-3 fixed
+
+Episode-less loops bind nowhere consistently (derive/append/fold
+agree: they never authorize; at append they freeze fail-closed);
+mixed-submission fold inputs derive deferred, never terminal;
+malformed carriers derive frozen even with an empty chain.
+Pins TF-1..TF-3. Suite 111/111 (step-1 + step-8).

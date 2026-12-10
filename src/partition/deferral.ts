@@ -851,13 +851,17 @@ export function deriveReceiptState(input: ReceiptFoldInput): ReceiptDerivedState
   }
   const chain = chainSnaps;
   // Terminal validation: outcome vocabulary + ACTIVE-tail citation.
+  // Homogeneous chain only (TF-2 above): a mixed fold derives
+  // deferred below and never believes the terminal.
+  const homogeneous = chain.length === 0 || chain.every((c) => c.submissionId === chain[0]!.submissionId
+    && c.receiptId === chain[0]!.receiptId && c.episodeId === chain[0]!.episodeId);
   let terminal: { outcome: "filed" | "refused"; waived: boolean } | null = null;
   if (terminalRaw !== null && terminalRaw !== undefined) {
     const outcome = snapField(terminalRaw, "outcome");
     const via = snapField(terminalRaw, "viaDeferralId");
     const waivedRaw = snapField(terminalRaw, "waived");
     if ((outcome === "filed" || outcome === "refused") && typeof via === "string"
-      && chain.length > 0) {
+      && chain.length > 0 && homogeneous) {
       const resolved = resolveChain(chain as unknown as DeferralChainEntry[], chain[0]!.submissionId, chain[0]!.receiptId);
       if (resolved.ok && resolved.tail.id === via) {
         terminal = { outcome, waived: waivedRaw === true };
@@ -883,7 +887,7 @@ export function deriveReceiptState(input: ReceiptFoldInput): ReceiptDerivedState
     && (loopSnaps ?? []).some((l) => l.id === d.loopRecordId
       && l.submissionId === chain[0]?.submissionId
       && l.receiptId === chain[0]?.receiptId
-      && (l.episodeId === null || l.episodeId === chain[0]?.episodeId)
+      && (l.episodeId !== null && l.episodeId === chain[0]?.episodeId)
       && activeGenIds.has(l.chainTipId)));
   if (terminal !== null) {
     return { state: "terminal", outcome: terminal.outcome, waived: terminal.waived };
@@ -891,7 +895,24 @@ export function deriveReceiptState(input: ReceiptFoldInput): ReceiptDerivedState
   if (waivedLoop !== undefined) {
     return { state: "terminal", outcome: "refused", waived: true };
   }
-  if (chain.length === 0) return { state: "open" };
+  if (chain.length === 0) {
+    // Malformed loop/disposition carriers fail CLOSED even with
+    // no chain (cycle-4 T4#3): unreadable freeze state derives
+    // deferred-frozen, never open-clean.
+    if (foldMalformed) {
+      return { state: "deferred", activeWindowCycle: null, recordsSinceReset: 0, frozen: true, frozenLoopId: null, settled: false };
+    }
+    return { state: "open" };
+  }
+  // Homogeneity (cycle-4 T4#2): every entry must belong to the
+  // ONE submission/receipt this fold adjudicates — a foreign
+  // member (or mixed episode) means the input is not this
+  // receipt's chain; derive deferred, never terminal.
+  if (chain.some((c) => c.submissionId !== chain[0]!.submissionId
+    || c.receiptId !== chain[0]!.receiptId
+    || c.episodeId !== chain[0]!.episodeId)) {
+    return { state: "deferred", activeWindowCycle: null, recordsSinceReset: chain.length, frozen: true, frozenLoopId: null, settled: false };
+  }
   const gens = segmentGenerations(chain as unknown as DeferralChainEntry[]);
   const active = gens[gens.length - 1]!;
   const activeIds = new Set(active.members.map((e) => e.id));
@@ -899,7 +920,7 @@ export function deriveReceiptState(input: ReceiptFoldInput): ReceiptDerivedState
   for (const loop of loopSnaps ?? []) {
     if (!activeIds.has(loop.chainTipId)) continue;
     if (loop.submissionId !== chain[0]?.submissionId || loop.receiptId !== chain[0]?.receiptId) continue;
-    if (loop.episodeId !== null && loop.episodeId !== chain[0]?.episodeId) continue;
+    if (loop.episodeId === null || loop.episodeId !== chain[0]?.episodeId) continue;
     if (!validDisps.some((d) => d.loopRecordId === loop.id)) frozenLoopId = loop.id;
   }
   if (foldMalformed && frozenLoopId === null && loopSnaps !== null && loopSnaps.length > 0) {
@@ -1036,8 +1057,17 @@ export function validateDeferralAppend(args: {
     for (const loop of loopSnaps) {
       if (!activeIds.has(loop.chainTipId)) continue;
       if (loop.submissionId !== cand.submissionId || loop.receiptId !== cand.receiptId) continue;
+      // Foreign-episode loops are not this chain's concern; an
+      // episode-LESS loop naming this tip freezes fail-closed
+      // (its binding is unknown — cycle-4 TF-1) and no valid
+      // disposition can discharge it (none binds to it).
       if (loop.episodeId !== null && loop.episodeId !== cand.episodeId) continue;
-      if (!validDisps.some((d) => d.loopRecordId === loop.id)) {
+      // Valid dispositions bind the loop's OWN episode (TC-1):
+      // an episode-less loop can never be discharged (no act
+      // binds to it) — it freezes fail-closed.
+      const discharged = loop.episodeId !== null
+        && validDisps.some((d) => d.loopRecordId === loop.id && d.episodeId === loop.episodeId);
+      if (!discharged) {
         return fail("frozen-chain");
       }
     }
@@ -1054,7 +1084,7 @@ export function validateDeferralAppend(args: {
       const loop = loopSnaps.find((l) => l.id === d.loopRecordId);
       if (loop === undefined || !activeIds2.has(loop.chainTipId)) continue;
       if (loop.submissionId !== cand.submissionId || loop.receiptId !== cand.receiptId) continue;
-      if (loop.episodeId !== null && loop.episodeId !== cand.episodeId) continue;
+      if (loop.episodeId === null || loop.episodeId !== cand.episodeId) continue;
       if (d.decision === "waive-receipt") return fail("terminal-receipt");
       if (d.decision === "close-terminal-outcome" && cand.deferralOf !== null) return fail("frozen-chain");
       if (d.decision === "grant-new-window" && cand.deferralOf !== null) return fail("frozen-chain");

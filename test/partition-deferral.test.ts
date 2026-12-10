@@ -728,6 +728,43 @@ test("TE-2: episode-less loop accepts no disposition in the fold (qwen3#2)", () 
   assert.equal(fold.refused.length, 1);
 });
 
+
+/* ============================ cycle-4 audit pins (TF-1..) ============================ */
+
+test("TF-1: episode-less loops bind NOWHERE (derive/append/fold agree) (T4#1/E4#1)", () => {
+  const epLessLoop = { id: "L", submissionId: SUB, chainTipId: "d3", limit: 4, receiptId: RCPT } as DeferralLoopEntry;
+  const waive = disp({ loopRecordId: "L", decision: "waive-receipt" });
+  const st = deriveReceiptState({ chain: chain3(), loops: [epLessLoop], dispositions: [waive], terminal: null });
+  assert.equal(st.state, "deferred", "episode-less loop waiver never terminalizes");
+  const fold = foldLoopDispositions({ loops: [epLessLoop], dispositions: [waive] });
+  assert.equal(fold.states[0]!.disposition, null, "fold agrees: episode-less loop counts no disposition");
+  const app = validateDeferralAppend({
+    candidate: entry({ id: "d4", deferralOf: "d3", windowOf: { cycle: 4, partitionId: null } }),
+    entries: chain3(), loops: [epLessLoop], dispositions: [waive],
+    receiptTerminal: false, maxConfirmingCycles: 10,
+  });
+  assert.equal(app.ok, false, "append agrees: episode-less loop semantics never admit");
+});
+
+test("TF-2: mixed-submission chain derives deferred, never terminal (T4#2)", () => {
+  const mixed = [
+    entry({ id: "d1", submissionId: SUB }),
+    entry({ id: "x1", submissionId: "sub-OTHER", receiptId: RCPT }),
+  ];
+  const st = deriveReceiptState({
+    chain: mixed, loops: [], dispositions: [],
+    terminal: { outcome: "filed", viaDeferralId: "d1" },
+  });
+  assert.equal(st.state, "deferred", "foreign member in the fold input is never believed clean");
+});
+
+test("TF-3: malformed carriers derive frozen even with an empty chain (T4#3)", () => {
+  const st = deriveReceiptState({ chain: [], loops: [{}] as never, dispositions: [], terminal: null });
+  assert.equal(st.state, "deferred");
+  if (st.state === "deferred") assert.equal(st.frozen, true);
+  assert.equal(blocksClean({ receipts: [{ submissionId: SUB, state: st }] }), true);
+});
+
 /* ============================ builders ============================ */
 
 test("builders: wire shapes are exact; loop record carries the cap limit", () => {

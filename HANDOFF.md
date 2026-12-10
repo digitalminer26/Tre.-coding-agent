@@ -1,3 +1,8 @@
+## 2026-12-09 — step-8 audit cycle 4: TF fixes (episode binding uniform)
+
+All cycle-4 classes fixed; pins TF-1..TF-3; suite 111/111.
+**NEXT:** cycle 5 audit.
+
 ## 2026-12-09 — step-8 audit cycle 3: TD fixes (predecessor windows, fold fail-closed, episode slots)
 
 All cycle-3 classes fixed; pins TD-1..TD-5; suite 106/106.
