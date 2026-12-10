@@ -1,3 +1,8 @@
+## 2026-12-09 — step-9 audit cycle 12: XN fixes (exit read)
+
+Per-import seam binding + member-spawn arm. Pins XN-1/XN-2;
+inventory 53/53. **NEXT:** final confirmatory read, then close.
+
 ## 2026-12-09 — step-9 audit cycle 11: XM fixes (confirmatory)
 
 Per-import seam binding + assembled convergence-verdict arm.

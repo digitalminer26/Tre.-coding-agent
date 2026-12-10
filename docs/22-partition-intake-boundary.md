@@ -2933,3 +2933,10 @@ Seam authority binds the S5LogLike named import's own specifier
 (cross-import borrowing authorizes nothing); assembled
 `convergence-verdict` kinds trip regardless of verdict value.
 Pins XM-1/XM-2. Inventory suite 51/51.
+
+## Step-9 audit cycle 12 (exit read) — XN fixes
+
+Per-import seam binding (local name must be the unaliased
+S5LogLike import resolving to the seam); member spawn calls
+trip while RegExp#exec stays lawful; blanker never blanks
+operative lines. Pins XN-1/XN-2. Inventory suite 53/53.

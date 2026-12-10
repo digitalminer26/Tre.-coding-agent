@@ -489,7 +489,7 @@ function assemblesTarget(code: string, target: string, requireAssembly = false):
 function blankWallPatternLiterals(code: string): string {
   return code.split("\n").map((line) => {
     const isPatternLine = /\.test\(|matchAll\(|RegExp|description\s*:|assemblesTarget\(|child_process|worker_threads/.test(line);
-    const isOperative = /require\s*\(|import\s*\(|spawn\s*\(|exec\w*\s*\(|fork\s*\(|new\s+Worker|mintExchange\s*\(|kind\s*:|\b\w+\s*=\s*["'`]/.test(line);
+    const isOperative = /require\s*\(|import\s*\(|new\s+Worker|mintExchange\s*\(|kind\s*:|\b\w+\s*=\s*["'`]/.test(line);
     if (!isPatternLine || isOperative) return line;
     // Pattern-definition line: blank only string/template literal
     // CONTENTS (operative code on the line survives — cycle-8 WJ-1:
@@ -590,10 +590,11 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
     check: (files) => {
       const violations: string[] = [];
       for (const f of files) {
-        const code = codeOnly(f.source);
+        const rawCode = codeOnly(f.source);
+        const code = (f.path === "inventory.ts" || f.path.endsWith("/partition/inventory.ts")) ? blankWallPatternLiterals(rawCode) : rawCode;
         // Spawn/merge arms (row o: no worker-spawn, no merge):
         // spawn-shaped calls and merge-shaped identifiers in code.
-        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|fork)\s*\(|\.fork\s*\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(/.test(code)) {
+        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|fork)\s*\(|\.fork\s*\(|\.spawn\s*\(|\.spawnSync\s*\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(/.test(code)) {
           violations.push(`${f.path}: spawn-shaped call`);
         }
         if (/\bmerge[A-Z]\w*\s*\(|\bdoMerge\b|\bgit\.merge\b|\bmerge\w*\s*\(|\bdoMerge\s*\(|\bgitMerge\s*\(|\brunMerge\s*\(|\bMerge\s*\(/.test(code)) {
@@ -652,7 +653,14 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // borrowed from an unrelated import in the same file.
         const namedSeamImport = (() => {
           for (const im of code.matchAll(/import\s+(?:type\s+)?\{([^}]*)\}\s+from\s*["']([^"']+)["']/g)) {
-            if (/\bS5LogLike\b/.test(im[1]!) && seamResolves(im[2]!)) return true;
+            // Local binding must be exactly `S5LogLike` (unaliased):
+            // `S5LogLike as Genuine` binds Genuine, not S5LogLike —
+            // a second evil S5LogLike import then shadows nothing.
+            const bindsLocal = im[1]!.split(",").some((part) => {
+              const t = part.trim().replace(/^type\s+/, "");
+              return t === "S5LogLike";
+            });
+            if (bindsLocal && seamResolves(im[2]!)) return true;
           }
           return false;
         })();
