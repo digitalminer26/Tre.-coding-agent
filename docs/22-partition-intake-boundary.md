@@ -2888,3 +2888,19 @@ tests, not code strings); regex walls remain heuristics against
 arbitrary obfuscation; reset-grant newWindowId has no wire field
 on the head to bind against. Pins WH-1..WH-6. Suite 33/33
 inventory; selfcheck PASS (15 rows, 98 vectors).
+
+## Step-9 audit cycle 6 close-out + confirmatory (2026-12-09) — WH fixes
+
+Seam authority: exact `/s5log.js|/snapshot.js` import tails (substring
+fake modules authorize nothing); receivers are scope-span-bound with
+shadow revocation (innermost declaration wins). Defining module:
+operative arms universal; only self-naming pattern-definition lines
+are blanked, and operative lines are never blanked. Fragment
+assembly detected at any split joint (concat/join/template) via
+assembled-target joining. Selfcheck: structural producer-table
+membership parsed from inventory.ts code, pinning-suite exact-name
+trace, reformat-tolerant scoped derivation. Totality: optional
+testSources enforce producer→pinning-suite trace; producer renaming
+fails. Residuals documented at their pins (vector-string census is
+table-level trace; regex walls remain heuristics against arbitrary
+obfuscation). Pins WH-1..WH-6. Inventory suite 39/39; selfcheck PASS.

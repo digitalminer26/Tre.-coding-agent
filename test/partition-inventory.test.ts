@@ -330,6 +330,62 @@ test("WH-6: totality fails when a declared producer is renamed away (E6#1/T6#3)"
   assert.equal(v.ok, false, "renamed producerModule must fail totality");
 });
 
+
+/* ============================ cycle-6 audit pins (WH/WI) ============================ */
+
+test("WH-1: seam authority exact-import + scope-sensitive receivers (T6#1)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `import type { S5LogLike } from './not-snapshot-evil.js'; function f(log: S5LogLike) { log.appendUnit(() => []); }` }]).length > 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `import type { S5LogLike } from './snapshot.js'; function f(log: S5LogLike) {} function g(log: Evil) { log.appendUnit(() => []); }` }]).length > 0);
+  assert.equal(eff.check([{ path: "x.ts", source: `import type { S5LogLike } from './snapshot.js'; function f(log: S5LogLike) { log.appendUnit(() => []); }` }]).length, 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `import type { S5LogLike } from './snapshot.js'; function f(log: S5LogLike) { const log: Evil = x; log.appendUnit(()=>[]); }` }]).length > 0,
+    "nested shadow declaration revokes seam binding");
+});
+
+test("WH-2: operative arms universal incl. defining module (T6#2)", () => {
+  const hits = checkNonGoalWalls([{ path: "inventory.ts", source: 'const x = {kind: "cycle-boundary"}; mintExchange(); spawn("w");' }]);
+  assert.ok(hits.some((h) => h.includes("boundary kind")), JSON.stringify(hits));
+  assert.ok(hits.some((h) => h.includes("P13")), JSON.stringify(hits));
+  assert.ok(hits.some((h) => h.includes("spawn")), JSON.stringify(hits));
+  const bnd = NON_GOAL_WALLS.find((w) => w.id === "gr-o-no-boundary-append")!;
+  assert.ok(bnd.check([{ path: "inventory.ts", source: "const k = 'cycle-boundary'; consume(k);" }]).length > 0);
+});
+
+test("WH-3: fragment assembly across split joints (E6#2)", () => {
+  const bnd = NON_GOAL_WALLS.find((w) => w.id === "gr-o-no-boundary-append")!;
+  for (const source of [
+    'const r={kind:"cycle"+"-boundary"};',
+    'const r={kind:"cycle-"+"boundary"};',
+    'const k="cycle-b"+"oundary"; const r={kind:k};',
+    'const r={kind:`cycle-${"boundary"}`};',
+    'const r={kind:["cycle","boundary"].join("")};',
+  ]) {
+    assert.ok(bnd.check([{ path: "x.ts", source }]).length > 0, source);
+  }
+});
+
+test("WH-4: worker offset split + verdict template/identifier (E6#7/#3)", () => {
+  const cp = NON_GOAL_WALLS.find((w) => w.id === "gr-o-no-child-process-import")!;
+  assert.ok(cp.check([{ path: "x.ts", source: 'import("wo"+"rker_threads");' }]).length > 0);
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: 'const v={verdict:`clean`};' }]).length > 0);
+  assert.ok(eff.check([{ path: "x.ts", source: 'const v={verdict: clean};' }]).length > 0);
+  assert.equal(eff.check([{ path: "x.ts", source: 'const v={verdict: myVerdict};' }]).length, 0);
+});
+
+test("WH-5: regex literal cannot hide appendUnit from stripper (E6#6)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: "const r=/\\/*/; log.appendUnit(()=>[]);" }]).length > 0);
+});
+
+test("WH-6: totality fails when a declared producer is renamed away (E6#1/T6#3)", () => {
+  const sources = partitionSources();
+  const renamed = sources.map((f) => f.path === "scope.ts" ? { path: "canon.ts", source: f.source } : f);
+  const intakeSrc = { path: "findings/intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
+  const v = checkG5Totality({ partitionSources: renamed, extraSources: [intakeSrc] });
+  assert.equal(v.ok, false, "renamed producerModule must fail totality");
+});
+
 test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
   const intakeSrc = { path: "findings/intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
   const testSources = readdirSync(path.join(process.cwd(), "test")).filter((f) => f.endsWith(".test.ts")).map((f) => ({ path: f, source: readFileSync(path.join(process.cwd(), "test", f), "utf8") }));

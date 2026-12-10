@@ -1,3 +1,11 @@
+## 2026-12-09 — step-9 audit cycles 6-7 close-out: WH fixes (seam scope, universal walls, structural trace)
+
+All cycle-6 opens addressed (exact seam imports, span-bound receivers
+with shadow revocation, universal operative arms, assembled-target
+fragment detection, structural producer trace). Pins WH-1..WH-6;
+inventory 39/39; selfcheck PASS. **NEXT:** confirmatory read on this
+HEAD, then step-9 close-out judgment.
+
 ## 2026-12-09 — step-9 audit cycle 6 close-out: WH fixes (seam scope, universal operative walls, structural trace)
 
 All immediate cycle-6 opens addressed in code (WH-1 seam exactness/scoping,

@@ -417,9 +417,23 @@ function computeSeamSpans(codeNoStrings: string): { start: number; end: number; 
     }
     return best;
   };
+  const shadowed = new Map<string, number>(); // pos -> shadowed (later non-seam decl of same name in nested span)
+  for (let i = 0; i < codeNoStrings.length; i++) {
+    // (shadow detection below in decl scan)
+    void i;
+  }
   for (const d of filtered) {
     const sp = innermost(d.pos) ?? fileSpan;
     sp.names.add(d.name);
+  }
+  // Shadow pass: any `name: <NonSeamType>` or `const name: <Other>` declaration
+  // for a seam-bound name inside a span removes it from that span.
+  for (const sp of [...spans, fileSpan]) {
+    const slice = codeNoStrings.slice(sp.start, sp.end + 1);
+    for (const m of slice.matchAll(/(?:^|[\n{(,;])\s*(?:readonly\s+|private\s+|public\s+)?([A-Za-z_$][\w$]*)\s*:\s*(?!S5LogLike\b)([A-Za-z_$][\w$<>\[\], ]*)|\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*:\s*(?!S5LogLike\b)([A-Za-z_$][\w$<>\[\], ]*)/g)) {
+      const shadowName = m[1] ?? m[3];
+      if (shadowName && sp.names.has(shadowName)) sp.names.delete(shadowName);
+    }
   }
   for (const sp of [...spans, fileSpan]) {
     const slice = codeNoStrings.slice(sp.start, sp.end + 1);
@@ -474,7 +488,7 @@ function assemblesTarget(code: string, target: string, requireAssembly = false):
  * pattern-definition lines; blank string/template literals on them. */
 function blankWallPatternLiterals(code: string): string {
   return code.split("\n").map((line) => {
-    const isPatternLine = /\.test\(|matchAll\(|RegExp|description\s*:|assemblesTarget\(|child_process|worker_threads|cycle-boundary/.test(line);
+    const isPatternLine = /\.test\(|matchAll\(|RegExp|description\s*:|assemblesTarget\(|child_process|worker_threads/.test(line);
     const isOperative = /require\s*\(|import\s*\(|spawn\s*\(|exec\w*\s*\(|fork\s*\(|new\s+Worker|mintExchange\s*\(|kind\s*:/.test(line);
     if (!isPatternLine || isOperative) return line;
     // Pattern-definition line: blank it wholesale (wording placeholders
@@ -589,7 +603,8 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // Verdict CONSTRUCTION literals only (cycle-5 VG-2
         // adjudicated): the shipped `boundaryVerdict` PREDICATE
         // (escapes.ts, GR-i) is a door, not a verdict append.
-        if (/verdict\s*:\s*[`"'](?:clean|unclean)[`"']|\[\s*["'`]verdict["'`]\s*\]\s*[:=]\s*[`"'](?:clean|unclean)[`"']/.test(code)) {
+        const verdictLit = /verdict\s*:\s*([`"'A-Za-z_$][^,;\n}]*)/.exec(code);
+        if (verdictLit !== null && /clean|unclean/i.test(verdictLit[1]!)) {
           violations.push(`${f.path}: boundary verdict construction`);
         }
         // Seam evidence must be a TYPE import of S5LogLike — a
@@ -608,8 +623,10 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // ./not-snapshot-evil.js authorize nothing.
         const seamImportOk = /from\s*["'](?:[^"']*\/)?(?:s5log|snapshot)\.js["']/.test(code)
           && !/from\s*["'][^"']*not-[^"']*["']/.test(code);
-        const hasRealSeam = (seamImportOk && /\bS5LogLike\b/.test(code))
-          || /interface\s+S5LogLike\b/.test(code);
+        const namedSeamImport = /import\s+(?:type\s+)?\{[^}]*\bS5LogLike\b[^}]*\}\s+from\s*["'](?:[^"']*\/)?(?:s5log|snapshot)\.js["']/.test(code);
+        const localSeamDefined = /interface\s+S5LogLike\b/.test(code);
+        const seamAliasShadow = /type\s+S5LogLike\s*=/.test(code);
+        const hasRealSeam = !seamAliasShadow && (namedSeamImport || localSeamDefined);
         // Scope-sensitive receiver collection: split code into
         // brace-delimited scopes by tracking function/block spans.
         // A receiver name is seam-bound only inside the span where
@@ -642,7 +659,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         const bareRe = /(?:^|[^\w.])appendUnit\s*\(/g;
         let bm: RegExpExecArray | null;
         while ((bm = bareRe.exec(codeNoStrings)) !== null) {
-          if (!isDefining && !isSeamReceiverAt("appendUnit", bm.index)) {
+          if (!isSeamReceiverAt("appendUnit", bm.index)) {
             violations.push(`${f.path}: bare appendUnit call`);
           }
         }
@@ -652,7 +669,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         for (const m of codeNoStrings.matchAll(/appendUnit\.call\s*\(\s*([A-Za-z_$][\w$]*)/g)) {
           if (!isSeamReceiverAt(m[1]!, m.index)) violations.push(`${f.path}: appendUnit.call on non-seam receiver ${m[1]}`);
         }
-        if (/\[\s*["']appendUnit["']\s*\]\s*\(/.test(code)) {
+        if (/\[\s*["'`]appendUnit["'`]\s*\]\s*\(/.test(code)) {
           violations.push(`${f.path}: bracket appendUnit access`);
         }
         void hasSeamImport;
