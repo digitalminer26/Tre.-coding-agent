@@ -1,3 +1,18 @@
+## 2026-12-10 — step-9 confirmatory cycle 5 on 4456c8a: FINDINGS (F1–F2) fixed; 5-cycle budget spent
+
+Fresh terra read: 2 MAJORs, both reproduced locally.
+- F1: optional bracket invocation `adapter['execSync']?.('x')`
+  (and execFileSync) bypassed the wall — direct arms accept `?.`.
+- F2: a sibling function writing the shared evidenced binding
+  (`function f(){ r = adapter; }`) evaded revocation — the
+  reassignment scan now covers every containing span's own text
+  plus the whole-file assignment window before the call.
+Pins ZI-1/ZI-2; inventory+retention 142/142; selfcheck PASS.
+**Budget spent (cycles 1–5).** Every cycle's findings were
+reproduced and fixed locally; no cycle returned CLEAN within
+budget. **NEXT:** one fresh confirmatory read on this HEAD
+(beyond budget) before step-9 close-out judgment.
+
 ## 2026-12-10 — step-9 confirmatory cycle 4 on ef9b491: FINDINGS (F1–F2) fixed
 
 Fresh terra read: 2 MAJORs, both reproduced locally.

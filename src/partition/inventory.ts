@@ -655,7 +655,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
           .replace(/`([^`]*)`/g, (_whole, tpl: string) => "`" + tpl.replace(/\$\{([^{}]*)\}/g, (_m: string, expr: string) => expr) + "`");
         // Spawn/merge arms (row o: no worker-spawn, no merge):
         // spawn-shaped calls and merge-shaped identifiers in code.
-        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|fork)\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)\s*(?:\?\.)?\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)(?:\?\.|\.)(?:call|apply)\s*\(|\.(?:exec)\s*(?:\?\.)\s*\(|\.(?:exec)(?:\?\.|\.)(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\]\s*\(|\[\s*["'`]exec["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]exec["'`]\s*\]\s*\(|\[\s*["'`]fork["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]fork["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execSync["'`]\s*\]\s*\(|\[\s*["'`]execFileSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execFileSync["'`]\s*\]\s*\(|\[\s*["'`]spawnSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawnSync["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]execFile["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execFile["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]spawn["'`]\s*\]\s*\?\.\(|\[\s*["'`]exec["'`]\s*\]\s*\?\.\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(/.test(code)
+        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|fork)\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)\s*(?:\?\.)?\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)(?:\?\.|\.)(?:call|apply)\s*\(|\.(?:exec)\s*(?:\?\.)\s*\(|\.(?:exec)(?:\?\.|\.)(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\]\s*\(|\[\s*["'`]exec["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]exec["'`]\s*\]\s*\(|\[\s*["'`]fork["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]fork["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execSync["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execFileSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execFileSync["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]spawnSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawnSync["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]execFile["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execFile["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]spawn["'`]\s*\]\s*\?\.\(|\[\s*["'`]exec["'`]\s*\]\s*\?\.\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(/.test(code)
           || assemblesComputedCall(code, ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"])
           || Array.from(codeNoStrings.matchAll(/([A-Za-z_$][\w$]*)\.exec\s*\(/g)).some((mm) => {
             const recv = mm[1]!;
@@ -763,10 +763,26 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
             // span's own text. `esc = /lit/` and `esc = new RegExp`
             // re-evidence instead.
             {
-              const inner19 = containing19[0];
-              if (inner19 !== undefined) {
-                const text19 = spanTextOwn19(inner19);
-                const head19 = text19.slice(0, Math.min(text19.length, callPos - inner19.start + 1));
+              // Scan EVERY containing span's own text (cycle-24
+              // confirmatory F2): a sibling function that writes the
+              // shared outer binding (`function f(){ r = adapter; }`)
+              // can replace the evidenced value before the call's
+              // span runs — revoke on any non-evidenced write found
+              // in any containing span before the call position.
+              const whole19 = codeNoStrings;
+              const assignWindow19 = whole19.slice(0, callPos + 1);
+              const assignResWhole19 = new RegExp(`(?<![\\w$.])${esc}\\s*=(?![=>])\\s*([^;\\n]*)`, "g");
+              {
+                let amW19: RegExpExecArray | null;
+                while ((amW19 = assignResWhole19.exec(assignWindow19)) !== null) {
+                  const rhsW19 = amW19[1] ?? "";
+                  if (/^\s*(?:new\s+RegExp\b|\/)/.test(rhsW19)) continue;
+                  if (!/^\s*(?:new\s+RegExp\b|\/|RegExp\b)/.test(rhsW19)) return true;
+                }
+              }
+              for (const scan19 of containing19) {
+                const text19 = spanTextOwn19(scan19);
+                const head19 = text19.slice(0, Math.min(text19.length, callPos - scan19.start + 1));
                 const assignRes19 = new RegExp(`(?<![\\w$.])${esc}\\s*=(?![=>])\\s*([^;\\n]*)`, "g");
                 let am19: RegExpExecArray | null;
                 while ((am19 = assignRes19.exec(head19)) !== null) {

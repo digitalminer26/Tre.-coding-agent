@@ -3038,3 +3038,13 @@ accept optional invocation; for-of RegExp evidence requires every
 iterable element to be regex-evidenced (mixed iterables trip). Pins
 ZH-1/ZH-2. Inventory+retention 140/140; selfcheck PASS. **NEXT:**
 confirmatory cycle 5.
+
+## Step-9 audit cycle 24 (confirmatory cycle 5) — ZI fixes (F1–F2); budget spent
+
+Fresh terra read on `4456c8a`: optional bracket invocation accepts
+`?.` for execSync/execFileSync; reassignment revocation scans every
+containing span plus the whole-file window (sibling writes to a
+shared binding revoke). Pins ZI-1/ZI-2. Inventory+retention
+142/142; selfcheck PASS. The 5-cycle budget is spent with every
+round's findings fixed locally but no CLEAN verdict landed;
+close-out requires one fresh read on this HEAD.
