@@ -684,6 +684,21 @@ test("ZG-3: shorthand verdict vocabulary matches the explicit-property arm (F3)"
   }
 });
 
+/* ============================ cycle-23 confirmatory pins (ZH-1..) ============================ */
+
+test("ZH-1: bracket .call/.apply and assembled optional invocation trip (F1)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `adapter['execSync'].call(null, 'x')` }]).length > 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `adapter['execFile'].call(null,'x')` }]).length > 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `adapter['sp'+'awn']?.('x')` }]).length > 0);
+});
+
+test("ZH-2: for-of evidence requires every iterable element to be a regex (F2)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `const xs = [adapter, new RegExp('x')]; for (const x of xs) { x.exec('ls'); }` }]).length > 0);
+  assert.equal(eff.check([{ path: "x.ts", source: `const xs = [new RegExp('x')]; for (const x of xs) { x.exec('ls'); }` }]).length, 0);
+});
+
 test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
   const intakeSrc = { path: "findings/intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
   const testSources = readdirSync(path.join(process.cwd(), "test")).filter((f) => f.endsWith(".test.ts")).map((f) => ({ path: f, source: readFileSync(path.join(process.cwd(), "test", f), "utf8") }));

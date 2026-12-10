@@ -528,7 +528,7 @@ function assemblesComputedCall(code: string, targets: readonly string[]): boolea
         // full continuation, bounded only by the next literal.
         const tailEnd = lits[j + 1] !== undefined ? lits[j + 1]!.index : code.length;
         const after = code.slice(lits[j]!.end, tailEnd);
-        if (/^\s*\]\s*(?:\(\s*|\??\.\s*(?:call|apply)\s*\()/.test(after)) return true;
+        if (/^\s*\]\s*(?:\(\s*|\?\.\s*\(|\??\.\s*(?:call|apply)\s*\()/.test(after)) return true;
       }
       if (!targets.some((t) => t.startsWith(joined))) break;
       if (lits[j + 1] !== undefined && !/^\s*(\+|\$\{)/.test(code.slice(lits[j]!.end, lits[j + 1]!.index))) break;
@@ -655,7 +655,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
           .replace(/`([^`]*)`/g, (_whole, tpl: string) => "`" + tpl.replace(/\$\{([^{}]*)\}/g, (_m: string, expr: string) => expr) + "`");
         // Spawn/merge arms (row o: no worker-spawn, no merge):
         // spawn-shaped calls and merge-shaped identifiers in code.
-        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|fork)\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)\s*(?:\?\.)?\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)(?:\?\.|\.)(?:call|apply)\s*\(|\.(?:exec)\s*(?:\?\.)\s*\(|\.(?:exec)(?:\?\.|\.)(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\]\s*\(|\[\s*["'`]exec["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]exec["'`]\s*\]\s*\(|\[\s*["'`]fork["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]fork["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execSync["'`]\s*\]\s*\(|\[\s*["'`]execFileSync["'`]\s*\]\s*\(|\[\s*["'`]spawnSync["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]execFile["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]spawn["'`]\s*\]\s*\?\.\(|\[\s*["'`]exec["'`]\s*\]\s*\?\.\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(/.test(code)
+        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|fork)\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)\s*(?:\?\.)?\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)(?:\?\.|\.)(?:call|apply)\s*\(|\.(?:exec)\s*(?:\?\.)\s*\(|\.(?:exec)(?:\?\.|\.)(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\]\s*\(|\[\s*["'`]exec["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]exec["'`]\s*\]\s*\(|\[\s*["'`]fork["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]fork["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execSync["'`]\s*\]\s*\(|\[\s*["'`]execFileSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execFileSync["'`]\s*\]\s*\(|\[\s*["'`]spawnSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawnSync["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]execFile["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execFile["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]spawn["'`]\s*\]\s*\?\.\(|\[\s*["'`]exec["'`]\s*\]\s*\?\.\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(/.test(code)
           || assemblesComputedCall(code, ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"])
           || Array.from(codeNoStrings.matchAll(/([A-Za-z_$][\w$]*)\.exec\s*\(/g)).some((mm) => {
             const recv = mm[1]!;
@@ -737,7 +737,12 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
               const fm19 = new RegExp(`\\bfor\\s*\\(\\s*(?:const|let|var)\\s+${esc}\\b[^)]*\\bof\\s+([A-Za-z_$][\\w$]*)`).exec(head19);
               if (fm19 !== null) {
                 const iterName19 = fm19[1]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-                if (new RegExp(`\\b(?:const|let|var)\\s+${iterName19}\\b[^;]*(?:RegExp|/[^/\\n]*/)`).test(head19)) return true;
+                const arrM19 = new RegExp(`\\b(?:const|let|var)\\s+${iterName19}\\s*(?::[^=;\\n]*)?=\\s*\\[([^\\]]*)\\]`).exec(head19);
+                if (arrM19 !== null) {
+                  const elems19 = (arrM19[1] ?? "").split(",").map((e19) => e19.trim()).filter((e19) => e19 !== "");
+                  const allRe19 = elems19.every((e19) => e19.startsWith("/") || e19.startsWith("new RegExp") || e19.startsWith("new  RegExp"));
+                  if (elems19.length > 0 && allRe19) return true;
+                }
               }
               return false;
             };

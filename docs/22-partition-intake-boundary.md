@@ -3029,3 +3029,12 @@ revoked by reassignment to a non-evidenced value (regex-literal and
 same closed vocabulary as the explicit-property arm. Pins
 ZG-1..ZG-3. Inventory+retention 138/138; selfcheck PASS. **NEXT:**
 confirmatory cycle 4.
+
+## Step-9 audit cycle 23 (confirmatory cycle 4) — ZH fixes (F1–F2)
+
+Fresh terra read on `ef9b491`: every direct bracket effect name now
+accepts `.call`/`.apply` continuations, and assembled computed keys
+accept optional invocation; for-of RegExp evidence requires every
+iterable element to be regex-evidenced (mixed iterables trip). Pins
+ZH-1/ZH-2. Inventory+retention 140/140; selfcheck PASS. **NEXT:**
+confirmatory cycle 5.

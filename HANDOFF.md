@@ -1,3 +1,17 @@
+## 2026-12-10 — step-9 confirmatory cycle 4 on ef9b491: FINDINGS (F1–F2) fixed
+
+Fresh terra read: 2 MAJORs, both reproduced locally.
+- F1: bracket `.call` on execSync/execFile/spawnSync/execFileSync
+  and assembled optional invocation (`['sp'+'awn']?.(...)`)
+  bypassed the wall — call/apply continuations now cover every
+  direct bracket name; the assembled continuation accepts `?.(`.
+- F2: for-of evidence accepted any iterable initializer mentioning
+  RegExp (mixed `[adapter, new RegExp(...)]` exempted the adapter)
+  — evidence now requires EVERY element to be a regex literal or
+  `new RegExp` construction.
+Pins ZH-1/ZH-2; inventory+retention 140/140; selfcheck PASS.
+**NEXT:** confirmatory cycle 5 (final budgeted read).
+
 ## 2026-12-10 — step-9 confirmatory cycle 3 on 428378d: FINDINGS (F1–F3) fixed
 
 Fresh terra read: 3 MAJORs, all reproduced locally.
