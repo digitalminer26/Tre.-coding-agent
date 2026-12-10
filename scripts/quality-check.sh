@@ -256,7 +256,12 @@ fi
 #    The derivation lives in scripts/g5-gr-selfcheck.mjs (register-
 #    derived from the mapping, empty derivation fails closed).
 GR11_STATUS=0
-if [ -f "$ROOT/scripts/g5-gr-selfcheck.mjs" ]; then
+if [ ! -f "$ROOT/scripts/g5-gr-selfcheck.mjs" ]; then
+  # Missing selfcheck script FAILS check 11 (cycle-1 UA-7): the
+  # hard-enforced gate must never silently skip.
+  GR11_STATUS=1
+  echo "quality-check: check 11 FAILED — scripts/g5-gr-selfcheck.mjs is MISSING (hard-enforced gate cannot skip)" >&2
+elif true; then
   if ! node "$ROOT/scripts/g5-gr-selfcheck.mjs" "$ROOT" >/dev/null 2>&1; then
     GR11_STATUS=1
     echo "quality-check: check 11 FAILED — G5 GR coverage gaps (see scripts/g5-gr-selfcheck.mjs)" >&2

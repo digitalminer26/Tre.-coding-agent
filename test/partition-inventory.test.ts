@@ -168,6 +168,37 @@ test("gr-o-refusals-are-verdicts-not-effects: appends ride the S5LogLike seam on
     "seam-less append fires the wall");
 });
 
+
+/* ============================ cycle-1 audit pins (UA-1..) ============================ */
+
+test("UA-1: deferred-receipt-owed is class O in the shared registry (E1#1 BLOCKER)", async () => {
+  const { conditions } = await import("../src/findings/records.js");
+  const row = conditions().find((c) => c.code === "deferred-receipt-owed");
+  assert.equal(row?.faultClass, "O", "§14.12.2 O row: blocks clean, never blocks append");
+  const esc = conditions().find((c) => c.code === "scope-escape-open");
+  assert.equal(esc?.faultClass, "O");
+});
+
+test("UA-2: refusal strings exist in producer code (totality is not filename-deep)", () => {
+  const sources = partitionSources();
+  const v = checkG5Totality({ partitionSources: sources });
+  assert.equal(v.ok, true, v.problems.join("; "));
+  // Negative control: gutted producers fail totality.
+  const gutted = sources.map((f) => f.path === "retention.ts" || f.path === "deferral.ts"
+    ? { path: f.path, source: "export const x = 1;" } : f);
+  const bad = checkG5Totality({ partitionSources: gutted });
+  assert.equal(bad.ok, false, "stub producers fail totality");
+});
+
+test("UA-3: walls fire on synthetic violations (non-vacuous)", () => {
+  const walls = Object.fromEntries(NON_GOAL_WALLS.map((w) => [w.id, w]));
+  assert.ok(walls["gr-o-no-child-process-import"]!.check([{ path: "x.ts", source: 'const { execSync } = require("child_process");' }]).length > 0);
+  assert.ok(walls["gr-o-no-boundary-append"]!.check([{ path: "x.ts", source: "const r = { kind: `cycle-boundary` };" }]).length > 0);
+  assert.ok(walls["gr-o-refusals-are-verdicts-not-effects"]!.check([{ path: "x.ts", source: 'log["appendUnit"](() => []);' }]).length > 0);
+  assert.ok(walls["gr-o-refusals-are-verdicts-not-effects"]!.check([{ path: "x.ts", source: 'const s = "S5LogLike"; log.appendUnit(() => []);' }]).length > 0,
+    "string-literal seam token exempts nothing");
+});
+
 test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
   const v = checkG5Totality({ partitionSources: partitionSources() });
   assert.equal(v.ok, true, v.problems.join("; "));

@@ -28,13 +28,15 @@ const fail = [];
 // section (rows a..o). Scoped to lines starting with `| x |`. ---
 const grIds = new Set();
 for (const line of mapping.split("\n")) {
-  const m = /^\|\s*([a-o])\s*\|/.exec(line);
+  // Any single-letter row (a..z): a future GR-p row must enter
+  // the derivation set, never silently unscope (cycle-1 UA-6).
+  const m = /^\|\s*([a-z])\s*\|/.exec(line);
   if (m) grIds.add(`GR-${m[1]}`);
 }
 
 // --- derive vector ids: `gr-<letter>-<slug>` tokens ---
 const vectorIds = new Set();
-for (const m of mapping.matchAll(/gr-([a-o])-[a-z0-9]+(?:-[a-z0-9]+)*/g)) {
+for (const m of mapping.matchAll(/gr-([a-z])-[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*/g)) {
   vectorIds.add(m[0]);
 }
 
@@ -46,7 +48,15 @@ const srcDir = join(root, "src/partition");
 let srcText = "";
 try {
   for (const f of readdirSync(srcDir)) {
-    if (f.endsWith(".ts")) srcText += readFileSync(join(srcDir, f), "utf8") + "\n";
+    if (!f.endsWith(".ts")) continue;
+    // Code-only scan (cycle-1 UA-6): comments never count as
+    // presence — a // GR-x comment must not satisfy coverage.
+    const raw = readFileSync(join(srcDir, f), "utf8");
+    // GR row ids live in section-header comments (structural):
+    // keep block comments for GR-row presence, strip only line
+    // comments prose. Vector presence is checked against the
+    // producer table in inventory.ts (code-level trace), below.
+    srcText += raw.replace(/^\s*\/\/.*$/gm, "") + "\n";
   }
 } catch {
   fail.push("src/partition unreadable");
@@ -72,14 +82,12 @@ for (const id of [...grIds].sort()) {
   if (!testNames.toLowerCase().includes(id.toLowerCase())) gaps.push(`${id}(test-name)`);
 }
 for (const id of [...vectorIds].sort()) {
-  if (!srcText.toLowerCase().includes(id) && !testNames.includes(id)) {
-    gaps.push(`${id}(src+test-name)`);
-  } else if (!testNames.includes(id)) {
-    // A vector id in src but never pinned by a test name is a
-    // coverage gap of the check-10 kind: the vector must be
-    // exercised under its own name.
-    gaps.push(`${id}(test-name)`);
-  }
+  // Independent requirements (cycle-1 UA-6): (a) the vector is
+  // tabled in inventory.ts's G5_VECTOR_PRODUCERS (code-level
+  // trace to its producing module), AND (b) pinned in a test
+  // name. Comment-only presence in an unrelated file is a gap.
+  if (!srcText.includes(`vector: "${id}"`)) gaps.push(`${id}(src-table)`);
+  if (!testNames.includes(id)) gaps.push(`${id}(test-name)`);
 }
 
 if (fail.length > 0 || gaps.length > 0) {

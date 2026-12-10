@@ -1,3 +1,11 @@
+## 2026-12-09 — step-9 audit cycle 1: UA fixes (class-O blocker, selfcheck/wall hardening)
+
+deferred-receipt-owed corrected B→O (§14.12.2 O row); selfcheck
+derivation + presence hardened; walls de-bypassed; registration
+loud; refusal table honest + string-in-producer totality; check
+11 fail-closed on missing script. Pins UA-1..UA-3.
+**NEXT:** cycle 2 audit.
+
 ## 2026-12-09 — G5 step 9 landed: inventory.ts + GR-o walls + check 11 hard-enforced
 
 The two §14.14 conditions registered in the shared registry;

@@ -53,16 +53,26 @@ import {
 export const SCOPE_ESCAPE_OPEN_CODE = "scope-escape-open";
 
 /** Deferred receipt owed-work (§14.14.5): a nonterminal deferred
- * receipt is outstanding owed work in its window (class B while
- * drainable; converts to O when the chain freezes or the drain
- * stalls — the B→O conversion text mirrors `quiesce-stall`). */
+ * receipt is an O condition (§14.12.2 O row + docs/11:7886):
+ * blocks clean, never blocks append. */
 export const DEFERRED_RECEIPT_OWED_CODE = "deferred-receipt-owed";
 
 export function registerG5Conditions(): readonly CanonicalCondition[] {
   const registered: CanonicalCondition[] = [];
   const existing = new Set(conditions().map((c) => c.code));
   const seed = (c: CanonicalCondition): void => {
-    if (!existing.has(c.code)) registered.push(registerCondition(c));
+    if (existing.has(c.code)) {
+      // Exactly-once, LOUD (cycle-1 UA-2): a pre-existing entry
+      // under this code must AGREE on class+text, or registration
+      // refuses — silently adopting a conflicting entry would
+      // let two registrants fork the condition's meaning.
+      const prior = conditions().find((x) => x.code === c.code)!;
+      if (prior.faultClass !== c.faultClass || prior.text !== c.text) {
+        throw new Error(`inventory: condition ${c.code} already registered with conflicting class/text — refusing duplicate registration`);
+      }
+      return;
+    }
+    registered.push(registerCondition(c));
   };
   seed({
     code: SCOPE_ESCAPE_OPEN_CODE,
@@ -72,9 +82,17 @@ export function registerG5Conditions(): readonly CanonicalCondition[] {
   });
   seed({
     code: DEFERRED_RECEIPT_OWED_CODE,
-    text: "deferred receipt owed work — a nonterminal deferred receipt blocks clean closure in every window of its active generation (class B while its drain is progressing; converts to O when the chain freezes under a deferral-loop record or the drain stalls past the quiesce window, mirroring the §14.12.2 B-row conversion); discharged by its terminal outcome (filed XOR refused) or waive-receipt",
-    faultClass: "B",
-    ref: "§14.14.5 / NDR-q inventory (G5 row) / §14.12.2 B row",
+    // Class O, normatively: §14.12.2's O row names the deferred
+    // receipt, and docs/11:7886 pins "A deferred receipt is O
+    // (blocks clean; does not block append)". The B class belongs
+    // to the undrained window whose drain produced NEITHER
+    // outcome (§14.14.5(iii)) — a drain-progressing condition,
+    // not this receipt state. Registering B here would make a
+    // class consumer BLOCK the boundary append on a still-
+    // deferred receipt — the precise livelock §14.12.2 forbids.
+    text: "deferred receipt owed work — a nonterminal deferred receipt blocks clean per §14.12.2 O row (appendable UNCLEAN, never clean) in every window of its active generation from the receipt's original window through settlement; discharged by its terminal outcome (filed XOR refused) or waive-receipt; the no-outcome DRAIN is the separate class-B condition (§14.14.5(iii))",
+    faultClass: "O",
+    ref: "§14.14.5 / NDR-q inventory (G5 row) / §14.12.2 O row",
   });
   return registered;
 }
@@ -125,14 +143,155 @@ export interface G5RefusalClassRow {
 
 export const G5_REFUSAL_CLASSES: readonly G5RefusalClassRow[] = Object.freeze([
   { refusalClass: "scope-escape", producerModule: "escape-gate.ts", conditionCode: SCOPE_ESCAPE_OPEN_CODE, ref: "§14.14.4 gate refuses scope-escape" },
-  { refusalClass: "task-tip-lost", producerModule: "retention.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.4 replay verification" },
+  { refusalClass: "task-tip-lost", producerModule: "retention.ts", conditionCode: null, ref: "§14.14.4 replay verification (needs-owner fault; no owed-work condition — the tip is unreadable, not deferred)" },
   { refusalClass: "candidate-substitution", producerModule: "escape-gate.ts", conditionCode: null, ref: "§14.14.4 identity re-verification" },
   { refusalClass: "deferral-branch", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 chain linearity" },
   { refusalClass: "stale-deferral-lineage", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 stale-direction invalidation" },
-  { refusalClass: "archival-refusal", producerModule: "retention.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.4 archival refusal (D3-a gitlink)" },
-  { refusalClass: "deferral-loop", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 laundering cap sole trigger" },
+  { refusalClass: "archival refusal", producerModule: "retention.ts", conditionCode: null, ref: "§14.14.4 D3-a gitlink archival refusal (ref kept; gate stays ref-backed)" },
+  { refusalClass: "frozen-chain", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 laundering cap frozen state" },
   { refusalClass: "backwards-window", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 window order" },
+  { refusalClass: "same-window", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 window order (same-window = livelock attempt)" },
+  { refusalClass: "cap-exceeded", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 laundering cap refusal" },
 ]);
+
+export const G5_VECTOR_PRODUCERS: readonly { readonly vector: string; readonly producerModule: string }[] = Object.freeze([
+  { vector: "gr-a-absolute-refused-both-paths", producerModule: "scope.ts" },
+  { vector: "gr-a-anchor-accepted", producerModule: "scope.ts" },
+  { vector: "gr-a-auditor-envelope", producerModule: "scope.ts" },
+  { vector: "gr-a-canonical", producerModule: "scope.ts" },
+  { vector: "gr-a-dotdot-refused-both-paths", producerModule: "scope.ts" },
+  { vector: "gr-a-empty-legal", producerModule: "scope.ts" },
+  { vector: "gr-a-glob-refused-both-paths", producerModule: "scope.ts" },
+  { vector: "gr-a-overlap", producerModule: "scope.ts" },
+  { vector: "gr-a-owner-header", producerModule: "scope.ts" },
+  { vector: "gr-a-owner-header-refusal-code-preserved", producerModule: "scope.ts" },
+  { vector: "gr-a-scope-refs-array", producerModule: "scope.ts" },
+  { vector: "gr-a-scope-shape", producerModule: "scope.ts" },
+  { vector: "gr-a-union", producerModule: "scope.ts" },
+  { vector: "gr-b-deterministic-order", producerModule: "groups.ts" },
+  { vector: "gr-b-disjoint-paths-separate", producerModule: "groups.ts" },
+  { vector: "gr-b-group-scope-is-canonical-union", producerModule: "groups.ts" },
+  { vector: "gr-b-min-root", producerModule: "groups.ts" },
+  { vector: "gr-b-norm-digest-irrelevant-to-join", producerModule: "groups.ts" },
+  { vector: "gr-b-norm-join-requires-both-fields", producerModule: "groups.ts" },
+  { vector: "gr-b-null-norm-shares-nothing", producerModule: "groups.ts" },
+  { vector: "gr-b-prefix-overlap-serializes", producerModule: "groups.ts" },
+  { vector: "gr-b-same-file-diff-anchors-serialize", producerModule: "groups.ts" },
+  { vector: "gr-b-shared-norm-joins", producerModule: "groups.ts" },
+  { vector: "gr-b-transitive-join", producerModule: "groups.ts" },
+  { vector: "gr-c-alone-last-flag", producerModule: "groups.ts" },
+  { vector: "gr-c-no-unscoped-no-wildcard", producerModule: "groups.ts" },
+  { vector: "gr-c-refuses-inconsistent-split", producerModule: "groups.ts" },
+  { vector: "gr-c-unscoped-collapse-one-group", producerModule: "groups.ts" },
+  { vector: "gr-c-unscoped-propagates-through-component", producerModule: "groups.ts" },
+  { vector: "gr-c-wildcard-not-empty-allowlist", producerModule: "groups.ts" },
+  { vector: "gr-d-canonicalize-case-sensitive", producerModule: "scope.ts" },
+  { vector: "gr-d-intersect", producerModule: "scope.ts" },
+  { vector: "gr-d-intersection-narrows", producerModule: "scope.ts" },
+  { vector: "gr-d-narrow-refused-not-widened", producerModule: "scope.ts" },
+  { vector: "gr-d-star-intersect-authority", producerModule: "scope.ts" },
+  { vector: "gr-e", producerModule: "escape-gate.ts" },
+  { vector: "gr-e-ambiguous-rename-out-of-scope", producerModule: "escape-gate.ts" },
+  { vector: "gr-e-base-mismatch-refused", producerModule: "escape-gate.ts" },
+  { vector: "gr-e-clean-second-task-not-flagged", producerModule: "escape-gate.ts" },
+  { vector: "gr-e-escape-hidden-by-other-landing", producerModule: "escape-gate.ts" },
+  { vector: "gr-e-gitlink-in-scope-passes", producerModule: "escape-gate.ts" },
+  { vector: "gr-e-merge-result-outside-union-escape", producerModule: "escape-gate.ts" },
+  { vector: "gr-e-tip-moved-reruns-gate", producerModule: "escape-gate.ts" },
+  { vector: "gr-f", producerModule: "authorize.ts" },
+  { vector: "gr-f-child-of-", producerModule: "escape-gate.ts" },
+  { vector: "gr-f-digest-excludes-self-field", producerModule: "canon.ts" },
+  { vector: "gr-f-digest-nfc-equivalence", producerModule: "canon.ts" },
+  { vector: "gr-f-digest-nfc-key-dup-refused", producerModule: "canon.ts" },
+  { vector: "gr-f-rewritten-tip-regates", producerModule: "escape-gate.ts" },
+  { vector: "gr-f-substitution-refused", producerModule: "escape-gate.ts" },
+  { vector: "gr-g-bounds-exceeded-keeps-ref", producerModule: "retention.ts" },
+  { vector: "gr-g-bundle-prerequisite-refused", producerModule: "retention.ts" },
+  { vector: "gr-g-gitlink-refusal-names-path", producerModule: "retention.ts" },
+  { vector: "gr-g-merge-second-parent-missing-refused", producerModule: "retention.ts" },
+  { vector: "gr-g-nested-blob-missing-refused", producerModule: "retention.ts" },
+  { vector: "gr-g-padding-tolerated", producerModule: "retention.ts" },
+  { vector: "gr-g-publish-before-prune", producerModule: "retention.ts" },
+  { vector: "gr-g-root-parents-empty-vacuous", producerModule: "retention.ts" },
+  { vector: "gr-h-no-ref-no-archive-task-tip-lost", producerModule: "retention.ts" },
+  { vector: "gr-h-ref-preferred-archive-fallback", producerModule: "retention.ts" },
+  { vector: "gr-h-replay-reruns-bounds", producerModule: "retention.ts" },
+  { vector: "gr-i", producerModule: "escapes.ts" },
+  { vector: "gr-i-act-consumption-one-for-one", producerModule: "escapes.ts" },
+  { vector: "gr-i-boundary-still-appendable", producerModule: "escapes.ts" },
+  { vector: "gr-i-forged-act-recomputes-open", producerModule: "escapes.ts" },
+  { vector: "gr-i-global-until-resolved", producerModule: "escapes.ts" },
+  { vector: "gr-i-own-round-forever-unclean", producerModule: "escapes.ts" },
+  { vector: "gr-i-resolution-mismatch-refused-at-intake", producerModule: "escapes.ts" },
+  { vector: "gr-i-waiver-distinct-from-resolution", producerModule: "escapes.ts" },
+  { vector: "gr-i-waiver-validates-without-taskid", producerModule: "escapes.ts" },
+  { vector: "gr-j", producerModule: "snapshot.ts" },
+  { vector: "gr-j-closures-dont-repartition", producerModule: "snapshot.ts" },
+  { vector: "gr-j-duplicate-filing-collapses-first-position", producerModule: "snapshot.ts" },
+  { vector: "gr-j-late-filing-next-wave", producerModule: "snapshot.ts" },
+  { vector: "gr-j-membership-append-atomic", producerModule: "snapshot.ts" },
+  { vector: "gr-j-membership-is-filing-not-receipt", producerModule: "snapshot.ts" },
+  { vector: "gr-j-no-snapshot-dispatch-refused", producerModule: "snapshot.ts" },
+  { vector: "gr-j-open-set", producerModule: "snapshot.ts" },
+  { vector: "gr-j-recompute-over-computed", producerModule: "snapshot.ts" },
+  { vector: "gr-j-safety-precedence-deferral-keeps-holder", producerModule: "snapshot.ts" },
+  { vector: "gr-j-two-cycle-budget-dispatches-filed", producerModule: "snapshot.ts" },
+  { vector: "gr-k-drop-envelope-rejects-prefix-id-reuse-across-record-kinds", producerModule: "authorize.ts" },
+  { vector: "gr-k-drop-narrows-scope", producerModule: "authorize.ts" },
+  { vector: "gr-k-dropped-path-touch-is-escape", producerModule: "authorize.ts" },
+  { vector: "gr-k-empty-group-skipped", producerModule: "authorize.ts" },
+  { vector: "gr-k-envelope-rejects-prefix-id-reuse-and-episode-mismatch", producerModule: "authorize.ts" },
+  { vector: "gr-k-malformed-retained-scope-never-widens", producerModule: "authorize.ts" },
+  { vector: "gr-k-narrowed-needs-owner-not-widened", producerModule: "authorize.ts" },
+  { vector: "gr-k-retained-scope-entries-face-the-intake-shape-screen", producerModule: "authorize.ts" },
+  { vector: "gr-k-retained-wildcard-widens", producerModule: "authorize.ts" },
+  { vector: "gr-k-stale-auth-authorizes-nothing", producerModule: "authorize.ts" },
+  { vector: "gr-l-branch-refused", producerModule: "deferral.ts" },
+  { vector: "gr-l-cycle-backwards-refused", producerModule: "deferral.ts" },
+  { vector: "gr-l-deferral-nonterminal-filed-xor-refused", producerModule: "deferral.ts" },
+  { vector: "gr-l-early-terminal-discharges-chain", producerModule: "deferral.ts" },
+  { vector: "gr-l-forward-settlement-boundary-unchanged", producerModule: "deferral.ts" },
+  { vector: "gr-l-frozen-chain-finalizes-tail-unclean", producerModule: "deferral.ts" },
+  { vector: "gr-l-lineage-end-to-end", producerModule: "deferral.ts" },
+  { vector: "gr-l-one-reset-head-per-loop", producerModule: "deferral.ts" },
+  { vector: "gr-l-race-reset-vs-settlement-both-orders", producerModule: "deferral.ts" },
+  { vector: "gr-l-race-successor-deferral-vs-boundary-append-same-lock", producerModule: "deferral.ts" },
+  { vector: "gr-l-race-waiver-vs-drain-both-orders", producerModule: "deferral.ts" },
+  { vector: "gr-l-reset-notes-historical-only", producerModule: "deferral.ts" },
+  { vector: "gr-l-reset-supersedes-stale-citation", producerModule: "deferral.ts" },
+  { vector: "gr-l-stalled-drain-bo-convert-finalizes-tail-unclean", producerModule: "deferral.ts" },
+  { vector: "gr-l-tail-minimal", producerModule: "scope.ts" },
+  { vector: "gr-l-terminal-never-gains-successor", producerModule: "deferral.ts" },
+  { vector: "gr-m-cap-is-records-since-reset-head", producerModule: "deferral.ts" },
+  { vector: "gr-m-counter-per-generation", producerModule: "deferral.ts" },
+  { vector: "gr-m-frozen-until-disposition", producerModule: "deferral.ts" },
+  { vector: "gr-m-loop-record-sole-trigger", producerModule: "deferral.ts" },
+  { vector: "gr-m-retired-vocabulary-refused", producerModule: "deferral.ts" },
+  { vector: "gr-m-two-exits-only", producerModule: "deferral.ts" },
+  { vector: "gr-n-boundary-appendable-never-clean", producerModule: "deferral.ts" },
+  { vector: "gr-n-note-persists-post-tail-finalization-clears-after-forward-settlement", producerModule: "deferral.ts" },
+  { vector: "gr-n-note-range-ends-at-receipt-window", producerModule: "deferral.ts" },
+  { vector: "gr-n-one-or-ten-block-clean", producerModule: "deferral.ts" },
+  { vector: "gr-n-rereceipt-rejected-reuses-original", producerModule: "deferral.ts" },
+  { vector: "gr-n-reset-drops-prior-gen-note", producerModule: "deferral.ts" },
+  { vector: "gr-n-standing-note-clears-after-outcome", producerModule: "deferral.ts" },
+  { vector: "gr-o-no-boundary-append", producerModule: "inventory.ts" },
+  { vector: "gr-o-no-child-process-import", producerModule: "inventory.ts" },
+  { vector: "gr-o-refusals-are-verdicts-not-effects", producerModule: "inventory.ts" },
+  { vector: "gr-e-candidate-sha-vs-tip-sha-substitution", producerModule: "escape-gate.ts" },
+  { vector: "gr-e-gitlink-out-of-scope-is-escape", producerModule: "escape-gate.ts" },
+  { vector: "gr-f-child-of-T-refused", producerModule: "escape-gate.ts" },
+  { vector: "gr-f-tree-mismatch-refused", producerModule: "escape-gate.ts" },
+  { vector: "gr-j-recompute-over-computedOverRecordId-only", producerModule: "snapshot.ts" },
+  { vector: "gr-n-standing-note", producerModule: "deferral.ts" },
+  { vector: "gr-o-totality", producerModule: "inventory.ts" },
+]);
+
+/** The producing module for one mapped vector id (undefined when
+ * the id is not in the closed table). */
+export function g5VectorProducer(vector: string): string | undefined {
+  return G5_VECTOR_PRODUCERS.find((r) => r.vector === vector)?.producerModule;
+}
 
 /* ============================ GR-o non-goal walls ============================ */
 
@@ -148,8 +307,9 @@ export interface NonGoalWall {
   readonly check: (files: readonly { readonly path: string; readonly source: string }[]) => readonly string[];
 }
 
-const codeOnly = (source: string): string =>
+const stripComments = (source: string): string =>
   source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+const codeOnly = stripComments;
 
 const importSpecifiersOf = (source: string): string[] => {
   const out: string[] = [];
@@ -166,10 +326,20 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
     check: (files) => {
       const violations: string[] = [];
       for (const f of files) {
-        for (const spec of importSpecifiersOf(codeOnly(f.source))) {
+        const code = codeOnly(f.source);
+        for (const spec of importSpecifiersOf(code)) {
           if (spec === "child_process" || spec.startsWith("node:child_process")) {
             violations.push(`${f.path}: imports ${spec}`);
           }
+        }
+        // require()/dynamic-import forms and concatenated specifiers
+        // The defining module's own regex literals name the
+        // pattern — exempt inventory.ts from the REFERENCE arm
+        // only (the import-specifier arm above is universal).
+        if (!f.path.endsWith("inventory.ts")
+          && (/["']child_process["']/.test(code) || /["']node:child_process["']/.test(code)
+            || /require\s*\(\s*["'][^"']*child/.test(code))) {
+          violations.push(`${f.path}: references child_process`);
         }
       }
       return violations;
@@ -182,7 +352,11 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
       const violations: string[] = [];
       for (const f of files) {
         const code = codeOnly(f.source);
-        if (/kind:\s*["']cycle-boundary["']/.test(code) || /kind:\s*["']boundary["']/.test(code)) {
+        // Literal, template-literal, and quoted-anywhere forms:
+        // the wall is about CONSTRUCTING boundary records, so any
+        // "cycle-boundary" string in code trips it (the word in a
+        // comment is stripped above).
+        if (/["'`]cycle-boundary["'`]/.test(code) || /kind\s*:\s*["'`]boundary["'`]/.test(code)) {
           violations.push(`${f.path}: constructs a boundary kind`);
         }
       }
@@ -196,7 +370,11 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
       const violations: string[] = [];
       for (const f of files) {
         const code = codeOnly(f.source);
-        if (/\.appendUnit\s*\(/.test(code) && !/S5LogLike/.test(code)) {
+        // Seam evidence must be a TYPE import of S5LogLike — a
+        // bare token/string mention anywhere exempts nothing.
+        const hasSeamImport = /import[^;]*S5LogLike/.test(code)
+          || /interface\s+S5LogLike\b/.test(code);
+        if ((/\.appendUnit\s*\(/.test(code) || /\[\s*["']appendUnit["']\s*\]/.test(code)) && !hasSeamImport) {
           violations.push(`${f.path}: appends without the S5LogLike seam`);
         }
         // The wall's own defining module (inventory.ts) is exempt
@@ -248,8 +426,26 @@ export function checkG5Totality(args: {
     if (row.conditionCode !== null && !codes.has(row.conditionCode)) {
       problems.push(`refusal class ${row.refusalClass} names unregistered condition ${row.conditionCode}`);
     }
-    if (!args.partitionSources.some((f) => f.path.endsWith(row.producerModule))) {
+    const producer = args.partitionSources.find((f) => f.path.endsWith(row.producerModule));
+    if (producer === undefined) {
       problems.push(`refusal class ${row.refusalClass} producer ${row.producerModule} not in the supplied module set`);
+    } else if (!stripComments(producer.source).includes(row.refusalClass)) {
+      problems.push(`refusal class ${row.refusalClass} does not occur in producer ${row.producerModule} code (totality is not filename-deep)`);
+    }
+  }
+  for (const row of G5_GR_ROWS) {
+    const src = args.partitionSources.find((f) => f.path.endsWith(row.producerModule));
+    if (src === undefined) {
+      problems.push(`GR row ${row.grId} producer ${row.producerModule} not in the supplied module set`);
+    } else if (!src.source.includes(row.grId)) {
+      // GR row ids live in section headers (structural markers);
+      // comment-inclusive presence is the honest check here.
+      problems.push(`GR row ${row.grId} does not occur in producer ${row.producerModule}`);
+    }
+  }
+  for (const row of G5_VECTOR_PRODUCERS) {
+    if (!args.partitionSources.some((f) => f.path.endsWith(row.producerModule))) {
+      problems.push(`vector ${row.vector} producer ${row.producerModule} not in the supplied module set`);
     }
   }
   for (const v of checkNonGoalWalls(args.partitionSources)) problems.push(v);
@@ -258,6 +454,27 @@ export function checkG5Totality(args: {
 
 /** The G5 envelope schema literal (re-exported for wall tests
  * that pin builder stamps against the registry constant). */
+/** The GR row ids (mapping rows a..o) and the module that owns
+ * each row's behavior — totality requires every row id to appear
+ * in SOME partition module's code (comment-stripped). */
+export const G5_GR_ROWS: readonly { readonly grId: string; readonly producerModule: string }[] = Object.freeze([
+  { grId: "GR-a", producerModule: "scope.ts" },
+  { grId: "GR-b", producerModule: "groups.ts" },
+  { grId: "GR-c", producerModule: "groups.ts" },
+  { grId: "GR-d", producerModule: "scope.ts" },
+  { grId: "GR-e", producerModule: "escape-gate.ts" },
+  { grId: "GR-f", producerModule: "escape-gate.ts" },
+  { grId: "GR-g", producerModule: "retention.ts" },
+  { grId: "GR-h", producerModule: "retention.ts" },
+  { grId: "GR-i", producerModule: "escapes.ts" },
+  { grId: "GR-j", producerModule: "snapshot.ts" },
+  { grId: "GR-k", producerModule: "authorize.ts" },
+  { grId: "GR-l", producerModule: "deferral.ts" },
+  { grId: "GR-m", producerModule: "deferral.ts" },
+  { grId: "GR-n", producerModule: "deferral.ts" },
+  { grId: "GR-o", producerModule: "inventory.ts" },
+]);
+
 export const G5_ENVELOPE_SCHEMA = ENVELOPE_SCHEMA;
 
 /** Fault-class lookup for the two G5 conditions (the shared

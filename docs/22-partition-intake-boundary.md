@@ -2775,3 +2775,22 @@ vectors never pinned verbatim — pinned honestly in
 test/partition-inventory.test.ts (17 tests, incl. the three
 gr-o walls), several of which corrected my first-read
 misunderstandings of the shipped intersection contract.
+
+## Step-9 audit cycle 1 (2026-12-09) — UA fixes
+
+BLOCKER: `deferred-receipt-owed` was registered class B —
+§14.12.2's O row + docs/11:7886 pin it O (blocks clean, never
+blocks append); B belongs to the undrained window. Fixed to O.
+Selfcheck hardened: GR derivation `[a-z]`, vector derivation
+allows `_`/uppercase, code-only presence (comments never count
+for vectors; GR rows trace via section headers), independent
+src-table + test-name requirements. Walls hardened (require/
+template/concat forms, seam = type-import or local interface
+definition, defining-module self-reference exemptions
+documented). Registration loud on class/text conflict. Refusal
+table made honest (real strings incl. `same-window`,
+`cap-exceeded`, `frozen-chain`; `task-tip-lost` unconditioned;
+totality verifies strings in producer CODE + a 124-row
+vector→producer table). Check 11 fails closed when its script
+is missing. Pins UA-1..UA-3. Suite 20/20 (inventory) +
+selfcheck PASS 15 rows/99 vectors.
