@@ -2940,3 +2940,10 @@ Per-import seam binding (local name must be the unaliased
 S5LogLike import resolving to the seam); member spawn calls
 trip while RegExp#exec stays lawful; blanker never blanks
 operative lines. Pins XN-1/XN-2. Inventory suite 53/53.
+
+## Step-9 audit cycle 13 (confirmatory) — YO fixes
+
+Local S5LogLike interfaces must carry the seam appendUnit
+signature to authorize; member execFileSync/execSync trip the
+spawn arm (RegExp#exec stays lawful); verdict shorthand with an
+in-file clean/unclean binding trips. Pins YO-1..YO-3. Suite 56/56.

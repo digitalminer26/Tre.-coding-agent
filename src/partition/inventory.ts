@@ -594,7 +594,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         const code = (f.path === "inventory.ts" || f.path.endsWith("/partition/inventory.ts")) ? blankWallPatternLiterals(rawCode) : rawCode;
         // Spawn/merge arms (row o: no worker-spawn, no merge):
         // spawn-shaped calls and merge-shaped identifiers in code.
-        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|fork)\s*\(|\.fork\s*\(|\.spawn\s*\(|\.spawnSync\s*\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(/.test(code)) {
+        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|fork)\s*\(|\.fork\s*\(|\.spawn\s*\(|\.spawnSync\s*\(|\.execFileSync\s*\(|\.execFile\s*\(|\.execSync\s*\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(/.test(code)) {
           violations.push(`${f.path}: spawn-shaped call`);
         }
         if (/\bmerge[A-Z]\w*\s*\(|\bdoMerge\b|\bgit\.merge\b|\bmerge\w*\s*\(|\bdoMerge\s*\(|\bgitMerge\s*\(|\brunMerge\s*\(|\bMerge\s*\(/.test(code)) {
@@ -606,6 +606,9 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // Verdict CONSTRUCTION literals only (cycle-5 VG-2
         // adjudicated): the shipped `boundaryVerdict` PREDICATE
         // (escapes.ts, GR-i) is a door, not a verdict append.
+        if (/\{\s*verdict\s*[,}]/.test(code) && /\bverdict\s*=\s*[`"'](?:clean|unclean)[`"']/.test(code)) {
+          violations.push(`${f.path}: boundary verdict construction`);
+        }
         for (const vm of code.matchAll(/verdict\s*:\s*([`"'A-Za-z_$][^,;\n}]*)/g)) {
           if (/clean|unclean|needs-owner/i.test(vm[1]!)) {
             violations.push(`${f.path}: boundary verdict construction`);
@@ -664,7 +667,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
           }
           return false;
         })();
-        const localSeamDefined = /interface\s+S5LogLike\b/.test(code);
+        const localSeamDefined = /interface\s+S5LogLike[^\{]*\{[^}]*appendUnit\s*\(\s*make\s*:/.test(code);
         const seamAliasShadow = /type\s+S5LogLike\s*=/.test(code);
         const hasRealSeam = !seamAliasShadow && (namedSeamImport || localSeamDefined);
         // Scope-sensitive receiver collection: split code into

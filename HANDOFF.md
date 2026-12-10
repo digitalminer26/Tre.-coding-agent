@@ -1,3 +1,9 @@
+## 2026-12-09 — step-9 audit cycle 13: YO fixes (confirmatory)
+
+Local-interface seam signature, member execFileSync arm,
+verdict shorthand. Pins YO-1..YO-3; inventory 56/56.
+**NEXT:** final confirmatory read, then close-out judgment.
+
 ## 2026-12-09 — step-9 audit cycle 12: XN fixes (exit read)
 
 Per-import seam binding + member-spawn arm. Pins XN-1/XN-2;

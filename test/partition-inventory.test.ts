@@ -479,6 +479,25 @@ test("XN-2: member spawn calls trip; RegExp exec does not (T12#2)", () => {
   assert.equal(eff.check([{ path: "x.ts", source: `const m = /x/.exec(s);` }]).length, 0);
 });
 
+
+/* ============================ cycle-13 confirmatory pins (YO-1..) ============================ */
+
+test("YO-1: local interface must carry the seam signature (T13#1)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `interface S5LogLike { appendUnit: (x: unknown) => void }; function f(log: S5LogLike) { log.appendUnit({}); }` }]).length > 0);
+});
+
+test("YO-2: member execFileSync trips; RegExp exec stays lawful (T13#2)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `function f(adapter: any) { adapter.execFileSync('git',['merge','branch']); }` }]).length > 0);
+  assert.equal(eff.check([{ path: "x.ts", source: `const m=/x/.exec(s);` }]).length, 0);
+});
+
+test("YO-3: verdict shorthand with in-file clean binding trips (T13#3)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `function boundaryVerdict() { const verdict = 'clean'; return { verdict }; }` }]).length > 0);
+});
+
 test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
   const intakeSrc = { path: "findings/intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
   const testSources = readdirSync(path.join(process.cwd(), "test")).filter((f) => f.endsWith(".test.ts")).map((f) => ({ path: f, source: readFileSync(path.join(process.cwd(), "test", f), "utf8") }));
