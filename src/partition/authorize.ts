@@ -389,22 +389,21 @@ export function revalidateAndAuthorize(
   // args — a non-array prefix or a null/non-record entry refuses
   // TYPED here instead of raw TypeErrors at the first .some/.id read
   // (the escapes readablePrefix posture, authorize arm).
-  if (!Array.isArray(prefix)) {
-    throw new AuthorizationArgsError("bad-envelope", "prefix must be an array of log records");
-  }
-  for (const r of prefix) {
-    if (r === null || typeof r !== "object" || typeof r.id !== "string") {
-      throw new AuthorizationArgsError("bad-envelope", "prefix contains a non-record entry (null or missing string id) — refusing to govern from an unreadable log");
-    }
-  }
-  if (prefix.some((r) => r.id === args.id)) {
+  const prefixGuarded = guardedPrefix(prefix, "revalidate");
+  if (prefixGuarded.some((r) => r.id === args.id)) {
     throw new AuthorizationArgsError("bad-envelope", `authorization id "${args.id}" already exists in the prefix`);
   }
   // Cycle-5: the prefix itself must be a well-formed log — one
   // record, one id (see {@link validatePrefixIntegrity}). Checked
   // BEFORE the member fold: a forked-log prefix must never reach a
   // scope decision at all.
-  requireUniqueIds(prefix);
+  requireUniqueIds(prefixGuarded);
+  // HE class (nested carrier): the snapshot argument's groups are
+  // read below — a null/non-array groups (or a non-object group)
+  // refuses typed here instead of raw TypeErrors at .length/[i].
+  if (!Array.isArray(snapshot.groups)) {
+    throw new AuthorizationArgsError("bad-envelope", "snapshot.groups must be an array of groups");
+  }
   if (!Number.isInteger(groupIndex) || groupIndex < 0 || groupIndex >= snapshot.groups.length) {
     throw new AuthorizationArgsError(
       "group-index-out-of-range",
@@ -412,6 +411,9 @@ export function revalidateAndAuthorize(
     );
   }
   const group = snapshot.groups[groupIndex]!;
+  if (group === null || typeof group !== "object" || !Array.isArray(group.members)) {
+    throw new AuthorizationArgsError("bad-envelope", "snapshot group is malformed (members must be an array)");
+  }
 
   // 1. Revalidate each member's CURRENT disposition (schema:11381).
   const dropped: MemberDrop[] = [];
@@ -425,7 +427,7 @@ export function revalidateAndAuthorize(
       );
     }
     seen.add(memberId);
-    const d = memberDisposition(prefix, memberId);
+    const d = memberDisposition(prefixGuarded, memberId);
     if (d.state === "ghost") {
       // The snapshot invariant says every member was filed in the
       // fenced prefix; a ghost is an integrity fault, not a drop.
@@ -443,7 +445,7 @@ export function revalidateAndAuthorize(
       continue;
     }
     // open: its filing must exist and be an open code-fix (2. below).
-    const filing = prefix.find((r) => r.kind === "audit-finding" && r.id === memberId);
+    const filing = prefixGuarded.find((r) => r.kind === "audit-finding" && r.id === memberId);
     if (filing === undefined || filing.route !== "code-fix") {
       throw new AuthorizationArgsError(
         "member-not-code-fix",
@@ -482,7 +484,14 @@ export function revalidateAndAuthorize(
     return v.refs;
   });
   const union = retainedSetScope(scopes);
-  const inter = intersectAuthority(union, args.authority);
+  // HE class: scope.ts's carrier refusal translates to this
+  // door's typed contract (never a foreign error type).
+  let inter: ReturnType<typeof intersectAuthority>;
+  try {
+    inter = intersectAuthority(union, args.authority);
+  } catch (e) {
+    throw new AuthorizationArgsError("bad-envelope", `authority carrier refused (${e instanceof Error ? e.name : "unknown"}) — intersectAuthority could not read it`);
+  }
   // The precise refusal first: `ok:false` NAMES the unauthorized
   // entries (and R13-2 rides `excluded` out on this branch too);
   // an `ok:true` with dropped clauses is the narrower fault.
@@ -588,6 +597,26 @@ function snapshotFields<T>(carrier: unknown, keys: readonly string[], what: stri
   return out as T;
 }
 
+/**
+ * Prefix-carrier fence (finite HE class): authorize readers and
+ * validators iterate the prefix carrier — a non-array prefix or a
+ * non-record entry must refuse/report, never raw-throw. Readers
+ * that return booleans treat an unreadable carrier as false (the
+ * verifyScopeDigest posture); doors returning verdicts throw
+ * typed AuthorizationArgsError.
+ */
+function guardedPrefix(prefix: unknown, what: string): readonly AuthorizePrefixRecord[] {
+  if (!Array.isArray(prefix)) {
+    throw new AuthorizationArgsError("bad-envelope", `${what} prefix must be an array of log records`);
+  }
+  for (const r of prefix) {
+    if (r === null || typeof r !== "object" || typeof (r as { id?: unknown }).id !== "string") {
+      throw new AuthorizationArgsError("bad-envelope", `${what} prefix contains a non-record entry (null or missing string id)`);
+    }
+  }
+  return prefix as readonly AuthorizePrefixRecord[];
+}
+
 export function constructDispatchAuthorization(fieldsIn: AuthorizationFields): DispatchAuthorizationRecord {
   const F = snapshotFields<AuthorizationFields>(fieldsIn, ["id", "ts", "episodeId", "snapshotId", "groupIndex", "retainedFindings", "effectiveScope"], "fields");
   const fields = F;
@@ -673,6 +702,7 @@ export function constructDispatchAuthorization(fieldsIn: AuthorizationFields): D
  * fields (or a tampered effectiveScope/retainedFindings/id) fails.
  */
 export function verifyScopeDigest(rec: DispatchAuthorizationRecord): boolean {
+  if (rec === null || typeof rec !== "object") return false;
   if (!isSha256Hex(rec.scopeDigest)) return false;
   try {
     return digestExcluding(rec as unknown as Record<string, unknown>, "scopeDigest") === rec.scopeDigest;
@@ -794,6 +824,7 @@ export function latestAuthorization(
   snapshotId: string,
   groupIndex: number,
 ): AuthorizePrefixRecord | null {
+  if (!Array.isArray(prefix)) return null;
   let latest: AuthorizePrefixRecord | null = null;
   for (const r of prefix) {
     const k = authorizationKey(r);
@@ -820,8 +851,10 @@ export function authorizationStatus(
   prefix: readonly AuthorizePrefixRecord[],
   authId: string,
 ): AuthorizationStatus {
+  if (!Array.isArray(prefix)) return "absent";
   let found: AuthorizePrefixRecord | null = null;
   for (const r of prefix) {
+    if (r === null || typeof r !== "object") continue;
     if (r.kind === "dispatch-authorization" && r.id === authId) found = r;
   }
   if (found === null) return "absent";
@@ -912,9 +945,16 @@ function dropActs(prefix: readonly AuthorizePrefixRecord[]): DropAct[] {
  * well-formed (consumed one-for-one, nothing dangling).
  */
 export function validateDropConsumption(
-  prefix: readonly AuthorizePrefixRecord[],
+  prefixIn: readonly AuthorizePrefixRecord[],
 ): { ok: boolean; errors: string[] } {
   const errors: string[] = [];
+  // HE class: a non-array carrier (incl. an iterable STRING, which
+  // for-of would walk char-by-char into a vacuous ok:true) is a
+  // reported refusal, never silent.
+  if (!Array.isArray(prefixIn)) {
+    return { ok: false, errors: ["prefix is not an array of log records — drop consumption cannot be validated"] };
+  }
+  const prefix = prefixIn;
   const authIds = new Set<string>();
   for (const r of prefix) {
     if (r.kind === "dispatch-authorization") authIds.add(r.id);
@@ -1051,20 +1091,22 @@ export function dropDispatchAuthorization(
     throw new AuthorizationArgsError("bad-envelope", "sessionRef must be a canonical string or null");
   }
   demandCanonicalTs(env.ts, "ts");
-  if (prefix.some((r) => r.id === env.id)) {
+  // HE class: the prefix carrier is fenced like revalidate's.
+  const prefixGuarded = guardedPrefix(prefix, "drop");
+  if (prefixGuarded.some((r) => r.id === env.id)) {
     throw new AuthorizationArgsError("bad-envelope", `owner-act id "${env.id}" already exists in the prefix`);
   }
   // Cycle-5: same prefix-integrity screen as the authorization
   // builder — a drop act must never be minted against a forked log.
-  requireUniqueIds(prefix);
-  const exists = prefix.some((r) => r.kind === "dispatch-authorization" && r.id === authorizationId);
+  requireUniqueIds(prefixGuarded);
+  const exists = prefixGuarded.some((r) => r.kind === "dispatch-authorization" && r.id === authorizationId);
   if (!exists) {
     throw new AuthorizationArgsError(
       "bad-envelope",
       `authorizationId "${authorizationId}" names no dispatch-authorization in the prefix — a drop never mints a dangling authorization`,
     );
   }
-  if (isDropped(prefix, authorizationId)) {
+  if (isDropped(prefixGuarded, authorizationId)) {
     throw new AuthorizationArgsError(
       "bad-envelope",
       `authorization "${authorizationId}" is already consumed by an earlier drop — one-for-one consumption`,
@@ -1109,6 +1151,7 @@ export function dropDispatchAuthorization(
  * authorized.
  */
 export function pathAuthorized(rec: DispatchAuthorizationRecord, path: string): boolean {
+  if (rec === null || typeof rec !== "object" || !Array.isArray(rec.effectiveScope)) return false;
   if (typeof path !== "string" || path === "") return false;
   const p = path.normalize("NFC").split("#")[0] ?? "";
   for (const entry of rec.effectiveScope) {

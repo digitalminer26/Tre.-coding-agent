@@ -1301,3 +1301,10 @@ test("finite FE-2: snapshot total-size screen at builder and validator (undigest
   const oversize = { ...good, episodeId: "e".repeat(700 * 1024), baseCommit: "b".repeat(700 * 1024) };
   assert.equal(validatePartitionRecord(oversize as never).ok, false, "oversize-total hand record refuses at the validator");
 });
+
+test("finite HE: validator refuses present-but-undefined taskId (digest funnel agreement)", () => {
+  const good = buildPartitionRecord(waveArgs({ id: "p-he" }), [filed("f1")], "f1").record;
+  assert.equal(validatePartitionRecord(good).ok, true, "non-vacuity: absent taskId validates");
+  assert.equal(validatePartitionRecord({ ...good, taskId: undefined } as never).ok, false,
+    "present-undefined taskId refuses (was: ok=true while digestOf threw)");
+});

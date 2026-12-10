@@ -1313,6 +1313,11 @@ function validatePartitionRecordInner(rec: PartitionRecord, errors: string[]): v
   // nor null is a wire fault.
   if (rec.taskId !== undefined && rec.taskId !== null && typeof rec.taskId !== "string") {
     errors.push("taskId must be a string or null when present");
+  } else if (Object.prototype.hasOwnProperty.call(rec, "taskId") && rec.taskId === undefined) {
+    // HE class: present-but-undefined is not absent — the digest
+    // funnel refuses it (unsupported-type) while this validator
+    // passed it (validator/digest disagreement).
+    errors.push("taskId is present but undefined (not a wire value — omit the field or use null)");
   } else if (typeof rec.taskId === "string" && !canonicalTokenOk(rec.taskId)) {
     errors.push("taskId is outside the canonical string domain (lone surrogate)");
   }

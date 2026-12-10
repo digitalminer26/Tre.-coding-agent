@@ -938,3 +938,35 @@ test("finite HE-3: drop consumption refuses non-canonical envelopes (ts/sessionR
     assert.equal(validateDropConsumption([rec, bad]).ok, false, "validator refuses too");
   }
 });
+
+/* ============== finite HE pins (authorize carrier fences) ============== */
+
+test("finite HE: authorize readers/validators fence carriers typed (no raw escapes)", () => {
+  assert.equal(verifyScopeDigest(null as never), false, "verifyScopeDigest(null) = false, never throw");
+  assert.equal(pathAuthorized(null as never, "src/a.ts"), false, "pathAuthorized(null) = false");
+  assert.equal(authorizationStatus(null as never, AUTH_ID_A), "absent", "status(null prefix) = absent");
+  assert.equal(latestAuthorization(null as never, "snap-1", 0), null, "latest(null prefix) = null");
+  assert.equal(validateDropConsumption("x" as never).ok, false, "string prefix refuses (not vacuous-ok)");
+  assert.equal(validateDropConsumption(null as never).ok, false, "null prefix refuses");
+  assert.throws(
+    () => dropDispatchAuthorization({ id: ACT_ID_1, ts: 1760, episodeId: "ep-1", channel: "tty:x", sessionRef: null }, AUTH_ID_B, null as never),
+    (e: unknown) => e instanceof AuthorizationArgsError,
+    "drop null prefix refuses typed",
+  );
+});
+
+test("finite HE: revalidate fences nested snapshot carrier + translates authority refusals typed", () => {
+  const snap = snapshot("snap-he", [{ members: ["f1"], scope: ["src/a.ts"] }]);
+  assert.throws(
+    () => revalidateAndAuthorize({ ...AUTH_ARGS(), snapshot: { ...snap, groups: null } as never }, PREFIX_OPEN),
+    (e: unknown) => e instanceof AuthorizationArgsError && /groups/.test((e as Error).message),
+    "null groups refuses typed (was: raw TypeError)",
+  );
+  assert.throws(
+    () => revalidateAndAuthorize({ ...AUTH_ARGS(), snapshot: snap, authority: 42 as never }, PREFIX_OPEN),
+    (e: unknown) => e instanceof AuthorizationArgsError && /authority carrier refused/.test((e as Error).message),
+    "garbage authority refuses typed AuthorizationArgsError (was: ScopeCarrierRefusalError leak)",
+  );
+  const ok = revalidateAndAuthorize({ ...AUTH_ARGS(), snapshot: snap }, PREFIX_OPEN);
+  assert.equal(ok.outcome, "authorized", "non-vacuity: clean revalidate authorizes");
+});

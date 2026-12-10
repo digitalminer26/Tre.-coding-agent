@@ -1,3 +1,21 @@
+## 2026-12-09 — finite doors FROZEN (timebox): HE class fixed; G5 step 6 next
+
+Owner timebox applied after the round on `b56acf4` found HE
+(authorize carrier fences incomplete: readers raw-throwing,
+nested snapshot carrier unfenced, authority error-type leak,
+snapshot validator taskId-undefined hole). Fixed by class —
+shared `guardedPrefix` fence, reader postures, validator
+presence check — pinned, suites targeted 264/264. **The finite
+doors freeze under the extractor's terms** (docs/22 "Finite
+doors FREEZE"): suites enforce invariants per commit; new
+agreement MINORs are hardening fixes, not restarts; reopening
+requires a verdict-relevant defect.
+
+**NEXT: G5 step 6** — `escape-gate.ts` (GR-e/f behind
+`TaskDeltaIfc`, scripted fakes, c2 vectors red-for-right-reason)
++ first-ingress wiring of `canonicalizePartitionInput` with
+concurrency/time limits.
+
 ## 2026-12-09 — finite confirmation: HE-3 fixed (pairing envelope canonicality) — finite CLEAN×0
 
 Rounds 1-2 on `52f8184` (workers budget-lost with evidence

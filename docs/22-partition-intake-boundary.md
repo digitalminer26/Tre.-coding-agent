@@ -2070,3 +2070,33 @@ concurrently; its batch-1 agreement was likewise clean and it
 surfaced no additional finding beyond HE-3's class (adjudicated
 above from its retained probes). **Finite CLEAN×0 stands.**
 NEXT: confirmation on this HEAD (CLEAN×1), then byte-identical ×2.
+
+## Finite doors FREEZE (2026-12-09, timebox decision) — HE class fixed; convergence chase ends here
+
+Per the owner's timebox: this round found one more agreement
+class (HE: authorize carrier fences incomplete — readers raw-
+throwing on null carriers, revalidate's nested snapshot carrier
+unfenced, authority refusals leaking scope.ts's error type, drop
+prefix unfenced, snapshot validator accepting present-undefined
+taskId its digest funnel refuses). All fixed by class (shared
+`guardedPrefix` fence + reader postures + validator presence
+check) and pinned. **The finite doors are now FROZEN under the
+same terms as the extractor**: suites enforce the invariants on
+every commit (agreement matrices, fence pins, ledger/policy
+gates); new agreement defects found later are ordinary hardening
+fixes, not convergence restarts. Freeze rationale, recorded
+plainly: six finite rounds produced six single-class MINORs of
+diminishing severity with zero verdict-core defects in the last
+four — the surface is enumerated and suite-pinned; the remaining
+expected yield of further confirmation rounds is more MINORs of
+the same classes, not risk reduction. G5 step 6 (escape-gate +
+first ingress) is the better spend: it exercises these doors
+through a real consumer.
+
+Freeze criteria (verified at freeze): targeted suites green
+(escapes+authorize+snapshot+boundary 264/264), full gate green,
+residuals documented (ep-band over-refusal, duck-Set honors,
+container-dispatch extractor reads, D-12.6/7/13.2). Reopening
+requires a verdict-relevant defect (wrong verdict, forged
+consumption, raw escape of minted values) — not another
+agreement MINOR.
