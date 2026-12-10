@@ -1,3 +1,24 @@
+## 2026-12-10 — step-9 confirmatory cycle 2 on b584c84: FINDINGS (F1–F5) fixed
+
+Fresh terra read: 5 MAJORs, all reproduced locally.
+- F1: assembled/optional `.call`/`.apply` continuations of walled
+  members bypassed the spawn arm — call/apply arms now cover direct
+  and computed forms incl. `?.`.
+- F2: `new RegExp` evidence borrowed from a different receiver on
+  the same statement — evidence now binds `esc = new RegExp(...)`
+  / regex-literal assignment to the receiver itself.
+- F3: a sibling same-name parameter shadowed an outer regex in the
+  lexical walk — span text now excludes nested sibling bodies.
+- F4: nested closures over an outer S5LogLike binding were rejected
+  — seam spans carry shadowed-name sets; lookup resolves outward
+  and stops at a true shadow; the shadow pass uses span-own text.
+- F5: shorthand verdict missed when not the first property —
+  `{` or `,` before `verdict` now trips.
+Also fixed in passing: function-span detection now tolerates
+destructured parameters (nested parens) and anchors the body brace
+at the match end. Pins ZF-1..ZF-5; inventory+retention 135/135;
+selfcheck + quality-check PASS. **NEXT:** confirmatory cycle 3.
+
 ## 2026-12-10 — step-9 confirmatory cycle 1 on 686a1a5: FINDINGS (F1–F3) fixed
 
 Fresh terra read: 3 MAJORs, all reproduced locally.

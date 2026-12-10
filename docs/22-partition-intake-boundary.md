@@ -3008,3 +3008,14 @@ revokes, siblings inert); assembled computed-call detection scans
 the full continuation past the closing bracket instead of a fixed
 24-char window. Pins ZE-1..ZE-3. Inventory+retention 130/130;
 selfcheck PASS. **NEXT:** confirmatory cycle 2.
+
+## Step-9 audit cycle 21 (confirmatory cycle 2) — ZF fixes (F1–F5)
+
+Fresh terra read on `b584c84`: call/apply continuations (direct,
+optional, computed) trip the spawn arm; `new RegExp` evidence binds
+to its own receiver; span-own text excludes sibling bodies from
+both the RegExp lexical walk and the seam shadow pass; seam lookup
+resolves outward through containing spans, stopping at a recorded
+shadow; shorthand verdicts trip at any property position. Function
+span detection tolerates destructured params. Pins ZF-1..ZF-5.
+Inventory+retention 135/135; selfcheck PASS. **NEXT:** cycle 3.

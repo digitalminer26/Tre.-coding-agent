@@ -627,6 +627,40 @@ test("ZE-3: computed assembled invocation after distant whitespace trips (F3)", 
   assert.equal(eff.check([{ path: "x.ts", source: `a["sp"+"awn"]` }]).length, 0, "assembly without invocation stays data");
 });
 
+/* ============================ cycle-21 confirmatory pins (ZF-1..) ============================ */
+
+test("ZF-1: .call/.apply continuations of walled effects trip, direct and computed (F1)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `adapter['sp'+'awn'].call(null, 'cmd');` }]).length > 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `adapter.spawn?.call(null, 'cmd');` }]).length > 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `adapter.spawn.apply(null, ['cmd']);` }]).length > 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `adapter.exec.call(adapter, 'cmd');` }]).length > 0);
+});
+
+test("ZF-2: new RegExp evidence binds to its own receiver only (F2)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `function f() { const x = getAdapter(), y = new RegExp('a'); x.exec('cmd'); }` }]).length > 0);
+  assert.equal(eff.check([{ path: "x.ts", source: `function f() { const x = new RegExp('a'); x.exec('cmd'); }` }]).length, 0);
+});
+
+test("ZF-3: sibling same-name parameter does not shadow an outer regex (F3)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.equal(eff.check([{ path: "x.ts", source: `const r = /a/;\nfunction unrelated(r: string) {}\nfunction lawful() { r.exec('a'); }` }]).length, 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `const r = /a/;\nfunction bad(r: string) { r.exec('a'); }` }]).length > 0);
+});
+
+test("ZF-4: nested closure inherits an outer S5LogLike binding; inner shadow revokes (F4)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.equal(eff.check([{ path: "x.ts", source: `import type { S5LogLike } from './snapshot.js';\nfunction f(log: S5LogLike) { function inner() { log.appendUnit(() => []); } inner(); }` }]).length, 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `import type { S5LogLike } from './snapshot.js';\nfunction f(log: S5LogLike) { function inner(log: any) { log.appendUnit(() => []); } inner({}); }` }]).length > 0);
+});
+
+test("ZF-5: shorthand verdict trips at any object-property position (F5)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `const verdict = 'clean'; return {foo: 1, verdict};` }]).length > 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `const verdict = 'needs-owner'; return {foo: 1, verdict};` }]).length > 0);
+});
+
 test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
   const intakeSrc = { path: "findings/intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
   const testSources = readdirSync(path.join(process.cwd(), "test")).filter((f) => f.endsWith(".test.ts")).map((f) => ({ path: f, source: readFileSync(path.join(process.cwd(), "test", f), "utf8") }));

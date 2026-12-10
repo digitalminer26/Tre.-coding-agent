@@ -379,8 +379,8 @@ const importSpecifiersOf = (source: string): string[] => {
  * A receiver use is seam-bound only when its innermost containing
  * span declares that name with S5LogLike — a same-named parameter in
  * a sibling function shadows honestly (cycle-6 WH-A). */
-function computeSeamSpans(codeNoStrings: string): { start: number; end: number; names: Set<string> }[] {
-  const spans: { start: number; end: number; names: Set<string> }[] = [];
+function computeSeamSpans(codeNoStrings: string): { start: number; end: number; names: Set<string>; shadowed?: Set<string> }[] {
+  const spans: { start: number; end: number; names: Set<string>; shadowed: Set<string> }[] = [];
   const fnStarts: number[] = [];
   const fnRe = /(?:^|\n)\s*(?:export\s+)?(?:async\s+)?function\s+\w*\s*\(|\b\w+\s*\([^)]*\)\s*\{|=>\s*\{|\(\s*[^)]*\)\s*=>\s*\{/g;
   let fm: RegExpExecArray | null;
@@ -393,9 +393,9 @@ function computeSeamSpans(codeNoStrings: string): { start: number; end: number; 
       else if (codeNoStrings[i] === "}") { depth--; if (depth === 0) { end = i; break; } }
     }
     fnStarts.push(fm.index);
-    spans.push({ start: fm.index, end, names: new Set<string>() });
+    spans.push({ start: fm.index, end, names: new Set<string>(), shadowed: new Set<string>() });
   }
-  const fileSpan: { start: number; end: number; names: Set<string> } = { start: 0, end: codeNoStrings.length, names: new Set<string>() };
+  const fileSpan: { start: number; end: number; names: Set<string>; shadowed: Set<string> } = { start: 0, end: codeNoStrings.length, names: new Set<string>(), shadowed: new Set<string>() };
   const declRe = /(?:^|[\n{(,;])\s*(?:readonly\s+|private\s+|public\s+)?([A-Za-z_$][\w$]*)\s*:\s*S5LogLike\b|\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]*?)?\bS5LogLike\b/g;
   const decls: { name: string; pos: number }[] = [];
   let m: RegExpExecArray | null;
@@ -428,11 +428,26 @@ function computeSeamSpans(codeNoStrings: string): { start: number; end: number; 
   }
   // Shadow pass: any `name: <NonSeamType>` or `const name: <Other>` declaration
   // for a seam-bound name inside a span removes it from that span.
+  // Span-own text: nested function bodies blanked (offsets preserved)
+  // so a sibling/nested shadow cannot delete an outer seam binding it
+  // does not lexically cover (cycle-21 confirmatory F3/F4 seam twin).
+  const ownTextOf = (sp: { start: number; end: number }): string => {
+    let text = codeNoStrings.slice(sp.start, sp.end + 1);
+    const nested = spans
+      .filter((n) => n !== sp && n.start > sp.start && n.end <= sp.end)
+      .sort((a, b) => a.start - b.start);
+    for (const n of nested) {
+      const a = n.start - sp.start;
+      const b = Math.min(text.length, n.end - sp.start + 1);
+      text = text.slice(0, a) + " ".repeat(Math.max(0, b - a)) + text.slice(b);
+    }
+    return text;
+  };
   for (const sp of [...spans, fileSpan]) {
-    const slice = codeNoStrings.slice(sp.start, sp.end + 1);
+    const slice = ownTextOf(sp);
     for (const m of slice.matchAll(/(?:^|[\n{(,;])\s*(?:readonly\s+|private\s+|public\s+)?([A-Za-z_$][\w$]*)\s*:\s*(?!S5LogLike\b)([A-Za-z_$][\w$<>\[\], ]*)|\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*:\s*(?!S5LogLike\b)([A-Za-z_$][\w$<>\[\], ]*)/g)) {
       const shadowName = m[1] ?? m[3];
-      if (shadowName && sp.names.has(shadowName)) sp.names.delete(shadowName);
+      if (shadowName) { sp.shadowed?.add(shadowName); sp.names.delete(shadowName); }
     }
   }
   for (const sp of [...spans, fileSpan]) {
@@ -513,7 +528,7 @@ function assemblesComputedCall(code: string, targets: readonly string[]): boolea
         // full continuation, bounded only by the next literal.
         const tailEnd = lits[j + 1] !== undefined ? lits[j + 1]!.index : code.length;
         const after = code.slice(lits[j]!.end, tailEnd);
-        if (/^\s*\]\s*(?:\?\.)?\s*\(/.test(after)) return true;
+        if (/^\s*\]\s*(?:\(\s*|\??\.\s*(?:call|apply)\s*\()/.test(after)) return true;
       }
       if (!targets.some((t) => t.startsWith(joined))) break;
       if (lits[j + 1] !== undefined && !/^\s*(\+|\$\{)/.test(code.slice(lits[j]!.end, lits[j + 1]!.index))) break;
@@ -640,7 +655,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
           .replace(/`([^`]*)`/g, (_whole, tpl: string) => "`" + tpl.replace(/\$\{([^{}]*)\}/g, (_m: string, expr: string) => expr) + "`");
         // Spawn/merge arms (row o: no worker-spawn, no merge):
         // spawn-shaped calls and merge-shaped identifiers in code.
-        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|fork)\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)\s*(?:\?\.)?\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)\s*\.\s*call\s*\(|\.(?:exec)\s*(?:\?\.)\s*\(|\.(?:exec)\s*\.\s*call\s*\(|\[\s*["'`]spawn["'`]\s*\]\s*\(|\[\s*["'`]exec["'`]\s*\]\s*\(|\[\s*["'`]fork["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execSync["'`]\s*\]\s*\(|\[\s*["'`]execFileSync["'`]\s*\]\s*\(|\[\s*["'`]spawnSync["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]execFile["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]spawn["'`]\s*\]\s*\?\.\(|\[\s*["'`]exec["'`]\s*\]\s*\?\.\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(/.test(code)
+        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|fork)\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)\s*(?:\?\.)?\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)(?:\?\.|\.)(?:call|apply)\s*\(|\.(?:exec)\s*(?:\?\.)\s*\(|\.(?:exec)(?:\?\.|\.)(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\]\s*\(|\[\s*["'`]exec["'`]\s*\]\s*\(|\[\s*["'`]fork["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execSync["'`]\s*\]\s*\(|\[\s*["'`]execFileSync["'`]\s*\]\s*\(|\[\s*["'`]spawnSync["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]execFile["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]spawn["'`]\s*\]\s*\?\.\(|\[\s*["'`]exec["'`]\s*\]\s*\?\.\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(/.test(code)
           || assemblesComputedCall(code, ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"])
           || Array.from(codeNoStrings.matchAll(/([A-Za-z_$][\w$]*)\.exec\s*\(/g)).some((mm) => {
             const recv = mm[1]!;
@@ -666,10 +681,10 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
             // in sibling spans neither evidence nor revoke.
             const spans19 = ((): { start: number; end: number }[] => {
               const out: { start: number; end: number }[] = [{ start: 0, end: codeNoStrings.length }];
-              const fnRe19 = /(?:^|\n)\s*(?:export\s+)?(?:async\s+)?function\s+\w*\s*\([^)]*\)\s*(?::[^{;]*)?\{|\b\w+\s*\([^)]*\)\s*(?::[^{;]*)?\{|=>\s*\{|\(\s*[^)]*\)\s*=>\s*\{/g;
+              const fnRe19 = /(?:^|\n)\s*(?:export\s+)?(?:async\s+)?function\s+\w*\s*\([^)]*\)\s*(?::[^{;]*)?\{|\b\w+\s*\((?:[^()]|\([^()]*\))*\)\s*(?::[^{;]*)?\{|=>\s*\{|\(\s*[^)]*\)\s*=>\s*\{/g;
               let f19: RegExpExecArray | null;
               while ((f19 = fnRe19.exec(codeNoStrings)) !== null) {
-                const braceIdx = codeNoStrings.indexOf("{", f19.index);
+                const braceIdx = codeNoStrings.indexOf("{", f19.index + f19[0].length - 1);
                 if (braceIdx === -1) continue;
                 let depth = 0;
                 for (let i2 = braceIdx; i2 < codeNoStrings.length; i2++) {
@@ -695,11 +710,28 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
               new RegExp(`\\b(?:const|let|var)\\s+${esc}\\s*[:=](?![^;\\n]*(?:\\bRegExp\\b|/))`),
               new RegExp(`[(,]\\s*${esc}\\s*=(?![^;\\n]*(?:\\bRegExp\\b|/))`),
             ];
+            // Span text excludes nested function bodies other than the
+            // one on the path to the call (cycle-21 confirmatory F3):
+            // a sibling function's same-name parameter must not shadow
+            // an outer binding the call actually resolves to.
+            const spanTextOwn19 = (sp19: { start: number; end: number }): string => {
+              let text19 = codeNoStrings.slice(sp19.start, sp19.end + 1);
+              const nested19 = spans19
+                .filter((n19) => n19 !== sp19 && n19.start > sp19.start && n19.end <= sp19.end
+                  && !(callPos >= n19.start && callPos <= n19.end))
+                .sort((a19, b19) => a19.start - b19.start);
+              for (const n19 of nested19) {
+                const a19 = n19.start - sp19.start;
+                const b19 = Math.min(text19.length, n19.end - sp19.start + 1);
+                text19 = text19.slice(0, a19) + " ".repeat(Math.max(0, b19 - a19)) + text19.slice(b19);
+              }
+              return text19;
+            };
             const evidenceIn19 = (sp19: { start: number; end: number }): boolean => {
-              const text19 = codeNoStrings.slice(sp19.start, sp19.end + 1);
+              const text19 = spanTextOwn19(sp19);
               const head19 = text19.slice(0, Math.min(text19.length, callPos - sp19.start + 1));
               if (declRes.some((re) => re.test(head19))) return true;
-              if (new RegExp(`\\b${esc}\\b[^;\\n]{0,80}\\bnew\\s+RegExp\\b`).test(head19)) return true;
+              if (new RegExp(`\\b${esc}\\s*(?::[^=;,\\n]*)?=\\s*(?:new\\s+RegExp\\b|/[^/\\n]*/)`).test(head19)) return true;
               if (new RegExp(`\\b${esc}\\b\\s*:\\s*RegExp\\b[^;\\n]{0,40}=`).test(head19)) return true;
               if (new RegExp(`\\bfor\\s*\\(\\s*(?:const|let|var)\\s+${esc}\\b[^)]*\\bof\\s+[^)]*(?:RegExp|/[^/\\n]*/)`).test(head19)) return true;
               const fm19 = new RegExp(`\\bfor\\s*\\(\\s*(?:const|let|var)\\s+${esc}\\b[^)]*\\bof\\s+([A-Za-z_$][\\w$]*)`).exec(head19);
@@ -710,7 +742,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
               return false;
             };
             const shadowIn19 = (sp19: { start: number; end: number }): boolean => {
-              const text19 = codeNoStrings.slice(sp19.start, sp19.end + 1);
+              const text19 = spanTextOwn19(sp19);
               const head19 = text19.slice(0, Math.min(text19.length, callPos - sp19.start + 1));
               return shadowRes19.some((re) => re.test(head19));
             };
@@ -733,7 +765,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // Verdict CONSTRUCTION literals only (cycle-5 VG-2
         // adjudicated): the shipped `boundaryVerdict` PREDICATE
         // (escapes.ts, GR-i) is a door, not a verdict append.
-        if (/\{\s*verdict\s*[,}]/.test(code) && /\bverdict\s*=\s*[`"'](?:clean|unclean|needs-owner)[`"']/.test(code)) {
+        if (/[{,]\s*verdict\s*[,}]/.test(code) && /\bverdict\s*=\s*[`"'](?:clean|unclean|needs-owner)[`"']/.test(code)) {
           violations.push(`${f.path}: boundary verdict construction`);
         }
         for (const vm of code.matchAll(/verdict\s*:\s*([`"'A-Za-z_$][^,;\n}]*)/g)) {
@@ -798,17 +830,26 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // brace-delimited scopes by tracking function/block spans.
         // A receiver name is seam-bound only inside the span where
         // its S5LogLike declaration occurs.
-        const seamSpans: { start: number; end: number; names: Set<string> }[] = [];
+        const seamSpans: { start: number; end: number; names: Set<string>; shadowed?: Set<string> }[] = [];
         if (hasRealSeam) {
           const spans = computeSeamSpans(codeNoStrings);
           for (const sp of spans) seamSpans.push(sp);
         }
         const isSeamReceiverAt = (name: string, pos: number): boolean => {
-          let best: { start: number; end: number; names: Set<string> } | null = null;
-          for (const sp of seamSpans) {
-            if (pos >= sp.start && pos <= sp.end && (best === null || sp.end - sp.start < best.end - best.start)) best = sp;
+          // Lexical resolution (cycle-21 confirmatory F4): a nested
+          // closure inherits an outer S5LogLike binding; only an
+          // intervening same-name shadow (already deleted from that
+          // span's names by the shadow pass) stops the walk. Containing
+          // spans are tried innermost-outward; the first span that
+          // BINDS the name at all decides.
+          const containing = seamSpans
+            .filter((sp) => pos >= sp.start && pos <= sp.end)
+            .sort((a, b) => (a.end - a.start) - (b.end - b.start));
+          for (const sp of containing) {
+            if (sp.shadowed?.has(name)) return false;
+            if (sp.names.has(name)) return true;
           }
-          return best !== null && best.names.has(name);
+          return false;
         };
         // Destructured appendUnit extraction from ANY carrier
         // (cycle-5 VG-4): bare `appendUnit(...)` calls and
