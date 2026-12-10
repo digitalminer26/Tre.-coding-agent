@@ -698,22 +698,6 @@ function validDispositions(disps: readonly DispSnap[], episodeId?: string | null
   return out;
 }
 
-/** Occurrence-precise valid-disposition indices (cycle-2 T2#9):
- * identity is BY OCCURRENCE in append order, never by act id —
- * a malformed earlier disposition sharing an id with a later
- * valid one must not admit the malformed (or refuse the valid). */
-function validDispositionIndices(disps: readonly DispSnap[], episodeId?: string | null): Set<number> {
-  const seenLoops = new Set<string>();
-  const out = new Set<number>();
-  for (let i = 0; i < disps.length; i++) {
-    const d = disps[i]!;
-    if (!d.shape.ok || seenLoops.has(d.loopRecordId)) continue;
-    if (episodeId !== undefined && episodeId !== null && d.episodeId !== episodeId) continue;
-    seenLoops.add(d.loopRecordId);
-    out.add(i);
-  }
-  return out;
-}
 
 /** Screen a cap parameter (cycle-1 E1-8): nonnegative integer in
  * the canonical domain, or null. NaN/Infinity/string never
@@ -920,8 +904,13 @@ export function deriveReceiptState(input: ReceiptFoldInput): ReceiptDerivedState
   for (const loop of loopSnaps ?? []) {
     if (!activeIds.has(loop.chainTipId)) continue;
     if (loop.submissionId !== chain[0]?.submissionId || loop.receiptId !== chain[0]?.receiptId) continue;
-    if (loop.episodeId === null || loop.episodeId !== chain[0]?.episodeId) continue;
-    if (!validDisps.some((d) => d.loopRecordId === loop.id)) frozenLoopId = loop.id;
+    if (loop.episodeId !== null && loop.episodeId !== chain[0]?.episodeId) continue;
+    // Discharge requires an episode-BOUND valid disposition
+    // (cycle-4 TG-1): an episode-less loop freezes fail-closed —
+    // no act binds it, mirroring append's TF-1 freeze.
+    const discharged = loop.episodeId !== null
+      && validDisps.some((d) => d.loopRecordId === loop.id && d.episodeId === loop.episodeId);
+    if (!discharged) frozenLoopId = loop.id;
   }
   if (foldMalformed && frozenLoopId === null && loopSnaps !== null && loopSnaps.length > 0) {
     frozenLoopId = loopSnaps[0]!.id;
@@ -1326,13 +1315,7 @@ export function foldLoopDispositions(args: {
       waived: false,
     });
   }
-  const dispById = new Map<string, LoopDispositionEntry>();
   const rawDisps = snapArray(snapField(args, "dispositions")) ?? [];
-  for (let i = 0; i < rawDisps.length; i++) {
-    const raw = rawDisps[i];
-    const idv = snapField(raw, "id");
-    if (typeof idv === "string") dispById.set(idv, raw as LoopDispositionEntry);
-  }
   // Per-loop episode binding BEFORE slot consumption (cycle-3
   // T3#1): a foreign-episode disposition for a loop never counts
   // and never consumes that loop's first-valid slot.

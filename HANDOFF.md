@@ -1,7 +1,7 @@
 ## 2026-12-09 — step-8 audit cycle 4: TF fixes (episode binding uniform)
 
 All cycle-4 classes fixed; pins TF-1..TF-3; suite 111/111.
-**NEXT:** cycle 5 audit.
+**NEXT:** cycle 5 audit (TG fixes from qwen's resumed cycle-4 verdict landed).
 
 ## 2026-12-09 — step-8 audit cycle 3: TD fixes (predecessor windows, fold fail-closed, episode slots)
 
@@ -60,7 +60,7 @@ bounds-masking gitlinks, req-carrier snapshot, whole-record
 same-gate screen, standing-artifact retry convergence). Pins
 SD-1..SD-5; suite 54/54. Ember cycle-4: zero majors. Exit bar
 (≤2 minors, zero above) judged on the next cycle's verdict.
-**NEXT:** cycle 5 audit.
+**NEXT:** cycle 5 audit (TG fixes from qwen's resumed cycle-4 verdict landed).
 
 ## 2026-12-09 — step-7 audit cycle 3: SC-1..SC-6 fixed
 

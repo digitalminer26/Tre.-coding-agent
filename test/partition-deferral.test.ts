@@ -765,6 +765,17 @@ test("TF-3: malformed carriers derive frozen even with an empty chain (T4#3)", (
   assert.equal(blocksClean({ receipts: [{ submissionId: SUB, state: st }] }), true);
 });
 
+
+test("TG-1: episode-less loop freezes in derive too (qwen4#1)", () => {
+  const epLess = { id: "L", submissionId: SUB, chainTipId: "d3", limit: 4, receiptId: RCPT } as DeferralLoopEntry;
+  const st = deriveReceiptState({
+    chain: chain3(), loops: [epLess],
+    dispositions: [disp({ loopRecordId: "L", decision: "waive-receipt" })], terminal: null,
+  });
+  assert.equal(st.state, "deferred");
+  if (st.state === "deferred") assert.equal(st.frozen, true, "episode-less loop stays frozen/named in derive");
+});
+
 /* ============================ builders ============================ */
 
 test("builders: wire shapes are exact; loop record carries the cap limit", () => {

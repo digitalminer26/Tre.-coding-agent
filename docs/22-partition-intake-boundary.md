@@ -2696,3 +2696,10 @@ agree: they never authorize; at append they freeze fail-closed);
 mixed-submission fold inputs derive deferred, never terminal;
 malformed carriers derive frozen even with an empty chain.
 Pins TF-1..TF-3. Suite 111/111 (step-1 + step-8).
+
+## Step-8 audit cycle 4 (addendum, qwen-resumed) — TG fixes
+
+deriveReceiptState's freeze scan now requires episode-bound
+discharge (episode-less loops freeze fail-closed there too);
+dead validDispositionIndices/dispById removed. Pin TG-1.
+Suite 112/112.
