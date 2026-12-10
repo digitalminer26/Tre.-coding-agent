@@ -1,3 +1,8 @@
+## 2026-12-09 — step-9 audit cycle 2: UC fixes (walls + selfcheck soundness)
+
+All cycle-2 classes fixed; pin UC-1; suite 21/21. **NEXT:**
+cycle 3 audit.
+
 ## 2026-12-09 — step-9 audit cycle 1: UA fixes (class-O blocker, selfcheck/wall hardening)
 
 deferred-receipt-owed corrected B→O (§14.12.2 O row); selfcheck

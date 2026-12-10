@@ -253,7 +253,6 @@ export const G5_VECTOR_PRODUCERS: readonly { readonly vector: string; readonly p
   { vector: "gr-f-child-of-T-refused", producerModule: "escape-gate.ts" },
   { vector: "gr-f-tree-mismatch-refused", producerModule: "escape-gate.ts" },
   { vector: "gr-j-recompute-over-computedOverRecordId-only", producerModule: "snapshot.ts" },
-  { vector: "gr-n-standing-note", producerModule: "deferral.ts" },
 ]);
 
 /** The producing module for one mapped vector id (undefined when
@@ -305,9 +304,12 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // The defining module's own regex literals name the
         // pattern — exempt inventory.ts from the REFERENCE arm
         // only (the import-specifier arm above is universal).
+        // Template-literal and concatenated specifiers included
+        // (cycle-2 UC-1): any `child` process reference trips.
         if (!f.path.endsWith("inventory.ts")
-          && (/["']child_process["']/.test(code) || /["']node:child_process["']/.test(code)
-            || /require\s*\(\s*["'][^"']*child/.test(code))) {
+          && (/["'`]child_process["'`]/.test(code) || /["'`]node:child_process["'`]/.test(code)
+            || /child["'`]\s*\+\s*["'`]_process/.test(code)
+            || /require\s*\(/.test(code) && /child/.test(code))) {
           violations.push(`${f.path}: references child_process`);
         }
       }
@@ -328,6 +330,12 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         if (/["'`]cycle-boundary["'`]/.test(code) || /kind\s*:\s*["'`]boundary["'`]/.test(code)) {
           violations.push(`${f.path}: constructs a boundary kind`);
         }
+        // Split-literal assembly (cycle-2 UC): a "cycle-" fragment
+        // concatenated anywhere near a kind: assignment is the
+        // same construction spelled sideways — flag it.
+        if (/kind\s*:/.test(code) && /["'`]cycle-["'`]/.test(code)) {
+          violations.push(`${f.path}: boundary kind assembled from fragments`);
+        }
       }
       return violations;
     },
@@ -339,6 +347,16 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
       const violations: string[] = [];
       for (const f of files) {
         const code = codeOnly(f.source);
+        // Spawn/merge arms (row o: no worker-spawn, no merge):
+        // spawn-shaped calls and merge-shaped identifiers in code.
+        if (/\bspawn\s*\(|\bspawnSync\s*\(|\bexec\s*\(|\bexecSync\s*\(|\bexecFile/.test(code)
+          && !f.path.endsWith("inventory.ts")) {
+          violations.push(`${f.path}: spawn-shaped call`);
+        }
+        if (/\bmerge[A-Z]\w*\s*\(|\bdoMerge\b|\bgit\.merge\b|\bmerge\w*\s*\(/.test(code)
+          && !f.path.endsWith("inventory.ts")) {
+          violations.push(`${f.path}: merge-shaped call`);
+        }
         // Seam evidence must be a TYPE import of S5LogLike — a
         // bare token/string mention anywhere exempts nothing.
         const hasSeamImport = /import[^;]*S5LogLike/.test(code)
@@ -348,11 +366,12 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // with an S5LogLike type in this file (parameter, field,
         // or local) — file-level import alone exempts nothing.
         const seamReceivers = new Set<string>();
-        for (const m of code.matchAll(/([A-Za-z_$][\w$]*)\s*(?::[^=;\n]*?)?\bS5LogLike\b/g)) seamReceivers.add(m[1]!);
-        for (const m of code.matchAll(/([A-Za-z_$][\w$]*)\??\.\s*appendUnit/g)) {
+        const codeNoStrings = code.replace(/"[^"\n]*"|'[^'\n]*'|`[^`\n]*`/g, '""');
+        for (const m of codeNoStrings.matchAll(/([A-Za-z_$][\w$]*)\s*(?::[^=;\n]*?)?\bS5LogLike\b/g)) seamReceivers.add(m[1]!);
+        for (const m of codeNoStrings.matchAll(/([A-Za-z_$][\w$]*)\??\.\s*appendUnit/g)) {
           if (!seamReceivers.has(m[1]!)) violations.push(`${f.path}: appendUnit on non-seam receiver ${m[1]}`);
         }
-        for (const m of code.matchAll(/appendUnit\.call\s*\(\s*([A-Za-z_$][\w$]*)/g)) {
+        for (const m of codeNoStrings.matchAll(/appendUnit\.call\s*\(\s*([A-Za-z_$][\w$]*)/g)) {
           if (!seamReceivers.has(m[1]!)) violations.push(`${f.path}: appendUnit.call on non-seam receiver ${m[1]}`);
         }
         if (/\[\s*["']appendUnit["']\s*\]\s*\(/.test(code)) {

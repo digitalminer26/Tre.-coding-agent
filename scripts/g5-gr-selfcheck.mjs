@@ -28,7 +28,7 @@ const fail = [];
 // section (rows a..o). Scoped to lines starting with `| x |`. ---
 const grIds = new Set();
 const mapLines = mapping.split("\n");
-const vecStart = mapLines.findIndex((l) => /^## .*\b[Vv]ectors\b/.test(l));
+const vecStart = mapLines.findIndex((l) => /^## .*Per-rule mapping/.test(l));
 const scopedLines = vecStart >= 0 ? mapLines.slice(vecStart) : mapLines;
 for (const line of scopedLines) {
   // Any single-letter row (a..z): a future GR-p row must enter
@@ -40,6 +40,12 @@ for (const line of scopedLines) {
 // --- derive vector ids: `gr-<letter>-<slug>` tokens ---
 const vectorIds = new Set();
 for (const m of mapping.matchAll(/gr-([a-z])-[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*/g)) {
+  // Glob-truncation guard (cycle-2 E2#4): a scrape token that is a
+  // strict prefix of a longer vector id (gr-n-standing-note-* in
+  // prose) is not itself a vector — require the NEXT char to not
+  // extend the slug (lookahead on non-slug boundary).
+  const after = mapping[m.index + m[0].length];
+  if (after !== undefined && /[A-Za-z0-9_-]/.test(after)) continue;
   vectorIds.add(m[0]);
 }
 

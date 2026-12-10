@@ -199,6 +199,24 @@ test("UA-3: walls fire on synthetic violations (non-vacuous)", () => {
     "string-literal seam token exempts nothing");
 });
 
+
+/* ============================ cycle-2 audit pins (UC-1..) ============================ */
+
+test("UC-1: walls fire on template/concat/spawn/merge spellings (T2#1/E2#1/#3)", () => {
+  const walls = Object.fromEntries(NON_GOAL_WALLS.map((w) => [w.id, w]));
+  const cp = walls["gr-o-no-child-process-import"]!;
+  assert.ok(cp.check([{ path: "x.ts", source: "const c = require(`child_process`);" }]).length > 0);
+  assert.ok(cp.check([{ path: "x.ts", source: "import('node:child'+'_process');" }]).length > 0);
+  assert.equal(cp.check([{ path: "x.ts", source: "spawn('worker');" }]).length, 0, "spawn arm lives in W3 (effects), not W1 (imports)");
+  const eff = walls["gr-o-refusals-are-verdicts-not-effects"]!;
+  assert.ok(eff.check([{ path: "x.ts", source: "doMerge(x);" }]).length > 0);
+  assert.ok(eff.check([{ path: "x.ts", source: "spawn('worker');" }]).length > 0);
+  assert.ok(eff.check([{ path: "x.ts", source: 'const s = "log: S5LogLike"; log.appendUnit(() => []);' }]).length > 0,
+    "shaped string literal exempts no receiver");
+  const bnd = walls["gr-o-no-boundary-append"]!;
+  assert.ok(bnd.check([{ path: "x.ts", source: "const k = 'cycle-' + 'boundary'; const r = { kind: k };" }]).length > 0);
+});
+
 test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
   const v = checkG5Totality({ partitionSources: partitionSources() });
   assert.equal(v.ok, true, v.problems.join("; "));

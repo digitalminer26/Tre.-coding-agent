@@ -2772,7 +2772,7 @@ the mapping and hard-fails on any id missing from
 src/partition/ or a test name; quality-check check 11 enforces
 it (Q4=A hard-enable). The hard-enable exposed 13 mapped
 vectors never pinned verbatim — pinned honestly in
-test/partition-inventory.test.ts (17 tests, incl. the three
+test/partition-inventory.test.ts (20 tests, incl. the three
 gr-o walls), several of which corrected my first-read
 misunderstandings of the shipped intersection contract.
 
@@ -2790,7 +2790,7 @@ definition, defining-module self-reference exemptions
 documented). Registration loud on class/text conflict. Refusal
 table made honest (real strings incl. `same-window`,
 `cap-exceeded`, `frozen-chain`; `task-tip-lost` unconditioned;
-totality verifies strings in producer CODE + a 124-row
+totality verifies strings in producer CODE + a 99-row (98 scrape-derived + combined-name vectors)
 vector→producer table). Check 11 fails closed when its script
 is missing. Pins UA-1..UA-3. Suite 20/20 (inventory) +
 selfcheck PASS 15 rows/99 vectors.
@@ -2804,3 +2804,15 @@ vectors section; 31 phantom producer-table rows pruned (table =
 scrape-derived ids + combined-name vectors only); seam wall is
 per-receiver (S5LogLike-typed declaration evidence). Suite 20/20;
 selfcheck PASS (15 rows, 99 vectors).
+
+## Step-9 audit cycle 2 (2026-12-09) — UC fixes
+
+Walls: template/concat child_process forms, spawn/merge arms
+(in the effects wall their description claims), split-literal
+boundary-kind assembly, per-receiver seam evidence from
+string-stripped code. Selfcheck: derivation scoped to the
+Per-rule mapping section; glob-prefix phantom excluded; phantom
+table rows pruned (table = scrape-derived + combined-name
+vectors); GR-row presence producer-scoped. Docs drift corrected
+(class O, counts, row-o test filename). Pins UC-1. Suite 21/21;
+selfcheck PASS (15 rows, 98 vectors).
