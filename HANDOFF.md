@@ -76,7 +76,7 @@ recorded identity materialized once (guarded length + own-keys
 cross-check, normalized object ids); append/prune throws convert
 to typed refusals (ref kept), never raw.
 
-Suite `test/partition-retention.test.ts` 23/23: every `gr-g-*` /
+Suite `test/partition-retention.test.ts` 56/56 (at landing 23/23): every `gr-g-*` /
 `gr-h-*` vector verbatim from the mapping, incl. the c9-M12
 nested-blob vector (passes (1)–(3), fails (4)) on BOTH the
 scripted fake and a real-git adapter (real v3 bundles, isolated

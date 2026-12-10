@@ -1054,6 +1054,7 @@ test("SE-1: null-entries bounds return names collected gitlinks (ember5#2)", () 
   });
   const v = checkBundleClosure(fakeBundle({ objects, refs: { HEAD: TIP } }).bundle, closureReq({ parents: [], bounds: tightWalk }));
   assert.equal(v.ok, false);
+  assert.equal(v.ok === false && v.failure.check, 4, "gitlink verdict wins (unconditional)");
   if (!v.ok && v.failure.check === 4) assert.equal(v.failure.gitlinkPath, "gl", "gitlink named despite null-entries bounds breach");
 });
 

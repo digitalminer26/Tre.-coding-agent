@@ -2564,3 +2564,16 @@ taskId "" refuses; SE-1 pin unconditional). Haiku (third lens;
 ChatGPT pool 429 for terra/sol): 2 minors (taskBase required at
 the door; same-gate scan scoped to (episodeId,gateId)). Qwen:
 clean. Suite 56/56. Exit judgment on cycle 7.
+
+## Step-7 audit cycle 7 (2026-12-09) — exit-judgment cycle; residuals adjudicated
+
+Ember: 4 minors (verifiedAt/ts vouching on retry adoption and
+gateId:""-record invisibility — both adjudicated ACCEPTED
+residuals: domain-screened, tuple+count+sha bind prune safety,
+never adopted/pruned-against; SE-1 pin made unconditional;
+HANDOFF stale count corrected). Haiku: 2 minors (standing
+non-closing bytes refuse every retry — adjudicated correct
+fail-closed behavior; operator removes the corrupt artifact —
+and door-arg throws are the typed RetentionError channel, the
+same contract as every sibling door). Qwen: clean. Suite 56/56.
+Cycle 8 (final) confirms post-fix state.
