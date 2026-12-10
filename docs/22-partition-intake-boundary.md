@@ -2250,7 +2250,7 @@ class, pinned:
   (escape-gate 22 tests at that HEAD; 26 post-EA pins). EA-1's
   length-trap pin uses a Proxy (array length is non-configurable).
 
-Suite targeted 33/33 (escape-gate 24 + ingress 9 at that HEAD).
+Suite targeted 33/33 (escape-gate 24 + ingress 9 at that HEAD — corrected counts).
 Full gate at commit. NEXT: cycle 4 (final) on this HEAD.
 
 ## Step-6 audit cycle 4 (2026-12-09, on `e2301ab`) — FA-1/FA-2 fixed; EA verified closed
@@ -2327,3 +2327,24 @@ at the remaining bare reads. All fixed + pinned
   participants, merge delta).
 
 NEXT: cycle 3 on this HEAD.
+
+## Step-6 audit cycle 3 (2026-12-09, on `8835cdf`) — JA-1/JA-2 fixed; JA-3 docs corrected
+
+Fresh audit (rc=0 complete verdict): DA fixes verified closed;
+two MAJOR residuals + docs MINOR, orchestrator-reproduced +
+fixed by class:
+
+- **JA-1**: the IA-2 kind read sat OUTSIDE the guarded snapshot
+  try — a throwing kind getter escaped as a thrown
+  EscapeGateError where every sibling cell returns a
+  bad-authorization verdict. Kind read+compare moved inside.
+- **JA-2**: the ingress deadline was wholly injected-clock-driven
+  — a frozen/backward clock never cut slow-drip producers (slot
+  pinned indefinitely). One real-time watchdog now bounds every
+  ingest call; the injected clock can only shorten expiry.
+- **JA-3 (docs)**: suite counts corrected (escape-gate 29,
+  ingress 12 at that HEAD; this section's IA heading retitled
+  cycle-2 fixes on d6ccdb3).
+
+Suite targeted 43/43 (escape-gate + ingress with JA pins). Full
+gate at commit. NEXT: cycle 4 (final) on this HEAD.

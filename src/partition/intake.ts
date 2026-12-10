@@ -472,11 +472,24 @@ export class PartitionIngress {
           };
         },
       };
+      // JA-2: ONE real-time watchdog for the whole call — the
+      // injected clock can shorten expiry (per-chunk checks above)
+      // but never extend past this real budget: frozen/backward
+      // clocks and slow-drip producers both cut here.
+      let watchdog: ReturnType<typeof setTimeout> | undefined;
+      const watchdogPromise = new Promise<never>((_resolve, reject) => {
+        watchdog = setTimeout(() => {
+          expiryFlag = true;
+          reject(new TypeError("partition intake: deadline exceeded (real-time backstop) — refused fail-closed"));
+        }, this.#deadlineMs);
+      });
       try {
-        const out = await canonicalizePartitionInput(bounded);
+        const out = await Promise.race([canonicalizePartitionInput(bounded), watchdogPromise]);
+        if (watchdog !== undefined) clearTimeout(watchdog);
         this.#totalBytes += Buffer.byteLength(out, "utf8");
         return out;
       } catch (e) {
+        if (watchdog !== undefined) clearTimeout(watchdog);
         // The inner intake converts producer throws unconditionally
         // (provenance by construction — a producer error is never
         // identified by shape). OUR deadline abort is distinguishable

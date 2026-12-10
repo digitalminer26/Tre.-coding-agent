@@ -39,6 +39,16 @@ escape-gate + ingress green targeted.
 
 **NEXT:** cycle 4 (final) on this HEAD.
 
+## 2026-12-09 — step-6 audit cycle 3: JA-1/JA-2 fixed (kind guard, real-time watchdog)
+
+Fresh audit of `8835cdf` (complete verdict): DA fixes verified
+closed; residuals fixed by class (docs/22 "Step-6 audit cycle 3"):
+kind read inside the guarded snapshot try (JA-1), real-time
+watchdog bounding every ingest regardless of injected clock
+(JA-2), docs counts corrected (JA-3).
+
+**NEXT:** cycle 4 (final) on this HEAD.
+
 ## 2026-12-09 — step-6 audit cycle 2: DA-1..DA-6 fixed (snapshot-first everywhere)
 
 Fresh audit of `c853afe` (complete verdict): CA fixes verified

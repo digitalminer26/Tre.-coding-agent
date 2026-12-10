@@ -354,10 +354,18 @@ export function gateTaskDelta(args: {
     // constant message is safe to surface via a fresh error).
     return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: "authorization carrier is unreadable (throwing getter)" };
   }
-  // IA-2: the FORCED kind in the snapshot must not launder a
-  // wrong-kind carrier — the live kind must BE dispatch-authorization
-  // (read once, compared; mismatch refuses before verification).
-  const liveKind = readField(authorization, "kind", "authorization");
+  // IA-2/JA-1: kind read+compare INSIDE the guarded snapshot try
+  // below (a throwing kind getter refuses as bad-authorization
+  // verdict like every sibling cell — never a thrown door error).
+  let liveKind: unknown;
+  try {
+    liveKind = readField(authorization, "kind", "authorization");
+  } catch (e) {
+    if (e instanceof EscapeGateError) {
+      return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: e.message };
+    }
+    throw e;
+  }
   if (liveKind !== "dispatch-authorization") {
     return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: `authorization kind ${safeShow(liveKind)} is not "dispatch-authorization"` };
   }

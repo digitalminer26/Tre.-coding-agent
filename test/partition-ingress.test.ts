@@ -186,3 +186,14 @@ test("IA-3: mid-stream clock throw converts typed at the wrapper (never attribut
   );
   assert.equal(ing.inFlight, 0);
 });
+
+test("JA-2: real-time watchdog cuts slow-drip under a frozen injected clock (slot released)", async () => {
+  const ing = new PartitionIngress({ deadlineMs: 80, now: () => 1000 });
+  async function* slow() {
+    for (let i = 0; i < 40; i++) { yield enc('{"a":'); await new Promise((r) => setTimeout(r, 30)); }
+  }
+  const t0 = Date.now();
+  await assert.rejects(ing.ingest(slow()), (e: unknown) => e instanceof TypeError && /deadline/.test((e as Error).message));
+  assert.ok(Date.now() - t0 < 1500, "JA-2: watchdog cuts near the real deadline, not indefinitely");
+  assert.equal(ing.inFlight, 0);
+});

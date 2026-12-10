@@ -498,3 +498,12 @@ test("IA-4: snapshot catches convert unconditionally (no examination of caught v
   assert.equal(v.verdict, "refuse");
   if (v.verdict === "refuse") assert.equal(v.reason, "bad-authorization");
 });
+
+test("JA-1: throwing kind getter refuses as bad-authorization verdict (never a thrown door error)", () => {
+  const a = auth(["src/a.ts"], "A061");
+  const hostile = { ...a };
+  Object.defineProperty(hostile, "kind", { enumerable: true, configurable: true, get() { throw new Error("boom-kind"); } });
+  const v = gateTaskDelta(gateArgs({ authorization: hostile as never }));
+  assert.equal(v.verdict, "refuse");
+  if (v.verdict === "refuse") assert.equal(v.reason, "bad-authorization");
+});
