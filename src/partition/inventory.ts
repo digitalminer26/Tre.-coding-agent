@@ -168,7 +168,7 @@ export const G5_REFUSAL_CLASSES: readonly G5RefusalClassRow[] = Object.freeze([
   { refusalClass: "unexpected-new-window", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.10.3 disposition shape (non-grant forbids newWindowId)" },
   { refusalClass: "retired-vocabulary", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 retired cap-exit vocabulary refused" },
   { refusalClass: "unknown-decision", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.10.3 closed decision vocabulary" },
-  { refusalClass: "audit-filing-intake-refusal", producerModule: "intake.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 deferred submissions refuse through the same three-class table (C6-F1)" },
+  { refusalClass: "intake-refusal", producerModule: "intake.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 deferred submissions refuse through the same three-class table (C6-F1)" },
 ]);
 
 export const G5_VECTOR_PRODUCERS: readonly { readonly vector: string; readonly producerModule: string }[] = Object.freeze([
@@ -353,9 +353,13 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
       for (const f of files) {
         const code = codeOnly(f.source);
         for (const spec of importSpecifiersOf(code)) {
-          if (spec === "child_process" || spec.startsWith("node:child_process")) {
+          if (spec === "child_process" || spec.startsWith("node:child_process")
+            || spec === "worker_threads" || spec.startsWith("node:worker_threads")) {
             violations.push(`${f.path}: imports ${spec}`);
           }
+        }
+        if (!(f.path === "inventory.ts" || f.path.endsWith("/partition/inventory.ts")) && /worker_threads/.test(code)) {
+          violations.push(`${f.path}: references worker_threads`);
         }
         // require()/dynamic-import forms and concatenated specifiers
         // The defining module's own regex literals name the
@@ -365,7 +369,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // (cycle-2 UC-1): any `child` process reference trips.
         if (!(f.path === "inventory.ts" || f.path.endsWith("/partition/inventory.ts"))
           && (/["'`]child_process["'`]/.test(code) || /["'`]node:child_process["'`]/.test(code)
-            || /child["'`]\s*\+\s*["'`]_process/.test(code)
+            || /child["'`]\s*\+/.test(code) || /\+\s*["'`]_?process["'`]/.test(code) || /["'`]chi["'`]\s*\+/.test(code)
             || /require\s*\(/.test(code) && /child/.test(code))) {
           violations.push(`${f.path}: references child_process`);
         }
@@ -394,7 +398,8 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // Split-literal assembly (cycle-2 UC): a "cycle-" fragment
         // concatenated anywhere near a kind: assignment is the
         // same construction spelled sideways — flag it.
-        if (/kind\s*:/.test(code) && /["'`]cycle-["'`]/.test(code)) {
+        if (/kind\s*:/.test(code) && (/["'`]cycle["'`]\s*\+/.test(code) || /\+\s*["'`]-?boundary["'`]/.test(code)
+          || /["'`]cycle-["'`]/.test(code) || /join\s*\(\s*["']-["']\s*\)/.test(code) && /cycle/.test(code))) {
           violations.push(`${f.path}: boundary kind assembled from fragments`);
         }
       }
@@ -410,12 +415,10 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         const code = codeOnly(f.source);
         // Spawn/merge arms (row o: no worker-spawn, no merge):
         // spawn-shaped calls and merge-shaped identifiers in code.
-        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile)\s*\(|\.fork\s*\(/.test(code)
-          && !(f.path === "inventory.ts" || f.path.endsWith("/partition/inventory.ts"))) {
+        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|fork)\s*\(|\.fork\s*\(|new\s+Worker\s*\(/.test(code)) {
           violations.push(`${f.path}: spawn-shaped call`);
         }
-        if (/\bmerge[A-Z]\w*\s*\(|\bdoMerge\b|\bgit\.merge\b|\bmerge\w*\s*\(/.test(code)
-          && !(f.path === "inventory.ts" || f.path.endsWith("/partition/inventory.ts"))) {
+        if (/\bmerge[A-Z]\w*\s*\(|\bdoMerge\b|\bgit\.merge\b|\bmerge\w*\s*\(|\bdoMerge\s*\(|\bgitMerge\s*\(|\brunMerge\s*\(|\bMerge\s*\(/.test(code)) {
           violations.push(`${f.path}: merge-shaped call`);
         }
         // Seam evidence must be a TYPE import of S5LogLike — a
@@ -442,11 +445,19 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
           // Destructured carriers (retention.ts `const { log } = door`):
           // identifiers bound by destructuring a seam-carrying local
           // in a hasRealSeam file count as seam receivers.
-          for (const m of codeNoStrings.matchAll(/\b(?:const|let|var)\s*\{([^}]*)\}\s*=/g)) {
+          for (const m of codeNoStrings.matchAll(/\b(?:const|let|var)\s*\{([^}]*)\}\s*=\s*([A-Za-z_$][\w$]*)/g)) {
+            // Bound-from (cycle-5 UF-6): destructured names count
+            // only when destructured FROM a seam receiver.
+            if (!seamReceivers.has(m[2]!)) continue;
             for (const part of m[1]!.split(",")) {
               const name = part.trim().split(/[:=]/)[0]?.trim();
               if (name && /^[A-Za-z_$][\w$]*$/.test(name)) seamReceivers.add(name);
             }
+          }
+          // Bare destructured appendUnit extraction from any carrier:
+          const destructureAppend = /\bconst\s*\{[^}]*appendUnit[^}]*\}\s*=/.test(codeNoStrings);
+          if (destructureAppend) {
+            violations.push(`${f.path}: destructured appendUnit extraction`);
           }
         }
         for (const m of codeNoStrings.matchAll(/([A-Za-z_$][\w$]*)\??\.\s*appendUnit/g)) {

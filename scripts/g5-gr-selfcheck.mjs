@@ -33,8 +33,8 @@ const scopedLines = vecStart >= 0 ? mapLines.slice(vecStart) : mapLines;
 for (const line of scopedLines) {
   // Any single-letter row (a..z): a future GR-p row must enter
   // the derivation set, never silently unscope (cycle-1 UA-6).
-  const m = /^\|\s*\*{0,2}`?([a-z])`?\*{0,2}\s*\|/.exec(line);
-  if (m) grIds.add(`GR-${m[1]}`);
+  const m = /^\|\s*\*{0,2}`?([a-zA-Z])`?\*{0,2}\s*\|/.exec(line);
+  if (m) grIds.add(`GR-${m[1].toLowerCase()}`);
 }
 
 // --- derive vector ids: `gr-<letter>-<slug>` tokens ---

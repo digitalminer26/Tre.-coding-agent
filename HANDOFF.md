@@ -1,3 +1,8 @@
+## 2026-12-09 — step-9 audit cycle 5: UF fixes (worker_threads arm, universal operative walls)
+
+All cycle-5 classes fixed; pins UF-1..UF-3; suite 25/25.
+**NEXT:** cycle 6 (final) audit.
+
 ## 2026-12-09 — step-9 audit cycle 3 addendum: UE wall/totality hardening
 
 Token-aware stripping, complete refusal closure, string-first

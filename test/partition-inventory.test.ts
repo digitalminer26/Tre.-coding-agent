@@ -236,6 +236,29 @@ test("UD-1: both-paths vectors exercise the shared shape door (step-1 wiring sui
   assert.equal(validateScopeRef("src/*.ts"), "glob-character");
 });
 
+
+/* ============================ cycle-5 audit pins (UF-1..) ============================ */
+
+test("UF-1: worker_threads + fork arms fire (E5#1)", () => {
+  const walls = Object.fromEntries(NON_GOAL_WALLS.map((w) => [w.id, w]));
+  assert.ok(walls["gr-o-no-child-process-import"]!.check([{ path: "x.ts", source: 'import { Worker } from "node:worker_threads";' }]).length > 0);
+  assert.ok(walls["gr-o-no-child-process-import"]!.check([{ path: "x.ts", source: 'import("chi" + "ld_process");' }]).length > 0);
+  assert.ok(walls["gr-o-refusals-are-verdicts-not-effects"]!.check([{ path: "x.ts", source: 'const w = new Worker("w.js");' }]).length > 0);
+  assert.ok(walls["gr-o-refusals-are-verdicts-not-effects"]!.check([{ path: "x.ts", source: 'fork("w");' }]).length > 0);
+});
+
+test("UF-2: operative arms apply to inventory.ts itself (T5#2)", () => {
+  const src = [{ path: "inventory.ts", source: "spawn('worker'); doMerge(x); const v = { verdict: 'clean' };" }];
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check(src).length > 0, "spawn/merge/verdict arms are universal incl. the defining module");
+});
+
+test("UF-3: seam destructure requires bound-from seam carrier (E5#5)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: 'import type { S5LogLike } from "./snapshot.js"; const { appendUnit } = evil; appendUnit(() => []);' }]).length > 0,
+    "destructured appendUnit extraction trips");
+});
+
 test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
   const intakeSrc = { path: "intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
   const v = checkG5Totality({ partitionSources: partitionSources(), extraSources: [intakeSrc] });

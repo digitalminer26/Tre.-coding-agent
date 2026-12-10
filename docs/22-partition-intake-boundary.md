@@ -2846,3 +2846,13 @@ closed); selfcheck exact-name arm + reformat-tolerant scoped
 derivation; seam receivers need a real seam import/definition.
 Pins UC-1/UA-2/UA-3 updated. Suite 22/22 inventory; selfcheck
 PASS (15 rows, 98 vectors).
+
+## Step-9 audit cycle 5 (2026-12-09) — UF fixes
+
+Worker_threads/fork arms landed (the UE docs had claimed them;
+the code now has them); operative spawn/merge/verdict arms are
+universal incl. the defining module (only self-naming literal
+arms exempt it, exact-path only); fragment-assembly arms
+broadened (either split joint, join assembly); seam destructure
+requires a seam-carrier source; refusal row renamed to the
+§14.14 token `intake-refusal`. Pins UF-1..UF-3. Suite 25/25.
