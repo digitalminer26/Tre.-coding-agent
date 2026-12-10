@@ -2455,3 +2455,42 @@ Admission discipline mirrors the frozen step-6 surface:
 recorded identity materialized once (guarded length + own-keys
 length cross-check), one-touch guarded reads, failures as
 typed refusals/verdicts, never raw.
+
+## Step-7 audit cycle 1 (2026-12-09) — SA-1..SA-12 fixed
+
+Fresh-context audit (terra + muse-ember + qwen-local, read-only,
+repro-first adjudication; probes in `.tre/audit-probes/`): 2
+blockers + convergent majors, all reproduced before fixing:
+
+- **GateId-only dedup pruned against the NEW bundle behind a
+  durable record naming different bytes** (blocker): the archive
+  append now honors an existing same-gate record only on full
+  (episodeId, gateId, bundleRef, sha256, tipSha) agreement, and
+  prunes against the DURABLE record's bundle; divergence refuses.
+- **Edge-shedding walk** (blocker): missing `treeId`/`entries`/
+  `parents`, unknown kinds, blob-kind trees, targetless tags all
+  walked as leaves. Walk is now kind-checked per claiming edge
+  (commit→tree, tree entries by mode class, tag target required);
+  snapshots are guarded one-touch object reads; oid self-agreement
+  required; absent edge lists fail closed by kind.
+- **Door one-touch**: `args.retention`/`.bounds` double-read and
+  `args.bundle` re-read ×4 replaced by one snapshot pass (retention,
+  adapters, now, bounds each read once under guard); setRef throws
+  convert to typed refusals.
+- **Computed-field domains**: `now` must be a nonnegative integer
+  in the canonical domain (ts/verifiedAt); adapter digests must be
+  sha256-hex before recording; `objectCount` below the enumerated
+  reachable set refuses as adapter fiction; `bundleBytes` screened
+  finite/nonnegative-integer before any load.
+- **Replay**: tip normalized (uppercase replay finds the lowercase
+  ref); the archived digest is MANDATORY (unbound bundle never
+  loads); post-append sha re-verify failure is a loud refusal.
+- **Header form**: the seam reports `version`; check (1) requires
+  exactly 3 (prerequisite-free v3 is the sole accepted form).
+- **Crash-retry convergence**: standing digest-equal bytes at the
+  final path are reused (exclusive publish no longer bricks
+  retries); divergent standing bytes refuse as corruption.
+- **Default bounds** corrected to the §14.14.4 policy defaults
+  (2 GiB / 10^6 objects).
+
+Pins SA-1..SA-12 in test/partition-retention.test.ts. Suite 35/35.

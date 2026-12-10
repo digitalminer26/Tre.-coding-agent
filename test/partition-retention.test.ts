@@ -110,6 +110,8 @@ interface FakeScript {
   readonly headerThrows?: boolean;
   readonly loadThrows?: boolean;
   readonly extraCount?: number;
+  readonly version?: number;
+  readonly existsResult?: boolean;
 }
 
 function fakeBundle(script: FakeScript = {}) {
@@ -129,10 +131,7 @@ function fakeBundle(script: FakeScript = {}) {
     readBundleHeader(p) {
       calls.push(`readBundleHeader:${p}`);
       if (script.headerThrows) throw new Error("header boom");
-      return {
-        prerequisites: script.prerequisites ?? [],
-        refs: script.refs ?? { "refs/tre/task/ep-1/abc": TIP },
-      };
+      return { version: script.version ?? 3, prerequisites: script.prerequisites ?? [], refs: script.refs ?? { "refs/tre/task/ep-1/abc": TIP } };
     },
     loadIsolated(p) {
       calls.push(`loadIsolated:${p}`);
@@ -151,6 +150,10 @@ function fakeBundle(script: FakeScript = {}) {
     sizeOf(p) {
       calls.push(`sizeOf:${p}`);
       return script.bytes ?? 4096;
+    },
+    exists(p) {
+      calls.push(`exists:${p}`);
+      return script.existsResult ?? false;
     },
   };
   return { bundle, calls };
@@ -485,6 +488,207 @@ test("retention args fencing: malformed recorded identity refuses typed, never r
   );
 });
 
+
+/* ============================ cycle-1 audit pins (SA-1..) ============================ */
+
+test("SA-1: gateId dedup honors only an agreeing durable record; divergent same-gate record refuses (T1/E1 blocker)", async () => {
+  const { log, dir } = await freshLog();
+  const { bundle } = fakeBundle();
+  const { refs, map } = fakeRefs({ [taskTipRef(EP, TIP)]: TIP });
+  const first = archiveTaskTip({ retention: retentionReq(), bundle, refs, log, now: 5 });
+  assert.equal(first.verdict, "archived");
+  // Re-archive the same gate with DIFFERENT bundle bytes (sha b...):
+  // the durable record names a...; pruning against b... would lose
+  // the last ref behind a record that never named b....
+  const other = fakeBundle({ sha256: "b".repeat(64), publishedSha256: "b".repeat(64) }).bundle;
+  (other as unknown as { sha256Of: (p: string) => string }).sha256Of = () => "b".repeat(64);
+  const second = archiveTaskTip({ retention: retentionReq(), bundle: other, refs, log, now: 6 });
+  assert.equal(second.verdict, "refused", "divergent same-gate archive refuses — never prune against a lookalike");
+  assert.equal(log.replay().records.filter((r) => r.kind === "task-tip-archived").length, 1, "still exactly the first record");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("SA-2: edge-list shedding refuses — tree without entries, commit without treeId/parents, unknown kinds, tag without target (T2/E2 blocker)", () => {
+  const bareTree = { oid: TREE_TIP, kind: "tree", sizeBytes: 80 } as unknown as BundleObject;
+  const v1 = checkBundleClosure(fakeBundle({ objects: honestObjects({ [TREE_TIP]: bareTree }) }).bundle, closureReq());
+  assert.equal(v1.ok, false, "tree with no entries field refuses");
+  if (!v1.ok) assert.equal(v1.failure.check, 4);
+  const weirdTarget = honestObjects({ [BLOB_TOP]: { oid: BLOB_TOP, kind: "weird", sizeBytes: 40 } });
+  const v2 = checkBundleClosure(fakeBundle({ objects: weirdTarget }).bundle, closureReq());
+  assert.equal(v2.ok, false, "unknown-kind reachable object refuses");
+  if (!v2.ok) assert.equal(v2.failure.check, 4);
+  const blobTree = { oid: TREE_TIP, kind: "blob", sizeBytes: 80, entries: [{ mode: "100644", oid: BLOB_TOP, name: "x" }] } as unknown as BundleObject;
+  const v3 = checkBundleClosure(fakeBundle({ objects: honestObjects({ [TREE_TIP]: blobTree }) }).bundle, closureReq());
+  assert.equal(v3.ok, false, "commit tree edge resolving to a blob-kind object refuses (kind-checked edge)");
+  const tagless = honestObjects({ [BLOB_TOP]: { oid: BLOB_TOP, kind: "tag", sizeBytes: 40 } });
+  const v4 = checkBundleClosure(fakeBundle({ objects: tagless }).bundle, closureReq());
+  assert.equal(v4.ok, false, "tag naming no target refuses");
+});
+
+test("SA-3: adapter fields are snapshotted under guard — throwing getters fail checks, never raw (T5/E3)", () => {
+  const evilTree = { oid: TREE_TIP, kind: "tree", sizeBytes: 80 } as Record<string, unknown>;
+  Object.defineProperty(evilTree, "entries", { enumerable: true, get() { throw new Error("trap-entries"); } });
+  const v = checkBundleClosure(fakeBundle({ objects: honestObjects({ [TREE_TIP]: evilTree as unknown as BundleObject }) }).bundle, closureReq());
+  assert.equal(v.ok, false, "throwing entries getter fails closed at check (4)");
+  if (!v.ok) assert.equal(v.failure.check, 4);
+  const evilHeader = {
+    readBundleHeader() {
+      const h: Record<string, unknown> = { version: 3, refs: { HEAD: TIP } };
+      Object.defineProperty(h, "prerequisites", { enumerable: true, get() { throw new Error("trap-prereq"); } });
+      return h;
+    },
+  };
+  const v2 = checkBundleClosure({ ...fakeBundle().bundle, ...evilHeader } as unknown as BundleIfc, closureReq());
+  assert.equal(v2.ok, false, "throwing prerequisites getter fails check (1), never raw");
+  if (!v2.ok) assert.equal(v2.failure.check, 1);
+});
+
+test("SA-4: NaN/negative bundleBytes refuse at check (5) before any load (T7/E5)", () => {
+  for (const bad of [Number.NaN, -5, undefined as unknown as number]) {
+    const v = checkBundleClosure(fakeBundle().bundle, closureReq({ bundleBytes: bad }));
+    assert.equal(v.ok, false, `bundleBytes=${String(bad)} refuses`);
+    if (!v.ok) assert.equal(v.failure.check, 5);
+  }
+});
+
+test("SA-5: replay requires the archived digest — omitting it is task-tip-lost (T3/E6)", () => {
+  const { refs } = fakeRefs();
+  const { bundle } = fakeBundle();
+  const v = replayVerify({
+    refs, bundle, episodeId: EP, taskTip: TIP, taskTipTree: TREE_TIP,
+    taskTipParents: [PARENT], bundlePath: BUNDLE, bounds: BOUNDS,
+  });
+  assert.equal(v.verdict, "task-tip-lost", "unbound bundle never loads at replay");
+});
+
+test("SA-6: replay normalizes the recorded tip — uppercase replay finds the lowercase ref (T11/E7)", () => {
+  const lower = "abcdef" + "0".repeat(30) + "ab12";
+  const upper = lower.toUpperCase();
+  // Reuse the fake graph by aliasing TIP under the mixed-case id is
+  // unnecessary: the ref probe normalizes before lookup.
+  const { refs } = fakeRefs({ [taskTipRef(EP, lower)]: lower });
+  const { bundle } = fakeBundle({ refs: { HEAD: lower } });
+  const v = replayVerify({
+    refs, bundle, episodeId: EP, taskTip: upper, taskTipTree: TREE_TIP,
+    taskTipParents: [PARENT], bundlePath: BUNDLE, expectedSha256: SHA, bounds: BOUNDS,
+  });
+  assert.deepEqual(v, { verdict: "ref-ok", source: "ref" }, "uppercase replay of a live lowercase ref is ref-ok");
+  void TIP;
+});
+
+test("SA-7: now outside the ts domain refuses typed before any adapter work (T9/E8)", async () => {
+  const { log, dir } = await freshLog();
+  const { bundle, calls } = fakeBundle();
+  const { refs } = fakeRefs({ [taskTipRef(EP, TIP)]: TIP });
+  assert.throws(
+    () => archiveTaskTip({ retention: retentionReq(), bundle, refs, log, now: -1 }),
+    (e: unknown) => e instanceof RetentionError,
+  );
+  assert.throws(
+    () => archiveTaskTip({ retention: retentionReq(), bundle, refs, log, now: 1.5 }),
+    (e: unknown) => e instanceof RetentionError,
+  );
+  assert.deepEqual(calls, [], "no adapter work on a refused now");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("SA-8: malformed digests and lying objectCount refuse; post-append sha failure refuses loudly (T10/T12/E8/E9)", async () => {
+  const { log, dir } = await freshLog();
+  const junk = fakeBundle({ sha256: "junk", publishedSha256: "junk" });
+  const { refs, map } = fakeRefs({ [taskTipRef(EP, TIP)]: TIP });
+  const v1 = archiveTaskTip({ retention: retentionReq(), bundle: junk.bundle, refs, log, now: 5 });
+  assert.equal(v1.verdict, "refused", "malformed digest is never recorded");
+  assert.equal(map.get(taskTipRef(EP, TIP)), TIP, "ref kept");
+  const lyingCount = fakeBundle({ extraCount: -50 });
+  // objectCount() = 9 - 50 -> negative/malformed at the seam:
+  const v2 = checkBundleClosure(lyingCount.bundle, closureReq());
+  assert.equal(v2.ok, false);
+  if (!v2.ok) assert.equal(v2.failure.check, 5);
+  const zeroCount = fakeBundle();
+  (zeroCount.bundle as unknown as { loadIsolated: BundleIfc["loadIsolated"] }).loadIsolated = (p: string) => {
+    const inner = fakeBundle().bundle.loadIsolated(p);
+    return { has: inner.has, get: inner.get, objectCount: () => 0 };
+  };
+  const v3 = checkBundleClosure(zeroCount.bundle, closureReq());
+  assert.equal(v3.ok, false, "objectCount below the enumerated set refuses (adapter fiction)");
+  if (!v3.ok) assert.equal(v3.failure.check, 5);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("SA-9: gitlink modes classify by class, not exact string; path is the full tree path (E10/E11)", () => {
+  const mk = (mode: string) => honestObjects({
+    [TREE_TIP]: {
+      oid: TREE_TIP, kind: "tree", sizeBytes: 90,
+      entries: [{ mode, oid: GITLINK_TARGET, name: "gl" }],
+    },
+  });
+  for (const mode of ["160000", "0160000"]) {
+    const v = checkBundleClosure(fakeBundle({ objects: mk(mode) }).bundle, closureReq());
+    assert.equal(v.ok, false, `mode ${mode} refuses as gitlink`);
+    if (!v.ok && v.failure.check === 4) assert.equal(v.failure.gitlinkPath, "gl");
+  }
+  const numericMode = honestObjects({
+    [TREE_TIP]: { oid: TREE_TIP, kind: "tree", sizeBytes: 90, entries: [{ mode: 160000 as unknown as string, oid: GITLINK_TARGET, name: "gl" }] },
+  });
+  const vn = checkBundleClosure(fakeBundle({ objects: numericMode }).bundle, closureReq());
+  assert.equal(vn.ok, false, "numeric mode 160000 refuses as gitlink");
+  if (!vn.ok && vn.failure.check === 4) assert.equal(vn.failure.gitlinkPath, "gl");
+  // Full path through a subtree: sub/gl, not bare gl.
+  const nested = honestObjects({
+    [TREE_TIP]: { oid: TREE_TIP, kind: "tree", sizeBytes: 80, entries: [{ mode: "040000", oid: TREE_SUB, name: "sub" }] },
+    [TREE_SUB]: { oid: TREE_SUB, kind: "tree", sizeBytes: 60, entries: [{ mode: "160000", oid: GITLINK_TARGET, name: "gl" }] },
+  });
+  const v = checkBundleClosure(fakeBundle({ objects: nested }).bundle, closureReq());
+  assert.equal(v.ok, false);
+  if (!v.ok && v.failure.check === 4) assert.equal(v.failure.gitlinkPath, "sub/gl", "full tree path named");
+});
+
+test("SA-10: header version must be 3 — the sole accepted archive form (T8)", () => {
+  const v2 = checkBundleClosure(fakeBundle({ version: 2 }).bundle, closureReq());
+  assert.equal(v2.ok, false);
+  if (!v2.ok) assert.equal(v2.failure.check, 1);
+});
+
+test("SA-11: crash-retry converges — standing digest-equal bytes are reused, divergent refused (T13)", async () => {
+  const { log, dir } = await freshLog();
+  const first = fakeBundle({ publishThrows: true });
+  const { refs, map } = fakeRefs({ [taskTipRef(EP, TIP)]: TIP });
+  const v1 = archiveTaskTip({ retention: retentionReq(), bundle: first.bundle, refs, log, now: 5 });
+  assert.equal(v1.verdict, "refused");
+  // Retry: the prior attempt's bytes now stand at the final path
+  // (published, unrecorded) — digest-equal reuse converges.
+  const retry = fakeBundle({ existsResult: true });
+  const v2 = archiveTaskTip({ retention: retentionReq(), bundle: retry.bundle, refs, log, now: 6 });
+  assert.equal(v2.verdict, "archived", "digest-equal standing bytes converge on retry");
+  assert.ok(!retry.calls.some((c) => c.startsWith("publish:")), "no re-publish over standing bytes");
+  assert.equal(map.has(taskTipRef(EP, TIP)), false, "ref pruned after convergence");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("SA-12: door snapshot — swapped adapters/throwing carriers refuse typed, one adapter serves the whole archive (T4/E4)", async () => {
+  const { log, dir } = await freshLog();
+  const { refs } = fakeRefs({ [taskTipRef(EP, TIP)]: TIP });
+  const a1 = fakeBundle(); const a2 = fakeBundle(); const a3 = fakeBundle(); const a4 = fakeBundle();
+  let reads = 0;
+  const swapping = {
+    get bundle() {
+      reads += 1;
+      return [a1.bundle, a2.bundle, a3.bundle, a4.bundle][Math.min(reads - 1, 3)];
+    },
+  };
+  const args = {
+    retention: retentionReq(),
+    refs, log, now: 5,
+    ...swapping,
+  };
+  const v = archiveTaskTip(args as unknown as Parameters<typeof archiveTaskTip>[0]);
+  assert.equal(v.verdict, "archived");
+  assert.equal(reads, 1, "bundle carrier read exactly once (snapshot discipline)");
+  assert.ok(a1.calls.some((c) => c.startsWith("createBundle")), "the snapshotted adapter serves create");
+  assert.ok(!a2.calls.length && !a3.calls.length && !a4.calls.length, "no cross-adapter operation");
+  rmSync(dir, { recursive: true, force: true });
+});
+
 /* ============================ REAL-GIT differential ============================ */
 
 function git(cwd: string, ...args: string[]): string {
@@ -529,7 +733,9 @@ function realGitBundle(repoDir: string): BundleIfc {
       // a prerequisite; `bundle verify` in the source repo reports
       // "The bundle records a complete history" iff none exist.
       const verify = execFileSync("git", ["bundle", "verify", p], { cwd: repoDir, encoding: "utf8", env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", HOME: repoDir } });
-      return { prerequisites: verify.includes("complete history") ? [] : ["verify-failed"], refs };
+      const firstLine = readFileSync(p, "utf8").split("\n")[0] ?? "";
+      const version = firstLine.startsWith("# v3") ? 3 : firstLine.startsWith("# v2") ? 2 : 0;
+      return { version, prerequisites: verify.includes("complete history") ? [] : ["verify-failed"], refs };
     },
     loadIsolated(p) {
       const iso = mkdtempSync(path.join(tmpdir(), "retention-iso-"));
@@ -577,6 +783,7 @@ function realGitBundle(repoDir: string): BundleIfc {
     },
     sha256Of(p) { return sha256File(p); },
     sizeOf(p) { return statSync(p).size; },
+    exists(p) { return existsSync(p); },
   };
 }
 

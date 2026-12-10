@@ -1,3 +1,15 @@
+## 2026-12-09 — step-7 audit cycle 1: SA-1..SA-12 fixed (2 blockers)
+
+Fresh 3-auditor cycle on `3910129` (terra/muse-ember/qwen, repro-first):
+gateId-only dedup pruned against a lookalike bundle behind the
+durable record; the reachability walk shed edges on missing adapter
+fields (unverified descendants prunable); plus door one-touch,
+computed-field domains, mandatory replay digest, header v3 form,
+crash-retry publication convergence, contract default bounds.
+All fixed by class, pinned SA-1..SA-12 (suite 35/35). Owner exit
+criteria for the 8-cycle run: a cycle with ≤2 minors, zero above.
+**NEXT:** cycle 2 audit on this HEAD.
+
 ## 2026-12-09 — G5 step 7 landed: retention lane (GR-g/h) + step-6 freeze recorded
 
 Step-6 surface frozen under extractor/finite-doors terms after

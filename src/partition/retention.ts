@@ -69,9 +69,10 @@ export interface BundleIfc {
    * (and its closure) at `path`; returns the bundle bytes' sha256
    * and size. Throws on failure. */
   createBundle(tipSha: string, path: string): { readonly sha256: string; readonly bytes: number };
-  /** Read a bundle's header: prerequisites (MUST be empty for the
-   * accepted form) and ref tips. Throws on malformed bundles. */
-  readBundleHeader(path: string): { readonly prerequisites: readonly string[]; readonly refs: Readonly<Record<string, string>> };
+  /** Read a bundle's header: format version (MUST be 3 — the ONE
+   * accepted form), prerequisites (MUST be empty), and ref tips.
+   * Throws on malformed bundles. */
+  readBundleHeader(path: string): { readonly version: number; readonly prerequisites: readonly string[]; readonly refs: Readonly<Record<string, string>> };
   /** Load a bundle into an isolated store (NO alternates) and
    * return its object reader. Throws on failure. */
   loadIsolated(path: string): BundleStoreIfc;
@@ -83,6 +84,10 @@ export interface BundleIfc {
   sha256Of(path: string): string;
   /** Byte size of the bundle at `path` (bounds check (5a) input). */
   sizeOf(path: string): number;
+  /** Whether anything stands at `path` (crash-retry publication
+   * convergence: a published-but-unrecorded bundle is verified
+   * and reused, never blindly re-published over). */
+  exists(path: string): boolean;
 }
 
 export interface BundleStoreIfc {
@@ -122,8 +127,11 @@ export interface RetentionBounds {
 }
 
 export const DEFAULT_RETENTION_BOUNDS: RetentionBounds = {
-  maxArchiveBytes: 512 * 1024 * 1024,
-  maxArchiveObjects: 2_000_000,
+  // docs/11 §14.14.4 policy defaults: bundle ≤ 2 GiB,
+  // object count ≤ 10^6. The walk-bytes bound has no contract
+  // default (bounded walk, same order) — 2 GiB.
+  maxArchiveBytes: 2 * 1024 * 1024 * 1024,
+  maxArchiveObjects: 1_000_000,
   maxArchiveWalkBytes: 2 * 1024 * 1024 * 1024,
 };
 
@@ -189,6 +197,130 @@ function materializeParents(v: unknown): string[] | null {
   return out;
 }
 
+/* ---- guarded adapter-object snapshots (cycle-1 audit: nothing an
+ * adapter returns is read outside a guard; every field is read
+ * exactly once into a plain snapshot, and any trap or malformed
+ * field fails the check closed — never a raw foreign throw). ---- */
+
+interface ObjectSnap {
+  readonly oid: string;
+  readonly kind: string;
+  readonly sizeBytes: number;
+  /** commits only (null = absent field) */
+  readonly treeId: string | null;
+  /** commits only (null = absent field) */
+  readonly parents: readonly string[] | null;
+  /** trees/tags only (null = absent field) */
+  readonly entries: readonly { readonly mode: string; readonly oid: string; readonly name: string }[] | null;
+}
+
+function tryArrayOf(v: unknown): readonly unknown[] | null {
+  try {
+    if (!Array.isArray(v)) return null;
+    return v as readonly unknown[];
+  } catch { return null; }
+}
+
+/** Length + exact dense own-index proof (audit T6): the claimed
+ * length must equal the count of OWN canonical indices 0..n-1 —
+ * a length lie, a hole (even one an inherited value would fill),
+ * or an excess own index all refuse. Returns the dense length or
+ * null on any fault. */
+function denseLength(arr: readonly unknown[]): number | null {
+  let len: number;
+  try { len = arr.length; } catch { return null; }
+  if (typeof len !== "number" || !Number.isInteger(len) || len < 0) return null;
+  let keys: string[];
+  try { keys = Object.keys(arr); } catch { return null; }
+  let idxCount = 0;
+  for (const k of keys) {
+    if (/^(0|[1-9][0-9]*)$/.test(k)) idxCount++;
+  }
+  if (idxCount !== len) return null;
+  for (let i = 0; i < len; i++) {
+    let own: boolean;
+    try { own = Object.prototype.hasOwnProperty.call(arr, i); } catch { return null; }
+    if (!own) return null;
+  }
+  return len;
+}
+
+/** Snapshot ONE adapter object (oid agreement is the caller's
+ * check against the requested id): kind + sizeBytes must be
+ * present and well-typed; edge lists (parents/entries) snapshot
+ * to null when the field is ABSENT — absence is data the caller
+ * judges by kind, never a silently-empty edge list. */
+function snapshotObject(raw: unknown): ObjectSnap | null {
+  if (raw === null || typeof raw !== "object") return null;
+  let oidV: unknown, kindV: unknown, sizeV: unknown, treeV: unknown, parentsV: unknown, entriesV: unknown;
+  try {
+    const r = raw as Record<string, unknown>;
+    oidV = r["oid"]; kindV = r["kind"]; sizeV = r["sizeBytes"];
+    treeV = r["treeId"]; parentsV = r["parents"]; entriesV = r["entries"];
+  } catch { return null; }
+  if (typeof oidV !== "string" || (oidV.length !== 40 && oidV.length !== 64) || !/^[0-9a-f]+$/i.test(oidV)) return null;
+  if (typeof kindV !== "string" || kindV === "") return null;
+  if (typeof sizeV !== "number" || !Number.isFinite(sizeV) || !Number.isInteger(sizeV) || sizeV < 0) return null;
+  let treeId: string | null = null;
+  if (treeV !== undefined) {
+    const n = normalizeObjectId(treeV);
+    if (n === null) return null;
+    treeId = n;
+  }
+  let parents: readonly string[] | null = null;
+  if (parentsV !== undefined) {
+    const arr = tryArrayOf(parentsV);
+    if (arr === null) return null;
+    const len = denseLength(arr);
+    if (len === null) return null;
+    const out: string[] = [];
+    for (let i = 0; i < len; i++) {
+      let el: unknown;
+      try { el = arr[i]; } catch { return null; }
+      const n = normalizeObjectId(el);
+      if (n === null) return null;
+      out.push(n);
+    }
+    parents = out;
+  }
+  let entries: ObjectSnap["entries"] = null;
+  if (entriesV !== undefined) {
+    const arr = tryArrayOf(entriesV);
+    if (arr === null) return null;
+    const len = denseLength(arr);
+    if (len === null) return null;
+    const out: { mode: string; oid: string; name: string }[] = [];
+    for (let i = 0; i < len; i++) {
+      let el: unknown;
+      try { el = arr[i]; } catch { return null; }
+      if (el === null || typeof el !== "object") return null;
+      let modeV: unknown, eoidV: unknown, nameV: unknown;
+      try {
+        const er = el as Record<string, unknown>;
+        modeV = er["mode"]; eoidV = er["oid"]; nameV = er["name"];
+      } catch { return null; }
+      const eo = normalizeObjectId(eoidV);
+      if (eo === null) return null;
+      if (typeof nameV !== "string") return null;
+      out.push({ mode: String(modeV), oid: eo, name: nameV });
+    }
+    entries = out;
+  }
+  return { oid: oidV.toLowerCase(), kind: kindV, sizeBytes: sizeV, treeId, parents, entries };
+}
+
+/** Mode classification (audit E10): gitlink modes spell 160000 in
+ * every ls-tree dialect — accept the canonical string form, the
+ * zero-padded form, and the numeric form; everything else 16xxxx
+ * is refused as unknown-mode by the caller, never walked. */
+function modeClass(mode: string): "gitlink" | "tree" | "blob" | "other" {
+  const m = mode.trim();
+  if (m === "160000" || m === "0160000") return "gitlink";
+  if (m === "40000" || m === "040000") return "tree";
+  if (m === "100644" || m === "100664" || m === "100755" || m === "120000") return "blob";
+  return "other";
+}
+
 /* ============================ closure checks ============================ */
 
 export type ClosureFailure =
@@ -219,45 +351,105 @@ interface ClosureRequest {
  */
 export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): ClosureVerdict {
   const fail = (failure: ClosureFailure): ClosureVerdict => ({ ok: false, failure });
-  const tipSha = req.tipSha;
+  const tipSha = normalizeObjectId(req.tipSha);
+  const recordedTree = normalizeObjectId(req.taskTipTree);
   const parents = req.parents;
   const bounds = req.bounds;
+  if (tipSha === null || recordedTree === null) {
+    throw new RetentionError("bad-args", "tipSha/taskTipTree must be object ids");
+  }
 
-  // Bound sanity (caller contract).
-  if (!Number.isInteger(bounds.maxArchiveBytes) || bounds.maxArchiveBytes < 1
-    || !Number.isInteger(bounds.maxArchiveObjects) || bounds.maxArchiveObjects < 1
-    || !Number.isInteger(bounds.maxArchiveWalkBytes) || bounds.maxArchiveWalkBytes < 1) {
-    throw new RetentionError("bad-args", "retention bounds must be positive integers");
+  // Bound sanity (caller contract) — every bound and the byte
+  // input are screened BEFORE any comparison (audit T7/E5: a NaN
+  // comparison is false and would wave the bundle through). The
+  // bounds carrier is snapshotted under guard (audit Q5b): a
+  // throwing field getter refuses typed, never raw.
+  const boundsSnap = snapshotBounds(bounds);
+  if (boundsSnap === null) {
+    throw new RetentionError("bad-args", "retention bounds must be positive integers (or omitted for the contract defaults)");
+  }
+  if (typeof req.bundleBytes !== "number" || !Number.isInteger(req.bundleBytes) || req.bundleBytes < 0) {
+    return fail({ check: 5, reason: "bundle byte size is not a finite nonnegative integer (unaccountable — refused before any load)" });
   }
 
   // (5a) archive byte bound — checked before any load work.
-  if (req.bundleBytes > bounds.maxArchiveBytes) {
-    return fail({ check: 5, reason: `bundle bytes ${req.bundleBytes} exceed maxArchiveBytes ${bounds.maxArchiveBytes}` });
+  if (req.bundleBytes > boundsSnap.maxArchiveBytes) {
+    return fail({ check: 5, reason: `bundle bytes ${req.bundleBytes} exceed maxArchiveBytes ${boundsSnap.maxArchiveBytes}` });
   }
 
-  // (1) header/tip agreement + prerequisite-free form.
-  let header: ReturnType<BundleIfc["readBundleHeader"]>;
+  // (1) header/tip agreement + prerequisite-free v3 form. The
+  // header is snapshotted under guard (audit T5/E3): a throwing
+  // field or a malformed shape fails check (1), never raw.
+  let headerSnap: { version: number; prerequisites: readonly string[]; refValues: readonly string[] } | null = null;
   try {
-    header = bundle.readBundleHeader(req.bundlePath);
+    const h = bundle.readBundleHeader(req.bundlePath) as unknown;
+    if (h !== null && typeof h === "object") {
+      const hr = h as Record<string, unknown>;
+      const version = hr["version"];
+      const prereq = tryArrayOf(hr["prerequisites"]);
+      const refsRaw = hr["refs"];
+      const refObj = refsRaw !== null && typeof refsRaw === "object" ? (refsRaw as Record<string, unknown>) : null;
+      if (typeof version === "number" && prereq !== null && refObj !== null) {
+        const refValues: string[] = [];
+        let okRefs = true;
+        for (const k of Object.keys(refObj)) {
+          const v = refObj[k];
+          const n = normalizeObjectId(v);
+          if (n === null) { okRefs = false; break; }
+          refValues.push(n);
+        }
+        if (okRefs) {
+          const prereqs: string[] = [];
+          let okPrereq = true;
+          const plen = denseLength(prereq);
+          if (plen === null) okPrereq = false;
+          else {
+            for (let i = 0; i < plen; i++) {
+              const el = prereq[i];
+              if (typeof el !== "string") { okPrereq = false; break; }
+              prereqs.push(el);
+            }
+          }
+          if (okPrereq) headerSnap = { version, prerequisites: prereqs, refValues };
+        }
+      }
+    }
   } catch {
-    return fail({ check: 1, reason: "bundle header unreadable" });
+    headerSnap = null;
   }
-  if (headerPrerequisitesNonEmpty(header)) {
+  if (headerSnap === null) {
+    return fail({ check: 1, reason: "bundle header unreadable or malformed (version/prerequisites/refs not snapshottable)" });
+  }
+  if (headerSnap.version !== 3) {
+    return fail({ check: 1, reason: `bundle header version ${headerSnap.version} is not 3 — the ONE accepted archive form is a prerequisite-free v3 bundle` });
+  }
+  if (headerSnap.prerequisites.length > 0) {
     return fail({ check: 1, reason: "bundle is not prerequisite-free (prerequisites present — the accepted form is prerequisite-free v3)" });
   }
-  const refValues = Object.values(header.refs);
-  if (!refValues.includes(tipSha)) {
+  if (!headerSnap.refValues.includes(tipSha)) {
     return fail({ check: 1, reason: "bundle header refs do not include the recorded tip" });
   }
 
   // Load isolated store (no alternates — the walk below sees ONLY
   // what the bundle carries; that is what makes (4) meaningful).
-  let store: BundleStoreIfc;
+  let storeRaw: unknown;
   try {
-    store = bundle.loadIsolated(req.bundlePath);
+    storeRaw = bundle.loadIsolated(req.bundlePath);
   } catch {
     return fail({ check: 2, reason: "bundle does not load into an isolated store" });
   }
+  if (storeRaw === null || typeof storeRaw !== "object") {
+    return fail({ check: 2, reason: "isolated store is not an object (adapter fault — refused fail-closed)" });
+  }
+  const store = storeRaw as BundleStoreIfc;
+  const getSnap = (oid: string): ObjectSnap | null => {
+    let raw: unknown;
+    try { raw = store.get(oid); } catch { return null; }
+    return snapshotObject(raw);
+  };
+  const hasOid = (oid: string): boolean | null => {
+    try { return store.has(oid) === true; } catch { return null; }
+  };
 
   // (5b) object-count bound.
   let count = 0;
@@ -267,132 +459,139 @@ export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): Clos
   if (!Number.isInteger(count) || count < 0) {
     return fail({ check: 5, reason: "store object count is malformed" });
   }
-  if (count > bounds.maxArchiveObjects) {
-    return fail({ check: 5, reason: `object count ${count} exceeds maxArchiveObjects ${bounds.maxArchiveObjects}` });
+  if (count > boundsSnap.maxArchiveObjects) {
+    return fail({ check: 5, reason: `object count ${count} exceeds maxArchiveObjects ${boundsSnap.maxArchiveObjects}` });
   }
 
-  // (2) recorded-identity presence.
-  let tipObj: BundleObject | null;
-  try { tipObj = store.has(tipSha) ? store.get(tipSha) : null; } catch {
-    return fail({ check: 2, reason: "tip presence probe failed (store unreadable)" });
+  // (2) recorded-identity presence: tip commit present, IS a
+  // commit, names the recorded tree, and that tree is present.
+  const tipObj = getSnap(tipSha);
+  if (tipObj === null || tipObj.oid !== tipSha || tipObj.kind !== "commit") {
+    return fail({ check: 2, reason: "recorded tip object is absent from the isolated store (or is not a commit naming itself)" });
   }
-  if (tipObj === null || tipObj.kind !== "commit") {
-    return fail({ check: 2, reason: "recorded tip object is absent from the isolated store (or is not a commit)" });
-  }
-
-  // (2b) recorded-tree presence: the tip's own tree must be
-  // present AND the tip object must name the recorded tree.
-  const tipTreeId = tipObj.treeId;
-  if (tipTreeId === undefined || normalizeObjectId(tipTreeId) !== normalizeObjectId(req.taskTipTree)) {
+  if (tipObj.treeId === null || tipObj.treeId !== recordedTree) {
     return fail({ check: 2, reason: "tip object's tree differs from the recorded taskTipTree" });
   }
-  let tipTreePresent = false;
-  try { tipTreePresent = store.has(tipTreeId as string); } catch {
-    return fail({ check: 2, reason: "recorded tree presence probe failed (store unreadable)" });
-  }
-  if (!tipTreePresent) {
-    return fail({ check: 2, reason: "recorded tip tree is absent from the isolated store" });
+  {
+    const p = hasOid(recordedTree);
+    if (p === null) return fail({ check: 2, reason: "recorded tree presence probe failed (store unreadable)" });
+    if (!p) return fail({ check: 2, reason: "recorded tip tree is absent from the isolated store" });
   }
 
   // (3) parent-list resolution: every DECLARED parent present;
   // a root tip (declared parents []) is vacuous — and only that.
-  for (const p of parents) {
-    let present = false;
-    try { present = store.has(p); } catch {
-      return fail({ check: 3, reason: `parent presence probe failed for ${p}` });
-    }
-    if (!present) {
-      return fail({ check: 3, reason: `declared parent ${p} is missing from the isolated store` });
-    }
+  // The tip object must AGREE with the declared list (a commit
+  // naming no parents field has no declared parents to agree
+  // with — absent field refuses unless the list is empty).
+  if (tipObj.parents === null && parents.length > 0) {
+    return fail({ check: 3, reason: "tip object names no parent list (field absent) while recorded parents are declared" });
   }
-  // The tip object itself must agree with the declared parents
-  // (a bundle whose tip names other parents is not this tip).
   const tipParents = tipObj.parents ?? [];
-  if (tipParents.length !== parents.length || tipParents.some((p, i) => p !== parents[i])) {
+  if (tipParents.length !== parents.length || tipParents.some((pp, i) => pp !== parents[i])) {
     return fail({ check: 3, reason: "tip object's parents differ from the recorded parent list" });
   }
 
   // (2c) recorded parent trees: every recorded parent commit's
   // tree must be present in the isolated store (§14.14.4 (2)).
-  for (const p of parents) {
-    let pObj: BundleObject | null;
-    try { pObj = store.get(p); } catch {
-      return fail({ check: 3, reason: `parent object read failed for ${p}` });
+  for (const pp of parents) {
+    const pObj = getSnap(pp);
+    if (pObj === null || pObj.oid !== pp || pObj.kind !== "commit" || pObj.treeId === null) {
+      return fail({ check: 3, reason: `recorded parent ${pp} is absent or names no tree` });
     }
-    if (pObj === null || pObj.kind !== "commit" || pObj.treeId === undefined) {
-      return fail({ check: 3, reason: `recorded parent ${p} is absent or names no tree` });
-    }
-    let pTreePresent = false;
-    try { pTreePresent = store.has(pObj.treeId); } catch {
-      return fail({ check: 3, reason: `parent tree presence probe failed for ${p}` });
+    const pTreePresent = hasOid(pObj.treeId);
+    if (pTreePresent === null) {
+      return fail({ check: 3, reason: `parent tree presence probe failed for ${pp}` });
     }
     if (!pTreePresent) {
-      return fail({ check: 3, reason: `recorded parent ${p}'s tree is absent from the isolated store` });
+      return fail({ check: 3, reason: `recorded parent ${pp}'s tree is absent from the isolated store` });
     }
   }
 
   // (4) FULL RECURSIVE REACHABILITY — walk every object reachable
-  // from the tip; each referenced oid must exist; gitlink edges
-  // (tree entry mode 160000) refuse HERE, naming the tree path,
-  // before any presence question about the gitlink target.
+  // from the tip in the isolated store. Edges are KIND-CHECKED
+  // (audit T2/E2): a commit edge must resolve to a commit/tree
+  // as claimed, a tree entry must resolve to the kind its mode
+  // claims, a tag must name its target — an object whose claimed
+  // descendants cannot be enumerated (missing edge list) fails
+  // closed. Gitlink edges (mode 160000, any spelling) are
+  // classified BEFORE presence and refuse naming the full path.
   const seen = new Set<string>();
-  // Stack entries carry the tree-path prefix so a gitlink refusal
-  // names the FULL tree path (entry names in a tree object are
-  // bare; §14.14.4 names the gitlink's tree path).
-  const stack: Array<{ oid: string; prefix: string }> = [{ oid: tipSha, prefix: "" }];
+  // Stack entries carry the tree-path prefix AND the expected
+  // kind class from the claiming edge, so the refusal names the
+  // full path regardless of which edge reached the object
+  // first (audit E11: seen is keyed by (oid, prefix) for trees).
+  type Frame = { oid: string; prefix: string; expect: "commit" | "tree" | "blob" | "any" };
+  const stack: Frame[] = [{ oid: tipSha, prefix: "", expect: "commit" }];
   let walkBytes = 0;
+  let reachableCount = 0;
   while (stack.length > 0) {
-    const { oid, prefix } = stack.pop() as { oid: string; prefix: string };
-    if (seen.has(oid)) continue;
-    seen.add(oid);
-    let obj: BundleObject | null;
-    try { obj = store.get(oid); } catch {
-      return fail({ check: 4, reason: `reachability walk failed reading ${oid}` });
-    }
+    const frame = stack.pop() as Frame;
+    const oid = frame.oid;
+    const seenKey = frame.expect === "tree" ? `${oid}@${frame.prefix}` : oid;
+    if (seen.has(seenKey)) continue;
+    seen.add(seenKey);
+    reachableCount++;
+    const obj = getSnap(oid);
     if (obj === null) {
-      return fail({ check: 4, reason: `reachable object ${oid} is missing from the isolated store`, missing: oid });
+      return fail({ check: 4, reason: `reachable object ${oid} is missing or malformed in the isolated store`, missing: oid });
     }
-    // Walk bytes are the sum of the adapter's stored object
-    // sizes — an object reporting no size is unaccountable and
-    // the walk fails closed at it (bounds are byte accounting,
-    // never estimates).
-    if (typeof obj.sizeBytes !== "number" || !Number.isInteger(obj.sizeBytes) || obj.sizeBytes < 0) {
-      return fail({ check: 4, reason: `object ${oid} reports no usable size — unaccountable walk refused fail-closed` });
+    if (obj.oid !== oid) {
+      return fail({ check: 4, reason: `object at ${oid} names itself ${obj.oid} — store identity mismatch refused fail-closed` });
+    }
+    if (frame.expect !== "any" && obj.kind !== frame.expect) {
+      return fail({ check: 4, reason: `reachable object ${oid} is a ${obj.kind}, but the claiming edge expects a ${frame.expect} (kind-checked edges, audit T2)` });
     }
     walkBytes += obj.sizeBytes;
     if (obj.kind === "commit") {
-      if (obj.treeId !== undefined) stack.push({ oid: obj.treeId, prefix: "" });
-      for (const par of obj.parents ?? []) stack.push({ oid: par, prefix: "" });
+      if (obj.treeId === null) {
+        return fail({ check: 4, reason: `commit ${oid} names no tree — its tree edge cannot be verified (fail-closed)` });
+      }
+      stack.push({ oid: obj.treeId, prefix: "", expect: "tree" });
+      if (obj.parents === null && oid === tipSha) {
+        return fail({ check: 4, reason: `tip commit ${oid} names no parent list — unreachable parent edges refused fail-closed` });
+      }
+      for (const par of obj.parents ?? []) stack.push({ oid: par, prefix: "", expect: "commit" });
     } else if (obj.kind === "tree") {
-      for (const e of obj.entries ?? []) {
-        const fullPath = prefix === "" ? e.name : `${prefix}/${e.name}`;
-        if (e.mode === "160000") {
-          // Classify BEFORE any presence question about the
-          // gitlink target (§14.14.4 v13): name the tree path.
+      if (obj.entries === null) {
+        return fail({ check: 4, reason: `tree ${oid} reports no entries — its descendants cannot be verified (fail-closed)` });
+      }
+      for (const e of obj.entries) {
+        const fullPath = frame.prefix === "" ? e.name : `${frame.prefix}/${e.name}`;
+        const cls = modeClass(e.mode);
+        if (cls === "gitlink") {
           return fail({ check: 4, reason: `gitlink edge at tree path "${fullPath}" (mode 160000) — archival refusal naming the path (D3-a); the ref is kept`, gitlinkPath: fullPath });
         }
-        // Only a subtree entry extends the path prefix (mode
-        // 040000 is a tree in git's ls-tree spelling; adapters
-        // reporting 40000 spell the same).
-        const isSubtree = e.mode === "40000" || e.mode === "040000";
-        stack.push({ oid: e.oid, prefix: isSubtree ? fullPath : prefix });
+        if (cls === "other") {
+          return fail({ check: 4, reason: `tree entry "${fullPath}" carries unknown mode "${e.mode}" — unclassifiable edge refused fail-closed` });
+        }
+        stack.push({ oid: e.oid, prefix: cls === "tree" ? fullPath : frame.prefix, expect: cls });
       }
     } else if (obj.kind === "tag") {
-      // Annotated tag target: the object the tag points at.
-      for (const e of obj.entries ?? []) stack.push({ oid: e.oid, prefix: "" });
+      if (obj.entries === null || obj.entries.length === 0) {
+        return fail({ check: 4, reason: `tag ${oid} names no target — its edge cannot be verified (fail-closed)` });
+      }
+      for (const e of obj.entries) stack.push({ oid: e.oid, prefix: "", expect: "any" });
+    } else if (obj.kind === "blob") {
+      // Leaf: no edges to verify.
+    } else {
+      return fail({ check: 4, reason: `object ${oid} has unknown kind "${obj.kind}" — unclassifiable object refused fail-closed` });
     }
-    if (walkBytes > bounds.maxArchiveWalkBytes) {
-      return fail({ check: 5, reason: `reachability walk bytes ${walkBytes} exceed maxArchiveWalkBytes ${bounds.maxArchiveWalkBytes}` });
+    if (walkBytes > boundsSnap.maxArchiveWalkBytes) {
+      return fail({ check: 5, reason: `reachability walk bytes ${walkBytes} exceed maxArchiveWalkBytes ${boundsSnap.maxArchiveWalkBytes}` });
     }
-    if (seen.size > bounds.maxArchiveObjects) {
-      return fail({ check: 5, reason: `reachable objects exceed maxArchiveObjects ${bounds.maxArchiveObjects}` });
+    if (reachableCount > boundsSnap.maxArchiveObjects) {
+      return fail({ check: 5, reason: `reachable objects exceed maxArchiveObjects ${boundsSnap.maxArchiveObjects}` });
     }
   }
+  // The enumerated reachable set must fit inside the bundle's
+  // object set (audit T10): objectCount from the adapter is a
+  // claim; the walk just enumerated `reachableCount` distinct
+  // objects the bundle provably holds — a count below that is a
+  // lying adapter and the recorded count would be fiction.
+  if (count < reachableCount) {
+    return fail({ check: 5, reason: `store object count ${count} is below the ${reachableCount} objects the reachability walk enumerated — adapter count refused as fiction` });
+  }
   return { ok: true, objectCount: count, walkBytes };
-}
-
-function headerPrerequisitesNonEmpty(h: { prerequisites: readonly string[] }): boolean {
-  return h.prerequisites.length > 0;
 }
 
 /* ============================ the retention lane ============================ */
@@ -410,6 +609,79 @@ export interface RetentionRequest {
   readonly bounds?: RetentionBounds;
 }
 
+/** Snapshot the four door carriers + now ONCE (audit T4/E4): the
+ * args object, retention request, bundle/refs/log adapters and
+ * now are each read exactly once under guard; a throwing getter
+ * or a swapped adapter mid-operation cannot fork the operation.
+ * Bounds snapshot: absent ⇒ contract defaults; present ⇒ each
+ * field screened (positive integers) or the caller refuses. */
+interface DoorSnap {
+  readonly bundle: BundleIfc;
+  readonly refs: RefStoreIfc;
+  readonly log: S5LogLike;
+  readonly episodeId: string;
+  readonly gateId: string;
+  readonly taskTipN: string;
+  readonly taskTipTreeN: string;
+  readonly parentsSnap: string[];
+  readonly bundlePath: string;
+  readonly tempPath: string;
+  readonly bounds: RetentionBounds;
+  readonly now: number;
+}
+
+function snapshotBounds(raw: unknown): RetentionBounds | null {
+  if (raw === undefined) return DEFAULT_RETENTION_BOUNDS;
+  if (raw === null || typeof raw !== "object") return null;
+  let a: unknown, b: unknown, c: unknown;
+  try {
+    const r = raw as Record<string, unknown>;
+    a = r["maxArchiveBytes"]; b = r["maxArchiveObjects"]; c = r["maxArchiveWalkBytes"];
+  } catch { return null; }
+  if (typeof a !== "number" || !Number.isInteger(a) || a < 1) return null;
+  if (typeof b !== "number" || !Number.isInteger(b) || b < 1) return null;
+  if (typeof c !== "number" || !Number.isInteger(c) || c < 1) return null;
+  return { maxArchiveBytes: a, maxArchiveObjects: b, maxArchiveWalkBytes: c };
+}
+
+function snapshotDoor(args: unknown, what: string): DoorSnap {
+  const bad = (m: string): never => { throw new RetentionError("bad-args", m); };
+  let carrier: unknown;
+  try { carrier = readField(args, "retention", what); } catch { return bad(`${what} carrier is unreadable (throwing getter)`); }
+  if (carrier === null || typeof carrier !== "object") return bad(`${what} carrier is required`);
+  const reqC = carrier as Record<string, unknown>;
+  const episodeId = readField(reqC, "episodeId", `${what} retention request`);
+  const gateId = readField(reqC, "gateId", `${what} retention request`);
+  const taskTip = readField(reqC, "taskTip", `${what} retention request`);
+  const taskTipTree = readField(reqC, "taskTipTree", `${what} retention request`);
+  const parentsRaw = readField(reqC, "taskTipParents", `${what} retention request`);
+  const bundlePath = readField(reqC, "bundlePath", `${what} retention request`);
+  const tempPath = readField(reqC, "tempPath", `${what} retention request`);
+  const boundsRaw = readField(reqC, "bounds", `${what} retention request`);
+  const now = readField(args, "now", `${what} args`);
+  const bundle = readField(args, "bundle", `${what} args`) as BundleIfc;
+  const refs = readField(args, "refs", `${what} args`) as RefStoreIfc;
+  const log = readField(args, "log", `${what} args`) as S5LogLike;
+  if (typeof episodeId !== "string" || episodeId === "" || !isCanonicalString(episodeId)) return bad("episodeId must be a non-empty canonical string");
+  if (typeof gateId !== "string" || gateId === "" || !isCanonicalString(gateId)) return bad("gateId must be a non-empty canonical string");
+  const taskTipN = normalizeObjectId(taskTip);
+  if (taskTipN === null) return bad("taskTip must be an object id");
+  const taskTipTreeN = normalizeObjectId(taskTipTree);
+  if (taskTipTreeN === null) return bad("taskTipTree must be an object id");
+  const parentsSnap = materializeParents(parentsRaw);
+  if (parentsSnap === null) return bad("taskTipParents must be an array of object ids (complete ordered list)");
+  if (typeof bundlePath !== "string" || bundlePath === "" || !isCanonicalString(bundlePath)) return bad("bundlePath must be a non-empty canonical string");
+  if (typeof tempPath !== "string" || tempPath === "" || !isCanonicalString(tempPath)) return bad("tempPath must be a non-empty canonical string");
+  const bounds = snapshotBounds(boundsRaw);
+  if (bounds === null) return bad("bounds must be positive integers (or omitted for the contract defaults)");
+  // ts/verifiedAt domains (audit T9/E8): the record validator
+  // requires nonnegative integer ts in the canonical domain.
+  if (typeof now !== "number" || !Number.isInteger(now) || now < 0 || !isCanonicalNumber(now)) {
+    return bad("now must be a nonnegative integer in the canonical domain (ts/verifiedAt domain)");
+  }
+  return { bundle, refs, log, episodeId: episodeId as string, gateId: gateId as string, taskTipN, taskTipTreeN, parentsSnap, bundlePath: bundlePath as string, tempPath: tempPath as string, bounds, now: now as number };
+}
+
 /**
  * Establish the ref obligation for a gated tip: the per-episode
  * ref pins the tip from gate until integration/abandon (and
@@ -420,11 +692,16 @@ export function establishRefObligation(refs: RefStoreIfc, episodeId: string, tas
   if (!isCanonicalString(episodeId) || episodeId === "") {
     throw new RetentionError("bad-args", "episodeId must be a non-empty canonical string");
   }
-  if (!isObjectId(taskTip)) {
+  const taskTipN = normalizeObjectId(taskTip);
+  if (taskTipN === null) {
     throw new RetentionError("bad-args", "taskTip must be an object id");
   }
-  const ref = taskTipRef(episodeId, normalizeObjectId(taskTip) as string);
-  refs.setRef(ref, normalizeObjectId(taskTip) as string);
+  const ref = taskTipRef(episodeId, taskTipN);
+  try {
+    refs.setRef(ref, taskTipN as string);
+  } catch {
+    throw new RetentionError("bad-args", "ref obligation setRef failed (store unreadable) — the gate must not proceed unpinned");
+  }
   return ref;
 }
 
@@ -447,133 +724,129 @@ export function archiveTaskTip(args: {
   readonly log: S5LogLike;
   readonly now: number;
 }): ArchiveVerdict {
-  const req = args.retention;
-  const bounds = req.bounds ?? DEFAULT_RETENTION_BOUNDS;
-  const bases = args as { retention?: unknown };
-  let retentionCarrier: unknown;
-  try { retentionCarrier = bases.retention; } catch {
-    throw new RetentionError("bad-args", "retention carrier is unreadable (throwing getter)");
-  }
-  if (retentionCarrier === null || typeof retentionCarrier !== "object") {
-    throw new RetentionError("bad-args", "retention carrier is required");
-  }
-  // The carrier IS read here (its fields are the snapshot source);
-  // req below aliases the same carrier for field reads — assign
-  // once, then never re-read the args object.
-  void req;
-  const reqC = retentionCarrier as RetentionRequest;
-  const episodeId = readField(reqC, "episodeId", "retention request");
-  const gateId = readField(reqC, "gateId", "retention request");
-  const taskTip = readField(reqC, "taskTip", "retention request");
-  const taskTipTree = readField(reqC, "taskTipTree", "retention request");
-  const taskTipParentsRaw = readField(reqC, "taskTipParents", "retention request");
-  const bundlePath = readField(reqC, "bundlePath", "retention request");
-  const tempPath = readField(reqC, "tempPath", "retention request");
-  const now = readField(args, "now", "archive args");
-  if (!isCanonicalString(episodeId) || (episodeId as string) === "") {
-    throw new RetentionError("bad-args", "episodeId must be a non-empty canonical string");
-  }
-  if (!isCanonicalString(gateId) || (gateId as string) === "") {
-    throw new RetentionError("bad-args", "gateId must be a non-empty canonical string");
-  }
-  if (!isObjectId(taskTip)) {
-    throw new RetentionError("bad-args", "taskTip must be an object id");
-  }
-  const taskTipN = normalizeObjectId(taskTip) as string;
-  const taskTipTreeN = normalizeObjectId(taskTipTree);
-  if (taskTipTreeN === null) {
-    throw new RetentionError("bad-args", "taskTipTree must be an object id");
-  }
-  const parentsSnap = materializeParents(taskTipParentsRaw);
-  if (parentsSnap === null) {
-    throw new RetentionError("bad-args", "taskTipParents must be an array of object ids (complete ordered list)");
-  }
-  if (!isCanonicalString(bundlePath) || !isCanonicalString(tempPath)) {
-    throw new RetentionError("bad-args", "bundlePath/tempPath must be canonical strings");
-  }
-  if (!isCanonicalNumber(now)) {
-    throw new RetentionError("bad-args", "now must be a finite number in the canonical domain");
-  }
+  const door = snapshotDoor(args, "archive");
+  const { bundle, refs, log } = door;
 
   // Create the bundle at the temp path (prerequisite-free form is
-  // the adapter's contract; closure (1) verifies it).
+  // the adapter's contract; closure (1) verifies it). The
+  // adapter's reported digest/bytes are screened before use
+  // (audit T10/E8): a malformed digest is never recorded.
   let created: { sha256: string; bytes: number };
   try {
-    created = args.bundle.createBundle(taskTipN, tempPath as string);
+    created = bundle.createBundle(door.taskTipN, door.tempPath);
   } catch {
     return { verdict: "refused", failure: { check: 0, reason: "bundle creation failed" } };
   }
-  const closure = checkBundleClosure(args.bundle, {
-    bundlePath: tempPath as string,
-    tipSha: taskTipN,
-    taskTipTree: taskTipTreeN,
-    parents: parentsSnap,
-    bounds,
+  if (!isSha256Hex(created.sha256) || typeof created.bytes !== "number" || !Number.isInteger(created.bytes) || created.bytes < 0) {
+    return { verdict: "refused", failure: { check: 0, reason: "bundle creation reported a malformed digest/size — refusing to record adapter fiction" } };
+  }
+  const closure = checkBundleClosure(bundle, {
+    bundlePath: door.tempPath,
+    tipSha: door.taskTipN,
+    taskTipTree: door.taskTipTreeN,
+    parents: door.parentsSnap,
+    bounds: door.bounds,
     bundleBytes: created.bytes,
   });
   if (!closure.ok) {
     return { verdict: "refused", failure: closure.failure };
   }
 
-  // Publish durably BEFORE the record exists (crash window: an
-  // unpublished temp bundle is GC-eligible garbage; a published
-  // bundle without a record is simply unreferenced bytes).
-  let published: { sha256: string; bytes: number };
-  try {
-    published = args.bundle.publish(tempPath as string, bundlePath as string);
-  } catch {
-    return { verdict: "refused", failure: { check: 0, reason: "bundle publication failed (nothing recorded, ref kept)" } };
-  }
-  if (published.sha256 !== created.sha256) {
-    return { verdict: "refused", failure: { check: 0, reason: "published bundle sha256 differs from the verified bundle — refusing to record" } };
+  // Publish durably BEFORE the record exists — or CONVERGE on a
+  // prior crash's publication (audit T13): if bytes already stand
+  // at the final path and digest-match the just-verified bundle,
+  // reuse them (the exclusive publish would EEXIST forever
+  // otherwise); divergent standing bytes refuse (corruption —
+  // never overwritten, never recorded against).
+  let publishedSha = created.sha256;
+  let alreadyThere = false;
+  try { alreadyThere = bundle.exists(door.bundlePath) === true; } catch { alreadyThere = false; }
+  if (alreadyThere) {
+    let standing = "";
+    try { standing = bundle.sha256Of(door.bundlePath); } catch { standing = ""; }
+    if (standing !== created.sha256) {
+      return { verdict: "refused", failure: { check: 0, reason: "standing bytes at the bundle path digest-differs from the verified bundle — corruption refused (never overwritten)" } };
+    }
+  } else {
+    let published: { sha256: string; bytes: number };
+    try {
+      published = bundle.publish(door.tempPath, door.bundlePath);
+    } catch {
+      return { verdict: "refused", failure: { check: 0, reason: "bundle publication failed (nothing recorded, ref kept)" } };
+    }
+    if (!isSha256Hex(published.sha256) || published.sha256 !== created.sha256) {
+      return { verdict: "refused", failure: { check: 0, reason: "published bundle sha256 differs from the verified bundle — refusing to record" } };
+    }
+    publishedSha = published.sha256;
   }
 
-  // Append the archived record through the S5 API (single-writer
-  // lane; identical redelivery refiles without duplicating).
+  // Append INSIDE the lock against the DURABLE prefix (audit
+  // T1/E1, the cycle-1 blocker): an existing task-tip-archived
+  // record for this gate is honored ONLY when it agrees on
+  // (episodeId, gateId, bundleRef, sha256, tipSha) — the prune
+  // below then targets the DURABLE record's bundle, never a
+  // same-gate lookalike with different bytes. A divergent
+  // same-gate record refuses (replay-integrity class).
   const record: TaskTipArchivedRecord = {
     kind: "task-tip-archived",
     schema: ENVELOPE_SCHEMA,
     id: mintUlid(),
-    ts: now as number,
-    episodeId: episodeId as string,
-    gateId: gateId as string,
-    bundleRef: bundlePath as string,
-    sha256: published.sha256,
-    tipSha: taskTipN,
+    ts: door.now,
+    episodeId: door.episodeId,
+    gateId: door.gateId,
+    bundleRef: door.bundlePath,
+    sha256: publishedSha,
+    tipSha: door.taskTipN,
     objectCount: closure.objectCount,
-    verifiedAt: now as number,
+    verifiedAt: door.now,
   };
-  let unit: ReturnType<S5LogLike["appendUnit"]>;
+  let durableRecord: TaskTipArchivedRecord = record;
   try {
-    unit = args.log.appendUnit((prefix) => {
-      const existing = (prefix.records as readonly TaskTipArchivedRecord[]).find((r) => r.kind === "task-tip-archived" && r.gateId === record.gateId);
-      return existing !== undefined ? [...prefix.records] : [...prefix.records, record as never];
+    log.appendUnit((prefix) => {
+      const existing = (prefix.records as readonly TaskTipArchivedRecord[]).find(
+        (r) => r.kind === "task-tip-archived" && r.gateId === record.gateId,
+      );
+      if (existing !== undefined) {
+        const divergent =
+          existing.episodeId !== record.episodeId ||
+          existing.bundleRef !== record.bundleRef ||
+          existing.sha256 !== record.sha256 ||
+          existing.tipSha !== record.tipSha;
+        if (divergent) {
+          throw new RetentionError("bad-args", "a divergent task-tip-archived record already stands for this gate (replay-integrity refusal — refusing to prune against a lookalike)");
+        }
+        durableRecord = existing;
+        return [...prefix.records];
+      }
+      return [...prefix.records, record as never];
     });
-  } catch {
+  } catch (e) {
+    if (e instanceof RetentionError) {
+      return { verdict: "refused", failure: { check: 0, reason: e.message } };
+    }
     // The append threw after publication: the outcome is unknown
     // (the unit may or may not have landed — the S5 durable-but-
     // refused-ack class). Refused verdict, ref kept; a retry of
-    // the same archive redelivers and converges via the prefix
-    // check above. Never claim "nothing appended".
+    // the same archive converges (publication reuse + prefix
+    // agreement above). Never claim "nothing appended".
     return { verdict: "refused", failure: { check: 0, reason: "archive record append threw after publication (outcome unknown — re-read the log before retrying; ref kept)" } };
   }
-  void unit;
 
-  // Prune only after durability + sha256 re-verify.
+  // Prune only after the DURABLE record + sha256 re-verify of the
+  // durable record's OWN bundle (audit T1/T12): a re-verify
+  // failure is a REFUSAL naming the unusable archive, never a
+  // silent archived verdict.
   let recheck = "";
-  try { recheck = args.bundle.sha256Of(bundlePath as string); } catch { recheck = ""; }
-  if (recheck === published.sha256) {
-    try {
-      args.refs.deleteRef(taskTipRef(episodeId as string, taskTipN));
-    } catch {
-      // The record stands and the bundle is verified; a failed
-      // prune leaves the ref in place — replay prefers the ref
-      // and the archive is redundant-but-harmless (§14.14.4
-      // crash-window rule). Reported, never silent.
-      return { verdict: "refused", failure: { check: 0, reason: "archive recorded but ref prune failed — ref kept (replay prefers the ref; harmless redundancy)" } };
-    }
+  try { recheck = bundle.sha256Of(durableRecord.bundleRef); } catch { recheck = ""; }
+  if (recheck !== durableRecord.sha256) {
+    return { verdict: "refused", failure: { check: 0, reason: "archive recorded but its bundle fails sha256 re-verification — REFUSED (ref kept; the named archive is unusable)" } };
   }
-  return { verdict: "archived", record };
+  try {
+    refs.deleteRef(taskTipRef(door.episodeId, door.taskTipN));
+  } catch {
+    return { verdict: "refused", failure: { check: 0, reason: "archive recorded but ref prune failed — ref kept (replay prefers the ref; harmless redundancy)" } };
+  }
+  return { verdict: "archived", record: durableRecord };
 }
 
 /* ============================ replay verification ============================ */
@@ -601,53 +874,72 @@ export function replayVerify(args: {
   readonly expectedSha256?: string;
   readonly bounds?: RetentionBounds;
 }): ReplayVerdict {
+  // Snapshot every carrier field exactly once (audit T4/E4):
+  // nothing below re-reads args.
   const episodeId = readField(args, "episodeId", "replay args");
-  const taskTip = readField(args, "taskTip", "replay args");
-  if (!isCanonicalString(episodeId) || (episodeId as string) === "") {
+  const taskTipRaw = readField(args, "taskTip", "replay args");
+  const taskTipTreeRaw = readField(args, "taskTipTree", "replay args");
+  const parentsRaw = readField(args, "taskTipParents", "replay args");
+  const bundlePath = readField(args, "bundlePath", "replay args");
+  const expectedSha256 = readField(args, "expectedSha256", "replay args");
+  const boundsRaw = readField(args, "bounds", "replay args");
+  const refs = readField(args, "refs", "replay args") as RefStoreIfc;
+  const bundle = readField(args, "bundle", "replay args") as BundleIfc;
+  if (typeof episodeId !== "string" || episodeId === "" || !isCanonicalString(episodeId)) {
     throw new RetentionError("bad-args", "episodeId must be a non-empty canonical string");
   }
-  if (!isObjectId(taskTip)) {
+  // Normalize the recorded tip (audit T11/E7): establishment and
+  // archival normalize; replay must agree or a live gated tip
+  // reports lost on a case difference alone.
+  const taskTipN = normalizeObjectId(taskTipRaw);
+  if (taskTipN === null) {
     throw new RetentionError("bad-args", "taskTip must be an object id");
   }
-  const ref = taskTipRef(episodeId as string, taskTip as string);
-  let present: string | null;
-  try { present = args.refs.getRef(ref); } catch {
-    return { verdict: "task-tip-lost", reason: "ref probe failed (store unreadable)" };
-  }
-  if (present !== null) {
-    return present === taskTip
-      ? { verdict: "ref-ok", source: "ref" }
-      : { verdict: "task-tip-lost", reason: `ref ${ref} points at ${present}, not the recorded tip ${taskTip as string}` };
-  }
-  const bundlePath = args.bundlePath;
-  if (bundlePath === null || bundlePath === undefined || !isCanonicalString(bundlePath)) {
-    return { verdict: "task-tip-lost", reason: "no ref and no archive bundle named" };
-  }
-  const bounds = args.bounds ?? DEFAULT_RETENTION_BOUNDS;
-  // Re-verify the stored bytes first (digest gate before load).
-  if (args.expectedSha256 !== undefined) {
-    let actual = "";
-    try { actual = args.bundle.sha256Of(bundlePath); } catch { actual = ""; }
-    if (!isSha256Hex(args.expectedSha256) || actual !== args.expectedSha256) {
-      return { verdict: "task-tip-lost", reason: "bundle sha256 does not match the archived record" };
-    }
-  }
-  let bytes = 0;
-  try { bytes = args.bundle.sizeOf(bundlePath); } catch {
-    return { verdict: "task-tip-lost", reason: "bundle size unreadable" };
-  }
-  const taskTipTreeRaw = readField(args, "taskTipTree", "replay args");
   const taskTipTreeN = normalizeObjectId(taskTipTreeRaw);
   if (taskTipTreeN === null) {
     throw new RetentionError("bad-args", "taskTipTree must be an object id");
   }
-  const parentsSnap = materializeParents(readField(args, "taskTipParents", "replay args"));
+  const parentsSnap = materializeParents(parentsRaw);
+  const bounds = snapshotBounds(boundsRaw);
+  if (bounds === null) {
+    throw new RetentionError("bad-args", "bounds must be positive integers (or omitted for the contract defaults)");
+  }
+  const ref = taskTipRef(episodeId as string, taskTipN);
+  let present: string | null;
+  try { present = refs.getRef(ref); } catch {
+    return { verdict: "task-tip-lost", reason: "ref probe failed (store unreadable)" };
+  }
+  if (present !== null) {
+    const presentN = normalizeObjectId(present);
+    return presentN !== null && presentN === taskTipN
+      ? { verdict: "ref-ok", source: "ref" }
+      : { verdict: "task-tip-lost", reason: `ref ${ref} points at ${String(present)}, not the recorded tip ${taskTipN}` };
+  }
+  // No ref: the named archive is MANDATORY and digest-bound
+  // (audit T3/E6): replay without the durable record's digest is
+  // reopening the v10 hole — any closure-valid replacement would
+  // load. A missing/malformed/absent digest is task-tip-lost.
+  if (bundlePath === null || bundlePath === undefined || typeof bundlePath !== "string" || bundlePath === "" || !isCanonicalString(bundlePath)) {
+    return { verdict: "task-tip-lost", reason: "no ref and no archive bundle named" };
+  }
+  if (expectedSha256 === undefined || typeof expectedSha256 !== "string" || !isSha256Hex(expectedSha256)) {
+    return { verdict: "task-tip-lost", reason: "no archived digest bound to this replay (mandatory digest re-verification — an unbound bundle never loads)" };
+  }
+  let actual = "";
+  try { actual = bundle.sha256Of(bundlePath as string); } catch { actual = ""; }
+  if (actual !== expectedSha256) {
+    return { verdict: "task-tip-lost", reason: "bundle sha256 does not match the archived record" };
+  }
   if (parentsSnap === null) {
     return { verdict: "task-tip-lost", reason: "recorded parent list is malformed (unreadable — replay cannot re-verify)" };
   }
-  const closure = checkBundleClosure(args.bundle, {
+  let bytes = 0;
+  try { bytes = bundle.sizeOf(bundlePath as string); } catch {
+    return { verdict: "task-tip-lost", reason: "bundle size unreadable" };
+  }
+  const closure = checkBundleClosure(bundle, {
     bundlePath,
-    tipSha: taskTip as string,
+    tipSha: taskTipN,
     taskTipTree: taskTipTreeN,
     parents: parentsSnap,
     bounds,
@@ -659,4 +951,3 @@ export function replayVerify(args: {
   }
   return { verdict: "archive-ok", source: "bundle" };
 }
-
