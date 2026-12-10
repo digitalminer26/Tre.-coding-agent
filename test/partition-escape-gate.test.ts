@@ -306,3 +306,66 @@ test("SA-7: authorization taskId mismatch refuses bad-authorization", () => {
   assert.equal(v.verdict, "refuse");
   if (v.verdict === "refuse") assert.equal(v.reason, "bad-authorization");
 });
+
+/* ============== cycle-1 audit pins (CA-1..CA-14) ============== */
+
+test("CA-1: verify->snapshot fork closed (stateful scope/digest getters cannot fork the gate)", () => {
+  const authRec = auth(["src/a.ts"]);
+  let scopeReads = 0;
+  const evil = { ...authRec };
+  Object.defineProperty(evil, "effectiveScope", {
+    enumerable: true, configurable: true,
+    get() { scopeReads++; return scopeReads <= 2 ? ["src/a.ts"] : ["*"]; },
+  });
+  const v = gateTaskDelta(gateArgs({
+    authorization: evil as never,
+    delta: fakeDelta({ [`${BASE}->${TIP_A}`]: [{ kind: "modify", path: "etc/passwd" }] }),
+  }));
+  assert.equal(v.verdict, "refuse", "CA-1: snapshot semantics — the forked read never widens scope");
+});
+
+test("CA-2/CA-7/CA-13: taskId binding strict, garbage equality never matches, object-id pinning", () => {
+  const withTask = { ...auth(["src/a.ts"]), taskId: "task-OTHER" };
+  const v = gateTaskDelta(gateArgs({ authorization: withTask as never }));
+  assert.equal(v.verdict, "refuse");
+  if (v.verdict === "refuse") assert.equal(v.reason, "bad-authorization");
+  assert.throws(() => gateTaskDelta(gateArgs({ taskTip: "abc" })), (e: unknown) => e instanceof EscapeGateError, "CA-13: 3-char oid refuses");
+  assert.throws(() => gateTaskDelta(gateArgs({ taskTip: "a".repeat(41) })), (e: unknown) => e instanceof EscapeGateError, "CA-13: 41-hex oid refuses ({40,64} pin)");
+});
+
+test("CA-3/CA-4/CA-5/CA-6: hostile carriers refuse typed across gate/merge/identity doors", () => {
+  // Throwing entry path getter — unreadable-delta, never raw.
+  const hostileEntry = { get kind() { return "modify"; }, get path() { throw new Error("hostile-path"); } };
+  const v = gateTaskDelta(gateArgs({ delta: { classify: () => [hostileEntry as never] } }));
+  assert.equal(v.verdict, "refuse");
+  if (v.verdict === "refuse") assert.equal(v.reason, "unreadable-delta");
+  // verifyGatedCommitIdentity fences both carriers.
+  const pass = gateTaskDelta(gateArgs({}));
+  assert.equal(pass.verdict, "pass");
+  if (pass.verdict === "pass") {
+    assert.throws(
+      () => verifyGatedCommitIdentity(null as never, { objectId: TIP_A, tree: TREE_A, parents: [BASE] }),
+      (e: unknown) => e instanceof EscapeGateError,
+      "CA-5: null gated refuses typed",
+    );
+    const garbage = verifyGatedCommitIdentity(
+      { ...pass.identity, taskTip: 42 as never },
+      { objectId: 42 as never, tree: TREE_A, parents: [BASE] },
+    );
+    assert.equal(garbage.verdict, "candidate-substitution", "CA-7: garbage equality is not identity");
+  }
+});
+
+test("CA-8/CA-9: one path semantics both doors; ambiguous-empty refuses", () => {
+  const hashPath = gateTaskDelta(gateArgs({
+    authorization: auth(["src"], "A021"),
+    delta: fakeDelta({ [`${BASE}->${TIP_A}`]: [{ kind: "modify", path: "src/a.ts#frag" }] }),
+  }));
+  assert.equal(hashPath.verdict, "refuse", "CA-8: #-carrying literal path refuses at the gate (same semantics as merge)");
+  const empty = gateTaskDelta(gateArgs({
+    delta: fakeDelta({ [`${BASE}->${TIP_A}`]: [{ kind: "ambiguous", paths: [] }] }),
+  }));
+  assert.equal(empty.verdict, "refuse", "CA-9: empty ambiguous refuses");
+  const merged = checkMergeResultScope([{ kind: "ambiguous", paths: [] }], [auth(["src"], "A022")]);
+  assert.equal(merged.confined, false, "CA-9: merge mirror refuses");
+});

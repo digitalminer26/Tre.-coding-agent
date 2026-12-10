@@ -314,14 +314,32 @@ export class PartitionIngress {
   #inFlight = 0;
   #totalBytes = 0;
 
-  constructor(options: PartitionIngressOptions = {}) {
-    if (options === null || typeof options !== "object") {
+  constructor(optionsIn: PartitionIngressOptions = {}) {
+    // CA-12 (finite confirmation): snapshot options once via guarded
+    // reads (throwing getters refuse typed, never raw); null is
+    // INVALID (only undefined defaults); unknown keys refuse (a
+    // typo must never silently fall back to defaults).
+    if (optionsIn === null || typeof optionsIn !== "object") {
       throw new TypeError("partition ingress: options must be an object");
     }
-    const maxConcurrent = options.maxConcurrent ?? 4;
-    const deadlineMs = options.deadlineMs ?? 10_000;
-    if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1) {
-      throw new TypeError("partition ingress: maxConcurrent must be a positive integer");
+    let maxConcurrentV: unknown; let deadlineMsV: unknown; let nowV: unknown;
+    try {
+      maxConcurrentV = (optionsIn as Record<string, unknown>)["maxConcurrent"];
+      deadlineMsV = (optionsIn as Record<string, unknown>)["deadlineMs"];
+      nowV = (optionsIn as Record<string, unknown>)["now"];
+      for (const k of Object.keys(optionsIn)) {
+        if (k !== "maxConcurrent" && k !== "deadlineMs" && k !== "now") {
+          throw new TypeError(`partition ingress: unknown option "${k}"`);
+        }
+      }
+    } catch (e) {
+      if (e instanceof TypeError && /unknown option/.test(e.message)) throw e;
+      throw new TypeError("partition ingress: options carrier is unreadable (throwing getter)");
+    }
+    const maxConcurrent: unknown = maxConcurrentV === undefined ? 4 : maxConcurrentV;
+    const deadlineMs: unknown = deadlineMsV === undefined ? 10_000 : deadlineMsV;
+    if (typeof maxConcurrent !== "number" || !Number.isInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 1024) {
+      throw new TypeError("partition ingress: maxConcurrent must be a positive integer (<= 1024)");
     }
     if (typeof deadlineMs !== "number" || !Number.isFinite(deadlineMs) || deadlineMs <= 0) {
       throw new TypeError("partition ingress: deadlineMs must be a positive number");
@@ -329,11 +347,11 @@ export class PartitionIngress {
     // SA-10: setTimeout overflows above 2^31-1ms (fires ~1ms and
     // warns) — clamp the effective deadline to the safe range.
     this.#deadlineMs = Math.min(deadlineMs, 2_147_483_647);
-    if (options.now !== undefined && typeof options.now !== "function") {
+    if (nowV !== undefined && typeof nowV !== "function") {
       throw new TypeError("partition ingress: now must be a function");
     }
     this.#maxConcurrent = maxConcurrent;
-    this.#now = options.now ?? Date.now;
+    this.#now = (nowV as (() => number) | undefined) ?? Date.now;
   }
 
   /** Total CANONICAL-OUTPUT bytes accepted across completed calls
@@ -414,7 +432,6 @@ export class PartitionIngress {
           };
         },
       };
-      let expired = false;
       try {
         const out = await canonicalizePartitionInput(bounded);
         this.#totalBytes += Buffer.byteLength(out, "utf8");

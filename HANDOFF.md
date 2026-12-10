@@ -1,3 +1,18 @@
+## 2026-12-09 — step-6 audit cycle 1: CA-1..CA-14 fixed (snapshot-first discipline)
+
+Fresh audit of `fb089e8`: the SA snapshot fixes had moved the
+TOCTOU fork earlier (verify→snapshot window) rather than closing
+it, plus container-length, formatting, vocabulary and options
+residuals. Fixed by class (docs/22 "Step-6 audit cycle 1"):
+snapshot-first authorization (verify the snapshot, consume only
+snapshot values), captured-length materialization everywhere,
+closed kind vocabulary completed (ambiguous-empty refuses),
+one literal path semantics for both GR-e doors, object-id pinning
+{40,64} normalized, ingress options snapshot-once. Suites
+escape-gate 19/19, ingress 7/7.
+
+**NEXT:** cycle 2 audit on this HEAD.
+
 ## 2026-12-09 — step-6 audit fixes: SA-1..SA-10 (snapshot discipline in escape-gate + ingress)
 
 Fresh audit of `7a32689` returned FINDINGS (1 BLOCKER TOCTOU, 7

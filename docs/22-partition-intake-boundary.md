@@ -2172,3 +2172,41 @@ Every claim re-probed by the orchestrator before fixing
 
 Suites: escape-gate 15/15, ingress 6/6 (SA pins added). Full gate
 at commit. NEXT: G5 step 7 (`retention.ts`).
+
+## Step-6 audit cycle 1 (2026-12-09, on `fb089e8`) — CA-1..CA-14 fixed
+
+Fresh audit of the SA fix round returned FINDINGS: the snapshot
+fixes had moved the fork, not closed it. All fixed by class
+(orchestrator-verified from retained probes `p1-gate`/`p3`/`p4`):
+
+- **CA-1 (BLOCKER)**: verify→snapshot TOCTOU survived — verifying
+  the LIVE carrier then snapshotting with fresh reads forked
+  scope/digest/taskId. Now: ONE snapshot materialized first,
+  the SNAPSHOT is verified, only snapshot values are consumed.
+- **CA-2**: stateful taskId getter fork + numeric taskId skipping
+  the binding check — snapshot-compared, non-string present ⇒ refuse.
+- **CA-3**: args.authorization/spread re-reads raw-threw — all
+  authorization reads go through the snapshot under guard.
+- **CA-4**: `String()` on hostile carriers raw-threw — `safeShow`
+  formatting everywhere.
+- **CA-5/CA-6**: entries/parents containers never materialized
+  (truncation hid entries; length re-reads shrank minted lists) —
+  captured-length guarded materialization everywhere.
+- **CA-7**: garbage equality matched identity — compared values
+  must be object ids ({40,64} hex, lowercase-normalized, CA-13)
+  on both sides before any equality counts.
+- **CA-8**: gate vs merge predicate diverged on `#`/NFC paths
+  (`pathAuthorized` strips) — ONE literal semantics: `#`/non-NFC
+  delta paths are malformed classification, refused at snapshot.
+- **CA-9**: empty-paths ambiguous passed — refuses with marker.
+- **CA-10**: classify-error evidence read `e.name` bare — constant
+  evidence (producer errors are never examined, by design).
+- **CA-12**: ingress options unfenced (getter throws raw, nulls
+  defaulted, unknown keys ignored, 2^53 cap) — snapshot-once
+  validation, null invalid, unknown keys refuse, cap ≤1024,
+  deadline clamped.
+- **CA-14 (docs)**: step-6 audit section's "never re-read"
+  claims corrected by this section; dead `expired` var removed.
+
+Suite: escape-gate 19/19, ingress 7/7. NEXT: cycle 2 audit on
+this HEAD.
