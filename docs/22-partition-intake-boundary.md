@@ -2719,3 +2719,14 @@ The waiver fold now respects the homogeneity gate: a spliced
 terminal (qwen5 interim probe confirmed pre-fix). Pin TI-1.
 Suite 117/117. Qwen5's full verdict pending; cycle 6 (final)
 judges post-TI state.
+
+## Step-8 audit cycle 6 (2026-12-09) — TJ fixes; final cycle
+
+Builders stamp ENVELOPE_SCHEMA (never a caller-supplied schema
+literal); empty-chain garbage terminals derive deferred (never
+open-clean); terminal+waiver order conflicts derive deferred
+(agreement honored, conflicts never guessed). Reset-grant
+newWindowId binding adjudicated to the wire's available fields
+(concrete window + strictly-later + episode-bound grant — no
+window-id field exists on the deferral record to bind against).
+Pins TJ-1..TJ-3. Suite 120/120 (step-1 + step-8).

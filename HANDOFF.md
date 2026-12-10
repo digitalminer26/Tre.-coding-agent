@@ -1,3 +1,11 @@
+## 2026-12-09 — step-8 audit cycle 6 (final fixes): TJ-1..TJ-3
+
+Builder schema stamping, empty-chain terminal fail-closed,
+terminal/waiver conflict derivation. Pins TJ-1..TJ-3; suite
+120/120. Qwen6 verdict pending at commit; exit judged on its
+return + a confirmatory read if needed. **NEXT:** step-8 audit
+close-out.
+
 ## 2026-12-09 — step-8 audit cycle 5: TH fixes (ember clean)
 
 Citation one-snapshot resolution, args-carrier snapshots, gen-0

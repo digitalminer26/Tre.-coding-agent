@@ -672,7 +672,7 @@ test("TD-2: empty-chain terminal requires absent/null viaDeferralId (E3#2)", () 
   const garbage = deriveReceiptState({
     chain: [], loops: [], dispositions: [], terminal: { outcome: "filed", viaDeferralId: "nope" },
   });
-  assert.equal(garbage.state, "open", "garbage via on an empty chain is never believed");
+  assert.equal(garbage.state, "deferred", "garbage via on an empty chain derives deferred (TJ-2), never open-clean");
   const direct = deriveReceiptState({
     chain: [], loops: [], dispositions: [], terminal: { outcome: "filed", viaDeferralId: null as never },
   });
@@ -832,6 +832,45 @@ test("TI-1: waiver never terminalizes a spliced (non-homogeneous) chain (cycle-5
     dispositions: [disp({ loopRecordId: "loop-1", decision: "waive-receipt" })], terminal: null,
   });
   assert.equal(st.state, "deferred", "spliced chain + waiver derives deferred, never terminal");
+});
+
+
+/* ============================ cycle-6 audit pins (TJ-1..) ============================ */
+
+test("TJ-1: builders stamp the envelope-schema constant, never the caller's (E6#1)", () => {
+  const rec = buildSubmissionDeferral({
+    envelope: { schema: "bogus", id: "x1", ts: 5, episodeId: EP },
+    receiptId: RCPT, submissionId: SUB, deferralOf: null, resetOfLoopId: null, windowCycle: 1, reason: "r",
+  });
+  assert.equal(rec.schema, "tre-supervisor/1");
+  const loop = buildDeferralLoopRecord({
+    envelope: { schema: "bogus", id: "x2", ts: 6, episodeId: EP },
+    submissionId: SUB, chainTipId: "d3", limit: 4, receiptId: RCPT,
+  });
+  assert.equal(loop.schema, "tre-supervisor/1");
+});
+
+test("TJ-2: empty-chain garbage terminal derives deferred, never open (T6#3)", () => {
+  const garbage = deriveReceiptState({
+    chain: [], loops: [], dispositions: [], terminal: { outcome: "filed", viaDeferralId: "ghost" },
+  });
+  assert.equal(garbage.state, "deferred");
+  assert.equal(blocksClean({ receipts: [{ submissionId: SUB, state: garbage }] }), true);
+});
+
+test("TJ-3: terminal+waiver conflicts derive deferred, never a guessed winner (T6#2)", () => {
+  const conflict = deriveReceiptState({
+    chain: chain3(), loops: [loop1()],
+    dispositions: [disp({ decision: "waive-receipt" })],
+    terminal: { outcome: "filed", viaDeferralId: "d3" },
+  });
+  assert.equal(conflict.state, "deferred", "filed-vs-waived with no order supplied derives deferred");
+  const agree = deriveReceiptState({
+    chain: chain3(), loops: [loop1()],
+    dispositions: [disp({ decision: "waive-receipt" })],
+    terminal: { outcome: "refused", viaDeferralId: "d3" },
+  });
+  assert.deepEqual(agree, { state: "terminal", outcome: "refused", waived: true });
 });
 
 /* ============================ builders ============================ */

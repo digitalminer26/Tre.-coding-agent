@@ -45,7 +45,7 @@
  * (whichever record landed is the tail)").
  */
 
-import type { DeferralLoopRecord, SubmissionDeferralRecord } from "../findings/records.js";
+import { ENVELOPE_SCHEMA, type DeferralLoopRecord, type SubmissionDeferralRecord } from "../findings/records.js";
 
 /** The minimal chain view: the record fields tail resolution reads.
  * Structurally satisfied by `SubmissionDeferralRecord` (the wire
@@ -855,6 +855,7 @@ export function deriveReceiptState(input: ReceiptFoldInput): ReceiptDerivedState
   const homogeneous = chain.length === 0 || chain.every((c) => c.submissionId === chain[0]!.submissionId
     && c.receiptId === chain[0]!.receiptId && c.episodeId === chain[0]!.episodeId);
   let terminal: { outcome: "filed" | "refused"; waived: boolean } | null = null;
+  let garbageTerminal = false;
   if (terminalRaw !== null && terminalRaw !== undefined) {
     const outcome = snapField(terminalRaw, "outcome");
     const via = snapField(terminalRaw, "viaDeferralId");
@@ -868,9 +869,12 @@ export function deriveReceiptState(input: ReceiptFoldInput): ReceiptDerivedState
     } else if (chain.length === 0 && (outcome === "filed" || outcome === "refused")) {
       // Empty-chain (direct) outcome: viaDeferralId must be ABSENT
       // or null (the direct-outcome shape) — a present garbage
-      // lineage is never believed (cycle-3 E3#2).
+      // lineage is never believed (cycle-3 E3#2) and derives
+      // deferred below, never open-clean (cycle-6 TJ-2).
       if (via === undefined || via === null) {
         terminal = { outcome, waived: waivedRaw === true };
+      } else {
+        garbageTerminal = true;
       }
     }
   }
@@ -888,16 +892,31 @@ export function deriveReceiptState(input: ReceiptFoldInput): ReceiptDerivedState
       && l.receiptId === chain[0]?.receiptId
       && (l.episodeId !== null && l.episodeId === chain[0]?.episodeId)
       && activeGenIds.has(l.chainTipId))) : undefined;
-  if (terminal !== null) {
-    return { state: "terminal", outcome: terminal.outcome, waived: terminal.waived };
+  if (terminal !== null && !(waivedLoop !== undefined && terminal.outcome === "filed")) {
+    return {
+      state: "terminal", outcome: terminal.outcome,
+      waived: terminal.waived || (waivedLoop !== undefined && terminal.outcome === "refused"),
+    };
   }
   if (waivedLoop !== undefined) {
-    return { state: "terminal", outcome: "refused", waived: true };
+    // Terminal + waiver both supplied (cycle-6 TJ-3): the fold
+    // input carries no cross-kind ordering, so the two claims
+    // cannot both be honored — if they AGREE (refused) the
+    // waiver stands; if they conflict (filed vs waived) the
+    // fold derives deferred (never clean) and the caller must
+    // supply append order to adjudicate first-admitted-wins.
+    if (terminal === null || terminal.outcome === "refused") {
+      return { state: "terminal", outcome: "refused", waived: true };
+    }
+    return { state: "deferred", activeWindowCycle: null, recordsSinceReset: chain.length, frozen: false, frozenLoopId: null, settled: false };
   }
   if (chain.length === 0) {
     // Malformed loop/disposition carriers fail CLOSED even with
     // no chain (cycle-4 T4#3): unreadable freeze state derives
     // deferred-frozen, never open-clean.
+    if (garbageTerminal) {
+      return { state: "deferred", activeWindowCycle: null, recordsSinceReset: 0, frozen: false, frozenLoopId: null, settled: false };
+    }
     if (foldMalformed) {
       return { state: "deferred", activeWindowCycle: null, recordsSinceReset: 0, frozen: true, frozenLoopId: null, settled: false };
     }
@@ -1180,6 +1199,10 @@ export function buildSubmissionDeferral(args: BuildDeferralArgs): SubmissionDefe
   const envTs = snapField(envCarrier, "ts");
   const envEp = snapField(envCarrier, "episodeId");
   const envId = snapField(envCarrier, "id");
+  // envelope.schema is screened for shape but NEVER stamped: the
+  // builders stamp the ENVELOPE_SCHEMA constant (cycle-6 TJ-1) —
+  // a caller-supplied schema literal must not mint wire records
+  // no validator exists to catch.
   demand(typeof envSchema === "string" && envSchema !== "", "envelope.schema must be a non-empty string");
   demand(typeof envTs === "number" && Number.isInteger(envTs) && envTs >= 0, "envelope.ts must be a nonnegative integer");
   demand(isUsableEpisode(envEp as string), "envelope.episodeId must be a non-blank string");
@@ -1198,7 +1221,7 @@ export function buildSubmissionDeferral(args: BuildDeferralArgs): SubmissionDefe
   demand(typeof bReason === "string", "reason must be a string");
   return {
     kind: "submission-deferral",
-    schema: envSchema as SubmissionDeferralRecord["schema"],
+    schema: ENVELOPE_SCHEMA,
     id: envId as string,
     ts: envTs as number,
     episodeId: envEp as string,
@@ -1243,7 +1266,7 @@ export function buildDeferralLoopRecord(args: {
   }
   return {
     kind: "deferral-loop",
-    schema: envSchema as DeferralLoopRecord["schema"],
+    schema: ENVELOPE_SCHEMA,
     id: envId as string,
     ts: envTs as number,
     episodeId: envEp as string,
