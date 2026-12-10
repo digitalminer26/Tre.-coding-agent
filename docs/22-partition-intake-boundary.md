@@ -2658,3 +2658,11 @@ whole-view episode screen incl. candidate; occurrence-precise
 disposition identity; blocksClean malformed-blocks;
 settleForward preserves mismatch reasons; builders screen
 envelopes. Pins TB-1..TB-7. Suite 99/99 (step-1 + step-8).
+
+## Step-8 audit cycle 2 (addendum, qwen-resumed) — TC fixes
+
+Disposition episode binding at every consumer (foreign-episode
+acts never unfreeze/authorize/waive); freeze scan binds loop
+identity (submission/receipt/episode) to the chain; dead code
+(windowCycleOf/newWindowPresent) removed. Pins TC-1/TC-2.
+Suite 101/101 (step-1 + step-8).

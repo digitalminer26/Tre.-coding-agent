@@ -1,7 +1,7 @@
 ## 2026-12-09 — step-8 audit cycle 2: TB fixes (snapshot completeness, bound waiver/reset)
 
 All cycle-2 classes fixed by class; pins TB-1..TB-7; suite 99/99.
-**NEXT:** cycle 3 audit.
+**NEXT:** cycle 3 audit (TC fixes from qwen's resumed cycle-2 verdict landed).
 
 ## 2026-12-09 — step-8 audit cycle 1: TA fixes (snapshot doors, validating fold)
 

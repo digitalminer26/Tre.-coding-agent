@@ -660,8 +660,8 @@ interface DispSnap {
   readonly id: string;
   readonly loopRecordId: string;
   readonly decision: string;
+  readonly episodeId: string | null;
   readonly newWindowId: string | null;
-  readonly newWindowPresent: boolean;
   readonly shape: { ok: true } | { ok: false; reason: LoopDispositionFailure };
 }
 
@@ -681,8 +681,8 @@ function snapshotDisposition(raw: unknown): DispSnap | null {
   };
   return {
     id, loopRecordId, decision,
+    episodeId: isUsableEpisode(snapField(raw, "episodeId") as string) ? (snapField(raw, "episodeId") as string) : null,
     newWindowId: typeof nw === "string" ? nw : null,
-    newWindowPresent: nw !== undefined,
     shape: validateLoopDispositionShape(entry),
   };
 }
@@ -702,11 +702,16 @@ function snapshotDispositions(v: unknown): DispSnap[] | null {
 /** The dispositions that count (cycle-1 TA-3/E1-3): shape-valid
  * AND first valid disposition per loop record. Everything else
  * is refused downstream and never unfreezes. */
-function validDispositions(disps: readonly DispSnap[]): DispSnap[] {
+function validDispositions(disps: readonly DispSnap[], episodeId?: string | null): DispSnap[] {
   const seen = new Set<string>();
   const out: DispSnap[] = [];
   for (const d of disps) {
     if (!d.shape.ok || seen.has(d.loopRecordId)) continue;
+    // Episode binding (cycle-2 TC-1): a disposition from another
+    // (or no) episode never counts, even when the chain episode
+    // is unknown to this selection (null chain episode binds
+    // nothing — callers with a chain pass its episode).
+    if (episodeId !== undefined && episodeId !== null && d.episodeId !== episodeId) continue;
     seen.add(d.loopRecordId);
     out.push(d);
   }
@@ -717,12 +722,13 @@ function validDispositions(disps: readonly DispSnap[]): DispSnap[] {
  * identity is BY OCCURRENCE in append order, never by act id —
  * a malformed earlier disposition sharing an id with a later
  * valid one must not admit the malformed (or refuse the valid). */
-function validDispositionIndices(disps: readonly DispSnap[]): Set<number> {
+function validDispositionIndices(disps: readonly DispSnap[], episodeId?: string | null): Set<number> {
   const seenLoops = new Set<string>();
   const out = new Set<number>();
   for (let i = 0; i < disps.length; i++) {
     const d = disps[i]!;
     if (!d.shape.ok || seenLoops.has(d.loopRecordId)) continue;
+    if (episodeId !== undefined && episodeId !== null && d.episodeId !== episodeId) continue;
     seenLoops.add(d.loopRecordId);
     out.add(i);
   }
@@ -859,7 +865,7 @@ export function deriveReceiptState(input: ReceiptFoldInput): ReceiptDerivedState
   // is UNKNOWN — derive frozen, never silently dropped. A
   // malformed disposition list likewise cannot unfreeze.
   const foldMalformed = loopSnaps === null || dispSnaps === null;
-  const validDisps = dispSnaps === null ? [] : validDispositions(dispSnaps);
+  const validDisps = dispSnaps === null ? [] : validDispositions(dispSnaps, chainSnaps !== null && chainSnaps.length > 0 ? chainSnaps[0]!.episodeId : null);
   if (chainSnaps === null || (chainSnaps.length > 0 && snapshotEntries(chainRaw) === null)) {
     return { state: "deferred", activeWindowCycle: null, recordsSinceReset: 0, frozen: false, frozenLoopId: null, settled: false };
   }
@@ -907,6 +913,8 @@ export function deriveReceiptState(input: ReceiptFoldInput): ReceiptDerivedState
   let frozenLoopId: string | null = null;
   for (const loop of loopSnaps ?? []) {
     if (!activeIds.has(loop.chainTipId)) continue;
+    if (loop.submissionId !== chain[0]?.submissionId || loop.receiptId !== chain[0]?.receiptId) continue;
+    if (loop.episodeId !== null && loop.episodeId !== chain[0]?.episodeId) continue;
     if (!validDisps.some((d) => d.loopRecordId === loop.id)) frozenLoopId = loop.id;
   }
   if (foldMalformed && frozenLoopId === null && loopSnaps !== null && loopSnaps.length > 0) {
@@ -967,13 +975,6 @@ export type DeferralAppendResult =
   | { ok: true }
   | { ok: false; reason: DeferralAppendFailure };
 
-/** Extract a member's window cycle from the wide view (null when
- * the field is absent/malformed — minimal step-1 views carry no
- * window and skip window-order checks). */
-function windowCycleOf(e: DeferralChainEntry): number | null {
-  const w = (e as DeferralFoldEntry).windowOf?.cycle;
-  return typeof w === "number" && Number.isInteger(w) && w >= 0 ? w : null;
-}
 
 /**
  * Validate appending `candidate` as the next deferral of its
@@ -1037,7 +1038,7 @@ export function validateDeferralAppend(args: {
   const members = entrySnaps.filter((e) => e.submissionId === cand.submissionId);
   if (members.some((e) => e.episodeId !== cand.episodeId)) return fail("cross-episode");
   if (members.some((e) => e.receiptId !== cand.receiptId)) return fail("receipt-mismatch");
-  const validDisps = validDispositions(dispSnaps);
+  const validDisps = validDispositions(dispSnaps, cand.episodeId);
   const resolved = members.length === 0 ? null : resolveChain(entrySnaps as unknown as DeferralChainEntry[], cand.submissionId, cand.receiptId);
   if (resolved !== null && resolved.ok === false) return fail(resolved.reason === "deferral-branch" ? "deferral-branch" : "chain-broken");
   const rst = cand.resetOfLoopId;
@@ -1283,7 +1284,14 @@ export function foldLoopDispositions(args: {
     const idv = snapField(raw, "id");
     if (typeof idv === "string") dispById.set(idv, raw as LoopDispositionEntry);
   }
-  const validIdx = validDispositionIndices(dispSnaps);
+  const validIdx = validDispositionIndices(dispSnaps, null);
+  // Per-loop episode binding in the fold: a disposition whose
+  // episode differs from its loop record's episode never counts.
+  for (let i = 0; i < dispSnaps.length; i++) {
+    const d = dispSnaps[i]!;
+    const loopEp = loopSnaps.find((l) => l.id === d.loopRecordId)?.episodeId;
+    if (loopEp !== null && loopEp !== undefined && d.episodeId !== loopEp) validIdx.delete(i);
+  }
   for (let di = 0; di < dispSnaps.length; di++) {
     const d = dispSnaps[di]!;
     const original = rawDisps[di] as LoopDispositionEntry;

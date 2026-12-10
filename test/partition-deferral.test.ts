@@ -617,6 +617,36 @@ test("TB-7: blocksClean malformed blocks; settleForward preserves reasons (T2#10
   assert.deepEqual(mismatched, { verdict: "refused", reason: "submission-mismatch" });
 });
 
+
+test("TC-1: foreign-episode dispositions never count (unfreeze/reset/waive) (cycle-2 qwen TC)", () => {
+  const foreign = disp({ decision: "close-terminal-outcome", episodeId: "ep-OTHER" });
+  const st = deriveReceiptState({ chain: chain3(), loops: [loop1()], dispositions: [foreign], terminal: null });
+  assert.equal(st.state, "deferred");
+  if (st.state === "deferred") assert.equal(st.frozen, true, "foreign disposition never unfreezes");
+  const grantForeign = disp({ decision: "grant-new-window", newWindowId: "w-9", episodeId: "ep-OTHER" });
+  const v = validateDeferralAppend({
+    candidate: entry({ id: "d4", deferralOf: null, resetOfLoopId: "loop-1", windowOf: { cycle: 5, partitionId: null } }),
+    entries: chain3(), loops: [loop1()], dispositions: [grantForeign],
+    receiptTerminal: false, maxConfirmingCycles: 10,
+  });
+  assert.equal(v.ok, false, "foreign-episode grant authorizes no reset (frozen-chain fires first — precedence)");
+  if (!v.ok) assert.ok(v.reason === "frozen-chain" || v.reason === "reset-head-violation");
+  const waiveForeign = deriveReceiptState({
+    chain: chain3(), loops: [loop1()], dispositions: [disp({ decision: "waive-receipt", episodeId: "ep-OTHER" })], terminal: null,
+  });
+  assert.equal(waiveForeign.state, "deferred", "foreign waiver never terminalizes");
+});
+
+test("TC-2: foreign loop identity never freezes this chain (cycle-2 qwen minor)", () => {
+  const st = deriveReceiptState({
+    chain: chain3(),
+    loops: [{ id: "L", submissionId: "sub-OTHER", receiptId: "r", chainTipId: "d3", limit: 4 }],
+    dispositions: [], terminal: null,
+  });
+  assert.equal(st.state, "deferred");
+  if (st.state === "deferred") assert.equal(st.frozen, false, "foreign-submission loop does not freeze this receipt");
+});
+
 /* ============================ builders ============================ */
 
 test("builders: wire shapes are exact; loop record carries the cap limit", () => {
