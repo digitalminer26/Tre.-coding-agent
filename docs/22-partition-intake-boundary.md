@@ -2919,3 +2919,10 @@ Verdict vocabulary widened to needs-owner; blanker never blanks
 operative lines (assignments/constructions survive); seam import
 must resolve lexically to s5log/snapshot; qualified Worker
 construction trips. Pins XK-1..XK-4.
+
+## Step-9 audit cycle 10 (confirmatory) — XL fixes
+
+Convergence-verdict wire-shape construction trips regardless of
+verdict value; seam imports resolve lexically against the
+importing file's directory (wrong-depth snapshot.js authorizes
+nothing). Pins XL-1/XL-2. Inventory suite 49/49.

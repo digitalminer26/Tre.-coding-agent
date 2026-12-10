@@ -611,6 +611,9 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
             break;
           }
         }
+        if (/kind\s*:\s*[`"']convergence-verdict[`"']/.test(code)) {
+          violations.push(`${f.path}: convergence-verdict construction`);
+        }
         // Seam evidence must be a TYPE import of S5LogLike — a
         // bare token/string mention anywhere exempts nothing.
         const hasSeamImport = /import[^;]*S5LogLike/.test(code)
@@ -627,10 +630,25 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // local re-export/definition owner) — plus a local
         // interface definition. Substring paths such as
         // ./not-snapshot-evil.js authorize nothing.
-        const seamImportOk = /from\s*["'](?:\.\.?\/)*(?:s5log|snapshot)\.js["']/.test(code)
-          && !/from\s*["'][^"']*not-[^"']*["']/.test(code)
-          && !/from\s*["']\.\/(?:evil|fake|mock)/.test(code);
-        const namedSeamImport = /import\s+(?:type\s+)?\{[^}]*\bS5LogLike\b[^}]*\}\s+from\s*["'](?:\.\.?\/)*(?:s5log|snapshot)\.js["']/.test(code);
+        // Lexical resolution (cycle-10 XL-2): the specifier must
+        // resolve, relative to the IMPORTING file's directory,
+        // to findings/s5log.js or partition/snapshot.js exactly.
+        const seamResolves = (spec: string): boolean => {
+          const dirParts = f.path.includes("/") ? f.path.split("/").slice(0, -1) : ["src", "partition"];
+          const out: string[] = [...dirParts];
+          for (const seg of spec.split("/")) {
+            if (seg === "" || seg === ".") continue;
+            if (seg === "..") { out.pop(); continue; }
+            out.push(seg);
+          }
+          const joined = out.join("/");
+          return joined.endsWith("findings/s5log.js") || joined.endsWith("partition/snapshot.js");
+        };
+        const seamSpecifiers: string[] = [];
+        for (const m of code.matchAll(/from\s*["']([^"']+)["']/g)) seamSpecifiers.push(m[1]!);
+        const seamImportOk = seamSpecifiers.some((sp) => seamResolves(sp));
+        const namedSeamImport = /import\s+(?:type\s+)?\{[^}]*\bS5LogLike\b[^}]*\}\s+from\s*["']([^"']+)["']/.test(code)
+          && seamSpecifiers.some((sp) => seamResolves(sp) && /\{[^}]*\bS5LogLike\b[^}]*\}/.test(code));
         const localSeamDefined = /interface\s+S5LogLike\b/.test(code);
         const seamAliasShadow = /type\s+S5LogLike\s*=/.test(code);
         const hasRealSeam = !seamAliasShadow && (namedSeamImport || localSeamDefined);

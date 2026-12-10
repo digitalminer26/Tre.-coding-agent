@@ -1,3 +1,9 @@
+## 2026-12-09 — step-9 audit cycle 10: XL fixes (confirmatory)
+
+Convergence-verdict arm + lexical seam resolution. Pins
+XL-1/XL-2; inventory 49/49. **NEXT:** final confirmatory read
+on this HEAD, then step-9 close-out judgment.
+
 ## 2026-12-09 — step-9 audit cycle 9: XK fixes (confirmatory read)
 
 Terra confirmatory majors fixed (verdict vocabulary, blanker

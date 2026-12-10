@@ -435,6 +435,22 @@ test("XK-4: qualified Worker construction trips (T9#4)", () => {
   assert.ok(eff.check([{ path: "x.ts", source: "const w = new globalThis.Worker('w.js');" }]).length > 0);
 });
 
+
+/* ============================ cycle-10 confirmatory pins (XL-1..) ============================ */
+
+test("XL-1: convergence-verdict construction trips regardless of verdict value (T10#1)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: "const x={kind:'convergence-verdict', verdict:'continue'};" }]).length > 0);
+});
+
+test("XL-2: seam import resolves lexically against the importing file (T10#2)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "src/partition/example.ts", source: `import type { S5LogLike } from '../snapshot.js'; function f(log:S5LogLike) { log.appendUnit({}); }` }]).length > 0,
+    "../snapshot.js from src/partition resolves to src/snapshot.js — not the seam");
+  assert.equal(eff.check([{ path: "src/partition/example.ts", source: `import type { S5LogLike } from './snapshot.js'; function f(log:S5LogLike) { log.appendUnit({}); }` }]).length, 0);
+  assert.equal(eff.check([{ path: "src/partition/example.ts", source: `import type { S5LogLike } from '../findings/s5log.js'; function f(log:S5LogLike) { log.appendUnit({}); }` }]).length, 0);
+});
+
 test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
   const intakeSrc = { path: "findings/intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
   const testSources = readdirSync(path.join(process.cwd(), "test")).filter((f) => f.endsWith(".test.ts")).map((f) => ({ path: f, source: readFileSync(path.join(process.cwd(), "test", f), "utf8") }));
