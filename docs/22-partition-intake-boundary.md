@@ -2997,3 +2997,14 @@ selfcheck enforces the closed row inventory a..o so a malformed row
 label fails closed instead of silently dropping a row. Pins
 ZD-1..ZD-5. Inventory suite 71/71; retention 56/56; selfcheck PASS;
 full gate green. **NEXT:** fresh confirmatory read, then close-out.
+
+## Step-9 audit cycle 20 (confirmatory cycle 1) — ZE fixes (F1–F3)
+
+Fresh terra read on `686a1a5`: `.call`/optional walled-member
+invocations now trip (plain `.exec(` remains governed by the
+evidence arm); RegExp evidence resolves through enclosing lexical
+scopes (closure over a file-scope regex lawful, intervening shadow
+revokes, siblings inert); assembled computed-call detection scans
+the full continuation past the closing bracket instead of a fixed
+24-char window. Pins ZE-1..ZE-3. Inventory+retention 130/130;
+selfcheck PASS. **NEXT:** confirmatory cycle 2.

@@ -1,3 +1,20 @@
+## 2026-12-10 — step-9 confirmatory cycle 1 on 686a1a5: FINDINGS (F1–F3) fixed
+
+Fresh terra read: 3 MAJORs, all reproduced locally.
+- F1: `.call`/optional invocation of walled members bypassed the
+  spawn arm (`a.fork.call(a)`, `a["fork"]?.()`, `a.exec?.("x")`) —
+  member arms now cover `?.(` and `.call(` forms; plain `.exec(`
+  stays with the evidence arm so lawful RegExp#exec is unaffected.
+- F2: span-local evidence rejected a closure over a file-scope
+  regex. Evidence now resolves lexically innermost→outermost,
+  revoked only by an intervening same-span shadow; sibling spans
+  never consulted.
+- F3: assembled computed invocations after >24 chars of whitespace
+  evaded detection — the lookahead now scans the full continuation
+  to the next literal.
+Pins ZE-1..ZE-3; inventory+retention 130/130; selfcheck PASS.
+**NEXT:** confirmatory cycle 2 on this HEAD.
+
 ## 2026-12-10 — step-9 confirmatory read: FINDINGS (5 MAJOR, all reproduced + fixed)
 
 Independent terra read on `a0b6e01` returned FINDINGS; every claim

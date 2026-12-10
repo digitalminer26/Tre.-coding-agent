@@ -603,6 +603,30 @@ test("ZD-5: same-span shadow still revokes RegExp evidence (ZB-1/ZC-2 hold)", ()
   assert.equal(eff.check([{ path: "x.ts", source: `const re=/x/; const m=re.exec(s);` }]).length, 0);
 });
 
+/* ============================ cycle-20 confirmatory pins (ZE-1..) ============================ */
+
+test("ZE-1: .call and optional member invocation of walled effects trip (F1)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `a.fork.call(a)` }]).length > 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `a["fork"]?.()` }]).length > 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `a.exec?.("x")` }]).length > 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `a.spawn.call(a, "w")` }]).length > 0);
+  assert.equal(eff.check([{ path: "x.ts", source: `function f(re: RegExp){ return re.exec(s); }` }]).length, 0, "evidenced RegExp#exec stays lawful");
+});
+
+test("ZE-2: closure over an outer-scope regex is lawful; same-span shadow revokes (F2)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.equal(eff.check([{ path: "x.ts", source: `const r = /x/;\nfunction f(){ return r.exec("x"); }` }]).length, 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `const r = /x/;\nfunction f(r: any){ return r.exec("x"); }` }]).length > 0);
+  assert.equal(eff.check([{ path: "x.ts", source: `function outer(){ const r=/x/; return function inner(){ return r.exec(s); }; }` }]).length, 0);
+});
+
+test("ZE-3: computed assembled invocation after distant whitespace trips (F3)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `a["sp"+"awn"]\n                                ("x")` }]).length > 0);
+  assert.equal(eff.check([{ path: "x.ts", source: `a["sp"+"awn"]` }]).length, 0, "assembly without invocation stays data");
+});
+
 test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
   const intakeSrc = { path: "findings/intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
   const testSources = readdirSync(path.join(process.cwd(), "test")).filter((f) => f.endsWith(".test.ts")).map((f) => ({ path: f, source: readFileSync(path.join(process.cwd(), "test", f), "utf8") }));

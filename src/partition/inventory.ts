@@ -508,8 +508,12 @@ function assemblesComputedCall(code: string, targets: readonly string[]): boolea
       joined += lits[j]!.value;
       const assembledHere = j > i || (lits[i]!.value !== "" && /`[^`\n]*\$\{/.test(code.slice(lits[i]!.index, lits[i]!.index + 1) + code.slice(lits[i]!.index, lits[j]!.end)));
       if (targets.includes(joined) && assembledHere) {
-        const after = code.slice(lits[j]!.end, lits[j]!.end + 24);
-        if (/^\s*\]\s*(?:\?\.)?\(/.test(after)) return true;
+        // Invocation may follow arbitrary whitespace/newlines after
+        // the closing bracket (cycle-20 confirmatory F3): scan the
+        // full continuation, bounded only by the next literal.
+        const tailEnd = lits[j + 1] !== undefined ? lits[j + 1]!.index : code.length;
+        const after = code.slice(lits[j]!.end, tailEnd);
+        if (/^\s*\]\s*(?:\?\.)?\s*\(/.test(after)) return true;
       }
       if (!targets.some((t) => t.startsWith(joined))) break;
       if (lits[j + 1] !== undefined && !/^\s*(\+|\$\{)/.test(code.slice(lits[j]!.end, lits[j + 1]!.index))) break;
@@ -636,7 +640,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
           .replace(/`([^`]*)`/g, (_whole, tpl: string) => "`" + tpl.replace(/\$\{([^{}]*)\}/g, (_m: string, expr: string) => expr) + "`");
         // Spawn/merge arms (row o: no worker-spawn, no merge):
         // spawn-shaped calls and merge-shaped identifiers in code.
-        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|fork)\s*\(|\.fork\s*\(|\.spawn\s*\(|\.spawnSync\s*\(|\.execFileSync\s*\(|\.execFile\s*\(|\.execSync\s*\(|\[\s*["'`]spawn["'`]\s*\]\s*\(|\[\s*["'`]exec["'`]\s*\]\s*\(|\[\s*["'`]fork["'`]\s*\]\s*\(|\[\s*["'`]execSync["'`]\s*\]\s*\(|\[\s*["'`]execFileSync["'`]\s*\]\s*\(|\[\s*["'`]spawnSync["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]execFile["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]spawn["'`]\s*\]\s*\?\.\(|\[\s*["'`]exec["'`]\s*\]\s*\?\.\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(/.test(code)
+        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|fork)\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)\s*(?:\?\.)?\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)\s*\.\s*call\s*\(|\.(?:exec)\s*(?:\?\.)\s*\(|\.(?:exec)\s*\.\s*call\s*\(|\[\s*["'`]spawn["'`]\s*\]\s*\(|\[\s*["'`]exec["'`]\s*\]\s*\(|\[\s*["'`]fork["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execSync["'`]\s*\]\s*\(|\[\s*["'`]execFileSync["'`]\s*\]\s*\(|\[\s*["'`]spawnSync["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]execFile["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]spawn["'`]\s*\]\s*\?\.\(|\[\s*["'`]exec["'`]\s*\]\s*\?\.\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(/.test(code)
           || assemblesComputedCall(code, ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"])
           || Array.from(codeNoStrings.matchAll(/([A-Za-z_$][\w$]*)\.exec\s*\(/g)).some((mm) => {
             const recv = mm[1]!;
@@ -676,42 +680,47 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
               }
               return out;
             })();
-            let span19 = spans19[0]!;
-            for (const sp19 of spans19) {
-              if (callPos >= sp19.start && callPos <= sp19.end && sp19.end - sp19.start < span19.end - span19.start) span19 = sp19;
-            }
-            const spanText19 = codeNoStrings.slice(span19.start, span19.end + 1);
-            const relPos19 = callPos - span19.start;
-            const evidencedInSpan =
-              declRes.some((re) => {
-                let dm19: RegExpExecArray | null;
-                const reG19 = new RegExp(re.source, "g");
-                while ((dm19 = reG19.exec(spanText19)) !== null) {
-                  if (dm19.index <= relPos19) return true;
-                }
-                return false;
-              })
-              // `const x = new RegExp(...)` / `: RegExp =` bindings inside
-              // the span evidence the receiver (the declRes literal arm
-              // only covers regex-literal initializers).
-              || new RegExp(`\\b${esc}\\b[^;\\n]{0,80}\\bnew\\s+RegExp\\b`).test(spanText19.slice(0, relPos19 + 1))
-              || new RegExp(`\\b${esc}\\b\\s*:\\s*RegExp\\b[^;\\n]{0,40}=`).test(spanText19.slice(0, relPos19 + 1))
-              || new RegExp(`\\bfor\\s*\\(\\s*(?:const|let|var)\\s+${esc}\\b[^)]*\\bof\\s+[^)]*(?:RegExp|/[^/\\n]*/)`).test(spanText19.slice(0, relPos19 + 1))
-              || (() => {
-                const fm19 = new RegExp(`\\bfor\\s*\\(\\s*(?:const|let|var)\\s+${esc}\\b[^)]*\\bof\\s+([A-Za-z_$][\\w$]*)`).exec(spanText19.slice(0, relPos19 + 1));
-                if (fm19 === null) return false;
-                const iterName19 = fm19[1]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-                return new RegExp(`\\b(?:const|let|var)\\s+${iterName19}\\b[^;]*(?:RegExp|/[^/\\n]*/)`).test(spanText19.slice(0, relPos19 + 1));
-              })();
-            if (!evidencedInSpan) return true;
-            const shadowRes = [
-              new RegExp(`[{,]\\s*${esc}\\s*(?::[^,)=}]*)?(?:=|[,})])`),
+            // Lexical resolution (cycle-20 confirmatory F2): walk
+            // containing spans innermost → outermost. Evidence in a
+            // span counts unless an INNER span (between evidence and
+            // call) binds the same name non-RegExp. A closure over a
+            // file-scope regex is lawful; a shadowing parameter in
+            // the closure revokes it. Sibling spans never consulted.
+            const containing19 = spans19
+              .filter((sp19) => callPos >= sp19.start && callPos <= sp19.end)
+              .sort((a19, b19) => (a19.end - a19.start) - (b19.end - b19.start));
+            const shadowRes19 = [
+              new RegExp(`[(,{]\\s*${esc}\\b(?!\\s*:\\s*RegExp\\b)\\s*(?::[^,)=}]*)?(?:=|[,})])`),
               new RegExp(`\\b${esc}\\s*:\\s*(?!RegExp\\b)[A-Za-z_$][\\w$<>\\[\\], ]*`),
               new RegExp(`\\b(?:const|let|var)\\s+${esc}\\s*[:=](?![^;\\n]*(?:\\bRegExp\\b|/))`),
               new RegExp(`[(,]\\s*${esc}\\s*=(?![^;\\n]*(?:\\bRegExp\\b|/))`),
             ];
-            const shadowedInSpan = shadowRes.some((re) => re.test(spanText19.slice(0, relPos19 + 1)));
-            return shadowedInSpan;
+            const evidenceIn19 = (sp19: { start: number; end: number }): boolean => {
+              const text19 = codeNoStrings.slice(sp19.start, sp19.end + 1);
+              const head19 = text19.slice(0, Math.min(text19.length, callPos - sp19.start + 1));
+              if (declRes.some((re) => re.test(head19))) return true;
+              if (new RegExp(`\\b${esc}\\b[^;\\n]{0,80}\\bnew\\s+RegExp\\b`).test(head19)) return true;
+              if (new RegExp(`\\b${esc}\\b\\s*:\\s*RegExp\\b[^;\\n]{0,40}=`).test(head19)) return true;
+              if (new RegExp(`\\bfor\\s*\\(\\s*(?:const|let|var)\\s+${esc}\\b[^)]*\\bof\\s+[^)]*(?:RegExp|/[^/\\n]*/)`).test(head19)) return true;
+              const fm19 = new RegExp(`\\bfor\\s*\\(\\s*(?:const|let|var)\\s+${esc}\\b[^)]*\\bof\\s+([A-Za-z_$][\\w$]*)`).exec(head19);
+              if (fm19 !== null) {
+                const iterName19 = fm19[1]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                if (new RegExp(`\\b(?:const|let|var)\\s+${iterName19}\\b[^;]*(?:RegExp|/[^/\\n]*/)`).test(head19)) return true;
+              }
+              return false;
+            };
+            const shadowIn19 = (sp19: { start: number; end: number }): boolean => {
+              const text19 = codeNoStrings.slice(sp19.start, sp19.end + 1);
+              const head19 = text19.slice(0, Math.min(text19.length, callPos - sp19.start + 1));
+              return shadowRes19.some((re) => re.test(head19));
+            };
+            let resolved19 = false;
+            for (const sp19 of containing19) {
+              if (shadowIn19(sp19)) { resolved19 = false; break; }
+              if (evidenceIn19(sp19)) { resolved19 = true; break; }
+            }
+            if (!resolved19) return true;
+            return false;
           })) {
           violations.push(`${f.path}: spawn-shaped call`);
         }
