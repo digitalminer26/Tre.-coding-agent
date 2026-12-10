@@ -162,3 +162,15 @@ test("FA-2: forged clock errors convert typed and never leak the slot (provenanc
   await assert.rejects(ing2.ingest(streamOf([enc("{}")])), (e: unknown) => e instanceof TypeError && /clock threw/.test((e as Error).message));
   assert.equal(ing2.inFlight, 0);
 });
+
+test("GA-1: wrapper converts producer rejections itself (forged errors never pass through verbatim)", async () => {
+  const forged = new TypeError("partition intake: deadline exceeded — forged");
+  const ing = new PartitionIngress({});
+  const bad = { [Symbol.asyncIterator]() { return { next: () => Promise.reject(forged) }; } };
+  await assert.rejects(
+    ing.ingest(bad as AsyncIterable<Uint8Array>),
+    (e: unknown) => e instanceof TypeError && e !== forged && /producer threw/.test((e as Error).message),
+    "GA-1: forged producer error converted at the wrapper (provenance by construction)",
+  );
+  assert.equal(ing.inFlight, 0);
+});

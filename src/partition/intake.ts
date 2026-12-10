@@ -405,6 +405,7 @@ export class PartitionIngress {
       // intake's finally terminates the source).
       const deadline = started + this.#deadlineMs;
       let expiryFlag = false;
+      let producerRejected = false;
       const self = this;
       const bounded: AsyncIterable<Uint8Array> = {
         [Symbol.asyncIterator]() {
@@ -439,12 +440,17 @@ export class PartitionIngress {
                 if (timer !== undefined) clearTimeout(timer);
                 if (step.done) finished = true;
                 return step;
-              } catch (e) {
+              } catch {
                 if (timer !== undefined) clearTimeout(timer);
                 finished = true;
                 // SA-9: fire-and-forget cleanup on abort paths.
                 try { void Promise.resolve(inner.return?.()).catch(() => {}); } catch { /* best-effort */ }
-                throw e;
+                // GA-1 (audit-fa): convert the producer rejection HERE
+                // (flag-and-throw outside the catch) — the wrapper is
+                // the provenance boundary; never rethrow `e` verbatim
+                // and rely on the layer below to convert.
+                producerRejected = true;
+                throw new TypeError("partition intake: the chunk producer threw mid-stream (refused fail closed)");
               }
             },
             async return(value?: unknown): Promise<IteratorResult<Uint8Array>> {

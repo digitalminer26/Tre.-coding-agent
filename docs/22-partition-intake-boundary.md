@@ -2276,3 +2276,25 @@ orchestrator-reproduced + fixed:
 Suite: escape-gate 26/26, ingress 9/9 (targeted 35/35 with pins).
 Full gate at commit. **4-cycle audit complete.** NEXT: G5 step 7
 (`retention.ts`, GR-g/h) when the owner says go.
+
+## Step-6 audit (FA round, 2026-12-09, on `eb41acc`) — GA-1/GA-2 fixed; GA-3 docs corrected
+
+Fresh audit (complete verdict): FA-1/FA-2 verified closed; three
+MINOR residuals, orchestrator-reproduced + fixed:
+
+- **GA-1**: the ingress wrapper's Promise.race catch rethrew the
+  producer's rejection verbatim, relying on the layer below for
+  conversion — the wrapper now converts itself (flag-and-throw;
+  provenance by construction at the boundary that owns it).
+- **GA-2**: snapshot-core reads (schema/ts/episodeId/snapshotId/
+  groupIndex/retainedFindings) sat outside the guarded try —
+  throwing getters escaped as EscapeGateError instead of the
+  bad-authorization verdict every sibling cell returns. Moved
+  inside the guard.
+- **GA-3 (docs)**: "last bare String() site" scoped to
+  escape-gate.ts (intake's option-key formatting is Symbol-safe
+  by construction and now guarded by the DA-4 pattern anyway);
+  cycle-2/3 suite counts corrected to the run counts.
+
+Suite: escape-gate 26/26, ingress 9/9... targeted 37/37 with GA
+pins. Full gate at commit.

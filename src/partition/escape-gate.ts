@@ -313,23 +313,35 @@ export function gateTaskDelta(args: {
     }
     throw e;
   }
-  const authSnapCore = {
-    kind: "dispatch-authorization" as const,
-    schema: readField(authorization, "schema", "authorization") as string,
-    id: authIdSnap,
-    ts: readField(authorization, "ts", "authorization") as number,
-    episodeId: readField(authorization, "episodeId", "authorization") as string,
-    snapshotId: readField(authorization, "snapshotId", "authorization") as string,
-    groupIndex: readField(authorization, "groupIndex", "authorization") as number,
-    retainedFindings: readField(authorization, "retainedFindings", "authorization") as string[],
-    effectiveScope: [...authScopeSnap],
-    scopeDigest: authScopeDigest,
-    // DA-5: taskId is part of the digested record when present —
-    // omitting it made every legitimately taskId-bearing
-    // authorization fail verification (fail-closed, but builder/
-    // gate disagreement). Include the snapshot value verbatim.
-    ...(authTaskId !== undefined ? { taskId: authTaskId } : {}),
-  } as unknown as DispatchAuthorizationRecord;
+  // GA-2 (audit-fa): the remaining core reads join the guarded
+  // snapshot try — a throwing getter here refuses as a
+  // bad-authorization VERDICT (like every sibling unreadable-carrier
+  // cell), never as a thrown EscapeGateError escaping the door.
+  let authSnapCore: DispatchAuthorizationRecord;
+  try {
+    authSnapCore = {
+      kind: "dispatch-authorization" as const,
+      schema: readField(authorization, "schema", "authorization") as string,
+      id: authIdSnap,
+      ts: readField(authorization, "ts", "authorization") as number,
+      episodeId: readField(authorization, "episodeId", "authorization") as string,
+      snapshotId: readField(authorization, "snapshotId", "authorization") as string,
+      groupIndex: readField(authorization, "groupIndex", "authorization") as number,
+      retainedFindings: readField(authorization, "retainedFindings", "authorization") as string[],
+      effectiveScope: [...authScopeSnap],
+      scopeDigest: authScopeDigest,
+      // DA-5: taskId is part of the digested record when present —
+      // omitting it made every legitimately taskId-bearing
+      // authorization fail verification (fail-closed, but builder/
+      // gate disagreement). Include the snapshot value verbatim.
+      ...(authTaskId !== undefined ? { taskId: authTaskId } : {}),
+    } as unknown as DispatchAuthorizationRecord;
+  } catch (e) {
+    if (e instanceof EscapeGateError) {
+      return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: e.message };
+    }
+    throw e;
+  }
   if (!verifyScopeDigest(authSnapCore)) {
     return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: "authorization scopeDigest does not verify" };
   }

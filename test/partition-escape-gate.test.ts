@@ -460,3 +460,12 @@ test("FA-1: hostile authorization id formats via safeShow (never raw coercion in
   assert.equal(v.verdict, "refuse", "FA-1: hostile-id record refuses scope-escape verdict (no raw throw)");
   if (v.verdict === "refuse") assert.ok(v.evidenceRef.includes("<unprintable>"), "evidence formats via safeShow");
 });
+
+test("GA-2: snapshot-core throwing getters refuse as bad-authorization verdicts (never thrown)", () => {
+  const a = auth(["src/a.ts"], "A041");
+  const hostile = { ...a };
+  Object.defineProperty(hostile, "schema", { enumerable: true, configurable: true, get() { throw new Error("boom-schema"); } });
+  const v = gateTaskDelta(gateArgs({ authorization: hostile as never }));
+  assert.equal(v.verdict, "refuse");
+  if (v.verdict === "refuse") assert.equal(v.reason, "bad-authorization");
+});

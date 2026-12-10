@@ -1,3 +1,14 @@
+## 2026-12-09 — FA-round audit fixes: GA-1/GA-2 (wrapper conversion, snapshot-core verdicts)
+
+Fresh audit of `eb41acc` (complete verdict): FA fixes verified
+closed; three MINOR residuals fixed (docs/22 "FA round") —
+ingress wrapper converts producer rejections itself (GA-1,
+provenance at the boundary that owns it), snapshot-core reads
+join the guarded try (GA-2 verdicts, not throws), docs
+superlative scoped (GA-3).
+
+**NEXT:** G5 step 7 (`retention.ts`, GR-g/h) when the owner says go.
+
 ## 2026-12-09 — step-6 audit cycle 4 (final): FA-1/FA-2 fixed — sequence complete
 
 Final cycle on `e2301ab` (complete worker verdict): EA fixes
