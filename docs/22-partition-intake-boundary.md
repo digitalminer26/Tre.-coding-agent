@@ -2100,3 +2100,31 @@ container-dispatch extractor reads, D-12.6/7/13.2). Reopening
 requires a verdict-relevant defect (wrong verdict, forged
 consumption, raw escape of minted values) — not another
 agreement MINOR.
+
+## G5 step 6 (2026-12-09) — escape-gate.ts + first-ingress wiring
+
+`src/partition/escape-gate.ts` (GR-e/f, mapping step 6):
+- `gateTaskDelta` — the mandatory pre-integration gate over a
+  `TaskDeltaIfc`-classified base→tip delta vs the governing
+  authorization: base-equality verified first (mismatch refuses
+  before classification runs), scopeDigest-verified authorization
+  required, rename endpoints BOTH checked, gitlink classified
+  (in-scope passes — archival refusal stays retention's site),
+  ambiguous entries always refuse, adapter throws refuse
+  `unreadable-delta`. Pass carries the full tip identity
+  (taskTip/tree/parents ordered/base/scopeDigest).
+- `verifyGatedCommitIdentity` — integration-time re-verification:
+  object id + tree + recorded parents must match the gated tip;
+  a child-of-T or rewritten commit is `candidate-substitution`.
+- `checkMergeResultScope` — the separate post-merge union
+  predicate (merge-result changes confined to the union of the
+  integrated tasks' VERIFIED authorizations).
+- Both c2 counterexample vectors pinned red-for-right-reason
+  (clean second task passes; escape hidden by another landing is
+  caught) — the delta is keyed (cycleBase→tip), never vs head.
+- First ingress wired: `PartitionIngress` in intake.ts adds the
+  caller-side limits docs/22 delegates — concurrency cap
+  (refuse-never-queue), per-record wall-clock deadline (stall and
+  slow-producer aborts), cumulative byte accounting — over
+  `canonicalizePartitionInput` unchanged underneath. Tests:
+  partition-escape-gate (12) + partition-ingress (5).

@@ -1,0 +1,93 @@
+/**
+ * G5 step 6 — first-ingress wiring vectors for `PartitionIngress`
+ * (docs/22 wiring obligation: concurrency + time limits at the
+ * first real ingress point for `canonicalizePartitionInput`).
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import { PartitionIngress } from "../src/partition/intake.js";
+
+const enc = (s: string): Uint8Array => new TextEncoder().encode(s);
+
+async function* streamOf(parts: Uint8Array[]): AsyncIterable<Uint8Array> {
+  for (const p of parts) yield p;
+}
+
+test("ingress: happy path canonicalizes and accounts bytes", async () => {
+  const ing = new PartitionIngress();
+  const out = await ing.ingest(streamOf([enc('{"b":1,"a":2}')]));
+  assert.equal(out, '{"a":2,"b":1}');
+  assert.ok(ing.totalAcceptedBytes > 0);
+  assert.equal(ing.inFlight, 0);
+});
+
+test("ingress: concurrency limit refuses immediately (never queued)", async () => {
+  const ing = new PartitionIngress({ maxConcurrent: 1, deadlineMs: 5000 });
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const slow: AsyncIterable<Uint8Array> = {
+    [Symbol.asyncIterator]() {
+      let sent = false;
+      return {
+        async next(): Promise<IteratorResult<Uint8Array>> {
+          if (!sent) { sent = true; return { done: false, value: enc('{"a":') }; }
+          await gate;
+          return { done: true, value: undefined as unknown as Uint8Array };
+        },
+        async return(): Promise<IteratorResult<Uint8Array>> { return { done: true, value: undefined as unknown as Uint8Array }; },
+      };
+    },
+  };
+  const first = ing.ingest(slow);
+  await new Promise((r) => setTimeout(r, 20));
+  await assert.rejects(
+    ing.ingest(streamOf([enc("{}")])),
+    (e: unknown) => e instanceof TypeError && /concurrency/.test((e as Error).message),
+    "second concurrent ingest refuses immediately",
+  );
+  release();
+  await assert.rejects(first, "the slow producer's truncated stream refuses at canonicalize");
+  assert.equal(ing.inFlight, 0, "slot released after refusal");
+  const ok = await ing.ingest(streamOf([enc("{}")]));
+  assert.equal(ok, "{}");
+});
+
+test("ingress: deadline aborts a stalled producer (fail-closed TypeError)", async () => {
+  const ing = new PartitionIngress({ deadlineMs: 60 });
+  const stalled: AsyncIterable<Uint8Array> = {
+    [Symbol.asyncIterator]() {
+      return {
+        next(): Promise<IteratorResult<Uint8Array>> {
+          return new Promise(() => { /* never yields */ });
+        },
+        async return(): Promise<IteratorResult<Uint8Array>> { return { done: true, value: undefined as unknown as Uint8Array }; },
+      };
+    },
+  };
+  await assert.rejects(
+    ing.ingest(stalled),
+    (e: unknown) => e instanceof TypeError && /deadline/.test((e as Error).message),
+  );
+  assert.equal(ing.inFlight, 0);
+});
+
+test("ingress: injected clock drives expiry without real waiting", async () => {
+  let now = 1000;
+  const ing = new PartitionIngress({ deadlineMs: 100, now: () => now });
+  async function* slow() {
+    yield enc('{"a":');
+    now += 500; // jump past the deadline between chunks
+    yield enc("1}");
+  }
+  await assert.rejects(
+    ing.ingest(slow()),
+    (e: unknown) => e instanceof TypeError && /deadline/.test((e as Error).message),
+  );
+});
+
+test("ingress: per-record byte cap still applies inside the wrapper", async () => {
+  const ing = new PartitionIngress();
+  const big = new Uint8Array(1024 * 1024 + 16).fill(0x61);
+  await assert.rejects(ing.ingest(streamOf([big])));
+  assert.equal(ing.totalAcceptedBytes, 0, "refused records do not account");
+});

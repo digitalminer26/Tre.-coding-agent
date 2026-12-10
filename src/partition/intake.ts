@@ -277,3 +277,136 @@ export async function canonicalizePartitionInput(
   }
   return canonicalize(source);
 }
+
+/* ===================== first-ingress wiring (step 6) ===================== */
+
+/**
+ * Bounded partition-record ingress (docs/22 wiring obligation,
+ * discharged at G5 step 6's first real ingress).
+ *
+ * `canonicalizePartitionInput` bounds ONE record (1 MiB raw bytes).
+ * This wrapper adds the caller-side limits docs/22 delegates here:
+ *  - **concurrency**: at most `maxConcurrent` records in flight;
+ *    excess calls refuse immediately (fail-closed, never queued —
+ *    a queue is unbounded memory by another name);
+ *  - **time**: each call carries a wall-clock deadline
+ *    (`deadlineMs`, measured with the injected clock); an expired
+ *    deadline aborts the read and refuses `over-cap`-class typed
+ *    `TypeError` (the intake refusal family);
+ *  - **total length**: cumulative accepted bytes across the
+ *    ingress's lifetime are accounted (`PARTITION_MAX_INPUT_BYTES`
+ *    per record still applies individually).
+ *
+ * Producers that never yield are cut by the deadline; producers
+ * that yield forever are cut by the byte cap. The clock is injected
+ * for deterministic tests (`now()` in ms).
+ */
+export interface PartitionIngressOptions {
+  readonly maxConcurrent?: number;
+  readonly deadlineMs?: number;
+  readonly now?: () => number;
+}
+
+export class PartitionIngress {
+  readonly #maxConcurrent: number;
+  readonly #deadlineMs: number;
+  readonly #now: () => number;
+  #inFlight = 0;
+  #totalBytes = 0;
+
+  constructor(options: PartitionIngressOptions = {}) {
+    const maxConcurrent = options.maxConcurrent ?? 4;
+    const deadlineMs = options.deadlineMs ?? 10_000;
+    if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1) {
+      throw new TypeError("partition ingress: maxConcurrent must be a positive integer");
+    }
+    if (typeof deadlineMs !== "number" || !Number.isFinite(deadlineMs) || deadlineMs <= 0) {
+      throw new TypeError("partition ingress: deadlineMs must be a positive number");
+    }
+    this.#maxConcurrent = maxConcurrent;
+    this.#deadlineMs = deadlineMs;
+    this.#now = options.now ?? Date.now;
+  }
+
+  /** Total canonical bytes accepted across all completed calls. */
+  get totalAcceptedBytes(): number {
+    return this.#totalBytes;
+  }
+
+  /** Records currently in flight (diagnostics/tests). */
+  get inFlight(): number {
+    return this.#inFlight;
+  }
+
+  async ingest(chunks: AsyncIterable<Uint8Array>): Promise<string> {
+    if (this.#inFlight >= this.#maxConcurrent) {
+      throw new TypeError("partition ingress: concurrency limit reached — refusing (never queued)");
+    }
+    this.#inFlight++;
+    const started = this.#now();
+    try {
+      // Deadline-enforcing producer view: each next() races the
+      // remaining budget; expiry aborts via return() (the inner
+      // intake's finally terminates the source).
+      const deadline = started + this.#deadlineMs;
+      let expiryFlag = false;
+      const self = this;
+      const bounded: AsyncIterable<Uint8Array> = {
+        [Symbol.asyncIterator]() {
+          const inner = chunks[Symbol.asyncIterator]();
+          let finished = false;
+          return {
+            async next(): Promise<IteratorResult<Uint8Array>> {
+              if (finished) return { done: true, value: undefined as unknown as Uint8Array };
+              const remaining = deadline - self.#now();
+              if (remaining <= 0) {
+                finished = true;
+                try { await inner.return?.(); } catch { /* best-effort */ }
+                expiryFlag = true;
+                throw new TypeError("partition intake: deadline exceeded (producer too slow) — refused fail-closed");
+              }
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              const timeout = new Promise<never>((_resolve, reject) => {
+                timer = setTimeout(() => { expiryFlag = true; reject(new TypeError("partition intake: deadline exceeded (producer stalled) — refused fail-closed")); }, Math.max(1, remaining));
+              });
+              try {
+                const step = await Promise.race([inner.next(), timeout]);
+                if (timer !== undefined) clearTimeout(timer);
+                if (step.done) finished = true;
+                return step;
+              } catch (e) {
+                if (timer !== undefined) clearTimeout(timer);
+                finished = true;
+                try { await inner.return?.(); } catch { /* best-effort */ }
+                throw e;
+              }
+            },
+            async return(value?: unknown): Promise<IteratorResult<Uint8Array>> {
+              finished = true;
+              try { await inner.return?.(value); } catch { /* best-effort */ }
+              return { done: true, value: value as Uint8Array };
+            },
+          };
+        },
+      };
+      let expired = false;
+      try {
+        const out = await canonicalizePartitionInput(bounded);
+        this.#totalBytes += Buffer.byteLength(out, "utf8");
+        return out;
+      } catch (e) {
+        // The inner intake converts producer throws unconditionally
+        // (provenance by construction — a producer error is never
+        // identified by shape). OUR deadline abort is distinguishable
+        // by provenance: `expired` was set by this wrapper before
+        // throwing, so the substitution is safe (we know WE threw).
+        if (expiryFlag) {
+          throw new TypeError("partition intake: deadline exceeded — refused fail-closed");
+        }
+        throw e;
+      }
+    } finally {
+      this.#inFlight--;
+    }
+  }
+}

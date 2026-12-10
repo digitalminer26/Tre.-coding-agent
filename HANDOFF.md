@@ -1,3 +1,18 @@
+## 2026-12-09 — G5 STEP 6: escape-gate.ts + first-ingress PartitionIngress wiring
+
+GR-e/f landed (`src/partition/escape-gate.ts`): `gateTaskDelta`
+(base-equality first, verified authorization, rename endpoints,
+gitlink classified, ambiguous always refuses, adapter-throw =
+unreadable-delta refusal; pass carries full tip identity),
+`verifyGatedCommitIdentity` (child-of-T / rewritten tips =
+candidate-substitution), `checkMergeResultScope` (post-merge
+union predicate). Both c2 vectors pinned red-for-right-reason.
+First ingress wired: `PartitionIngress` adds concurrency cap +
+deadline + byte accounting over `canonicalizePartitionInput`
+(docs/22 obligation discharged). Suites: escape-gate 12/12,
+ingress 5/5. **NEXT:** step 7 (`retention.ts`, GR-g/h) — bundle/
+ref lane with isolated-store closure walk.
+
 ## 2026-12-09 — finite doors FROZEN (timebox): HE class fixed; G5 step 6 next
 
 Owner timebox applied after the round on `b56acf4` found HE

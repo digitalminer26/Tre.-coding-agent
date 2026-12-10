@@ -1,0 +1,258 @@
+/**
+ * G5 step 6 — GR-e/f vectors for `src/partition/escape-gate.ts`
+ * (docs/11 §14.14.4; vector names verbatim from
+ * docs/audits/g5-implementation-mapping.md rows e/f).
+ *
+ * The adapter is a scripted fake (TaskDeltaIfc): each test scripts
+ * the classified delta directly. The two c2 counterexample vectors
+ * pin the gate's BASE semantics:
+ *  - `gr-e-clean-second-task-not-flagged`: a clean second task is
+ *    not refused because of what the FIRST task landed (the naive
+ *    head-based check false-refuses it);
+ *  - `gr-e-escape-hidden-by-other-landing`: an escape is caught
+ *    even when another task's landing already contains the file
+ *    (the naive head-based check hides it).
+ * Both fail against a merge-result/head-based implementation BY
+ * CONSTRUCTION here: the fake delta is keyed by (base, tip), so a
+ * head-based gate would consult the wrong delta entirely.
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  gateTaskDelta,
+  verifyGatedCommitIdentity,
+  checkMergeResultScope,
+  EscapeGateError,
+  type TaskDeltaEntry,
+  type TaskDeltaIfc,
+  type GatedTipIdentity,
+} from "../src/partition/escape-gate.js";
+import { constructDispatchAuthorization } from "../src/partition/authorize.js";
+
+/** Conforming ULIDs (suite-local helper, same shape as the sibling suites). */
+const ulid = (seed: string): string =>
+  `01J0000000000000000000${seed.padEnd(4, "0").slice(0, 4)}`.slice(0, 26);
+
+const oid = (n: number): string => String(n).padStart(40, "0");
+const BASE = oid(1);
+const TIP_A = oid(2);
+const TIP_B = oid(3);
+const TREE_A = oid(4);
+const TASK_A = "task-A";
+const TASK_B = "task-B";
+
+const auth = (scope: readonly string[], idSeed = "A001") =>
+  constructDispatchAuthorization({
+    id: ulid(idSeed), ts: 100, episodeId: "ep-1", snapshotId: "snap-1",
+    groupIndex: 0, retainedFindings: ["f1"], effectiveScope: scope,
+  });
+
+/** Scripted delta adapter: maps "base→tip" to canned entries. */
+const fakeDelta = (script: Record<string, readonly TaskDeltaEntry[]>): TaskDeltaIfc => ({
+  classify(taskBase: string, taskTip: string) {
+    const key = `${taskBase}->${taskTip}`;
+    const hit = script[key];
+    if (hit === undefined) throw new Error(`no scripted delta for ${key}`);
+    return hit;
+  },
+});
+
+const gateArgs = (over: Partial<Parameters<typeof gateTaskDelta>[0]> = {}) => ({
+  authorization: auth(["src/a.ts", "src/b.ts"]),
+  taskId: TASK_A,
+  taskBase: BASE,
+  cycleBase: BASE,
+  taskTip: TIP_A,
+  taskTipTree: TREE_A,
+  taskTipParents: [BASE],
+  delta: fakeDelta({ [`${BASE}->${TIP_A}`]: [{ kind: "modify", path: "src/a.ts" }] }),
+  ...over,
+});
+
+test("gr-e-clean-second-task-not-flagged: a clean second task passes although the first task landed", () => {
+  // Task A lands src/a.ts (authorized). Task B's delta vs the CYCLE
+  // base touches only src/b.ts (its own authorization). A head-based
+  // gate would diff B's tip against the post-A head and see A's
+  // landing as B's delta — the c2 false-refusal. The gate classifies
+  // B's OWN base→tip delta: clean.
+  const v = gateTaskDelta(gateArgs({
+    taskId: TASK_B,
+    taskTip: TIP_B,
+    authorization: auth(["src/b.ts"], "A002"),
+    delta: fakeDelta({ [`${BASE}->${TIP_B}`]: [{ kind: "modify", path: "src/b.ts" }] }),
+  }));
+  assert.equal(v.verdict, "pass");
+  if (v.verdict === "pass") {
+    assert.equal(v.identity.taskTip, TIP_B);
+    assert.equal(v.identity.taskBase, BASE);
+    assert.deepEqual(v.identity.taskTipParents, [BASE]);
+  }
+});
+
+test("gr-e-escape-hidden-by-other-landing: escape caught although another task already landed the file", () => {
+  // Task B (authorized src/b.ts only) edits src/a.ts — already
+  // landed by task A, so a head-based diff sees no change. The
+  // task-delta gate sees B's own escape and refuses.
+  const v = gateTaskDelta(gateArgs({
+    taskId: TASK_B,
+    taskTip: TIP_B,
+    authorization: auth(["src/b.ts"], "A003"),
+    delta: fakeDelta({
+      [`${BASE}->${TIP_B}`]: [
+        { kind: "modify", path: "src/b.ts" },
+        { kind: "modify", path: "src/a.ts" },
+      ],
+    }),
+  }));
+  assert.equal(v.verdict, "refuse");
+  if (v.verdict === "refuse") {
+    assert.equal(v.reason, "scope-escape");
+    assert.deepEqual(v.paths, ["src/a.ts"]);
+  }
+});
+
+test("gr-e-ambiguous-rename-out-of-scope: ambiguous classification refuses even inside authorized paths", () => {
+  const v = gateTaskDelta(gateArgs({
+    delta: fakeDelta({
+      [`${BASE}->${TIP_A}`]: [{ kind: "ambiguous", paths: ["src/a.ts"] }],
+    }),
+  }));
+  assert.equal(v.verdict, "refuse");
+  if (v.verdict === "refuse") assert.equal(v.reason, "scope-escape");
+});
+
+test("gr-e-base-mismatch-refused: taskBase != cycleBase refuses before classification", () => {
+  let classified = false;
+  const v = gateTaskDelta(gateArgs({
+    taskBase: oid(99),
+    delta: { classify() { classified = true; return []; } },
+  }));
+  assert.equal(v.verdict, "refuse");
+  if (v.verdict === "refuse") assert.equal(v.reason, "base-mismatch");
+  assert.equal(classified, false, "classification never runs on a mismatched base");
+});
+
+test("gr-e-gitlink-in-scope-passes / gr-e-gitlink-out-of-scope-is-escape", () => {
+  const inside = gateTaskDelta(gateArgs({
+    delta: fakeDelta({ [`${BASE}->${TIP_A}`]: [{ kind: "gitlink", path: "src/a.ts" }] }),
+  }));
+  assert.equal(inside.verdict, "pass", "in-scope gitlink passes (classified member, not auto-refusal)");
+  const outside = gateTaskDelta(gateArgs({
+    delta: fakeDelta({ [`${BASE}->${TIP_A}`]: [{ kind: "gitlink", path: "vendor/evil" }] }),
+  }));
+  assert.equal(outside.verdict, "refuse");
+  if (outside.verdict === "refuse") assert.deepEqual(outside.paths, ["vendor/evil"]);
+});
+
+test("gr-e rename endpoints: both from and to must be authorized", () => {
+  const ok = gateTaskDelta(gateArgs({
+    delta: fakeDelta({ [`${BASE}->${TIP_A}`]: [{ kind: "rename", from: "src/a.ts", to: "src/b.ts" }] }),
+  }));
+  assert.equal(ok.verdict, "pass");
+  const badTo = gateTaskDelta(gateArgs({
+    delta: fakeDelta({ [`${BASE}->${TIP_A}`]: [{ kind: "rename", from: "src/a.ts", to: "etc/passwd" }] }),
+  }));
+  assert.equal(badTo.verdict, "refuse");
+  if (badTo.verdict === "refuse") assert.deepEqual(badTo.paths, ["etc/passwd"]);
+  const badFrom = gateTaskDelta(gateArgs({
+    delta: fakeDelta({ [`${BASE}->${TIP_A}`]: [{ kind: "rename", from: "secret/x.ts", to: "src/b.ts" }] }),
+  }));
+  assert.equal(badFrom.verdict, "refuse");
+  if (badFrom.verdict === "refuse") assert.deepEqual(badFrom.paths, ["secret/x.ts"]);
+});
+
+test("gr-e-tip-moved-reruns-gate: pass binds the gated tip identity (a moved tip is a different gate run)", () => {
+  const v1 = gateTaskDelta(gateArgs({}));
+  assert.equal(v1.verdict, "pass");
+  const moved = gateTaskDelta(gateArgs({ taskTip: TIP_B, delta: fakeDelta({ [`${BASE}->${TIP_B}`]: [{ kind: "modify", path: "src/a.ts" }] }) }));
+  assert.equal(moved.verdict, "pass");
+  if (v1.verdict === "pass" && moved.verdict === "pass") {
+    assert.notEqual(v1.identity.taskTip, moved.identity.taskTip, "each gate run binds ITS tip — no inherited pass");
+  }
+});
+
+test("gr-e unreadable delta (adapter throw) refuses fail-closed; bad authorization refuses before classification", () => {
+  const v = gateTaskDelta(gateArgs({
+    delta: { classify() { throw new Error("unreadable tree"); } },
+  }));
+  assert.equal(v.verdict, "refuse");
+  if (v.verdict === "refuse") assert.equal(v.reason, "unreadable-delta");
+
+  const forged = { ...auth(["src/a.ts"]), scopeDigest: "0".repeat(64) };
+  const v2 = gateTaskDelta(gateArgs({ authorization: forged }));
+  assert.equal(v2.verdict, "refuse");
+  if (v2.verdict === "refuse") assert.equal(v2.reason, "bad-authorization");
+});
+
+test("gr-f-child-of-T-refused / gr-f-tree-mismatch-refused / gr-f substitution: identity re-verification", () => {
+  const gated = gateTaskDelta(gateArgs({}));
+  assert.equal(gated.verdict, "pass");
+  if (gated.verdict !== "pass") return;
+  const id: GatedTipIdentity = gated.identity;
+  assert.deepEqual(
+    verifyGatedCommitIdentity(id, { objectId: TIP_A, tree: TREE_A, parents: [BASE] }),
+    { verdict: "match" },
+  );
+  // Child of T: a NEW commit whose parent is the gated tip.
+  const child = verifyGatedCommitIdentity(id, { objectId: oid(9), tree: TREE_A, parents: [TIP_A] });
+  assert.equal(child.verdict, "candidate-substitution");
+  // Tree mismatch (rebased content).
+  assert.equal(verifyGatedCommitIdentity(id, { objectId: TIP_A, tree: oid(8), parents: [BASE] }).verdict, "candidate-substitution");
+  // Parents rewritten.
+  assert.equal(verifyGatedCommitIdentity(id, { objectId: TIP_A, tree: TREE_A, parents: [oid(7)] }).verdict, "candidate-substitution");
+});
+
+test("gr-f-digest-excludes-self-field + gr-e-candidate-sha-vs-tip-sha-substitution: bindings stay distinct", () => {
+  const a = auth(["src/a.ts"]);
+  assert.equal(a.scopeDigest.length, 64);
+  // The scopeDigest binds the authorization; the gate identity
+  // carries it verbatim — substituting a candidate SHA for the
+  // tip SHA in the identity payload is a substitution (the walker
+  // above refuses it), while the candidate SHA itself is what
+  // acceptance/CAS bind AFTER merge-tree (P12's binding, named
+  // here so the two are never confused).
+  const v = gateTaskDelta(gateArgs({ authorization: a }));
+  assert.equal(v.verdict, "pass");
+  if (v.verdict === "pass") {
+    assert.equal(v.identity.scopeDigest, a.scopeDigest);
+    assert.equal(v.identity.taskTip, TIP_A);
+    assert.notEqual(v.identity.scopeDigest, v.identity.taskTip);
+    const sub = verifyGatedCommitIdentity(v.identity, { objectId: v.identity.scopeDigest, tree: TREE_A, parents: [BASE] });
+    assert.equal(sub.verdict, "candidate-substitution", "feeding the digest as the object id is refused");
+  }
+});
+
+test("gr-e-merge-result-outside-union-escape: post-merge union predicate", () => {
+  const a1 = auth(["src/a.ts"], "A011");
+  const a2 = auth(["src/b.ts"], "A012");
+  const confined = checkMergeResultScope(
+    [{ kind: "modify", path: "src/a.ts" }, { kind: "modify", path: "src/b.ts" }],
+    [a1, a2],
+  );
+  assert.equal(confined.confined, true);
+  const escaped = checkMergeResultScope(
+    [{ kind: "modify", path: "src/a.ts" }, { kind: "add", path: "etc/cron.d/x" }],
+    [a1, a2],
+  );
+  assert.equal(escaped.confined, false);
+  assert.deepEqual(escaped.offendingPaths, ["etc/cron.d/x"], "outside every participant's scope = its own scope-escape");
+  // A forged participant authorization grants nothing.
+  const forged = { ...a2, scopeDigest: "0".repeat(64) };
+  const r = checkMergeResultScope([{ kind: "modify", path: "src/b.ts" }], [a1, forged]);
+  assert.equal(r.confined, false, "unverified authorization contributes no scope");
+});
+
+test("escape-gate args fencing: hostile carriers refuse typed, never raw", () => {
+  assert.throws(() => gateTaskDelta(null as never), (e: unknown) => e instanceof EscapeGateError);
+  assert.throws(
+    () => gateTaskDelta(gateArgs({ taskId: 42 as never })),
+    (e: unknown) => e instanceof EscapeGateError && /taskId/.test((e as Error).message),
+  );
+  const hostile = gateArgs();
+  Object.defineProperty(hostile, "taskId", { enumerable: true, configurable: true, get() { throw new Error("hostile"); } });
+  assert.throws(
+    () => gateTaskDelta(hostile as never),
+    (e: unknown) => e instanceof EscapeGateError,
+    "throwing carrier refuses typed",
+  );
+});
