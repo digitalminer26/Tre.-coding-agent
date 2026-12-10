@@ -137,3 +137,12 @@ test("DA-4: forged unknown-option error from a getter converts typed (provenance
   assert.throws(() => new PartitionIngress({ nope: 1 } as never), (e: unknown) => e instanceof TypeError && /unknown option/.test((e as Error).message));
   assert.throws(() => new PartitionIngress({ maxConcurrent: null as never }), (e: unknown) => e instanceof TypeError, "CA-12/DA-4: null maxConcurrent invalid, not defaulted");
 });
+
+test("EA-2/EA-5: clock output validated (non-finite refuses typed); symbol options refused", async () => {
+  const nan = new PartitionIngress({ now: () => Number.NaN });
+  await assert.rejects(nan.ingest(streamOf([enc("{}")])), (e: unknown) => e instanceof TypeError && /non-finite/.test((e as Error).message));
+  assert.equal(nan.inFlight, 0, "slot released on clock-output refusal");
+  assert.throws(() => new PartitionIngress({ [Symbol("x")]: 1 } as never), (e: unknown) => e instanceof TypeError && /unknown option/.test((e as Error).message));
+  const neg = new PartitionIngress({ now: () => "soon" as never });
+  await assert.rejects(neg.ingest(streamOf([enc("{}")])), (e: unknown) => e instanceof TypeError && /non-finite/.test((e as Error).message));
+});

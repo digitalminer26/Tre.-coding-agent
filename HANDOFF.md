@@ -1,3 +1,15 @@
+## 2026-12-09 — step-6 audit cycle 3: EA-1..EA-6 fixed (fencing completion)
+
+Fresh audit of `8835cdf` (complete verdict): DA fixes verified
+closed where claimed; residuals fixed by class (docs/22
+"Step-6 audit cycle 3"): guardedLength at every capture site
+(EA-1), ingress clock-output validation (EA-2), parents
+normalization (EA-3), single-read taskId (EA-4), Reflect.ownKeys
+option screen (EA-5), docs counts corrected (EA-6). Suites
+escape-gate + ingress green targeted.
+
+**NEXT:** cycle 4 (final) on this HEAD.
+
 ## 2026-12-09 — step-6 audit cycle 2: DA-1..DA-6 fixed (snapshot-first everywhere)
 
 Fresh audit of `c853afe` (complete verdict): CA fixes verified

@@ -185,6 +185,19 @@ function tryArray(v: unknown): unknown[] | null {
   }
 }
 
+/** Guarded length capture (EA-1): a throwing length getter or a
+ * revoked proxy raw-throws at bare `.length` reads — capture under
+ * guard, null on any fault (callers refuse typed/unreadable). */
+function guardedLength(v: unknown): number | null {
+  try {
+    if (!Array.isArray(v)) return null;
+    const n = v.length;
+    return typeof n === "number" && Number.isInteger(n) && n >= 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Every path an entry touches (rename = both endpoints). */
 function entryPaths(entry: TaskDeltaEntry): readonly string[] {
   switch (entry.kind) {
@@ -243,7 +256,10 @@ export function gateTaskDelta(args: {
     throw new EscapeGateError("bad-args", "taskTipParents must be an array of object ids (complete ordered list)");
   }
   const parentsSnap: string[] = [];
-  const parentsLen = parentsArr.length;
+  const parentsLen = guardedLength(parentsArr);
+  if (parentsLen === null) {
+    throw new EscapeGateError("bad-args", "taskTipParents length is unreadable (throwing getter)");
+  }
   for (let i = 0; i < parentsLen; i++) {
     let el: unknown;
     try { el = parentsArr[i]; } catch {
@@ -252,7 +268,7 @@ export function gateTaskDelta(args: {
     if (!isObjectId(el)) {
       throw new EscapeGateError("bad-args", "taskTipParents must be an array of object ids (complete ordered list)");
     }
-    parentsSnap.push(el as string);
+    parentsSnap.push(normalizeObjectId(el) as string);
   }
 
   // CA-1 (snapshot-first): materialize ONE plain snapshot of the
@@ -275,7 +291,10 @@ export function gateTaskDelta(args: {
     if (scopeArr === null) {
       return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: "authorization effectiveScope is not an array" };
     }
-    const scopeLen = scopeArr.length;
+    const scopeLen = guardedLength(scopeArr);
+    if (scopeLen === null) {
+      return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: "authorization effectiveScope length is unreadable" };
+    }
     const scopeCopy: string[] = [];
     for (let i = 0; i < scopeLen; i++) {
       let el: unknown;
@@ -425,25 +444,33 @@ export function verifyGatedCommitIdentity(
   const gatedTip = readField(gatedIn, "taskTip", "gated identity");
   const gatedTree = readField(gatedIn, "taskTipTree", "gated identity");
   const gatedParentsRaw = readField(gatedIn, "taskTipParents", "gated identity");
-  if (!Array.isArray(gatedParentsRaw)) {
+  const gatedArr = tryArray(gatedParentsRaw);
+  if (gatedArr === null) {
     throw new EscapeGateError("bad-args", "gated taskTipParents must be an array");
   }
   const gatedParents: unknown[] = [];
-  const gatedLen = gatedParentsRaw.length;
+  const gatedLen = guardedLength(gatedArr);
+  if (gatedLen === null) {
+    throw new EscapeGateError("bad-args", "gated taskTipParents length is unreadable (throwing getter)");
+  }
   for (let i = 0; i < gatedLen; i++) {
-    try { gatedParents.push(gatedParentsRaw[i]); }
+    try { gatedParents.push(gatedArr[i]); }
     catch { throw new EscapeGateError("bad-args", "gated taskTipParents element is unreadable (throwing getter)"); }
   }
   const objectId = readField(presented, "objectId", "presented commit");
   const tree = readField(presented, "tree", "presented commit");
   const parents = readField(presented, "parents", "presented commit");
-  if (!Array.isArray(parents)) {
+  const parentsArrV = tryArray(parents);
+  if (parentsArrV === null) {
     throw new EscapeGateError("bad-args", "presented parents must be an array");
   }
   const parentsSnap: unknown[] = [];
-  const parentsLen = parents.length;
+  const parentsLen = guardedLength(parentsArrV);
+  if (parentsLen === null) {
+    throw new EscapeGateError("bad-args", "presented parents length is unreadable (throwing getter)");
+  }
   for (let i = 0; i < parentsLen; i++) {
-    try { parentsSnap.push(parents[i]); }
+    try { parentsSnap.push(parentsArrV[i]); }
     catch { throw new EscapeGateError("bad-args", "presented parents element is unreadable (throwing getter)"); }
   }
   // CA-7: compared values must be object ids in their own right —
@@ -509,7 +536,10 @@ export function checkMergeResultScope(
   if (partsArr === null) {
     throw new EscapeGateError("bad-args", "integratedAuthorizations is not an array");
   }
-  const partsLen = partsArr.length;
+  const partsLen = guardedLength(partsArr);
+  if (partsLen === null) {
+    throw new EscapeGateError("bad-args", "integratedAuthorizations length is unreadable (throwing getter)");
+  }
   for (let pi = 0; pi < partsLen; pi++) {
     let a: unknown;
     try { a = partsArr[pi]; } catch { continue; }
@@ -521,7 +551,8 @@ export function checkMergeResultScope(
       const scopeArr = tryArray(scopeRaw);
       if (scopeArr === null) continue;
       const copy: string[] = [];
-      const scopeLen = scopeArr.length;
+      const scopeLen = guardedLength(scopeArr);
+      if (scopeLen === null) continue; // unreadable length grants nothing
       let bad = false;
       for (let i = 0; i < scopeLen; i++) {
         let el: unknown;
@@ -530,6 +561,7 @@ export function checkMergeResultScope(
         copy.push(el);
       }
       if (bad) continue;
+      const taskIdLocal = (a as { taskId?: unknown }).taskId;
       const snapCore = {
         kind: "dispatch-authorization" as const,
         schema: readField(a, "schema", "authorization") as string,
@@ -541,8 +573,7 @@ export function checkMergeResultScope(
         retainedFindings: readField(a, "retainedFindings", "authorization") as string[],
         effectiveScope: copy,
         scopeDigest: readField(a, "scopeDigest", "authorization") as string,
-        ...((a as { taskId?: unknown }).taskId !== undefined
-          ? { taskId: (a as { taskId?: unknown }).taskId } : {}),
+        ...(taskIdLocal !== undefined ? { taskId: taskIdLocal } : {}),
       } as unknown as DispatchAuthorizationRecord;
       if (!verifyScopeDigest(snapCore)) continue;
       verifiedScopes.push(copy);
@@ -561,7 +592,10 @@ export function checkMergeResultScope(
   // CA-5/CA-6: materialize the merge-delta container once (captured
   // length, guarded indexed reads) — truncation cannot hide entries.
   const mergeArr = tryArray(mergeDelta) as unknown[];
-  const mergeLen = mergeArr.length;
+  const mergeLen = guardedLength(mergeArr);
+  if (mergeLen === null) {
+    throw new EscapeGateError("bad-args", "mergeDelta length is unreadable (throwing getter)");
+  }
   const mergeEntries: unknown[] = [];
   for (let i = 0; i < mergeLen; i++) {
     try { mergeEntries.push(mergeArr[i]); }

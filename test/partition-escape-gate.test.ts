@@ -407,3 +407,38 @@ test("DA-5: legitimately taskId-bearing authorizations verify (snapshot includes
   assert.equal(v.verdict, "refuse");
   if (v.verdict === "refuse") assert.equal(v.reason, "bad-authorization");
 });
+
+/* ============== cycle-3 audit pins (EA-1..EA-6) ============== */
+
+test("EA-1: length/Array.isArray carriers refuse typed at every escape-gate door (never raw)", () => {
+  // Throwing-length trap proxy (array length is non-configurable;
+  // a Proxy is the hostile-carrier spelling the doors must fence).
+  const lenTrap = (base: unknown[]): unknown => new Proxy(base, {
+    get(t, p) { if (p === "length") throw new Error("len-boom"); return Reflect.get(t, p); },
+  });
+  assert.throws(
+    () => gateTaskDelta(gateArgs({ taskTipParents: lenTrap([BASE]) as string[] })),
+    (e: unknown) => e instanceof EscapeGateError && /length is unreadable/.test((e as Error).message),
+    "EA-1: parents length trap refuses typed",
+  );
+  const pass = gateTaskDelta(gateArgs({}));
+  assert.equal(pass.verdict, "pass");
+  if (pass.verdict === "pass") {
+    assert.throws(
+      () => verifyGatedCommitIdentity({ ...pass.identity, taskTipParents: lenTrap([BASE]) as string[] }, { objectId: TIP_A, tree: TREE_A, parents: [BASE] }),
+      (e: unknown) => e instanceof EscapeGateError,
+      "EA-1: gated parents length trap refuses typed",
+    );
+  }
+  assert.throws(
+    () => checkMergeResultScope(lenTrap([]) as never, []),
+    (e: unknown) => e instanceof EscapeGateError,
+    "EA-1: merge delta length trap refuses typed",
+  );
+});
+
+test("EA-3: minted parents are lowercase-normalized like every other oid field", () => {
+  const v = gateTaskDelta(gateArgs({ taskTipParents: ["A".repeat(40)] }));
+  assert.equal(v.verdict, "pass");
+  if (v.verdict === "pass") assert.deepEqual(v.identity.taskTipParents, ["a".repeat(40)]);
+});

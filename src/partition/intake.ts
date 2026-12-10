@@ -328,7 +328,8 @@ export class PartitionIngress {
       maxConcurrentV = (optionsIn as Record<string, unknown>)["maxConcurrent"];
       deadlineMsV = (optionsIn as Record<string, unknown>)["deadlineMs"];
       nowV = (optionsIn as Record<string, unknown>)["now"];
-      for (const k of Object.keys(optionsIn)) {
+      for (const k of Reflect.ownKeys(optionsIn)) {
+        if (typeof k !== "string") { unknownKey = String(k); break; }
         if (k !== "maxConcurrent" && k !== "deadlineMs" && k !== "now") { unknownKey = k; break; }
       }
     } catch {
@@ -379,8 +380,17 @@ export class PartitionIngress {
     this.#inFlight++;
     let started: number;
     try {
-      started = this.#now();
-    } catch {
+      const rawStart = this.#now();
+      // EA-2: validate the clock OUTPUT — non-finite/non-number
+      // readings refuse typed here instead of poisoning deadline
+      // arithmetic downstream (NaN would silently disable expiry).
+      if (typeof rawStart !== "number" || !Number.isFinite(rawStart)) {
+        this.#inFlight--;
+        throw new TypeError("partition ingress: the injected clock returned a non-finite value — refusing (slot released)");
+      }
+      started = rawStart;
+    } catch (e) {
+      if (e instanceof TypeError && /non-finite/.test(e.message)) throw e;
       this.#inFlight--;
       throw new TypeError("partition ingress: the injected clock threw — refusing (slot released)");
     }
@@ -398,7 +408,14 @@ export class PartitionIngress {
           return {
             async next(): Promise<IteratorResult<Uint8Array>> {
               if (finished) return { done: true, value: undefined as unknown as Uint8Array };
-              const remaining = deadline - self.#now();
+              const now2 = self.#now();
+              if (typeof now2 !== "number" || !Number.isFinite(now2)) {
+                finished = true;
+                try { void Promise.resolve(inner.return?.()).catch(() => {}); } catch { /* best-effort */ }
+                expiryFlag = true;
+                throw new TypeError("partition intake: the injected clock returned a non-finite value — refused fail-closed");
+              }
+              const remaining = deadline - now2;
               if (remaining <= 0) {
                 finished = true;
                 // SA-9: never await producer cleanup on the abort

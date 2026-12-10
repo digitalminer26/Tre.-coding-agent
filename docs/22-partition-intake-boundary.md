@@ -2223,3 +2223,32 @@ breaking legit records (DA-5), and live-length loops (DA-6). All
 fixed by class + pinned (suites escape-gate 19 + ingress 8…
 targeted run at commit). CA-1..CA-14 verified closed where
 claimed. NEXT: cycle 3 on this HEAD.
+
+## Step-6 audit cycle 3 (2026-12-09, on `8835cdf`) — EA-1..EA-6 fixed
+
+Fresh audit (rc=0 complete verdict): DA fixes verified closed
+where claimed; six residual findings, all fencing/discipline
+adjacency. Orchestrator reproduced EA-1/EA-2 cells + fixed by
+class, pinned:
+
+- **EA-1 (MAJOR)**: bare `.length`/`Array.isArray` reads raw-threw
+  at seven sites (gate parents/scope, verify gated/presented,
+  merge participants/delta). Every capture now goes through
+  `guardedLength`/`tryArray` (null → typed refusal).
+- **EA-2 (MAJOR)**: ingress never validated clock OUTPUT —
+  hostile-object/bigint clocks raw-threw at the deadline
+  arithmetic; NaN/string clocks silently voided expiry. Outputs
+  validated finite-number at both reads, typed refusal.
+- **EA-3 (MINOR)**: minted parents kept original case while all
+  other oid fields normalized — parents normalized too.
+- **EA-4 (MINOR)**: merge snapshot read taskId twice (condition +
+  value) — single local read (fail-closed either way; discipline).
+- **EA-5 (MINOR)**: unknown-option screen missed symbol/
+  non-enumerable keys — `Reflect.ownKeys` now (string keys screened;
+  symbol keys refuse as unknown).
+- **EA-6 (MINOR, docs)**: cycle-2 suite counts corrected here
+  (escape-gate 22 tests at that HEAD; 26 post-EA pins). EA-1's
+  length-trap pin uses a Proxy (array length is non-configurable).
+
+Suite targeted 33/33 (escape-gate + ingress). Full gate at
+commit. NEXT: cycle 4 (final) on this HEAD.
