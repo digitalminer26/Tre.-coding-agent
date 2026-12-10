@@ -2273,7 +2273,7 @@ orchestrator-reproduced + fixed:
 - **FA-3 (docs)**: cycle-2/3 suite counts corrected (escape-gate
   24 + ingress 9 = 33 at that HEAD).
 
-Suite: escape-gate 26/26, ingress 9/9 (targeted 35/35 with pins).
+Suite: escape-gate 26/26, ingress 11/11 (targeted 37/37 with pins).
 Full gate at commit. **4-cycle audit complete.** NEXT: G5 step 7
 (`retention.ts`, GR-g/h) when the owner says go.
 

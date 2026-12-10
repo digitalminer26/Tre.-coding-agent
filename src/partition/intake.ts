@@ -405,7 +405,6 @@ export class PartitionIngress {
       // intake's finally terminates the source).
       const deadline = started + this.#deadlineMs;
       let expiryFlag = false;
-      let producerRejected = false;
       const self = this;
       const bounded: AsyncIterable<Uint8Array> = {
         [Symbol.asyncIterator]() {
@@ -449,7 +448,6 @@ export class PartitionIngress {
                 // (flag-and-throw outside the catch) — the wrapper is
                 // the provenance boundary; never rethrow `e` verbatim
                 // and rely on the layer below to convert.
-                producerRejected = true;
                 throw new TypeError("partition intake: the chunk producer threw mid-stream (refused fail closed)");
               }
             },
