@@ -259,6 +259,26 @@ test("UF-3: seam destructure requires bound-from seam carrier (E5#5)", () => {
     "destructured appendUnit extraction trips");
 });
 
+
+/* ============================ cycle-5 audit pins (VG-1..) ============================ */
+
+test("VG-1: boundary-verdict arm fires; inventory.ts fragment arm is universal (Q5#1/#2)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: "function boundaryVerdict() { return { verdict: 'clean' }; }" }]).length > 0);
+  const bnd = NON_GOAL_WALLS.find((w) => w.id === "gr-o-no-boundary-append")!;
+  assert.ok(bnd.check([{ path: "inventory.ts", source: "const k = 'cycle-' + 'boundary'; const r = { kind: k };" }]).length > 0,
+    "fragment arm applies even to the defining module");
+  assert.ok(bnd.check([{ path: "x.ts", source: 'const r = { kind: ["cycle", "boundary"].join("") };' }]).length > 0);
+});
+
+test("VG-2: bare/destructured appendUnit trips outside seam files (Q5#4)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: "const { appendUnit } = evil; appendUnit(() => []);" }]).length > 0);
+  const cpWall = NON_GOAL_WALLS.find((w) => w.id === "gr-o-no-child-process-import")!;
+  assert.ok(cpWall.check([{ path: "x.ts", source: 'import("worker_" + "threads");' }]).length > 0,
+    "worker_threads concat trips W1");
+});
+
 test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
   const intakeSrc = { path: "intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
   const v = checkG5Totality({ partitionSources: partitionSources(), extraSources: [intakeSrc] });

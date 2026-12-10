@@ -370,6 +370,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         if (!(f.path === "inventory.ts" || f.path.endsWith("/partition/inventory.ts"))
           && (/["'`]child_process["'`]/.test(code) || /["'`]node:child_process["'`]/.test(code)
             || /child["'`]\s*\+/.test(code) || /\+\s*["'`]_?process["'`]/.test(code) || /["'`]chi["'`]\s*\+/.test(code)
+            || /worker["'`]\s*\+/.test(code) || /\+\s*["'`]_?threads["'`]/.test(code)
             || /require\s*\(/.test(code) && /child/.test(code))) {
           violations.push(`${f.path}: references child_process`);
         }
@@ -385,21 +386,33 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
       for (const f of files) {
         const code = codeOnly(f.source);
         // The defining module's own pattern literals name the
-        // boundary kind — exempt the exact module from the
-        // literal arms only (operative arms in W3 stay universal).
-        if (f.path === "inventory.ts" || f.path.endsWith("/partition/inventory.ts")) continue;
+        // boundary kind — exempt the EXACT module from the literal
+        // arms only; the fragment arm below stays universal
+        // (cycle-5 VG-1: no wholesale exemption).
+        const isDefiningModule = f.path === "inventory.ts" || f.path.endsWith("/partition/inventory.ts");
         // Literal, template-literal, and quoted-anywhere forms:
         // the wall is about CONSTRUCTING boundary records, so any
         // "cycle-boundary" string in code trips it (the word in a
         // comment is stripped above).
-        if (/["'`]cycle-boundary["'`]/.test(code) || /kind\s*:\s*["'`]boundary["'`]/.test(code)) {
+        if (!isDefiningModule && (/["'`]cycle-boundary["'`]/.test(code) || /kind\s*:\s*["'`]boundary["'`]/.test(code))) {
           violations.push(`${f.path}: constructs a boundary kind`);
         }
         // Split-literal assembly (cycle-2 UC): a "cycle-" fragment
         // concatenated anywhere near a kind: assignment is the
         // same construction spelled sideways — flag it.
-        if (/kind\s*:/.test(code) && (/["'`]cycle["'`]\s*\+/.test(code) || /\+\s*["'`]-?boundary["'`]/.test(code)
-          || /["'`]cycle-["'`]/.test(code) || /join\s*\(\s*["']-["']\s*\)/.test(code) && /cycle/.test(code))) {
+        // Fragment assembly (cycle-5 VG adjudicated): a
+        // cycle/boundary fragment concatenation anywhere in the
+        // file, with a kind:-assignment whose value is not a plain
+        // literal in the same file, is assembly spelled sideways.
+        // (File-global fragment + variable-kind value; shipped
+        // sources use literal kinds only, so no false fire.)
+        const hasCycleFrag = /["'`]cycle-?["'`]/.test(code);
+        const hasBoundaryFrag = /["'`]-?boundary["'`]/.test(code);
+        const hasFragmentConcat = hasCycleFrag && hasBoundaryFrag
+          && (/["'`]cycle-?["'`]\s*\+/.test(code) || /\+\s*["'`]-?boundary["'`]/.test(code)
+            || /\.join\s*\(/.test(code) || /\$\{/.test(code));
+        const hasVariableKind = /kind\s*:\s*(?!["'`])[A-Za-z_$\[]/.test(code);
+        if (hasFragmentConcat && hasVariableKind) {
           violations.push(`${f.path}: boundary kind assembled from fragments`);
         }
       }
@@ -420,6 +433,15 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         }
         if (/\bmerge[A-Z]\w*\s*\(|\bdoMerge\b|\bgit\.merge\b|\bmerge\w*\s*\(|\bdoMerge\s*\(|\bgitMerge\s*\(|\brunMerge\s*\(|\bMerge\s*\(/.test(code)) {
           violations.push(`${f.path}: merge-shaped call`);
+        }
+        // Boundary-verdict arm (cycle-5 VG-2): row o forbids G5
+        // boundary VERDICTS, not only boundary records — a
+        // verdict-shaped construction trips here.
+        // Verdict CONSTRUCTION literals only (cycle-5 VG-2
+        // adjudicated): the shipped `boundaryVerdict` PREDICATE
+        // (escapes.ts, GR-i) is a door, not a verdict append.
+        if (/verdict\s*:\s*["'](?:clean|unclean)["']/.test(code)) {
+          violations.push(`${f.path}: boundary verdict construction`);
         }
         // Seam evidence must be a TYPE import of S5LogLike — a
         // bare token/string mention anywhere exempts nothing.
@@ -454,11 +476,20 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
               if (name && /^[A-Za-z_$][\w$]*$/.test(name)) seamReceivers.add(name);
             }
           }
-          // Bare destructured appendUnit extraction from any carrier:
-          const destructureAppend = /\bconst\s*\{[^}]*appendUnit[^}]*\}\s*=/.test(codeNoStrings);
-          if (destructureAppend) {
-            violations.push(`${f.path}: destructured appendUnit extraction`);
-          }
+        }
+        // Destructured appendUnit extraction from ANY carrier
+        // (cycle-5 VG-4): bare `appendUnit(...)` calls and
+        // `const {appendUnit} = x` extractions trip everywhere.
+        if (/\bconst\s*\{[^}]*appendUnit[^}]*\}\s*=/.test(codeNoStrings)) {
+          violations.push(`${f.path}: destructured appendUnit extraction`);
+        }
+        // Bare appendUnit(...) calls: exempt only seam-declared
+        // locals (snapshot.ts's captured seam function). The
+        // defining module's own synthetic-source literals name
+        // the pattern — exempt the exact module from THIS arm.
+        const isDefining = f.path === "inventory.ts" || f.path.endsWith("/partition/inventory.ts");
+        if (!isDefining && !seamReceivers.has("appendUnit") && /(?:^|[^\w.])appendUnit\s*\(/.test(codeNoStrings)) {
+          violations.push(`${f.path}: bare appendUnit call`);
         }
         for (const m of codeNoStrings.matchAll(/([A-Za-z_$][\w$]*)\??\.\s*appendUnit/g)) {
           if (!seamReceivers.has(m[1]!)) violations.push(`${f.path}: appendUnit on non-seam receiver ${m[1]}`);

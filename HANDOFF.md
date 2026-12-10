@@ -1,3 +1,8 @@
+## 2026-12-09 — step-9 audit cycle 5: VG fixes (boundary-verdict arm, scoped exemptions)
+
+All cycle-5 classes fixed; pins VG-1/VG-2; suite 27/27.
+**NEXT:** cycle 6 (final) audit.
+
 ## 2026-12-09 — step-9 audit cycle 5: UF fixes (worker_threads arm, universal operative walls)
 
 All cycle-5 classes fixed; pins UF-1..UF-3; suite 25/25.

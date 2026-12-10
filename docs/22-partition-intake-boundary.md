@@ -2856,3 +2856,14 @@ arms exempt it, exact-path only); fragment-assembly arms
 broadened (either split joint, join assembly); seam destructure
 requires a seam-carrier source; refusal row renamed to the
 §14.14 token `intake-refusal`. Pins UF-1..UF-3. Suite 25/25.
+
+## Step-9 audit cycle 5 (2026-12-09) — VG fixes
+
+Boundary-verdict arm landed (verdict construction literals;
+the shipped `boundaryVerdict` predicate door stays lawful);
+W2's blanket defining-module exemption narrowed to the literal
+arms (fragment arm universal); fragment arms accept either
+split joint + join/template assembly with variable-or-join kind
+values; seam destructure requires bound-from seam carrier;
+bare/destructured appendUnit trips outside seam declarations.
+Pins VG-1/VG-2. Suite 27/27.
