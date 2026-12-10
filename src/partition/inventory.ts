@@ -21,10 +21,10 @@
  *  - the two §14.14 conditions registered into the SHARED
  *    canonical condition list (`registerCondition` — the G1 c5
  *    m1 seam): `scope-escape-open` (class O, episode-global) and
- *    `deferred-receipt-owed` (class B while drainable, O when
- *    frozen/waived-directed — registered as B with the O
- *    conversion named in its boundary text, mirroring
- *    `readjudication-owed`);
+ *    `deferred-receipt-owed` (class O per §14.12.2's O row +
+ *    docs/11:7886 "A deferred receipt is O (blocks clean; does
+ *    not block append)"; the no-outcome DRAIN is the separate
+ *    class-B condition, §14.14.5(iii));
  *  - `NON_GOAL_WALLS` — the machine-checkable §14.14.7 walls.
  *
  * POSTURE: snapshot-before-judging carrier reads (the frozen

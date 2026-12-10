@@ -2816,3 +2816,9 @@ table rows pruned (table = scrape-derived + combined-name
 vectors); GR-row presence producer-scoped. Docs drift corrected
 (class O, counts, row-o test filename). Pins UC-1. Suite 21/21;
 selfcheck PASS (15 rows, 98 vectors).
+
+## Step-9 audit cycle 2 (addendum, qwen-resumed) — docstring fix
+
+Qwen cycle-2 verdict: clean (post-UC state judged). One docstring
+minor fixed: the module header's CONTENTS bullet now states the
+class-O registration. Suite unchanged (21/21 inventory).
