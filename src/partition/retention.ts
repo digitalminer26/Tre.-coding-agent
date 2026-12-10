@@ -484,9 +484,6 @@ export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): Clos
     snapCache.set(oid, snap);
     return snap;
   };
-  const hasOid = (oid: string): boolean | null => {
-    try { return store.has(oid) === true; } catch { return null; }
-  };
 
   // (5b) object-count bound.
   let count = 0;
@@ -625,8 +622,12 @@ export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): Clos
     } else if (obj.kind === "tree") {
       if (obj.entries === null) {
         defer({ check: 4, reason: `tree ${oid} reports no entries — its descendants cannot be verified (fail-closed)` });
-        // bounds checks below still apply; skip entry expansion
-        if (walkBytes > boundsSnap.maxArchiveWalkBytes) return fail({ check: 5, reason: `reachability walk bytes ${walkBytes} exceed maxArchiveWalkBytes ${boundsSnap.maxArchiveWalkBytes}` });
+        // Bounds checks below still apply; skip entry expansion.
+        // A collected gitlink still wins the naming (ember5#2).
+        if (walkBytes > boundsSnap.maxArchiveWalkBytes) {
+          if (gitlinkPaths.length > 0) break;
+          return fail({ check: 5, reason: `reachability walk bytes ${walkBytes} exceed maxArchiveWalkBytes ${boundsSnap.maxArchiveWalkBytes}` });
+        }
         continue;
       }
       for (const e of obj.entries) {
@@ -1041,8 +1042,9 @@ function finishArchive(
           e.objectCount === record.objectCount;
         const WIRE_FIELDS = new Set(["kind", "schema", "id", "ts", "episodeId", "taskId", "gateId", "bundleRef", "sha256", "tipSha", "objectCount", "verifiedAt"]);
         const closedKeys = Object.keys(e as unknown as Record<string, unknown>).every((k) => WIRE_FIELDS.has(k));
+        const taskIdOk = e.taskId === undefined || e.taskId === null || (typeof e.taskId === "string" && isCanonicalString(e.taskId));
         const wellFormed =
-          closedKeys && isCanonicalSized(e) &&
+          closedKeys && taskIdOk && isCanonicalSized(e) &&
           e.schema === ENVELOPE_SCHEMA &&
           isUlid(e.id) &&
           Number.isInteger(e.ts) && (e.ts as number) >= 0 && isCanonicalNumber(e.ts) &&

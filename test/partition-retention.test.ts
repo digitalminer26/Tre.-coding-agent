@@ -958,18 +958,28 @@ test("SD-1: honest sharing inside the object bound passes the visits valve (T4#2
 });
 
 test("SD-2: bounds co-fault still names the collected gitlink (T4#3/E4#1)", () => {
-  const tightWalk: RetentionBounds = { ...BOUNDS, maxArchiveWalkBytes: 10 };
+  // Breach AFTER the collecting frame: tiny commit/tree sizes let
+  // the tree expand (collecting the gitlink), then a huge blob
+  // breaches maxArchiveWalkBytes.
+  const tightWalk: RetentionBounds = { ...BOUNDS, maxArchiveWalkBytes: 500 };
   const objects = honestObjects({
+    [TIP]: { oid: TIP, kind: "commit", sizeBytes: 10, treeId: TREE_TIP, parents: [PARENT] },
+    [PARENT]: { oid: PARENT, kind: "commit", sizeBytes: 10, treeId: TREE_PARENT, parents: [] },
+    [BASE]: { oid: BASE, kind: "commit", sizeBytes: 10, treeId: TREE_BASE, parents: [] },
     [TREE_TIP]: {
-      oid: TREE_TIP, kind: "tree", sizeBytes: 90,
+      oid: TREE_TIP, kind: "tree", sizeBytes: 10,
       entries: [
         { mode: "160000", oid: GITLINK_TARGET, name: "gl" },
         { mode: "100644", oid: BLOB_TOP, name: "top.txt" },
       ],
     },
+    [TREE_PARENT]: { oid: TREE_PARENT, kind: "tree", sizeBytes: 10, entries: [] },
+    [TREE_BASE]: { oid: TREE_BASE, kind: "tree", sizeBytes: 10, entries: [] },
+    [BLOB_TOP]: { oid: BLOB_TOP, kind: "blob", sizeBytes: 10_000 },
   });
   const v = checkBundleClosure(fakeBundle({ objects }).bundle, closureReq({ bounds: tightWalk }));
   assert.equal(v.ok, false);
+  assert.equal(v.ok === false && v.failure.check, 4, "gitlink verdict wins the bounds co-fault");
   if (!v.ok && v.failure.check === 4) assert.equal(v.failure.gitlinkPath, "gl", "gitlink named despite walk-bytes breach");
 });
 
@@ -1025,6 +1035,44 @@ test("SD-5: standing-artifact retry converges without byte-identical regeneratio
   assert.equal(v2.verdict, "archived", "standing artifact adopted on retry");
   assert.ok(!retry.calls.some((c) => c.startsWith("createBundle")), "no regeneration when standing bytes close");
   assert.equal(map.has(taskTipRef(EP, TIP)), false, "ref pruned after convergence");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+
+test("SE-1: null-entries bounds return names collected gitlinks (ember5#2)", () => {
+  const tightWalk: RetentionBounds = { ...BOUNDS, maxArchiveWalkBytes: 45 };
+  const objects = honestObjects({
+    [TIP]: { oid: TIP, kind: "commit", sizeBytes: 10, treeId: TREE_TIP, parents: [] },
+    [TREE_TIP]: {
+      oid: TREE_TIP, kind: "tree", sizeBytes: 1,
+      entries: [
+        { mode: "160000", oid: GITLINK_TARGET, name: "gl" },
+        { mode: "40000", oid: TREE_SUB, name: "sub" },
+      ],
+    },
+    [TREE_SUB]: { oid: TREE_SUB, kind: "tree", sizeBytes: 50 } as unknown as BundleObject,
+  });
+  const v = checkBundleClosure(fakeBundle({ objects, refs: { HEAD: TIP } }).bundle, closureReq({ parents: [], bounds: tightWalk }));
+  assert.equal(v.ok, false);
+  if (!v.ok && v.failure.check === 4) assert.equal(v.failure.gitlinkPath, "gl", "gitlink named despite null-entries bounds breach");
+});
+
+test("SE-2: same-gate taskId must be string|null (ember5#3)", async () => {
+  const { log, dir } = await freshLog();
+  const seeded = archiveTaskTip({
+    retention: retentionReq(), bundle: fakeBundle().bundle,
+    refs: fakeRefs({ [taskTipRef(EP, TIP)]: TIP }).refs, log, now: 5,
+  });
+  assert.equal(seeded.verdict, "archived");
+  if (seeded.verdict !== "archived") return;
+  const poisoned = { ...seeded.record, id: "01J0000000000000000000ZZZZ", taskId: 12345 as unknown as string };
+  log.appendUnit(() => [poisoned as never]);
+  const { refs } = fakeRefs({ [taskTipRef(EP, TIP)]: TIP });
+  const v = archiveTaskTip({
+    retention: retentionReq(), bundle: { ...fakeBundle().bundle, exists: () => true } as BundleIfc,
+    refs, log, now: 6,
+  });
+  assert.equal(v.verdict, "refused", "non-string taskId on a same-gate record refuses adoption");
   rmSync(dir, { recursive: true, force: true });
 });
 

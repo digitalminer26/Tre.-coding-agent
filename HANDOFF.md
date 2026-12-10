@@ -1,3 +1,11 @@
+## 2026-12-09 — step-7 audit cycle 5: SE fixes (ember minors; qwen clean)
+
+Ember cycle 5: zero majors, 5 minors (all fixed: null-entries
+gitlink guard, SD-2 pin de-vacuoued, taskId shape, dead hasOid).
+Qwen cycle 5: clean. Terra rate-limited (429) both launches.
+Suite 56/56. **NEXT:** cycle 6 (terra retry) — exit requires a
+cycle at ≤2 minors with no lens missing.
+
 ## 2026-12-09 — step-7 audit cycle 4: SD-1..SD-5 fixed
 
 Boundary cells of cycles 1-3 (visits valve vs object bound,

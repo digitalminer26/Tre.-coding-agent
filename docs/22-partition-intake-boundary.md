@@ -2547,3 +2547,12 @@ only, fail-closed direction): gitlinks behind faulted/unexpanded
 subtrees refuse naming the hiding fault; verifiedAt values on
 retry records are the original closure's ts (domain-screened,
 not this run's). Pins SD-1..SD-5. Suite 54/54.
+
+## Step-7 audit cycle 5 (2026-12-09) — SE fixes; qwen clean, ember minors only
+
+Ember: zero majors (5 minors — null-entries bounds/gitlink guard
+gap, vacuous SD-2 pin repaired to a post-collection breach shape,
+same-gate taskId shape screen, dead hasOid removed). Qwen: clean
+(no findings above minor). Terra: HTTP 429 provider limit across
+two launches (no verdict; retry in cycle 6). Fixes SE-1/SE-2 +
+SD-2 pin repair. Suite 56/56.
