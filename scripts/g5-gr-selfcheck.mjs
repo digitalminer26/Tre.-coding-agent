@@ -33,7 +33,7 @@ const scopedLines = vecStart >= 0 ? mapLines.slice(vecStart) : mapLines;
 for (const line of scopedLines) {
   // Any single-letter row (a..z): a future GR-p row must enter
   // the derivation set, never silently unscope (cycle-1 UA-6).
-  const m = /^\|\s*\*{0,2}([a-z])\*{0,2}\s*\|/.exec(line);
+  const m = /^\|\s*\*{0,2}`?([a-z])`?\*{0,2}\s*\|/.exec(line);
   if (m) grIds.add(`GR-${m[1]}`);
 }
 
@@ -56,6 +56,7 @@ if (vectorIds.size === 0) fail.push("GR vector derivation empty (scrape broken �
 const srcDir = join(root, "src/partition");
 const rawByFile = {};
 let srcText = "";
+let inventoryCodeText = "";
 try {
   for (const f of readdirSync(srcDir)) {
     if (!f.endsWith(".ts")) continue;
@@ -65,7 +66,9 @@ try {
     // Code-only scan (cycle-1 UB-1): BOTH comment forms stripped
     // — a block comment must never satisfy presence. GR row ids
     // are checked per-producer against section headers below.
-    srcText += raw.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "") + "\n";
+    const stripped = raw.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+    srcText += stripped + "\n";
+    if (f === "inventory.ts") inventoryCodeText = stripped;
     rawByFile[f] = raw;
   }
 } catch {
@@ -116,7 +119,10 @@ for (const id of [...vectorIds].sort()) {
   // tabled in inventory.ts's G5_VECTOR_PRODUCERS (code-level
   // trace to its producing module), AND (b) pinned in a test
   // name. Comment-only presence in an unrelated file is a gap.
-  if (!srcText.includes(`vector: "${id}"`)) gaps.push(`${id}(src-table)`);
+  // Producer-table arm scoped to inventory.ts CODE (cycle-4 UE-6):
+  // the table lives there; a lookalike string in any other module
+  // satisfies nothing.
+  if (!inventoryCodeText.includes(`vector: "${id}"`)) gaps.push(`${id}(src-table)`);
   // Exact-name arm (cycle-3 UD-3): the id must be a delimited
   // token IN a test-name string — a comment/substring on a
   // test( line does not count.

@@ -2834,3 +2834,15 @@ Refusal table completed to the emitted set (16 deferral reasons
 added; task-tip-lost honestly unconditioned). Landed-section
 drift corrected. Pins UD-1 (+ UA/UB/UC suites). Inventory suite
 22/22; selfcheck PASS (15 rows, 98 vectors).
+
+## Step-9 audit cycle 3 (addendum) — UE fixes
+
+Token-aware comment stripping (strings/templates never eaten);
+spawn/merge arms live in the effects wall; worker_threads +
+fork + boundary-verdict arms; refusal table completed to the
+emitted set (16 deferral reasons + intake-refusal); producer
+lookup is string-presence-first (same-basename shadowing
+closed); selfcheck exact-name arm + reformat-tolerant scoped
+derivation; seam receivers need a real seam import/definition.
+Pins UC-1/UA-2/UA-3 updated. Suite 22/22 inventory; selfcheck
+PASS (15 rows, 98 vectors).

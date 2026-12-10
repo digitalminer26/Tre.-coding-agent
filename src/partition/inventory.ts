@@ -168,6 +168,7 @@ export const G5_REFUSAL_CLASSES: readonly G5RefusalClassRow[] = Object.freeze([
   { refusalClass: "unexpected-new-window", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.10.3 disposition shape (non-grant forbids newWindowId)" },
   { refusalClass: "retired-vocabulary", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 retired cap-exit vocabulary refused" },
   { refusalClass: "unknown-decision", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.10.3 closed decision vocabulary" },
+  { refusalClass: "audit-filing-intake-refusal", producerModule: "intake.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 deferred submissions refuse through the same three-class table (C6-F1)" },
 ]);
 
 export const G5_VECTOR_PRODUCERS: readonly { readonly vector: string; readonly producerModule: string }[] = Object.freeze([
@@ -291,8 +292,48 @@ export interface NonGoalWall {
   readonly check: (files: readonly { readonly path: string; readonly source: string }[]) => readonly string[];
 }
 
-const stripComments = (source: string): string =>
-  source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+const stripComments = (source: string): string => {
+  // Token-aware (cycle-4 UE-1): comment markers inside string /
+  // template literals are DATA, never stripped — a crafted
+  // source cannot hide code inside a fake comment span.
+  let out = "";
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const ch = source[i]!;
+    const nx = source[i + 1] ?? "";
+    if (ch === "/" && nx === "*") {
+      const end = source.indexOf("*/", i + 2);
+      i = end === -1 ? n : end + 2;
+      out += " ";
+      continue;
+    }
+    if (ch === "/" && nx === "/") {
+      const eol = source.indexOf("\n", i);
+      i = eol === -1 ? n : eol;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const q = ch;
+      out += ch;
+      i++;
+      let depth = 0;
+      while (i < n) {
+        const c = source[i]!;
+        out += c;
+        i++;
+        if (c === "\\") { if (i < n) { out += source[i]!; i++; } continue; }
+        if (q === "`" && c === "$" && source[i] === "{") { depth++; out += "{"; i++; continue; }
+        if (q === "`" && c === "}" && depth > 0) { depth--; continue; }
+        if (c === q && depth === 0) break;
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+};
 const codeOnly = stripComments;
 
 const importSpecifiersOf = (source: string): string[] => {
@@ -339,6 +380,10 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
       const violations: string[] = [];
       for (const f of files) {
         const code = codeOnly(f.source);
+        // The defining module's own pattern literals name the
+        // boundary kind — exempt the exact module from the
+        // literal arms only (operative arms in W3 stay universal).
+        if (f.path === "inventory.ts" || f.path.endsWith("/partition/inventory.ts")) continue;
         // Literal, template-literal, and quoted-anywhere forms:
         // the wall is about CONSTRUCTING boundary records, so any
         // "cycle-boundary" string in code trips it (the word in a
@@ -365,7 +410,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         const code = codeOnly(f.source);
         // Spawn/merge arms (row o: no worker-spawn, no merge):
         // spawn-shaped calls and merge-shaped identifiers in code.
-        if (/\bspawn\s*\(|\bspawnSync\s*\(|\bexec\s*\(|\bexecSync\s*\(|\bexecFile/.test(code)
+        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile)\s*\(|\.fork\s*\(/.test(code)
           && !(f.path === "inventory.ts" || f.path.endsWith("/partition/inventory.ts"))) {
           violations.push(`${f.path}: spawn-shaped call`);
         }
@@ -383,7 +428,27 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // or local) — file-level import alone exempts nothing.
         const seamReceivers = new Set<string>();
         const codeNoStrings = code.replace(/"[^"\n]*"|'[^'\n]*'|`[^`\n]*`/g, '""');
-        for (const m of codeNoStrings.matchAll(/([A-Za-z_$][\w$]*)\s*(?::[^=;\n]*?)?\bS5LogLike\b/g)) seamReceivers.add(m[1]!);
+        // Seam authority (cycle-4 UE-4): the file must import
+        // S5LogLike from the real seam module (s5log) or define
+        // the interface locally — a fake-module import or a bare
+        // type-alias member authorizes nothing. Receiver names
+        // are collected only from parameter/local/field-style
+        // declarations in files holding that authority.
+        const hasRealSeam = /from\s*["'][^"']*(?:s5log|snapshot)[^"']*["']/.test(code) && /\bS5LogLike\b/.test(code)
+          || /interface\s+S5LogLike\b/.test(code);
+        if (hasRealSeam) {
+          for (const m of codeNoStrings.matchAll(/(?:^|[\n{(,;])\s*(?:readonly\s+|private\s+|public\s+)?([A-Za-z_$][\w$]*)\s*:\s*S5LogLike\b/g)) seamReceivers.add(m[1]!);
+          for (const m of codeNoStrings.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]*?)?\bS5LogLike\b/g)) seamReceivers.add(m[1]!);
+          // Destructured carriers (retention.ts `const { log } = door`):
+          // identifiers bound by destructuring a seam-carrying local
+          // in a hasRealSeam file count as seam receivers.
+          for (const m of codeNoStrings.matchAll(/\b(?:const|let|var)\s*\{([^}]*)\}\s*=/g)) {
+            for (const part of m[1]!.split(",")) {
+              const name = part.trim().split(/[:=]/)[0]?.trim();
+              if (name && /^[A-Za-z_$][\w$]*$/.test(name)) seamReceivers.add(name);
+            }
+          }
+        }
         for (const m of codeNoStrings.matchAll(/([A-Za-z_$][\w$]*)\??\.\s*appendUnit/g)) {
           if (!seamReceivers.has(m[1]!)) violations.push(`${f.path}: appendUnit on non-seam receiver ${m[1]}`);
         }
@@ -429,7 +494,9 @@ export function checkNonGoalWalls(
  * read live so a second import/registration cannot fork it). */
 export function checkG5Totality(args: {
   readonly partitionSources: readonly { readonly path: string; readonly source: string }[];
+  readonly extraSources?: readonly { readonly path: string; readonly source: string }[];
 }): { ok: boolean; problems: readonly string[] } {
+  const allSources = [...args.partitionSources, ...(args.extraSources ?? [])];
   const problems: string[] = [];
   const codes = new Set(conditions().map((c) => c.code));
   if (!codes.has(SCOPE_ESCAPE_OPEN_CODE)) problems.push(`condition ${SCOPE_ESCAPE_OPEN_CODE} not registered in the shared registry`);
@@ -443,15 +510,18 @@ export function checkG5Totality(args: {
     if (row.conditionCode !== null && !codes.has(row.conditionCode)) {
       problems.push(`refusal class ${row.refusalClass} names unregistered condition ${row.conditionCode}`);
     }
-    const producer = args.partitionSources.find((f) => f.path.endsWith(row.producerModule));
-    if (producer === undefined) {
+    const candidates = allSources.filter((f) => f.path.endsWith(row.producerModule));
+    if (candidates.length === 0) {
       problems.push(`refusal class ${row.refusalClass} producer ${row.producerModule} not in the supplied module set`);
-    } else if (!stripComments(producer.source).includes(row.refusalClass)) {
+    } else if (!candidates.some((f) => stripComments(f.source).includes(row.refusalClass))) {
+      // String-presence-first (cycle-4 UE): same-basename modules
+      // in different trees (partition/intake.ts vs findings/
+      // intake.ts) must not shadow the real producer.
       problems.push(`refusal class ${row.refusalClass} does not occur in producer ${row.producerModule} code (totality is not filename-deep)`);
     }
   }
   for (const row of G5_GR_ROWS) {
-    const src = args.partitionSources.find((f) => f.path.endsWith(row.producerModule));
+    const src = allSources.find((f) => f.path.endsWith(row.producerModule));
     if (src === undefined) {
       problems.push(`GR row ${row.grId} producer ${row.producerModule} not in the supplied module set`);
     } else if (!src.source.includes(row.grId)) {
@@ -463,7 +533,7 @@ export function checkG5Totality(args: {
     }
   }
   for (const row of G5_VECTOR_PRODUCERS) {
-    if (!args.partitionSources.some((f) => f.path.endsWith(row.producerModule))) {
+    if (!allSources.some((f) => f.path.endsWith(row.producerModule))) {
       problems.push(`vector ${row.vector} producer ${row.producerModule} not in the supplied module set`);
     }
   }

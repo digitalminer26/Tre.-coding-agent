@@ -1,3 +1,9 @@
+## 2026-12-09 — step-9 audit cycle 3 addendum: UE wall/totality hardening
+
+Token-aware stripping, complete refusal closure, string-first
+producer lookup, scoped exact-name selfcheck. Suite 22/22.
+**NEXT:** cycle 4 audit.
+
 ## 2026-12-09 — step-9 audit cycle 3: UD fixes (walls/selfcheck exactness, refusal closure)
 
 All cycle-3 classes fixed; suite 22/22 inventory. **NEXT:**

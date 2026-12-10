@@ -181,12 +181,13 @@ test("UA-1: deferred-receipt-owed is class O in the shared registry (E1#1 BLOCKE
 
 test("UA-2: refusal strings exist in producer code (totality is not filename-deep)", () => {
   const sources = partitionSources();
-  const v = checkG5Totality({ partitionSources: sources });
+  const intakeSrc = { path: "intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
+  const v = checkG5Totality({ partitionSources: sources, extraSources: [intakeSrc] });
   assert.equal(v.ok, true, v.problems.join("; "));
   // Negative control: gutted producers fail totality.
   const gutted = sources.map((f) => f.path === "retention.ts" || f.path === "deferral.ts"
     ? { path: f.path, source: "export const x = 1;" } : f);
-  const bad = checkG5Totality({ partitionSources: gutted });
+  const bad = checkG5Totality({ partitionSources: gutted, extraSources: [intakeSrc] });
   assert.equal(bad.ok, false, "stub producers fail totality");
 });
 
@@ -236,6 +237,7 @@ test("UD-1: both-paths vectors exercise the shared shape door (step-1 wiring sui
 });
 
 test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
-  const v = checkG5Totality({ partitionSources: partitionSources() });
+  const intakeSrc = { path: "intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
+  const v = checkG5Totality({ partitionSources: partitionSources(), extraSources: [intakeSrc] });
   assert.equal(v.ok, true, v.problems.join("; "));
 });
