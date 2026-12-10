@@ -323,18 +323,23 @@ export class PartitionIngress {
       throw new TypeError("partition ingress: options must be an object");
     }
     let maxConcurrentV: unknown; let deadlineMsV: unknown; let nowV: unknown;
+    let unknownKey: string | null = null;
     try {
       maxConcurrentV = (optionsIn as Record<string, unknown>)["maxConcurrent"];
       deadlineMsV = (optionsIn as Record<string, unknown>)["deadlineMs"];
       nowV = (optionsIn as Record<string, unknown>)["now"];
       for (const k of Object.keys(optionsIn)) {
-        if (k !== "maxConcurrent" && k !== "deadlineMs" && k !== "now") {
-          throw new TypeError(`partition ingress: unknown option "${k}"`);
-        }
+        if (k !== "maxConcurrent" && k !== "deadlineMs" && k !== "now") { unknownKey = k; break; }
       }
-    } catch (e) {
-      if (e instanceof TypeError && /unknown option/.test(e.message)) throw e;
+    } catch {
+      // DA-4: provenance by construction — the guarded region throws
+      // nothing of ours; convert unconditionally, never examine the
+      // caught value (a forged "unknown option" TypeError from a
+      // getter must die here like any other foreign throw).
       throw new TypeError("partition ingress: options carrier is unreadable (throwing getter)");
+    }
+    if (unknownKey !== null) {
+      throw new TypeError(`partition ingress: unknown option "${unknownKey}"`);
     }
     const maxConcurrent: unknown = maxConcurrentV === undefined ? 4 : maxConcurrentV;
     const deadlineMs: unknown = deadlineMsV === undefined ? 10_000 : deadlineMsV;

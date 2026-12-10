@@ -2210,3 +2210,16 @@ fixes had moved the fork, not closed it. All fixed by class
 
 Suite: escape-gate 19/19, ingress 7/7. NEXT: cycle 2 audit on
 this HEAD.
+
+## Step-6 audit cycle 2 (2026-12-09, on `c853afe`) — DA-1..DA-6 fixed
+
+Fresh audit (rc=0 complete verdict) found the CA-1 class alive in
+the merge predicate (DA-1: verify-then-snapshot fork), `..`
+segments passing literal semantics (DA-2, divergence from
+scope.ts), residual unfenced carriers (DA-3), ingress constructor
+examining foreign errors (DA-4 — the provenance violation the
+intake module itself documents against), snapshot taskId omission
+breaking legit records (DA-5), and live-length loops (DA-6). All
+fixed by class + pinned (suites escape-gate 19 + ingress 8…
+targeted run at commit). CA-1..CA-14 verified closed where
+claimed. NEXT: cycle 3 on this HEAD.

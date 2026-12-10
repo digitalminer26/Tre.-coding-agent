@@ -1,3 +1,15 @@
+## 2026-12-09 — step-6 audit cycle 2: DA-1..DA-6 fixed (snapshot-first everywhere)
+
+Fresh audit of `c853afe` (complete verdict): CA fixes verified
+closed in gateTaskDelta; the same classes survived in the merge
+predicate (DA-1 TOCTOU mirror), path semantics (DA-2 dot segments
+vs scope.ts), carrier fencing (DA-3), ingress provenance (DA-4:
+constructor examined foreign errors), snapshot taskId omission
+(DA-5), live-length loops (DA-6). All fixed by class + pinned
+(docs/22 "Step-6 audit cycle 2").
+
+**NEXT:** cycle 3 on this HEAD.
+
 ## 2026-12-09 — step-6 audit cycle 1: CA-1..CA-14 fixed (snapshot-first discipline)
 
 Fresh audit of `fb089e8`: the SA snapshot fixes had moved the

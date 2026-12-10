@@ -154,8 +154,15 @@ function snapshotEntry(raw: unknown): EntrySnap | null {
  * merge predicate compared literally).
  */
 function isLiteralDeltaPath(p: unknown): p is string {
-  return typeof p === "string" && p !== "" && isCanonicalString(p)
-    && !p.includes("#") && p === p.normalize("NFC");
+  if (typeof p !== "string" || p === "" || !isCanonicalString(p)) return false;
+  if (p.includes("#") || p !== p.normalize("NFC")) return false;
+  // DA-2: `.`/`..` SEGMENTS refuse (scope.ts vocabulary — a literal
+  // prefix claim must mean the same path the authorization means;
+  // "src/../secret" is not inside scope "src").
+  for (const seg of p.split("/")) {
+    if (seg === "." || seg === "..") return false;
+  }
+  return true;
 }
 
 /** Literal-scope membership over an already-materialized scope list
@@ -206,7 +213,7 @@ export function gateTaskDelta(args: {
   readonly taskTipParents: readonly string[];
   readonly delta: TaskDeltaIfc;
 }): GateVerdict {
-  const authorization = args?.authorization;
+  const authorization = readField(args, "authorization", "gate args");
   const taskId = readField(args, "taskId", "gate args");
   const taskBase = readField(args, "taskBase", "gate args");
   const cycleBase = readField(args, "cycleBase", "gate args");
@@ -231,13 +238,15 @@ export function gateTaskDelta(args: {
   }
   // SA-2: materialize parents ONCE under a guard — validated and
   // minted values are the same reads (no stateful-element fork).
-  if (!Array.isArray(taskTipParents)) {
+  const parentsArr = tryArray(taskTipParents);
+  if (parentsArr === null) {
     throw new EscapeGateError("bad-args", "taskTipParents must be an array of object ids (complete ordered list)");
   }
   const parentsSnap: string[] = [];
-  for (let i = 0; i < taskTipParents.length; i++) {
+  const parentsLen = parentsArr.length;
+  for (let i = 0; i < parentsLen; i++) {
     let el: unknown;
-    try { el = taskTipParents[i]; } catch {
+    try { el = parentsArr[i]; } catch {
       throw new EscapeGateError("bad-args", "taskTipParents element is unreadable (throwing getter)");
     }
     if (!isObjectId(el)) {
@@ -262,14 +271,15 @@ export function gateTaskDelta(args: {
     authScopeDigest = readField(authorization, "scopeDigest", "authorization") as string;
     authTaskId = readField(authorization, "taskId", "authorization");
     const scopeRaw = readField(authorization, "effectiveScope", "authorization");
-    if (!Array.isArray(scopeRaw)) {
+    const scopeArr = tryArray(scopeRaw);
+    if (scopeArr === null) {
       return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: "authorization effectiveScope is not an array" };
     }
-    const scopeLen = scopeRaw.length;
+    const scopeLen = scopeArr.length;
     const scopeCopy: string[] = [];
     for (let i = 0; i < scopeLen; i++) {
       let el: unknown;
-      try { el = scopeRaw[i]; } catch {
+      try { el = scopeArr[i]; } catch {
         return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: "authorization effectiveScope entry is unreadable (throwing getter)" };
       }
       if (typeof el !== "string") {
@@ -295,6 +305,11 @@ export function gateTaskDelta(args: {
     retainedFindings: readField(authorization, "retainedFindings", "authorization") as string[],
     effectiveScope: [...authScopeSnap],
     scopeDigest: authScopeDigest,
+    // DA-5: taskId is part of the digested record when present —
+    // omitting it made every legitimately taskId-bearing
+    // authorization fail verification (fail-closed, but builder/
+    // gate disagreement). Include the snapshot value verbatim.
+    ...(authTaskId !== undefined ? { taskId: authTaskId } : {}),
   } as unknown as DispatchAuthorizationRecord;
   if (!verifyScopeDigest(authSnapCore)) {
     return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: "authorization scopeDigest does not verify" };
@@ -315,7 +330,7 @@ export function gateTaskDelta(args: {
     return { verdict: "refuse", reason: "base-mismatch", paths: [], evidenceRef: `taskBase ${taskBaseN} != cycleBase ${cycleBaseN}` };
   }
 
-  const deltaIfc = args.delta;
+  const deltaIfc = readField(args, "delta", "gate args") as TaskDeltaIfc;
   let entriesRaw: unknown;
   try {
     entriesRaw = deltaIfc.classify(taskBaseN, taskTipN);
@@ -478,29 +493,59 @@ export function checkMergeResultScope(
   mergeDelta: readonly TaskDeltaEntry[],
   integratedAuthorizations: readonly DispatchAuthorizationRecord[],
 ): { readonly confined: boolean; readonly offendingPaths: readonly string[] } {
-  if (!Array.isArray(mergeDelta)) {
+  if (tryArray(mergeDelta) === null) {
     throw new EscapeGateError("bad-args", "mergeDelta must be an entry array");
   }
-  if (!Array.isArray(integratedAuthorizations)) {
+  if (tryArray(integratedAuthorizations) === null) {
     throw new EscapeGateError("bad-args", "integratedAuthorizations must be an array");
   }
   // Every participant authorization must verify AND be snapshot
   // (SA-6 TOCTOU mirror): materialize each verified scope once so
   // a path-getter mid-scan cannot widen a participant's scope.
   const verifiedScopes: (readonly string[])[] = [];
-  for (const a of integratedAuthorizations) {
-    if (a === null || typeof a !== "object" || !verifyScopeDigest(a)) continue;
+  // DA-6: materialize the participants container once (captured
+  // length, guarded reads) — iterator/length traps refuse typed.
+  const partsArr = tryArray(integratedAuthorizations);
+  if (partsArr === null) {
+    throw new EscapeGateError("bad-args", "integratedAuthorizations is not an array");
+  }
+  const partsLen = partsArr.length;
+  for (let pi = 0; pi < partsLen; pi++) {
+    let a: unknown;
+    try { a = partsArr[pi]; } catch { continue; }
+    if (a === null || typeof a !== "object") continue;
+    // DA-1: snapshot FIRST (every digest-relevant field read once),
+    // verify THE SNAPSHOT, consume only snapshot scope values.
     try {
       const scopeRaw = readField(a, "effectiveScope", "authorization");
-      if (!Array.isArray(scopeRaw)) continue;
+      const scopeArr = tryArray(scopeRaw);
+      if (scopeArr === null) continue;
       const copy: string[] = [];
+      const scopeLen = scopeArr.length;
       let bad = false;
-      for (let i = 0; i < scopeRaw.length; i++) {
-        const el = scopeRaw[i];
+      for (let i = 0; i < scopeLen; i++) {
+        let el: unknown;
+        try { el = scopeArr[i]; } catch { bad = true; break; }
         if (typeof el !== "string") { bad = true; break; }
         copy.push(el);
       }
-      if (!bad) verifiedScopes.push(copy);
+      if (bad) continue;
+      const snapCore = {
+        kind: "dispatch-authorization" as const,
+        schema: readField(a, "schema", "authorization") as string,
+        id: readField(a, "id", "authorization") as string,
+        ts: readField(a, "ts", "authorization") as number,
+        episodeId: readField(a, "episodeId", "authorization") as string,
+        snapshotId: readField(a, "snapshotId", "authorization") as string,
+        groupIndex: readField(a, "groupIndex", "authorization") as number,
+        retainedFindings: readField(a, "retainedFindings", "authorization") as string[],
+        effectiveScope: copy,
+        scopeDigest: readField(a, "scopeDigest", "authorization") as string,
+        ...((a as { taskId?: unknown }).taskId !== undefined
+          ? { taskId: (a as { taskId?: unknown }).taskId } : {}),
+      } as unknown as DispatchAuthorizationRecord;
+      if (!verifyScopeDigest(snapCore)) continue;
+      verifiedScopes.push(copy);
     } catch {
       continue; // unreadable carrier grants nothing
     }
@@ -515,10 +560,11 @@ export function checkMergeResultScope(
   const offending: string[] = [];
   // CA-5/CA-6: materialize the merge-delta container once (captured
   // length, guarded indexed reads) — truncation cannot hide entries.
-  const mergeLen = mergeDelta.length;
+  const mergeArr = tryArray(mergeDelta) as unknown[];
+  const mergeLen = mergeArr.length;
   const mergeEntries: unknown[] = [];
   for (let i = 0; i < mergeLen; i++) {
-    try { mergeEntries.push(mergeDelta[i]); }
+    try { mergeEntries.push(mergeArr[i]); }
     catch { throw new EscapeGateError("bad-args", "merge delta entry is unreadable (throwing index getter)"); }
   }
   for (const raw of mergeEntries) {

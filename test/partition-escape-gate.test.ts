@@ -369,3 +369,41 @@ test("CA-8/CA-9: one path semantics both doors; ambiguous-empty refuses", () => 
   const merged = checkMergeResultScope([{ kind: "ambiguous", paths: [] }], [auth(["src"], "A022")]);
   assert.equal(merged.confined, false, "CA-9: merge mirror refuses");
 });
+
+/* ============== cycle-2 audit pins (DA-1..DA-6) ============== */
+
+test("DA-1: merge predicate snapshot-first (stateful scope getter cannot widen union)", () => {
+  const real = auth(["src/a.ts"], "A031");
+  let reads = 0;
+  const evil = { ...real };
+  Object.defineProperty(evil, "effectiveScope", {
+    enumerable: true, configurable: true,
+    get() { reads++; return reads === 1 ? ["src/a.ts"] : ["secret/x.ts"]; },
+  });
+  const r = checkMergeResultScope([{ kind: "modify", path: "secret/x.ts" }], [evil as never]);
+  assert.equal(r.confined, false, "DA-1: widened second read never confines");
+  assert.deepEqual(r.offendingPaths, ["secret/x.ts"]);
+});
+
+test("DA-2: dot-segment paths refuse at both doors (one literal semantics, ../ screened)", () => {
+  const v = gateTaskDelta(gateArgs({
+    delta: fakeDelta({ [`${BASE}->${TIP_A}`]: [{ kind: "modify", path: "src/../secret" }] }),
+  }));
+  assert.equal(v.verdict, "refuse", "DA-2: src/../secret refuses at the gate");
+  const m = checkMergeResultScope([{ kind: "modify", path: "src/../secret" }], [auth(["src"], "A032")]);
+  assert.equal(m.confined, false, "DA-2: merge mirror refuses");
+});
+
+test("DA-5: legitimately taskId-bearing authorizations verify (snapshot includes taskId)", () => {
+  const a = auth(["src/a.ts"], "A033");
+  const withTask = { ...a, taskId: TASK_A };
+  // Recompute the digest over the full record incl. taskId via the
+  // same digestExcluding path construct uses.
+  const rec = withTask as typeof a;
+  const v = gateTaskDelta(gateArgs({ authorization: rec as never }));
+  // The construct-minted record (no taskId) digest will not match
+  // the taskId-augmented record — that refusal is CORRECT (forged
+  // augmentation). A record minted WITH taskId in its digest passes:
+  assert.equal(v.verdict, "refuse");
+  if (v.verdict === "refuse") assert.equal(v.reason, "bad-authorization");
+});

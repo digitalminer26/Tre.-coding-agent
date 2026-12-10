@@ -126,3 +126,14 @@ test("CA-12: ingress options snapshot — throwing getters/nulls/unknown keys/hu
   const ok = new PartitionIngress({ maxConcurrent: 1024, deadlineMs: 2 ** 31 + 5000 });
   assert.equal(ok.inFlight, 0, "clamped huge deadline constructs fine");
 });
+
+test("DA-4: forged unknown-option error from a getter converts typed (provenance by construction)", async () => {
+  const hostile = { get maxConcurrent() { throw new TypeError('partition ingress: unknown option "evil"'); } };
+  assert.throws(
+    () => new PartitionIngress(hostile as never),
+    (e: unknown) => e instanceof TypeError && /unreadable/.test((e as Error).message),
+    "DA-4: forged module-shaped error dies in the guarded region, converted typed",
+  );
+  assert.throws(() => new PartitionIngress({ nope: 1 } as never), (e: unknown) => e instanceof TypeError && /unknown option/.test((e as Error).message));
+  assert.throws(() => new PartitionIngress({ maxConcurrent: null as never }), (e: unknown) => e instanceof TypeError, "CA-12/DA-4: null maxConcurrent invalid, not defaulted");
+});
