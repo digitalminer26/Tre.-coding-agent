@@ -489,7 +489,7 @@ function assemblesTarget(code: string, target: string, requireAssembly = false):
 function blankWallPatternLiterals(code: string): string {
   return code.split("\n").map((line) => {
     const isPatternLine = /\.test\(|matchAll\(|RegExp|description\s*:|assemblesTarget\(|child_process|worker_threads/.test(line);
-    const isOperative = /require\s*\(|import\s*\(|spawn\s*\(|exec\w*\s*\(|fork\s*\(|new\s+Worker|mintExchange\s*\(|kind\s*:/.test(line);
+    const isOperative = /require\s*\(|import\s*\(|spawn\s*\(|exec\w*\s*\(|fork\s*\(|new\s+Worker|mintExchange\s*\(|kind\s*:|\b\w+\s*=\s*["'`]/.test(line);
     if (!isPatternLine || isOperative) return line;
     // Pattern-definition line: blank only string/template literal
     // CONTENTS (operative code on the line survives — cycle-8 WJ-1:
@@ -593,7 +593,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         const code = codeOnly(f.source);
         // Spawn/merge arms (row o: no worker-spawn, no merge):
         // spawn-shaped calls and merge-shaped identifiers in code.
-        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|fork)\s*\(|\.fork\s*\(|new\s+Worker\s*\(/.test(code)) {
+        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|fork)\s*\(|\.fork\s*\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(/.test(code)) {
           violations.push(`${f.path}: spawn-shaped call`);
         }
         if (/\bmerge[A-Z]\w*\s*\(|\bdoMerge\b|\bgit\.merge\b|\bmerge\w*\s*\(|\bdoMerge\s*\(|\bgitMerge\s*\(|\brunMerge\s*\(|\bMerge\s*\(/.test(code)) {
@@ -606,7 +606,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // adjudicated): the shipped `boundaryVerdict` PREDICATE
         // (escapes.ts, GR-i) is a door, not a verdict append.
         for (const vm of code.matchAll(/verdict\s*:\s*([`"'A-Za-z_$][^,;\n}]*)/g)) {
-          if (/clean|unclean/i.test(vm[1]!)) {
+          if (/clean|unclean|needs-owner/i.test(vm[1]!)) {
             violations.push(`${f.path}: boundary verdict construction`);
             break;
           }
@@ -627,9 +627,10 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // local re-export/definition owner) — plus a local
         // interface definition. Substring paths such as
         // ./not-snapshot-evil.js authorize nothing.
-        const seamImportOk = /from\s*["'](?:[^"']*\/)?(?:s5log|snapshot)\.js["']/.test(code)
-          && !/from\s*["'][^"']*not-[^"']*["']/.test(code);
-        const namedSeamImport = /import\s+(?:type\s+)?\{[^}]*\bS5LogLike\b[^}]*\}\s+from\s*["'](?:[^"']*\/)?(?:s5log|snapshot)\.js["']/.test(code);
+        const seamImportOk = /from\s*["'](?:\.\.?\/)*(?:s5log|snapshot)\.js["']/.test(code)
+          && !/from\s*["'][^"']*not-[^"']*["']/.test(code)
+          && !/from\s*["']\.\/(?:evil|fake|mock)/.test(code);
+        const namedSeamImport = /import\s+(?:type\s+)?\{[^}]*\bS5LogLike\b[^}]*\}\s+from\s*["'](?:\.\.?\/)*(?:s5log|snapshot)\.js["']/.test(code);
         const localSeamDefined = /interface\s+S5LogLike\b/.test(code);
         const seamAliasShadow = /type\s+S5LogLike\s*=/.test(code);
         const hasRealSeam = !seamAliasShadow && (namedSeamImport || localSeamDefined);

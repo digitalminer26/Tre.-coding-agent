@@ -2912,3 +2912,10 @@ code on pattern lines survives); verdict arm scans every verdict
 value; seam scan preserves template interpolations as code;
 bracket `.call` invocation trips. Pins WJ-1..WJ-4. Inventory
 suite 43/43.
+
+## Step-9 audit cycle 9 (confirmatory) — XK fixes
+
+Verdict vocabulary widened to needs-owner; blanker never blanks
+operative lines (assignments/constructions survive); seam import
+must resolve lexically to s5log/snapshot; qualified Worker
+construction trips. Pins XK-1..XK-4.

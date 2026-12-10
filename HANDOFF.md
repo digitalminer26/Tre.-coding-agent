@@ -1,3 +1,9 @@
+## 2026-12-09 — step-9 audit cycle 9: XK fixes (confirmatory read)
+
+Terra confirmatory majors fixed (verdict vocabulary, blanker
+operative-line protection, exact seam resolution, qualified
+Worker). Pins XK-1..XK-4. **NEXT:** final confirmatory read.
+
 ## 2026-12-09 — step-9 audit cycle 8: WJ fixes (confirmatory read)
 
 Terra confirmatory majors all fixed (blanker scope, verdict scan

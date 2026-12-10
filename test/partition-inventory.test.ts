@@ -409,6 +409,32 @@ test("WJ-4: bracket appendUnit.call invocation trips (T8#4)", () => {
   assert.ok(eff.check([{ path: "x.ts", source: 'log["appendUnit"].call(log, ()=>[]);' }]).length > 0);
 });
 
+
+/* ============================ cycle-9 confirmatory pins (XK-1..) ============================ */
+
+test("XK-1: verdict vocabulary includes needs-owner (T9#1)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: "const v={verdict:'needs-owner'};" }]).length > 0);
+  assert.equal(eff.check([{ path: "x.ts", source: "return { verdict: 'refused' };" }]).length, 0);
+});
+
+test("XK-2: blanker never hides operative assignments (T9#2)", () => {
+  const bnd = NON_GOAL_WALLS.find((w) => w.id === "gr-o-no-boundary-append")!;
+  assert.ok(bnd.check([{ path: "inventory.ts", source: "const k = 'cycle-boundary'; consume(k);" }]).length > 0);
+  assert.ok(bnd.check([{ path: "inventory.ts", source: "const k='cycle-boundary'; /x/.test(k);\nconst r={kind:k};" }]).length > 0);
+});
+
+test("XK-3: seam import must resolve to the real seam module (T9#3)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `import type { S5LogLike } from './evil/snapshot.js'; function f(log: S5LogLike) { log.appendUnit(()=>[]); }` }]).length > 0);
+  assert.equal(eff.check([{ path: "x.ts", source: `import type { S5LogLike } from './snapshot.js'; function f(log: S5LogLike) { log.appendUnit(()=>[]); }` }]).length, 0);
+});
+
+test("XK-4: qualified Worker construction trips (T9#4)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: "const w = new globalThis.Worker('w.js');" }]).length > 0);
+});
+
 test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
   const intakeSrc = { path: "findings/intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
   const testSources = readdirSync(path.join(process.cwd(), "test")).filter((f) => f.endsWith(".test.ts")).map((f) => ({ path: f, source: readFileSync(path.join(process.cwd(), "test", f), "utf8") }));
