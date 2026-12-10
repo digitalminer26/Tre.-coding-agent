@@ -146,3 +146,19 @@ test("EA-2/EA-5: clock output validated (non-finite refuses typed); symbol optio
   const neg = new PartitionIngress({ now: () => "soon" as never });
   await assert.rejects(neg.ingest(streamOf([enc("{}")])), (e: unknown) => e instanceof TypeError && /non-finite/.test((e as Error).message));
 });
+
+test("FA-2: forged clock errors convert typed and never leak the slot (provenance by construction)", async () => {
+  const forged = new TypeError("partition ingress: the injected clock returned a non-finite value — refusing (slot released)");
+  const ing = new PartitionIngress({ maxConcurrent: 1, now: () => { throw forged; } });
+  await assert.rejects(
+    ing.ingest(streamOf([enc("{}")])),
+    (e: unknown) => e instanceof TypeError && e !== forged && /clock threw/.test((e as Error).message),
+    "FA-2: forged module-shaped clock error is converted, never passed through verbatim",
+  );
+  assert.equal(ing.inFlight, 0, "FA-2: slot released on the conversion path (no wedge)");
+  const msgBoom = Object.create(TypeError.prototype);
+  Object.defineProperty(msgBoom, "message", { get() { throw new Error("msg-boom"); } });
+  const ing2 = new PartitionIngress({ now: () => { throw msgBoom; } });
+  await assert.rejects(ing2.ingest(streamOf([enc("{}")])), (e: unknown) => e instanceof TypeError && /clock threw/.test((e as Error).message));
+  assert.equal(ing2.inFlight, 0);
+});

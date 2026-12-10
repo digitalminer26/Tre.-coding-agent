@@ -2250,5 +2250,29 @@ class, pinned:
   (escape-gate 22 tests at that HEAD; 26 post-EA pins). EA-1's
   length-trap pin uses a Proxy (array length is non-configurable).
 
-Suite targeted 33/33 (escape-gate + ingress). Full gate at
-commit. NEXT: cycle 4 (final) on this HEAD.
+Suite targeted 33/33 (escape-gate 24 + ingress 9 at that HEAD).
+Full gate at commit. NEXT: cycle 4 (final) on this HEAD.
+
+## Step-6 audit cycle 4 (2026-12-09, on `e2301ab`) — FA-1/FA-2 fixed; EA verified closed
+
+Final cycle of the 4-cycle plan. Worker (rc=0, complete verdict):
+EA-1..EA-6 verified closed; two MAJOR residuals + one docs MINOR,
+orchestrator-reproduced + fixed:
+
+- **FA-1**: scope-escape evidence interpolated the authorization
+  id bare — a digest-valid record with a hostile-toPrimitive id
+  raw-threw the foreign error out of the refuse path. Evidence
+  now formats via safeShow (the CA-4 helper, applied at the last
+  bare String() site).
+- **FA-2**: the EA-2 clock fix reintroduced the DA-4 shape — the
+  catch EXAMINED the thrown value (instanceof + message regex) to
+  decide provenance, so a forged module-shaped clock error passed
+  through verbatim AND leaked the concurrency slot (ingress wedged
+  at capacity). Flag-and-throw outside the guarded region now:
+  conversion is unconditional, slot released exactly once.
+- **FA-3 (docs)**: cycle-2/3 suite counts corrected (escape-gate
+  24 + ingress 9 = 33 at that HEAD).
+
+Suite: escape-gate 26/26, ingress 9/9 (targeted 35/35 with pins).
+Full gate at commit. **4-cycle audit complete.** NEXT: G5 step 7
+(`retention.ts`, GR-g/h) when the owner says go.

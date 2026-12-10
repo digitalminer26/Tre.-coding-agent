@@ -28,6 +28,7 @@ import {
   type GatedTipIdentity,
 } from "../src/partition/escape-gate.js";
 import { constructDispatchAuthorization } from "../src/partition/authorize.js";
+import { digestExcluding } from "../src/partition/canon.js";
 
 /** Conforming ULIDs (suite-local helper, same shape as the sibling suites). */
 const ulid = (seed: string): string =>
@@ -441,4 +442,21 @@ test("EA-3: minted parents are lowercase-normalized like every other oid field",
   const v = gateTaskDelta(gateArgs({ taskTipParents: ["A".repeat(40)] }));
   assert.equal(v.verdict, "pass");
   if (v.verdict === "pass") assert.deepEqual(v.identity.taskTipParents, ["a".repeat(40)]);
+});
+
+test("FA-1: hostile authorization id formats via safeShow (never raw coercion in evidence)", () => {
+  const hostileId = { [Symbol.toPrimitive]() { throw new Error("prim-boom-id"); } };
+  const rec = {
+    kind: "dispatch-authorization" as const, schema: "tre-supervisor/1", id: hostileId, ts: 100,
+    episodeId: "ep-1", snapshotId: "snap-1", groupIndex: 0, retainedFindings: ["f1"],
+    effectiveScope: ["src/a.ts"], scopeDigest: "",
+  } as never;
+  (rec as { scopeDigest: string }).scopeDigest = digestExcluding(rec as never, "scopeDigest");
+  const v = gateTaskDelta({
+    authorization: rec, taskId: TASK_A, taskBase: BASE, cycleBase: BASE, taskTip: TIP_A,
+    taskTipTree: TREE_A, taskTipParents: [BASE],
+    delta: fakeDelta({ [`${BASE}->${TIP_A}`]: [{ kind: "modify", path: "etc/passwd" }] }),
+  });
+  assert.equal(v.verdict, "refuse", "FA-1: hostile-id record refuses scope-escape verdict (no raw throw)");
+  if (v.verdict === "refuse") assert.ok(v.evidenceRef.includes("<unprintable>"), "evidence formats via safeShow");
 });

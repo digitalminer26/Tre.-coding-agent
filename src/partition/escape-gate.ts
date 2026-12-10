@@ -405,7 +405,7 @@ export function gateTaskDelta(args: {
       verdict: "refuse",
       reason: "scope-escape",
       paths: [...offending],
-      evidenceRef: `delta paths outside the governing authorization (auth ${authIdSnap}): ${offending.join(", ")}`,
+      evidenceRef: `delta paths outside the governing authorization (auth ${safeShow(authIdSnap)}): ${offending.join(", ")}`,
     };
   }
   return {

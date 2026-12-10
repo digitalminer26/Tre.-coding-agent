@@ -379,21 +379,26 @@ export class PartitionIngress {
     }
     this.#inFlight++;
     let started: number;
+    let clockBad = false;
+    let rawStart: unknown;
     try {
-      const rawStart = this.#now();
-      // EA-2: validate the clock OUTPUT — non-finite/non-number
-      // readings refuse typed here instead of poisoning deadline
-      // arithmetic downstream (NaN would silently disable expiry).
-      if (typeof rawStart !== "number" || !Number.isFinite(rawStart)) {
-        this.#inFlight--;
-        throw new TypeError("partition ingress: the injected clock returned a non-finite value — refusing (slot released)");
-      }
-      started = rawStart;
-    } catch (e) {
-      if (e instanceof TypeError && /non-finite/.test(e.message)) throw e;
+      rawStart = this.#now();
+    } catch {
+      // FA-2: convert UNCONDITIONALLY — never examine the caught
+      // value (a forged module-shaped error dies here like any
+      // other; provenance by construction, round-10 F1 doctrine).
       this.#inFlight--;
       throw new TypeError("partition ingress: the injected clock threw — refusing (slot released)");
     }
+    // EA-2 validation OUTSIDE the guarded region (flag-and-throw):
+    // a non-finite/non-number reading refuses typed here, slot
+    // released exactly once by this path.
+    if (typeof rawStart !== "number" || !Number.isFinite(rawStart)) clockBad = true;
+    if (clockBad) {
+      this.#inFlight--;
+      throw new TypeError("partition ingress: the injected clock returned a non-finite value — refusing (slot released)");
+    }
+    started = rawStart as number;
     try {
       // Deadline-enforcing producer view: each next() races the
       // remaining budget; expiry aborts via return() (the inner

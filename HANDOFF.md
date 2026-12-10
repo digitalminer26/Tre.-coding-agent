@@ -1,3 +1,21 @@
+## 2026-12-09 — step-6 audit cycle 4 (final): FA-1/FA-2 fixed — sequence complete
+
+Final cycle on `e2301ab` (complete worker verdict): EA fixes
+verified closed; two residuals fixed by class (docs/22 "Step-6
+audit cycle 4"):
+
+- **FA-1**: scope-escape evidence interpolated the authorization
+  id bare — hostile-toPrimitive id raw-threw out of the refuse
+  path. safeShow applied (last bare String() site).
+- **FA-2**: ingress clock catch examined foreign errors to decide
+  provenance (forged module-shaped error passed verbatim + slot
+  leaked — wedged ingress). Flag-and-throw outside the guarded
+  region; conversion unconditional, slot released exactly once.
+- **FA-3**: suite counts in docs corrected.
+
+Suites escape-gate 26/26, ingress 9/9 targeted. **4-cycle audit
+sequence complete.** NEXT: G5 step 7 (`retention.ts`, GR-g/h).
+
 ## 2026-12-09 — step-6 audit cycle 3: EA-1..EA-6 fixed (fencing completion)
 
 Fresh audit of `8835cdf` (complete verdict): DA fixes verified
