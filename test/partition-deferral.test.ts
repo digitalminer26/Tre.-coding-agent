@@ -706,6 +706,28 @@ test("TD-5: builders snapshot envelopes one-touch (E3#5)", () => {
   assert.equal(reads, 1, "envelope.schema read exactly once");
 });
 
+
+test("TE-1: builders stamp only snapshotted args (qwen3#1)", () => {
+  let calls = 0;
+  const args = {
+    envelope: { schema: "tre-supervisor/1", id: "e1", ts: 5, episodeId: EP },
+    submissionId: SUB, deferralOf: null, resetOfLoopId: null, windowCycle: 1, reason: "r",
+  } as Record<string, unknown>;
+  Object.defineProperty(args, "receiptId", { enumerable: true, get() { calls++; return calls === 1 ? RCPT : ""; } });
+  const rec = buildSubmissionDeferral(args as never);
+  assert.equal(rec.receiptId, RCPT, "stamped value is the screened snapshot");
+  assert.equal(calls, 1, "receiptId read exactly once");
+});
+
+test("TE-2: episode-less loop accepts no disposition in the fold (qwen3#2)", () => {
+  const fold = foldLoopDispositions({
+    loops: [{ id: "L", submissionId: SUB, chainTipId: "d3", limit: 4, receiptId: RCPT }],
+    dispositions: [disp({ loopRecordId: "L", decision: "waive-receipt", episodeId: "ep-OTHER" })],
+  });
+  assert.equal(fold.states[0]!.disposition, null, "foreign waiver never counts against an episode-less loop");
+  assert.equal(fold.refused.length, 1);
+});
+
 /* ============================ builders ============================ */
 
 test("builders: wire shapes are exact; loop record carries the cap limit", () => {

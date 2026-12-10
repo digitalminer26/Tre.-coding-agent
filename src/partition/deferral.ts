@@ -236,7 +236,10 @@ function snapshotEntry(raw: unknown): EntrySnap | null {
     const part = snapField(winRaw, "partitionId");
     if (typeof cyc === "number" && Number.isInteger(cyc) && cyc >= 0 && part === null) {
       windowCycle = cyc;
-    } else if (winRaw !== null && typeof winRaw === "object") {
+    } else {
+      // Non-object non-null windowOf ("x", 42) is malformed data,
+      // not an absent window (cycle-3 qwen TE-3): consumers must
+      // see malformed, never a silent null.
       windowMalformed = true;
     }
   }
@@ -1146,24 +1149,30 @@ export function buildSubmissionDeferral(args: BuildDeferralArgs): SubmissionDefe
   demand(typeof envTs === "number" && Number.isInteger(envTs) && envTs >= 0, "envelope.ts must be a nonnegative integer");
   demand(isUsableEpisode(envEp as string), "envelope.episodeId must be a non-blank string");
   demand(isUsableId(envId), "envelope.id must be a non-blank string");
-  demand(isUsableId(args?.receiptId), "receiptId must be a non-blank string");
-  demand(isUsableId(args?.submissionId), "submissionId must be a non-blank string");
-  demand(args?.deferralOf === null || isUsableId(args?.deferralOf), "deferralOf must be null or a non-blank string");
-  demand(args?.resetOfLoopId === null || isUsableId(args?.resetOfLoopId), "resetOfLoopId must be null or a non-blank string");
-  demand(typeof args?.windowCycle === "number" && Number.isInteger(args.windowCycle) && args.windowCycle >= 0, "windowCycle must be a nonnegative integer");
-  demand(typeof args?.reason === "string", "reason must be a string");
+  const bReceiptId = snapField(args, "receiptId");
+  const bSubmissionId = snapField(args, "submissionId");
+  const bDeferralOf = snapField(args, "deferralOf");
+  const bResetOf = snapField(args, "resetOfLoopId");
+  const bWindowCycle = snapField(args, "windowCycle");
+  const bReason = snapField(args, "reason");
+  demand(isUsableId(bReceiptId), "receiptId must be a non-blank string");
+  demand(isUsableId(bSubmissionId), "submissionId must be a non-blank string");
+  demand(bDeferralOf === null || isUsableId(bDeferralOf), "deferralOf must be null or a non-blank string");
+  demand(bResetOf === null || isUsableId(bResetOf), "resetOfLoopId must be null or a non-blank string");
+  demand(typeof bWindowCycle === "number" && Number.isInteger(bWindowCycle) && bWindowCycle >= 0, "windowCycle must be a nonnegative integer");
+  demand(typeof bReason === "string", "reason must be a string");
   return {
     kind: "submission-deferral",
     schema: envSchema as SubmissionDeferralRecord["schema"],
     id: envId as string,
     ts: envTs as number,
     episodeId: envEp as string,
-    receiptId: args.receiptId,
-    submissionId: args.submissionId,
-    deferralOf: args.deferralOf,
-    resetOfLoopId: args.resetOfLoopId,
-    windowOf: { cycle: args.windowCycle, partitionId: null },
-    reason: args.reason,
+    receiptId: bReceiptId as string,
+    submissionId: bSubmissionId as string,
+    deferralOf: bDeferralOf as string | null,
+    resetOfLoopId: bResetOf as string | null,
+    windowOf: { cycle: bWindowCycle as number, partitionId: null },
+    reason: bReason as string,
   };
 }
 
@@ -1186,11 +1195,14 @@ export function buildDeferralLoopRecord(args: {
   const envEp = snapField(args?.envelope, "episodeId");
   const envId = snapField(args?.envelope, "id");
   const lim = snapField(args, "limit");
+  const bSubmissionId = snapField(args, "submissionId");
+  const bChainTipId = snapField(args, "chainTipId");
+  const bReceiptId = snapField(args, "receiptId");
   if (typeof envSchema !== "string" || envSchema === ""
     || typeof envTs !== "number" || !Number.isInteger(envTs) || envTs < 0
     || !isUsableEpisode(envEp as string)
-    || !isUsableId(envId) || !isUsableId(args?.submissionId) || !isUsableId(args?.chainTipId)
-    || !isUsableId(args?.receiptId) || typeof lim !== "number" || !Number.isInteger(lim) || lim < 1) {
+    || !isUsableId(envId) || !isUsableId(bSubmissionId) || !isUsableId(bChainTipId)
+    || !isUsableId(bReceiptId) || typeof lim !== "number" || !Number.isInteger(lim) || lim < 1) {
     throw new RetentionFrameworkError("loop record args are malformed (ids non-blank, limit a positive integer)");
   }
   return {
@@ -1199,10 +1211,10 @@ export function buildDeferralLoopRecord(args: {
     id: envId as string,
     ts: envTs as number,
     episodeId: envEp as string,
-    submissionId: args.submissionId,
-    chainTipId: args.chainTipId,
+    submissionId: bSubmissionId as string,
+    chainTipId: bChainTipId as string,
     limit: lim as number,
-    receiptId: args.receiptId,
+    receiptId: bReceiptId as string,
   };
 }
 
@@ -1303,7 +1315,11 @@ export function foldLoopDispositions(args: {
       const d = dispSnaps[i]!;
       if (!d.shape.ok || seenLoops.has(d.loopRecordId)) continue;
       const loopEp = loopEpisodeOf(d.loopRecordId);
-      if (loopEp !== null && loopEp !== undefined && d.episodeId !== loopEp) continue;
+      // Loop episode ABSENT (null) fails closed too (cycle-3
+      // TE-3): an unbound loop accepts no disposition — the
+      // episode pairing is part of the binding, not optional.
+      if (loopEp === undefined) continue;
+      if (loopEp === null || d.episodeId !== loopEp) continue;
       seenLoops.add(d.loopRecordId);
       validIdx.add(i);
     }

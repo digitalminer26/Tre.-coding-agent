@@ -2680,3 +2680,11 @@ window binding adjudicated to the wire's available fields
 (concrete window + strictly-later + episode-bound grant);
 receiptWindowCycle remains the caller's supplied fact with
 head-window fallback (TA-7). Pins TD-1..TD-5. Suite 106/106.
+
+## Step-8 audit cycle 3 (addendum, qwen-resumed) — TE fixes
+
+Builder args snapshotted one-touch (envelope was the only
+screened-once carrier); fold episode binding fails closed when
+the loop's episode is absent; non-object windowOf snapshots as
+malformed (never silent null — note ranges stay fail-closed via
+blocksClean). Pins TE-1/TE-2. Suite 108/108.
