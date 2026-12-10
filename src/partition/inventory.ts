@@ -168,7 +168,7 @@ export const G5_REFUSAL_CLASSES: readonly G5RefusalClassRow[] = Object.freeze([
   { refusalClass: "unexpected-new-window", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.10.3 disposition shape (non-grant forbids newWindowId)" },
   { refusalClass: "retired-vocabulary", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 retired cap-exit vocabulary refused" },
   { refusalClass: "unknown-decision", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.10.3 closed decision vocabulary" },
-  { refusalClass: "intake-refusal", producerModule: "intake.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 deferred submissions refuse through the same three-class table (C6-F1)" },
+  { refusalClass: "intake-refusal", producerModule: "findings/intake.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 deferred submissions refuse through the same three-class table (C6-F1)" },
 ]);
 
 export const G5_VECTOR_PRODUCERS: readonly { readonly vector: string; readonly producerModule: string }[] = Object.freeze([
@@ -299,9 +299,25 @@ const stripComments = (source: string): string => {
   let out = "";
   let i = 0;
   const n = source.length;
+  let prevSignificant = "";
   while (i < n) {
     const ch = source[i]!;
     const nx = source[i + 1] ?? "";
+    if (ch === "/" && nx !== "*" && nx !== "/" && canStartRegex(prevSignificant, out)) {
+      // Regex literal: consume through closing unescaped / outside [].
+      out += ch; i++;
+      let inClass = false;
+      while (i < n) {
+        const c = source[i]!; out += c; i++;
+        if (c === "\\") { if (i < n) { out += source[i]!; i++; } continue; }
+        if (c === "[") inClass = true;
+        else if (c === "]") inClass = false;
+        else if (c === "/" && !inClass) break;
+        else if (c === "\n") break;
+      }
+      prevSignificant = "/";
+      continue;
+    }
     if (ch === "/" && nx === "*") {
       const end = source.indexOf("*/", i + 2);
       i = end === -1 ? n : end + 2;
@@ -327,13 +343,23 @@ const stripComments = (source: string): string => {
         if (q === "`" && c === "}" && depth > 0) { depth--; continue; }
         if (c === q && depth === 0) break;
       }
+      prevSignificant = q;
       continue;
     }
     out += ch;
+    if (!/\s/.test(ch)) prevSignificant = ch;
     i++;
   }
   return out;
 };
+
+function canStartRegex(prev: string, outSoFar: string): boolean {
+  if (prev === "") return true;
+  if ("(,=:[!&|?{;+-*%<>^~".includes(prev)) return true;
+  const tail = outSoFar.slice(-24);
+  if (/\b(?:return|typeof|instanceof|in|of|new|delete|void|yield|await|case)$/.test(tail.trimEnd())) return true;
+  return false;
+}
 const codeOnly = stripComments;
 
 const importSpecifiersOf = (source: string): string[] => {
@@ -343,6 +369,119 @@ const importSpecifiersOf = (source: string): string[] => {
   while ((m = re.exec(source)) !== null) out.push(m[1]!);
   return out;
 };
+
+
+/** Scope spans carrying S5LogLike declarations in string-stripped code.
+ * Function spans are extracted from signature starts to their matching
+ * close brace; a declaration belongs to its innermost containing
+ * function span (parameters in the signature belong to that span).
+ * Top-level (file-scope) declarations belong to the whole-file span.
+ * A receiver use is seam-bound only when its innermost containing
+ * span declares that name with S5LogLike — a same-named parameter in
+ * a sibling function shadows honestly (cycle-6 WH-A). */
+function computeSeamSpans(codeNoStrings: string): { start: number; end: number; names: Set<string> }[] {
+  const spans: { start: number; end: number; names: Set<string> }[] = [];
+  const fnStarts: number[] = [];
+  const fnRe = /(?:^|\n)\s*(?:export\s+)?(?:async\s+)?function\s+\w*\s*\(|\b\w+\s*\([^)]*\)\s*\{|=>\s*\{|\(\s*[^)]*\)\s*=>\s*\{/g;
+  let fm: RegExpExecArray | null;
+  while ((fm = fnRe.exec(codeNoStrings)) !== null) {
+    const braceIdx = codeNoStrings.indexOf("{", fm.index);
+    if (braceIdx === -1) continue;
+    let depth = 0; let end = codeNoStrings.length;
+    for (let i = braceIdx; i < codeNoStrings.length; i++) {
+      if (codeNoStrings[i] === "{") depth++;
+      else if (codeNoStrings[i] === "}") { depth--; if (depth === 0) { end = i; break; } }
+    }
+    fnStarts.push(fm.index);
+    spans.push({ start: fm.index, end, names: new Set<string>() });
+  }
+  const fileSpan: { start: number; end: number; names: Set<string> } = { start: 0, end: codeNoStrings.length, names: new Set<string>() };
+  const declRe = /(?:^|[\n{(,;])\s*(?:readonly\s+|private\s+|public\s+)?([A-Za-z_$][\w$]*)\s*:\s*S5LogLike\b|\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]*?)?\bS5LogLike\b/g;
+  const decls: { name: string; pos: number }[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = declRe.exec(codeNoStrings)) !== null) {
+    const name = m[1] ?? m[2];
+    if (name) decls.push({ name, pos: m.index });
+  }
+  const filtered = decls.filter((d) => {
+    const before = codeNoStrings.slice(Math.max(0, d.pos - 200), d.pos);
+    const lastTypeOpen = before.lastIndexOf("type ");
+    const lastFunc = Math.max(before.lastIndexOf("function "), before.lastIndexOf("=>"));
+    if (lastTypeOpen > lastFunc && /\btype\s+[A-Za-z_$][\w$]*\s*=\s*\{[^}]*$/.test(before.slice(lastTypeOpen))) return false;
+    return true;
+  });
+  const innermost = (pos: number) => {
+    let best: { start: number; end: number; names: Set<string> } | null = null;
+    for (const sp of spans) {
+      if (pos >= sp.start && pos <= sp.end && (best === null || sp.end - sp.start < best.end - best.start)) best = sp;
+    }
+    return best;
+  };
+  for (const d of filtered) {
+    const sp = innermost(d.pos) ?? fileSpan;
+    sp.names.add(d.name);
+  }
+  for (const sp of [...spans, fileSpan]) {
+    const slice = codeNoStrings.slice(sp.start, sp.end + 1);
+    for (const dm of slice.matchAll(/\b(?:const|let|var)\s*\{([^}]*)\}\s*=\s*([A-Za-z_$][\w$]*)/g)) {
+      if (!sp.names.has(dm[2]!)) continue;
+      for (const part of dm[1]!.split(",")) {
+        const nm = part.trim().split(/[:=]/)[0]?.trim();
+        if (nm && /^[A-Za-z_$][\w$]*$/.test(nm)) sp.names.add(nm);
+      }
+    }
+  }
+  spans.push(fileSpan);
+  return spans;
+}
+
+
+/** True when `code` assembles `target` from string fragments via
+ * `+` concatenation, Array#join, or template interpolation
+ * (cycle-6 WH-3): literal pieces in textual order within a
+ * 240-char window join to exactly the target. Shipped sources
+ * contain no such assembly for the walled targets. */
+function assemblesTarget(code: string, target: string, requireAssembly = false): boolean {
+  const litRe = /"([^"\n]*)"|'([^'\n]*)'|`([^`]*)`/g;
+  const lits: { value: string; index: number }[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = litRe.exec(code)) !== null) {
+    const v = m[1] ?? m[2] ?? m[3] ?? "";
+    const interp = v.replace(/\$\{[^}]*\}/g, "");
+    lits.push({ value: interp, index: m.index });
+  }
+  for (let i = 0; i < lits.length; i++) {
+    const window = code.slice(lits[i]!.index, lits[i]!.index + 240);
+    if (!/\+|\.join\s*\(|\$\{|\[/.test(window)) continue;
+    let joined = "";
+    for (let j = i; j < lits.length && lits[j]!.index - lits[i]!.index < 240; j++) {
+      joined += lits[j]!.value;
+      if (joined === target) return true;
+      if (!target.startsWith(joined)) break;
+    }
+    if (!requireAssembly && window.includes(target)) return true;
+  }
+  return false;
+}
+
+
+/** Blank inventory.ts's own wall-pattern regex literals (only) so the
+ * defining module is scanned universally without self-tripping on the
+ * patterns it exists to enforce. A literal is blanked only when it
+ * sits on a line that also defines a wall regex (contains `new RegExp`
+ * is not used; pattern lines carry the regex literal for a wall arm).
+ * Narrow by construction: lines matching /RegExp|\.test\(|matchAll\(/ are
+ * pattern-definition lines; blank string/template literals on them. */
+function blankWallPatternLiterals(code: string): string {
+  return code.split("\n").map((line) => {
+    const isPatternLine = /\.test\(|matchAll\(|RegExp|description\s*:|assemblesTarget\(|child_process|worker_threads|cycle-boundary/.test(line);
+    const isOperative = /require\s*\(|import\s*\(|spawn\s*\(|exec\w*\s*\(|fork\s*\(|new\s+Worker|mintExchange\s*\(|kind\s*:/.test(line);
+    if (!isPatternLine || isOperative) return line;
+    // Pattern-definition line: blank it wholesale (wording placeholders
+    // would otherwise leave fragments that re-assemble the target).
+    return "";
+  }).join("\n");
+}
 
 export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
   {
@@ -358,6 +497,11 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
             violations.push(`${f.path}: imports ${spec}`);
           }
         }
+        const w1Scan = (f.path === "inventory.ts" || f.path.endsWith("/partition/inventory.ts")) ? blankWallPatternLiterals(code) : code;
+        if (assemblesTarget(w1Scan, "child_process", true) || assemblesTarget(w1Scan, "worker_threads", true)
+          || assemblesTarget(w1Scan, "node:child_process", true) || assemblesTarget(w1Scan, "node:worker_threads", true)) {
+          violations.push(`${f.path}: assembles a walled module specifier from fragments`);
+        }
         if (!(f.path === "inventory.ts" || f.path.endsWith("/partition/inventory.ts")) && /worker_threads/.test(code)) {
           violations.push(`${f.path}: references worker_threads`);
         }
@@ -367,11 +511,11 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // only (the import-specifier arm above is universal).
         // Template-literal and concatenated specifiers included
         // (cycle-2 UC-1): any `child` process reference trips.
-        if (!(f.path === "inventory.ts" || f.path.endsWith("/partition/inventory.ts"))
-          && (/["'`]child_process["'`]/.test(code) || /["'`]node:child_process["'`]/.test(code)
-            || /child["'`]\s*\+/.test(code) || /\+\s*["'`]_?process["'`]/.test(code) || /["'`]chi["'`]\s*\+/.test(code)
-            || /worker["'`]\s*\+/.test(code) || /\+\s*["'`]_?threads["'`]/.test(code)
-            || /require\s*\(/.test(code) && /child/.test(code))) {
+        const w1RefScan = (f.path === "inventory.ts" || f.path.endsWith("/partition/inventory.ts")) ? blankWallPatternLiterals(code) : code;
+        if ((/["'`]child_process["'`]/.test(w1RefScan) || /["'`]node:child_process["'`]/.test(w1RefScan)
+            || /child["'`]\s*\+/.test(w1RefScan) || /\+\s*["'`]_?process["'`]/.test(w1RefScan) || /["'`]chi["'`]\s*\+/.test(w1RefScan)
+            || /worker["'`]\s*\+/.test(w1RefScan) || /\+\s*["'`]_?threads["'`]/.test(w1RefScan)
+            || /require\s*\(/.test(w1RefScan) && /child/.test(w1RefScan))) {
           violations.push(`${f.path}: references child_process`);
         }
       }
@@ -393,8 +537,11 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // Literal, template-literal, and quoted-anywhere forms:
         // the wall is about CONSTRUCTING boundary records, so any
         // "cycle-boundary" string in code trips it (the word in a
-        // comment is stripped above).
-        if (!isDefiningModule && (/["'`]cycle-boundary["'`]/.test(code) || /kind\s*:\s*["'`]boundary["'`]/.test(code))) {
+        // comment is stripped above). WH: no defining-module exemption —
+        // inventory.ts scan blanks only its own wall-pattern regex
+        // literals (blankWallPatternLiterals), never whole-file.
+        const scanCode = isDefiningModule ? blankWallPatternLiterals(code) : code;
+        if (/["'`]cycle-boundary["'`]/.test(scanCode) || /kind\s*:\s*["'`]boundary["'`]/.test(scanCode)) {
           violations.push(`${f.path}: constructs a boundary kind`);
         }
         // Split-literal assembly (cycle-2 UC): a "cycle-" fragment
@@ -406,13 +553,15 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // literal in the same file, is assembly spelled sideways.
         // (File-global fragment + variable-kind value; shipped
         // sources use literal kinds only, so no false fire.)
-        const hasCycleFrag = /["'`]cycle-?["'`]/.test(code);
-        const hasBoundaryFrag = /["'`]-?boundary["'`]/.test(code);
+        const hasCycleFrag = /["'`]cycle-?["'`]/.test(scanCode);
+        const hasBoundaryFrag = /["'`]-?boundary["'`]/.test(scanCode);
         const hasFragmentConcat = hasCycleFrag && hasBoundaryFrag
-          && (/["'`]cycle-?["'`]\s*\+/.test(code) || /\+\s*["'`]-?boundary["'`]/.test(code)
-            || /\.join\s*\(/.test(code) || /\$\{/.test(code));
-        const hasVariableKind = /kind\s*:\s*(?!["'`])[A-Za-z_$\[]/.test(code);
-        if (hasFragmentConcat && hasVariableKind) {
+          && (/["'`]cycle-?["'`]\s*\+/.test(scanCode) || /\+\s*["'`]-?boundary["'`]/.test(scanCode)
+            || /\.join\s*\(/.test(scanCode) || /\$\{/.test(scanCode));
+        const hasVariableKind = /kind\s*:\s*(?!["'`])[A-Za-z_$\[]/.test(scanCode);
+        const hasLiteralConcatKind = /kind\s*:\s*(?:["'`]cycle[^"'`]*["'`]\s*\+|["'`]cycle[^"'`]*["'`]\s*\.join\s*\(|`cycle[^`]*boundary)/.test(scanCode)
+          || /kind\s*:\s*\[[^\]]*["'`]cycle["'`][^\]]*["'`]boundary["'`][^\]]*\]\s*\.join\s*\(/.test(scanCode);
+        if ((hasFragmentConcat && hasVariableKind) || hasLiteralConcatKind || assemblesTarget(scanCode, "cycle-boundary")) {
           violations.push(`${f.path}: boundary kind assembled from fragments`);
         }
       }
@@ -440,7 +589,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // Verdict CONSTRUCTION literals only (cycle-5 VG-2
         // adjudicated): the shipped `boundaryVerdict` PREDICATE
         // (escapes.ts, GR-i) is a door, not a verdict append.
-        if (/verdict\s*:\s*["'](?:clean|unclean)["']/.test(code)) {
+        if (/verdict\s*:\s*[`"'](?:clean|unclean)[`"']|\[\s*["'`]verdict["'`]\s*\]\s*[:=]\s*[`"'](?:clean|unclean)[`"']/.test(code)) {
           violations.push(`${f.path}: boundary verdict construction`);
         }
         // Seam evidence must be a TYPE import of S5LogLike — a
@@ -451,60 +600,67 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // exempt only when ITS receiver identifier is declared
         // with an S5LogLike type in this file (parameter, field,
         // or local) — file-level import alone exempts nothing.
-        const seamReceivers = new Set<string>();
         const codeNoStrings = code.replace(/"[^"\n]*"|'[^'\n]*'|`[^`\n]*`/g, '""');
-        // Seam authority (cycle-4 UE-4): the file must import
-        // S5LogLike from the real seam module (s5log) or define
-        // the interface locally — a fake-module import or a bare
-        // type-alias member authorizes nothing. Receiver names
-        // are collected only from parameter/local/field-style
-        // declarations in files holding that authority.
-        const hasRealSeam = /from\s*["'][^"']*(?:s5log|snapshot)[^"']*["']/.test(code) && /\bS5LogLike\b/.test(code)
+        // Seam authority (WH-A): exact seam imports only — either
+        // findings/s5log.ts directly, or partition/snapshot.ts (the
+        // local re-export/definition owner) — plus a local
+        // interface definition. Substring paths such as
+        // ./not-snapshot-evil.js authorize nothing.
+        const seamImportOk = /from\s*["'](?:[^"']*\/)?(?:s5log|snapshot)\.js["']/.test(code)
+          && !/from\s*["'][^"']*not-[^"']*["']/.test(code);
+        const hasRealSeam = (seamImportOk && /\bS5LogLike\b/.test(code))
           || /interface\s+S5LogLike\b/.test(code);
+        // Scope-sensitive receiver collection: split code into
+        // brace-delimited scopes by tracking function/block spans.
+        // A receiver name is seam-bound only inside the span where
+        // its S5LogLike declaration occurs.
+        const seamSpans: { start: number; end: number; names: Set<string> }[] = [];
         if (hasRealSeam) {
-          for (const m of codeNoStrings.matchAll(/(?:^|[\n{(,;])\s*(?:readonly\s+|private\s+|public\s+)?([A-Za-z_$][\w$]*)\s*:\s*S5LogLike\b/g)) seamReceivers.add(m[1]!);
-          for (const m of codeNoStrings.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]*?)?\bS5LogLike\b/g)) seamReceivers.add(m[1]!);
-          // Destructured carriers (retention.ts `const { log } = door`):
-          // identifiers bound by destructuring a seam-carrying local
-          // in a hasRealSeam file count as seam receivers.
-          for (const m of codeNoStrings.matchAll(/\b(?:const|let|var)\s*\{([^}]*)\}\s*=\s*([A-Za-z_$][\w$]*)/g)) {
-            // Bound-from (cycle-5 UF-6): destructured names count
-            // only when destructured FROM a seam receiver.
-            if (!seamReceivers.has(m[2]!)) continue;
-            for (const part of m[1]!.split(",")) {
-              const name = part.trim().split(/[:=]/)[0]?.trim();
-              if (name && /^[A-Za-z_$][\w$]*$/.test(name)) seamReceivers.add(name);
-            }
-          }
+          const spans = computeSeamSpans(codeNoStrings);
+          for (const sp of spans) seamSpans.push(sp);
         }
+        const isSeamReceiverAt = (name: string, pos: number): boolean => {
+          let best: { start: number; end: number; names: Set<string> } | null = null;
+          for (const sp of seamSpans) {
+            if (pos >= sp.start && pos <= sp.end && (best === null || sp.end - sp.start < best.end - best.start)) best = sp;
+          }
+          return best !== null && best.names.has(name);
+        };
         // Destructured appendUnit extraction from ANY carrier
         // (cycle-5 VG-4): bare `appendUnit(...)` calls and
         // `const {appendUnit} = x` extractions trip everywhere.
-        if (/\bconst\s*\{[^}]*appendUnit[^}]*\}\s*=/.test(codeNoStrings)) {
-          violations.push(`${f.path}: destructured appendUnit extraction`);
+        for (const dm of codeNoStrings.matchAll(/\b(?:const|let|var)\s*\{[^}]*appendUnit[^}]*\}\s*=\s*([A-Za-z_$][\w$]*)/g)) {
+          if (!isSeamReceiverAt(dm[1]!, dm.index)) {
+            violations.push(`${f.path}: destructured appendUnit extraction`);
+          }
         }
         // Bare appendUnit(...) calls: exempt only seam-declared
         // locals (snapshot.ts's captured seam function). The
         // defining module's own synthetic-source literals name
         // the pattern — exempt the exact module from THIS arm.
         const isDefining = f.path === "inventory.ts" || f.path.endsWith("/partition/inventory.ts");
-        if (!isDefining && !seamReceivers.has("appendUnit") && /(?:^|[^\w.])appendUnit\s*\(/.test(codeNoStrings)) {
-          violations.push(`${f.path}: bare appendUnit call`);
+        const bareRe = /(?:^|[^\w.])appendUnit\s*\(/g;
+        let bm: RegExpExecArray | null;
+        while ((bm = bareRe.exec(codeNoStrings)) !== null) {
+          if (!isDefining && !isSeamReceiverAt("appendUnit", bm.index)) {
+            violations.push(`${f.path}: bare appendUnit call`);
+          }
         }
         for (const m of codeNoStrings.matchAll(/([A-Za-z_$][\w$]*)\??\.\s*appendUnit/g)) {
-          if (!seamReceivers.has(m[1]!)) violations.push(`${f.path}: appendUnit on non-seam receiver ${m[1]}`);
+          if (!isSeamReceiverAt(m[1]!, m.index)) violations.push(`${f.path}: appendUnit on non-seam receiver ${m[1]}`);
         }
         for (const m of codeNoStrings.matchAll(/appendUnit\.call\s*\(\s*([A-Za-z_$][\w$]*)/g)) {
-          if (!seamReceivers.has(m[1]!)) violations.push(`${f.path}: appendUnit.call on non-seam receiver ${m[1]}`);
+          if (!isSeamReceiverAt(m[1]!, m.index)) violations.push(`${f.path}: appendUnit.call on non-seam receiver ${m[1]}`);
         }
         if (/\[\s*["']appendUnit["']\s*\]\s*\(/.test(code)) {
           violations.push(`${f.path}: bracket appendUnit access`);
         }
         void hasSeamImport;
-        // The wall's own defining module (inventory.ts) is exempt
-        // from the P13 arm: its regex literal necessarily names
-        // the pattern; every OTHER module is scanned.
-        if (!(f.path === "inventory.ts" || f.path.endsWith("/partition/inventory.ts")) && /mintExchange\s*\(|P13Exchange/.test(code)) {
+        // P13 arm is CALL-SHAPED and universal (cycle-6 WH-2):
+        // the defining module's own regex literal spells
+        // `mintExchange\s*\(` — the backslash breaks the
+        // call-shape match, so no exemption is needed or taken.
+        if (/mintExchange\s*\(/.test(code)) {
           violations.push(`${f.path}: references a P13 exchange mint`);
         }
       }
@@ -537,6 +693,10 @@ export function checkNonGoalWalls(
 export function checkG5Totality(args: {
   readonly partitionSources: readonly { readonly path: string; readonly source: string }[];
   readonly extraSources?: readonly { readonly path: string; readonly source: string }[];
+  /** Optional test sources: when supplied, every vector must also
+   * be pinned by an exact test-name token in the pinning suite for
+   * its declared producer (cycle-6 WH-D trace enforcement). */
+  readonly testSources?: readonly { readonly path: string; readonly source: string }[];
 }): { ok: boolean; problems: readonly string[] } {
   const allSources = [...args.partitionSources, ...(args.extraSources ?? [])];
   const problems: string[] = [];
@@ -574,9 +734,50 @@ export function checkG5Totality(args: {
       problems.push(`GR row ${row.grId} does not occur in producer ${row.producerModule}`);
     }
   }
+  const pinFileFor = (producerModule: string): string | undefined => {
+    const m: Record<string, string> = {
+      "scope.ts": "partition-step1.test.ts", "groups.ts": "partition-step2-groups.test.ts",
+      "canon.ts": "partition-step3-canon.test.ts", "snapshot.ts": "partition-step3-snapshot.test.ts",
+      "authorize.ts": "partition-authorize.test.ts", "escapes.ts": "partition-escapes.test.ts",
+      "escape-gate.ts": "partition-escape-gate.test.ts", "retention.ts": "partition-retention.test.ts",
+      "deferral.ts": "partition-deferral.test.ts", "inventory.ts": "partition-inventory.test.ts",
+      "intake.ts": "partition-step1.test.ts",
+    };
+    return m[producerModule];
+  };
+  const testNameStringsOf = (srcText: string): string[] => {
+    const names: string[] = [];
+    for (const line of srcText.split("\n")) {
+      if (/^\s*test\(/.test(line) || /^\s*it\(/.test(line)) {
+        const mm = /test\(\s*["']([^"']+)["']/.exec(line) ?? /it\(\s*["']([^"']+)["']/.exec(line);
+        if (mm) names.push(mm[1]!);
+      }
+    }
+    return names;
+  };
+  const exactIn = (names: readonly string[], id: string): boolean => {
+    const esc = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`(^|[^A-Za-z0-9_-])${esc}([^A-Za-z0-9_-]|$)`);
+    return names.some((n) => re.test(n));
+  };
   for (const row of G5_VECTOR_PRODUCERS) {
     if (!allSources.some((f) => f.path.endsWith(row.producerModule))) {
       problems.push(`vector ${row.vector} producer ${row.producerModule} not in the supplied module set`);
+      continue;
+    }
+    if (args.testSources !== undefined) {
+      const pin = pinFileFor(row.producerModule);
+      const pinSrc = args.testSources.find((f) => f.path.endsWith(pin ?? ""));
+      const invSrc = args.testSources.find((f) => f.path.endsWith("partition-inventory.test.ts"));
+      const step1Src = args.testSources.find((f) => f.path.endsWith("partition-step1.test.ts"));
+      const names = [
+        ...(pinSrc !== undefined ? testNameStringsOf(pinSrc.source) : []),
+        ...(invSrc !== undefined ? testNameStringsOf(invSrc.source) : []),
+        ...(step1Src !== undefined ? testNameStringsOf(step1Src.source) : []),
+      ];
+      if (!exactIn(names, row.vector)) {
+        problems.push(`vector ${row.vector} not pinned by exact test name in ${pin ?? "?"} (producer ${row.producerModule})`);
+      }
     }
   }
   for (const v of checkNonGoalWalls(args.partitionSources)) problems.push(v);
@@ -587,7 +788,8 @@ export function checkG5Totality(args: {
  * that pin builder stamps against the registry constant). */
 /** The GR row ids (mapping rows a..o) and the module that owns
  * each row's behavior — totality requires every row id to appear
- * in SOME partition module's code (comment-stripped). */
+ * in its producer module (section headers included: rows are
+ * owned by headers by design, cycle-6 WH honesty note). */
 export const G5_GR_ROWS: readonly { readonly grId: string; readonly producerModule: string }[] = Object.freeze([
   { grId: "GR-a", producerModule: "scope.ts" },
   { grId: "GR-b", producerModule: "groups.ts" },

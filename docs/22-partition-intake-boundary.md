@@ -2867,3 +2867,24 @@ split joint + join/template assembly with variable-or-join kind
 values; seam destructure requires bound-from seam carrier;
 bare/destructured appendUnit trips outside seam declarations.
 Pins VG-1/VG-2. Suite 27/27.
+
+## Step-9 audit cycle 6 (2026-12-09) — WH close-out fixes
+
+Seam authority: exact `/s5log.js|/snapshot.js` import tails only
+(substring fake modules authorize nothing); receivers are
+scope-span-bound (innermost containing span wins — same-name
+shadow parameters no longer exempt). Defining module: operative
+arms (spawn/merge/verdict/P13/boundary-literal) are universal;
+only self-naming pattern literals are blanked on pattern lines.
+Fragment assembly: assembled-target detection covers any split
+joint, join, and template interpolation. Selfcheck: structural
+producer-table membership (parsed rows, not substrings anywhere),
+pinning-suite exact-name enforcement, reformat-tolerant scoped
+derivation. Totality: optional testSources enforce the
+producer→pinning-suite trace; producer renaming fails.
+Accepted residuals (documented): vector-string-in-producer
+census is table-level trace, not code occurrence (vectors name
+tests, not code strings); regex walls remain heuristics against
+arbitrary obfuscation; reset-grant newWindowId has no wire field
+on the head to bind against. Pins WH-1..WH-6. Suite 33/33
+inventory; selfcheck PASS (15 rows, 98 vectors).

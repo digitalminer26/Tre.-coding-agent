@@ -114,20 +114,70 @@ for (const id of [...grIds].sort()) {
   const rowPinned = [...vectorIds].some((v) => v.startsWith(`gr-${letter}-`) && testNames.includes(v));
   if (!rowPinned) gaps.push(`${id}(test-name)`);
 }
+// Parse the producer table from inventory.ts CODE (comment-stripped):
+// membership is structural (a row object), never a substring anywhere.
+const tableText = inventoryCodeText;
+const tableRows = new Map();
+for (const m of tableText.matchAll(/\{\s*vector:\s*"([^"]+)"\s*,\s*producerModule:\s*"([^"]+)"\s*\}/g)) {
+  tableRows.set(m[1], m[2]);
+}
+// Producer-module -> pinning test file convention (the suite that
+// exercises that module's vectors by name).
+const TEST_BY_PRODUCER = {
+  "scope.ts": "partition-step1.test.ts",
+  "groups.ts": "partition-step2-groups.test.ts",
+  "canon.ts": "partition-step3-canon.test.ts",
+  "snapshot.ts": "partition-step3-snapshot.test.ts",
+  "authorize.ts": "partition-authorize.test.ts",
+  "escapes.ts": "partition-escapes.test.ts",
+  "escape-gate.ts": "partition-escape-gate.test.ts",
+  "retention.ts": "partition-retention.test.ts",
+  "deferral.ts": "partition-deferral.test.ts",
+  "inventory.ts": "partition-inventory.test.ts",
+  "intake.ts": "partition-step1.test.ts",
+};
+const testNamesByFile = {};
+try {
+  for (const f of readdirSync(testDir)) {
+    if (!f.endsWith(".test.ts")) continue;
+    const text = readFileSync(join(testDir, f), "utf8");
+    const names = [];
+    for (const line of text.split("\n")) {
+      if (/^\s*test\(/.test(line) || /^\s*it\(/.test(line)) {
+        const mm = /test\(\s*["']([^"']+)["']/.exec(line) ?? /it\(\s*["']([^"']+)["']/.exec(line);
+        if (mm) names.push(mm[1]);
+      }
+    }
+    testNamesByFile[f] = names;
+  }
+} catch { /* testNamesByFile stays partial; gaps below fail closed */ }
 for (const id of [...vectorIds].sort()) {
-  // Independent requirements (cycle-1 UA-6): (a) the vector is
-  // tabled in inventory.ts's G5_VECTOR_PRODUCERS (code-level
-  // trace to its producing module), AND (b) pinned in a test
-  // name. Comment-only presence in an unrelated file is a gap.
-  // Producer-table arm scoped to inventory.ts CODE (cycle-4 UE-6):
-  // the table lives there; a lookalike string in any other module
-  // satisfies nothing.
-  if (!inventoryCodeText.includes(`vector: "${id}"`)) gaps.push(`${id}(src-table)`);
-  // Exact-name arm (cycle-3 UD-3): the id must be a delimited
-  // token IN a test-name string — a comment/substring on a
-  // test( line does not count.
-  const exact = testNameStrings.some((n) => new RegExp(`(^|[^A-Za-z0-9_-])${id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^A-Za-z0-9_-]|$)`).test(n));
+  // (a) Structural table membership (cycle-6 WH-B3): a row object
+  // { vector: "<id>", producerModule: "<mod>" } in inventory.ts
+  // code — a lookalike string elsewhere satisfies nothing.
+  const prod = tableRows.get(id);
+  if (prod === undefined) { gaps.push(`${id}(src-table)`); continue; }
+  // Producer module must exist in src/partition (or findings for intake).
+  const prodExists = srcText.length > 0 && (rawByFile[prod] !== undefined || prod === "intake.ts");
+  if (!prodExists && prod !== "intake.ts") gaps.push(`${id}(producer-missing)`);
+  // (b) Exact-name pin in the PRODUCER's pinning suite (cycle-6
+  // WH-B3): the delimited token must occur in a test name in the
+  // convention file for the declared producer — gutting producer
+  // strings or renaming producerModule breaks this arm.
+  const pinFile = TEST_BY_PRODUCER[prod];
+  // Pinning suite: the producer's conventional suite, or the
+  // inventory suite (which pins several vectors' shape doors).
+  const names = [
+    ...(pinFile ? (testNamesByFile[pinFile] ?? []) : []),
+    ...(testNamesByFile["partition-inventory.test.ts"] ?? []),
+    ...(testNamesByFile["partition-step1.test.ts"] ?? []),
+  ];
+  const exact = names.some((n) => new RegExp(`(^|[^A-Za-z0-9_-])${id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^A-Za-z0-9_-]|$)`).test(n));
   if (!exact) gaps.push(`${id}(test-name)`);
+}
+// Table hygiene: every tabled row must be a derived vector (no phantoms).
+for (const id of tableRows.keys()) {
+  if (!vectorIds.has(id)) gaps.push(`${id}(table-phantom)`);
 }
 
 if (fail.length > 0 || gaps.length > 0) {

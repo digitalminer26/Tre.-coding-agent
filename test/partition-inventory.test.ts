@@ -54,9 +54,9 @@ test("gr-a-empty-legal: an empty ARRAY is the legal unscoped marker", () => {
 });
 
 test("gr-a-owner-header-refusal-code-preserved: absolute scopeRefs refuse with the pinned code", () => {
-  const v = validateScopeRefs(["src/ok.ts", "../escape.ts"]);
+  const v = validateScopeRefs(["src/ok.ts", "/abs/escape.ts"]);
   assert.equal(v.ok, false);
-  if (!v.ok) assert.equal(v.error.code, "dotdot-segment");
+  if (!v.ok) assert.equal(v.error.code, "absolute-path");
 });
 
 /* ---- GR-d vectors (scope.ts intersection) ---- */
@@ -181,8 +181,9 @@ test("UA-1: deferred-receipt-owed is class O in the shared registry (E1#1 BLOCKE
 
 test("UA-2: refusal strings exist in producer code (totality is not filename-deep)", () => {
   const sources = partitionSources();
-  const intakeSrc = { path: "intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
-  const v = checkG5Totality({ partitionSources: sources, extraSources: [intakeSrc] });
+  const intakeSrc = { path: "findings/intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
+  const testSources = readdirSync(path.join(process.cwd(), "test")).filter((f) => f.endsWith(".test.ts")).map((f) => ({ path: f, source: readFileSync(path.join(process.cwd(), "test", f), "utf8") }));
+  const v = checkG5Totality({ partitionSources: sources, extraSources: [intakeSrc], testSources });
   assert.equal(v.ok, true, v.problems.join("; "));
   // Negative control: gutted producers fail totality.
   const gutted = sources.map((f) => f.path === "retention.ts" || f.path === "deferral.ts"
@@ -279,8 +280,59 @@ test("VG-2: bare/destructured appendUnit trips outside seam files (Q5#4)", () =>
     "worker_threads concat trips W1");
 });
 
+
+/* ============================ cycle-6 audit pins (WH-1..) ============================ */
+
+test("WH-1: seam authority exact-import + scope-sensitive receivers (T6#1)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `import type { S5LogLike } from './not-snapshot-evil.js'; function f(log: S5LogLike) { log.appendUnit(() => []); }` }]).length > 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `import type { S5LogLike } from './snapshot.js'; function f(log: S5LogLike) {} function g(log: Evil) { log.appendUnit(() => []); }` }]).length > 0);
+  assert.equal(eff.check([{ path: "x.ts", source: `import type { S5LogLike } from './snapshot.js'; function f(log: S5LogLike) { log.appendUnit(() => []); }` }]).length, 0);
+});
+
+test("WH-2: defining module operative arms universal (T6#2)", () => {
+  const hits = checkNonGoalWalls([{ path: "inventory.ts", source: 'const x = {kind: "cycle-boundary"}; mintExchange(); spawn("w");' }]);
+  assert.ok(hits.some((h) => h.includes("boundary kind")), JSON.stringify(hits));
+  assert.ok(hits.some((h) => h.includes("P13")), JSON.stringify(hits));
+  assert.ok(hits.some((h) => h.includes("spawn")), JSON.stringify(hits));
+});
+
+test("WH-3: fragment assembly across split joints (E6#2)", () => {
+  const bnd = NON_GOAL_WALLS.find((w) => w.id === "gr-o-no-boundary-append")!;
+  for (const source of [
+    'const r={kind:"cycle"+"-boundary"};',
+    'const r={kind:"cycle-"+"boundary"};',
+    'const k="cycle-b"+"oundary"; const r={kind:k};',
+    'const r={kind:`cycle-${"boundary"}`};',
+    'const r={kind:["cycle","boundary"].join("")};',
+  ]) {
+    assert.ok(bnd.check([{ path: "x.ts", source }]).length > 0, source);
+  }
+});
+
+test("WH-4: worker offset split + verdict template (E6#7/#3)", () => {
+  const cp = NON_GOAL_WALLS.find((w) => w.id === "gr-o-no-child-process-import")!;
+  assert.ok(cp.check([{ path: "x.ts", source: 'import("wo"+"rker_threads");' }]).length > 0);
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: 'const v={verdict:`clean`};' }]).length > 0);
+});
+
+test("WH-5: regex literal cannot hide appendUnit from stripper (E6#6)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: "const r=/\\/*/; log.appendUnit(()=>[]);" }]).length > 0);
+});
+
+test("WH-6: totality fails when a declared producer is renamed away (E6#1/T6#3)", () => {
+  const sources = partitionSources();
+  const renamed = sources.map((f) => f.path === "scope.ts" ? { path: "canon.ts", source: f.source } : f);
+  const intakeSrc = { path: "findings/intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
+  const v = checkG5Totality({ partitionSources: renamed, extraSources: [intakeSrc] });
+  assert.equal(v.ok, false, "renamed producerModule must fail totality");
+});
+
 test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
-  const intakeSrc = { path: "intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
-  const v = checkG5Totality({ partitionSources: partitionSources(), extraSources: [intakeSrc] });
+  const intakeSrc = { path: "findings/intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
+  const testSources = readdirSync(path.join(process.cwd(), "test")).filter((f) => f.endsWith(".test.ts")).map((f) => ({ path: f, source: readFileSync(path.join(process.cwd(), "test", f), "utf8") }));
+  const v = checkG5Totality({ partitionSources: partitionSources(), extraSources: [intakeSrc], testSources });
   assert.equal(v.ok, true, v.problems.join("; "));
 });
