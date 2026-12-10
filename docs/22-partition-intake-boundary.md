@@ -2926,3 +2926,10 @@ Convergence-verdict wire-shape construction trips regardless of
 verdict value; seam imports resolve lexically against the
 importing file's directory (wrong-depth snapshot.js authorizes
 nothing). Pins XL-1/XL-2. Inventory suite 49/49.
+
+## Step-9 audit cycle 11 (confirmatory) — XM fixes
+
+Seam authority binds the S5LogLike named import's own specifier
+(cross-import borrowing authorizes nothing); assembled
+`convergence-verdict` kinds trip regardless of verdict value.
+Pins XM-1/XM-2. Inventory suite 51/51.

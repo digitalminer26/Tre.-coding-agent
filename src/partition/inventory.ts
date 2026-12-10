@@ -611,7 +611,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
             break;
           }
         }
-        if (/kind\s*:\s*[`"']convergence-verdict[`"']/.test(code)) {
+        if (/kind\s*:\s*[`"']convergence-verdict[`"']/.test(code) || assemblesTarget(code, "convergence-verdict", true)) {
           violations.push(`${f.path}: convergence-verdict construction`);
         }
         // Seam evidence must be a TYPE import of S5LogLike — a
@@ -647,8 +647,15 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         const seamSpecifiers: string[] = [];
         for (const m of code.matchAll(/from\s*["']([^"']+)["']/g)) seamSpecifiers.push(m[1]!);
         const seamImportOk = seamSpecifiers.some((sp) => seamResolves(sp));
-        const namedSeamImport = /import\s+(?:type\s+)?\{[^}]*\bS5LogLike\b[^}]*\}\s+from\s*["']([^"']+)["']/.test(code)
-          && seamSpecifiers.some((sp) => seamResolves(sp) && /\{[^}]*\bS5LogLike\b[^}]*\}/.test(code));
+        // Per-import binding (cycle-11 XM-1): the S5LogLike NAMED
+        // import's OWN specifier must resolve — authority cannot be
+        // borrowed from an unrelated import in the same file.
+        const namedSeamImport = (() => {
+          for (const im of code.matchAll(/import\s+(?:type\s+)?\{([^}]*)\}\s+from\s*["']([^"']+)["']/g)) {
+            if (/\bS5LogLike\b/.test(im[1]!) && seamResolves(im[2]!)) return true;
+          }
+          return false;
+        })();
         const localSeamDefined = /interface\s+S5LogLike\b/.test(code);
         const seamAliasShadow = /type\s+S5LogLike\s*=/.test(code);
         const hasRealSeam = !seamAliasShadow && (namedSeamImport || localSeamDefined);

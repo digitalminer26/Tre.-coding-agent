@@ -451,6 +451,20 @@ test("XL-2: seam import resolves lexically against the importing file (T10#2)", 
   assert.equal(eff.check([{ path: "src/partition/example.ts", source: `import type { S5LogLike } from '../findings/s5log.js'; function f(log:S5LogLike) { log.appendUnit({}); }` }]).length, 0);
 });
 
+
+/* ============================ cycle-11 confirmatory pins (XM-1..) ============================ */
+
+test("XM-1: seam authority binds the S5LogLike import itself (T11#1)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `import type { S5LogLike } from './evil.js'; import {x} from './snapshot.js'; function f(log: S5LogLike) { log.appendUnit({}); }` }]).length > 0);
+  assert.equal(eff.check([{ path: "x.ts", source: `import type { S5LogLike } from './snapshot.js'; function f(log: S5LogLike) { log.appendUnit({}); }` }]).length, 0);
+});
+
+test("XM-2: assembled convergence-verdict kind trips (T11#2)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: "const record = {kind: 'convergence-' + 'verdict', verdict: 'passed'};" }]).length > 0);
+});
+
 test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
   const intakeSrc = { path: "findings/intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
   const testSources = readdirSync(path.join(process.cwd(), "test")).filter((f) => f.endsWith(".test.ts")).map((f) => ({ path: f, source: readFileSync(path.join(process.cwd(), "test", f), "utf8") }));

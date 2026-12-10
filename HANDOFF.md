@@ -1,3 +1,9 @@
+## 2026-12-09 — step-9 audit cycle 11: XM fixes (confirmatory)
+
+Per-import seam binding + assembled convergence-verdict arm.
+Pins XM-1/XM-2; inventory 51/51. **NEXT:** final confirmatory
+read on this HEAD, then close-out judgment.
+
 ## 2026-12-09 — step-9 audit cycle 10: XL fixes (confirmatory)
 
 Convergence-verdict arm + lexical seam resolution. Pins
