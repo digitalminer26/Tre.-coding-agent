@@ -833,6 +833,107 @@ test("SB-8: created digest is bound to the temp bytes; taskBase screened (E9/E11
   rmSync(dir, { recursive: true, force: true });
 });
 
+
+/* ============================ cycle-3 audit pins (SC-1..) ============================ */
+
+test("SC-1: cyclic/exponential tree sharing is bounded by visits (T3#1/E3#1)", () => {
+  const cyclic = honestObjects({
+    [TREE_SUB]: {
+      oid: TREE_SUB, kind: "tree", sizeBytes: 60,
+      entries: [
+        { mode: "40000", oid: TREE_SUB, name: "inner" },
+        { mode: "100644", oid: BLOB_NESTED, name: "nested.txt" },
+      ],
+    },
+  });
+  const v = checkBundleClosure(fakeBundle({ objects: cyclic }).bundle, closureReq());
+  assert.equal(v.ok, false, "self-referential subtree refuses bounded, never hangs/throws");
+  if (!v.ok) assert.equal(v.failure.check, 5);
+});
+
+test("SC-2: header ref set must equal the recorded tip exactly (T3#3); array refs carrier refuses (E3#7)", () => {
+  const extra = checkBundleClosure(fakeBundle({ refs: { a: TIP, b: oid(77) } }).bundle, closureReq());
+  assert.equal(extra.ok, false, "extra advertised tip refuses");
+  if (!extra.ok) assert.equal(extra.failure.check, 1);
+  const arrRefs = {
+    readBundleHeader: () => ({ version: 3, prerequisites: [], refs: [TIP] }),
+  };
+  const v = checkBundleClosure({ ...fakeBundle().bundle, ...arrRefs } as unknown as BundleIfc, closureReq());
+  assert.equal(v.ok, false, "array refs carrier refuses check (1)");
+  if (!v.ok) assert.equal(v.failure.check, 1);
+});
+
+test("SC-3: tempBytes claim cross-checked (T3#2); tempPath===bundlePath refuses (E3#3)", async () => {
+  const { log, dir } = await freshLog();
+  const lyingSize = fakeBundle({ bytes: 1 });
+  (lyingSize.bundle as unknown as { sizeOf: BundleIfc["sizeOf"] }).sizeOf = () => 4096;
+  const { refs } = fakeRefs({ [taskTipRef(EP, TIP)]: TIP });
+  const v1 = archiveTaskTip({ retention: retentionReq(), bundle: lyingSize.bundle, refs, log, now: 5 });
+  assert.equal(v1.verdict, "refused", "understated creation size refuses");
+  assert.throws(
+    () => archiveTaskTip({ retention: retentionReq({ tempPath: BUNDLE }), bundle: fakeBundle().bundle, refs, log, now: 5 }),
+    (e: unknown) => e instanceof RetentionError,
+    "tempPath===bundlePath refuses typed",
+  );
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("SC-4: same-gate objectCount cross-checked against this closure (T3#6/E3#4)", async () => {
+  const { log, dir } = await freshLog();
+  const seeded = archiveTaskTip({
+    retention: retentionReq(), bundle: fakeBundle().bundle,
+    refs: fakeRefs({ [taskTipRef(EP, TIP)]: TIP }).refs, log, now: 5,
+  });
+  assert.equal(seeded.verdict, "archived");
+  if (seeded.verdict !== "archived") return;
+  const lying = { ...seeded.record, id: "01J0000000000000000000ZZZZ", objectCount: 999 };
+  log.appendUnit(() => [lying as never]);
+  const { refs } = fakeRefs({ [taskTipRef(EP, TIP)]: TIP });
+  const v = archiveTaskTip({
+    retention: retentionReq(), bundle: { ...fakeBundle().bundle, exists: () => true } as BundleIfc,
+    refs, log, now: 6,
+  });
+  assert.equal(v.verdict, "refused", "same-gate record whose objectCount disagrees with this closure refuses");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("SC-5: gitlink naming wins co-faults; entry names ./.. refuse at snapshot (T3#5/E3#5/E3#6)", () => {
+  const coFault = honestObjects({
+    [TREE_TIP]: {
+      oid: TREE_TIP, kind: "tree", sizeBytes: 90,
+      entries: [
+        { mode: "160000", oid: GITLINK_TARGET, name: "gl" },
+        { mode: "100644", oid: BLOB_TOP, name: "top.txt" },
+      ],
+    },
+    [BLOB_TOP]: null,
+  });
+  const v = checkBundleClosure(fakeBundle({ objects: coFault }).bundle, closureReq());
+  assert.equal(v.ok, false);
+  if (!v.ok && v.failure.check === 4) assert.equal(v.failure.gitlinkPath, "gl", "gitlink named despite the missing-blob co-fault");
+  const dotNames = honestObjects({
+    [TREE_TIP]: {
+      oid: TREE_TIP, kind: "tree", sizeBytes: 80,
+      entries: [{ mode: "100644", oid: BLOB_TOP, name: ".." }],
+    },
+  });
+  const v2 = checkBundleClosure(fakeBundle({ objects: dotNames }).bundle, closureReq());
+  assert.equal(v2.ok, false, '".." entry name refuses at snapshot');
+});
+
+test("SC-6: replay ref-target coercion is guarded (T3#8/E3#2)", () => {
+  const evilRefs: RefStoreIfc = {
+    setRef() {},
+    getRef() { return { toString() { throw new Error("trap"); } } as unknown as string; },
+    deleteRef() {},
+  };
+  const v = replayVerify({
+    refs: evilRefs, bundle: fakeBundle().bundle, episodeId: EP, taskTip: TIP, taskTipTree: TREE_TIP,
+    taskTipParents: [PARENT], bundlePath: BUNDLE, expectedSha256: SHA, bounds: BOUNDS,
+  });
+  assert.equal(v.verdict, "task-tip-lost", "throwing ref target yields task-tip-lost, never raw");
+});
+
 /* ============================ REAL-GIT differential ============================ */
 
 function git(cwd: string, ...args: string[]): string {

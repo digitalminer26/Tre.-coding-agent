@@ -35,7 +35,7 @@
  * guarded one-touch carrier reads with captured lengths (typed
  * refusals, never raw); the module performs no I/O itself.
  */
-import { isCanonicalNumber, isCanonicalString } from "./screen.js";
+import { isCanonicalNumber, isCanonicalSized, isCanonicalString } from "./screen.js";
 import { ENVELOPE_SCHEMA, isSha256Hex, isUlid } from "../findings/records.js";
 import { mintUlid } from "../findings/intake.js";
 import type { TaskTipArchivedRecord } from "../findings/records.js";
@@ -301,13 +301,14 @@ function snapshotObject(raw: unknown): ObjectSnap | null {
       } catch { return null; }
       const eo = normalizeObjectId(eoidV);
       if (eo === null) return null;
-      if (typeof nameV !== "string" || nameV === "" || nameV.includes("/") || nameV.includes("\0")) return null;
+      if (typeof nameV !== "string" || nameV === "" || nameV === "." || nameV === ".." || nameV.includes("/") || nameV.includes("\0")) return null;
       // Mode is read as DATA, never coerced (cycle-2 T2#8/E4/E12):
       // a non-string mode (throwing toString included) refuses at
       // snapshot — no foreign coercion ever runs.
       if (typeof modeV !== "string") return null;
       out.push({ mode: modeV, oid: eo, name: nameV });
     }
+    if (new Set(out.map((e) => e.name)).size !== out.length) return null;
     entries = out;
   }
   return { oid: oidV.toLowerCase(), kind: kindV, sizeBytes: sizeV, treeId, parents, entries };
@@ -391,7 +392,7 @@ export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): Clos
       const version = hr["version"];
       const prereq = tryArrayOf(hr["prerequisites"]);
       const refsRaw = hr["refs"];
-      const refObj = refsRaw !== null && typeof refsRaw === "object" ? (refsRaw as Record<string, unknown>) : null;
+      const refObj = refsRaw !== null && typeof refsRaw === "object" && !Array.isArray(refsRaw) ? (refsRaw as Record<string, unknown>) : null;
       if (typeof version === "number" && prereq !== null && refObj !== null) {
         const refValues: string[] = [];
         let okRefs = true;
@@ -429,8 +430,13 @@ export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): Clos
   if (headerSnap.prerequisites.length > 0) {
     return fail({ check: 1, reason: "bundle is not prerequisite-free (prerequisites present — the accepted form is prerequisite-free v3)" });
   }
-  if (!headerSnap.refValues.includes(tipSha)) {
-    return fail({ check: 1, reason: "bundle header refs do not include the recorded tip" });
+  // Tip-set equality (cycle-3 T3#3): §14.14.4 (1) requires the
+  // header tip(s) to EQUAL the recorded tip — a bundle also
+  // advertising other tips is a different archive than the one
+  // being verified (a consumer selecting the other ref gets a
+  // different history than the gate recorded).
+  if (headerSnap.refValues.length === 0 || headerSnap.refValues.some((v) => v !== tipSha)) {
+    return fail({ check: 1, reason: "bundle header refs do not equal the recorded tip set" });
   }
 
   // Load isolated store (no alternates — the walk below sees ONLY
@@ -536,25 +542,46 @@ export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): Clos
   const seenKeys = new Set<string>();
   const chargedOids = new Set<string>();
   const gitlinkPaths: string[] = [];
+  // First non-gitlink walk fault, deferred (cycle-3 T3#5/E3#5):
+  // a missing/malformed co-fault must not mask a gitlink refusal
+  // the D3-a rule requires to name the path — the walk continues
+  // (faulted subtrees are not expanded) and the gitlink verdict
+  // wins post-walk. Bounds faults (check 5) stay immediate: they
+  // are the termination valve.
+  let deferredFault: ClosureFailure | null = null;
+  const defer = (f: ClosureFailure): void => { if (deferredFault === null) deferredFault = f; };
   type Frame = { oid: string; prefix: string; expect: "commit" | "tree" | "blob" | "any" };
   const stack: Frame[] = [{ oid: tipSha, prefix: "", expect: "commit" }];
   let walkBytes = 0;
   let reachableCount = 0;
+  // Visits bound (cycle-3 T3#1/E3#1): tree expansions are keyed by
+  // (oid,prefix), so cyclic/exponential sharing generates unbounded
+  // distinct keys while distinct-object accounting stands still.
+  // EVERY expansion counts against maxArchiveObjects — the walk
+  // is bounded in time as well as in objects.
+  let visits = 0;
   while (stack.length > 0) {
     const frame = stack.pop() as Frame;
     const oid = frame.oid;
     const seenKey = frame.expect === "tree" ? `tree:${oid}@${frame.prefix}` : `${frame.expect}:${oid}`;
     if (seenKeys.has(seenKey)) continue;
     seenKeys.add(seenKey);
+    visits++;
+    if (visits > boundsSnap.maxArchiveObjects) {
+      return fail({ check: 5, reason: `reachability walk visits ${visits} exceed maxArchiveObjects ${boundsSnap.maxArchiveObjects} (cyclic/exponential tree sharing refused — bounded walk)` });
+    }
     const obj = getSnap(oid);
     if (obj === null) {
-      return fail({ check: 4, reason: `reachable object ${oid} is missing or malformed in the isolated store`, missing: oid });
+      defer({ check: 4, reason: `reachable object ${oid} is missing or malformed in the isolated store`, missing: oid });
+      continue;
     }
     if (obj.oid !== oid) {
-      return fail({ check: 4, reason: `object at ${oid} names itself ${obj.oid} — store identity mismatch refused fail-closed` });
+      defer({ check: 4, reason: `object at ${oid} names itself ${obj.oid} — store identity mismatch refused fail-closed` });
+      continue;
     }
     if (frame.expect !== "any" && obj.kind !== frame.expect) {
-      return fail({ check: 4, reason: `reachable object ${oid} is a ${obj.kind}, but the claiming edge expects a ${frame.expect} (kind-checked edges, cycle-1 T2)` });
+      defer({ check: 4, reason: `reachable object ${oid} is a ${obj.kind}, but the claiming edge expects a ${frame.expect} (kind-checked edges, cycle-1 T2)` });
+      continue;
     }
     // Charge bytes/count once per physical object.
     if (!chargedOids.has(oid)) {
@@ -564,16 +591,20 @@ export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): Clos
     }
     if (obj.kind === "commit") {
       if (obj.treeId === null) {
-        return fail({ check: 4, reason: `commit ${oid} names no tree — its tree edge cannot be verified (fail-closed)` });
+        defer({ check: 4, reason: `commit ${oid} names no tree — its tree edge cannot be verified (fail-closed)` });
+      } else {
+        stack.push({ oid: obj.treeId, prefix: "", expect: "tree" });
       }
-      stack.push({ oid: obj.treeId, prefix: "", expect: "tree" });
       if (oid !== tipSha && obj.parents === null) {
-        return fail({ check: 4, reason: `ancestor commit ${oid} names no parent list — its ancestry cannot be verified (fail-closed; absent field is NOT a root claim)` });
+        defer({ check: 4, reason: `ancestor commit ${oid} names no parent list — its ancestry cannot be verified (fail-closed; absent field is NOT a root claim)` });
       }
       for (const par of obj.parents ?? []) stack.push({ oid: par, prefix: "", expect: "commit" });
     } else if (obj.kind === "tree") {
       if (obj.entries === null) {
-        return fail({ check: 4, reason: `tree ${oid} reports no entries — its descendants cannot be verified (fail-closed)` });
+        defer({ check: 4, reason: `tree ${oid} reports no entries — its descendants cannot be verified (fail-closed)` });
+        // bounds checks below still apply; skip entry expansion
+        if (walkBytes > boundsSnap.maxArchiveWalkBytes) return fail({ check: 5, reason: `reachability walk bytes ${walkBytes} exceed maxArchiveWalkBytes ${boundsSnap.maxArchiveWalkBytes}` });
+        continue;
       }
       for (const e of obj.entries) {
         const fullPath = frame.prefix === "" ? e.name : `${frame.prefix}/${e.name}`;
@@ -583,19 +614,28 @@ export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): Clos
           continue;
         }
         if (cls === "other") {
-          return fail({ check: 4, reason: `tree entry "${fullPath}" carries unknown mode "${e.mode}" — unclassifiable edge refused fail-closed` });
+          defer({ check: 4, reason: `tree entry "${fullPath}" carries unknown mode "${e.mode}" — unclassifiable edge refused fail-closed` });
+          continue;
         }
         stack.push({ oid: e.oid, prefix: cls === "tree" ? fullPath : frame.prefix, expect: cls });
       }
     } else if (obj.kind === "tag") {
       if (obj.entries === null || obj.entries.length === 0) {
-        return fail({ check: 4, reason: `tag ${oid} names no target — its edge cannot be verified (fail-closed)` });
+        defer({ check: 4, reason: `tag ${oid} names no target — its edge cannot be verified (fail-closed)` });
+      } else
+      for (const e of obj.entries) {
+        // Tag targets are mode-classified like every edge
+        // (cycle-3 E8): a gitlink-mode entry refuses as D3-a,
+        // never presence-walked; unknown modes refuse.
+        const cls = modeClass(e.mode);
+        if (cls === "gitlink") { gitlinkPaths.push(e.name); continue; }
+        if (cls === "other") { defer({ check: 4, reason: `tag entry "${e.name}" carries unknown mode "${e.mode}" — unclassifiable edge refused fail-closed` }); continue; }
+        stack.push({ oid: e.oid, prefix: "", expect: "any" });
       }
-      for (const e of obj.entries) stack.push({ oid: e.oid, prefix: "", expect: "any" });
     } else if (obj.kind === "blob") {
       // Leaf: no edges to verify.
     } else {
-      return fail({ check: 4, reason: `object ${oid} has unknown kind "${obj.kind}" — unclassifiable object refused fail-closed` });
+      defer({ check: 4, reason: `object ${oid} has unknown kind "${obj.kind}" — unclassifiable object refused fail-closed` });
     }
     if (walkBytes > boundsSnap.maxArchiveWalkBytes) {
       return fail({ check: 5, reason: `reachability walk bytes ${walkBytes} exceed maxArchiveWalkBytes ${boundsSnap.maxArchiveWalkBytes}` });
@@ -610,6 +650,9 @@ export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): Clos
     gitlinkPaths.sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0));
     const gp = gitlinkPaths[0] as string;
     return fail({ check: 4, reason: `gitlink edge at tree path "${gp}" (mode 160000) — archival refusal naming the path (D3-a); the ref is kept`, gitlinkPath: gp });
+  }
+  if (deferredFault !== null) {
+    return fail(deferredFault);
   }
   // The enumerated reachable set must fit inside the bundle's
   // object set (cycle-1 T10): objectCount from the adapter is a
@@ -708,6 +751,7 @@ function snapshotDoor(args: unknown, what: string): DoorSnap {
   if (normalizeObjectId(taskBase) === null && taskBase !== undefined) return bad("taskBase must be an object id");
   if (typeof bundlePath !== "string" || bundlePath === "" || !isCanonicalString(bundlePath)) return bad("bundlePath must be a non-empty canonical string");
   if (typeof tempPath !== "string" || tempPath === "" || !isCanonicalString(tempPath)) return bad("tempPath must be a non-empty canonical string");
+  if (bundlePath === tempPath) return bad("tempPath must differ from bundlePath (write-temp→rename-excl publication is vacuous otherwise)");
   const bounds = snapshotBounds(boundsRaw);
   if (bounds === null) return bad("bounds must be positive integers (or omitted for the contract defaults)");
   // ts/verifiedAt domains (audit T9/E8): the record validator
@@ -791,6 +835,14 @@ export function archiveTaskTip(args: {
   if (tempSha !== created.sha256) {
     return { verdict: "refused", failure: { check: 0, reason: "creation digest does not match the temp bytes the closure verified — adapter fiction refused" } };
   }
+  // Claimed size cross-checked against the actual temp bytes
+  // (cycle-3 T3#2): an understated creation size must not wave an
+  // over-bounds bundle past check (5a) only for replay to lose it.
+  let tempBytes = -1;
+  try { tempBytes = bundle.sizeOf(door.tempPath); } catch { tempBytes = -1; }
+  if (tempBytes !== created.bytes) {
+    return { verdict: "refused", failure: { check: 0, reason: "creation size does not match the actual temp bytes — adapter fiction refused" } };
+  }
   const closure = checkBundleClosure(bundle, {
     bundlePath: door.tempPath,
     tipSha: door.taskTipN,
@@ -871,6 +923,13 @@ export function archiveTaskTip(args: {
     objectCount: closure.objectCount,
     verifiedAt: door.now,
   };
+  // Whole-record canonical-size screen (cycle-3 T3#7/E3#9):
+  // individually-canonical fields can sum past the 1 MiB
+  // canonical cap — an uncanonicalizable record must never be
+  // published-then-appended (sibling-door isCanonicalSized rule).
+  if (!isCanonicalSized(record)) {
+    return { verdict: "refused", failure: { check: 0, reason: "minted task-tip-archived record exceeds the canonical-size cap — refusing before append (bundle published, unrecorded; ref kept)" } };
+  }
   let durableRecord: TaskTipArchivedRecord = record;
   try {
     log.appendUnit((prefix) => {
@@ -888,7 +947,8 @@ export function archiveTaskTip(args: {
           e.episodeId === record.episodeId &&
           e.bundleRef === record.bundleRef &&
           e.sha256 === record.sha256 &&
-          e.tipSha === record.tipSha;
+          e.tipSha === record.tipSha &&
+          e.objectCount === record.objectCount;
         const wellFormed =
           e.schema === ENVELOPE_SCHEMA &&
           isUlid(e.id) &&
@@ -997,9 +1057,10 @@ export function replayVerify(args: {
   }
   if (present !== null) {
     const presentN = normalizeObjectId(present);
-    return presentN !== null && presentN === taskTipN
-      ? { verdict: "ref-ok", source: "ref" }
-      : { verdict: "task-tip-lost", reason: `ref ${ref} points at ${String(present)}, not the recorded tip ${taskTipN}` };
+    if (presentN !== null && presentN === taskTipN) return { verdict: "ref-ok", source: "ref" };
+    let presentShown = "<unprintable>";
+    try { presentShown = String(present); } catch { presentShown = "<unprintable>"; }
+    return { verdict: "task-tip-lost", reason: `ref ${ref} points at ${presentShown}, not the recorded tip ${taskTipN}` };
   }
   // No ref: the named archive is MANDATORY and digest-bound
   // (audit T3/E6): replay without the durable record's digest is

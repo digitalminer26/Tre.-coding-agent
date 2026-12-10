@@ -1,3 +1,13 @@
+## 2026-12-09 — step-7 audit cycle 3: SC-1..SC-6 fixed
+
+Walker visits bound (cyclic/exponential sharing), header tip-set
+equality, temp-bytes size cross-check, tempPath≠bundlePath,
+whole-record size screen, same-gate count cross-check,
+deferred-fault gitlink naming, entry-name grammar, replay coercion
+guard. Pins SC-1..SC-6; suite 49/49. Exit bar (≤2 minors) not yet
+met — cycle 2 produced 2 majors + minors by this count, cycle 3
+2 majors + ~6 minors. **NEXT:** cycle 4 audit.
+
 ## 2026-12-09 — step-7 audit cycle 2: SB-1..SB-8 fixed
 
 Adjacent cells of cycle-1 (kind-keyed seen, distinct-object

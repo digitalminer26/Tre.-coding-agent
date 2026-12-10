@@ -2511,3 +2511,18 @@ record-domain screen before any prune; creation digest bound to
 the temp bytes themselves; publish races converge via exists
 re-probe; `taskBase` screened; recorded `objectCount` is the
 enumerated reachable count (§14.14.4 step 4). Pins SB-1..SB-8.
+
+## Step-7 audit cycle 3 (2026-12-09) — SC-1..SC-6 fixed
+
+Walker termination (visits bounded by maxArchiveObjects — cyclic/
+exponential sharing refuses checked, never hangs/throws); header
+ref-set equality with the recorded tip; creation size cross-checked
+against actual temp bytes; tempPath≠bundlePath screened;
+whole-record canonical-size screen before append; same-gate
+objectCount cross-checked against this closure's enumeration;
+deferred-fault walk (gitlink naming wins co-faults, bounds stay
+immediate); entry names "."/".."/duplicates refuse at snapshot;
+header refs array-carrier refuses; tag entries mode-classified;
+replay ref-target coercion guarded. Pins SC-1..SC-6. (The step-7
+landed section's "(5) adapter-reported count" wording is
+superseded by SB-6: recorded count is the enumerated reachable set.)
