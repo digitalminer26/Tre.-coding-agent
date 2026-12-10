@@ -2556,3 +2556,11 @@ same-gate taskId shape screen, dead hasOid removed). Qwen: clean
 (no findings above minor). Terra: HTTP 429 provider limit across
 two launches (no verdict; retry in cycle 6). Fixes SE-1/SE-2 +
 SD-2 pin repair. Suite 56/56.
+
+## Step-7 audit cycle 6 (2026-12-09) — SF fixes; qwen clean
+
+Ember: 5 minors (dead bundleCarrier double-read removed; same-gate
+taskId "" refuses; SE-1 pin unconditional). Haiku (third lens;
+ChatGPT pool 429 for terra/sol): 2 minors (taskBase required at
+the door; same-gate scan scoped to (episodeId,gateId)). Qwen:
+clean. Suite 56/56. Exit judgment on cycle 7.

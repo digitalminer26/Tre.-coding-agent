@@ -369,8 +369,6 @@ export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): Clos
   const parentsRaw = readField(req, "parents", "closure request");
   const bundleBytesRaw = readField(req, "bundleBytes", "closure request");
   const bundlePathRaw = readField(req, "bundlePath", "closure request");
-  const bundleCarrier = readField(bundle, "loadIsolated", "bundle adapter");
-  void bundleCarrier;
   const tipSha = normalizeObjectId(tipShaRaw);
   const recordedTree = normalizeObjectId(recordedTreeRaw);
   const parents = materializeParents(parentsRaw);
@@ -774,7 +772,7 @@ function snapshotDoor(args: unknown, what: string): DoorSnap {
   // taskBase is part of the gate identity payload (§14.14.4) —
   // screened as an object id even though closure does not consume
   // it, so a miswired base refuses loudly (cycle-2 E11).
-  if (normalizeObjectId(taskBase) === null && taskBase !== undefined) return bad("taskBase must be an object id");
+  if (normalizeObjectId(taskBase) === null) return bad("taskBase must be an object id (required gate-identity field)");
   if (typeof bundlePath !== "string" || bundlePath === "" || !isCanonicalString(bundlePath)) return bad("bundlePath must be a non-empty canonical string");
   if (typeof tempPath !== "string" || tempPath === "" || !isCanonicalString(tempPath)) return bad("tempPath must be a non-empty canonical string");
   if (bundlePath === tempPath) return bad("tempPath must differ from bundlePath (write-temp→rename-excl publication is vacuous otherwise)");
@@ -1031,7 +1029,7 @@ function finishArchive(
       // record (missing counts, bogus envelope) must never be
       // adopted as authoritative.
       const sameGate = (prefix.records as readonly TaskTipArchivedRecord[]).filter(
-        (r) => r.kind === "task-tip-archived" && r.gateId === record.gateId,
+        (r) => r.kind === "task-tip-archived" && r.gateId === record.gateId && r.episodeId === record.episodeId,
       );
       for (const e of sameGate) {
         const agrees =
@@ -1042,7 +1040,7 @@ function finishArchive(
           e.objectCount === record.objectCount;
         const WIRE_FIELDS = new Set(["kind", "schema", "id", "ts", "episodeId", "taskId", "gateId", "bundleRef", "sha256", "tipSha", "objectCount", "verifiedAt"]);
         const closedKeys = Object.keys(e as unknown as Record<string, unknown>).every((k) => WIRE_FIELDS.has(k));
-        const taskIdOk = e.taskId === undefined || e.taskId === null || (typeof e.taskId === "string" && isCanonicalString(e.taskId));
+        const taskIdOk = e.taskId === undefined || e.taskId === null || (typeof e.taskId === "string" && e.taskId !== "" && isCanonicalString(e.taskId));
         const wellFormed =
           closedKeys && taskIdOk && isCanonicalSized(e) &&
           e.schema === ENVELOPE_SCHEMA &&

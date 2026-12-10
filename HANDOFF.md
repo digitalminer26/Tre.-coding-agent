@@ -1,3 +1,11 @@
+## 2026-12-09 — step-7 audit cycle 6: SF fixes (qwen clean)
+
+Ember 5 minors + haiku 2 minors, all fixed (bundleCarrier removal,
+taskId "" screen, taskBase required, episode-scoped same-gate
+scan, pin hardening). Qwen cycle 6: clean. Suite 56/56.
+**NEXT:** cycle 7 — exit judgment (≤2 minors, zero above, all
+lenses present).
+
 ## 2026-12-09 — step-7 audit cycle 5: SE fixes (ember minors; qwen clean)
 
 Ember cycle 5: zero majors, 5 minors (all fixed: null-entries
