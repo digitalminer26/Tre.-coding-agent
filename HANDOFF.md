@@ -1,3 +1,31 @@
+## 2026-12-09 — G5 step 7 landed: retention lane (GR-g/h) + step-6 freeze recorded
+
+Step-6 surface frozen under extractor/finite-doors terms after
+nine audit rounds (docs/22 "Step-6 FREEZE"); then step 7 built
+`src/partition/retention.ts`: per-episode ref obligation
+(`refs/tre/task/<episodeId>/<taskTip>`), `BundleIfc` seam
+(create prerequisite-free v3 bundle / isolated-store verify /
+publish / digest+size probes), closure checks (1)–(5) incl. FULL
+RECURSIVE REACHABILITY in the isolated store (commit→tree edge,
+recorded tree + parent trees present, gitlink `160000` classified
+BEFORE presence naming the full tree path — D3-a), byte/object/
+walk bounds, publication-before-record ordering (temp→publish→
+`task-tip-archived` append→prune only after sha256 re-verify;
+crash windows leave ref-kept or unrecorded-or­phan, never a
+record for unpublished bytes), conforming-ULID record ids, and
+`replayVerify` (ref preferred; absent ⇒ bundle re-runs (1)–(5)+
+digest, ANY failure ⇒ `task-tip-lost`). Admission discipline:
+recorded identity materialized once (guarded length + own-keys
+cross-check, normalized object ids); append/prune throws convert
+to typed refusals (ref kept), never raw.
+
+Suite `test/partition-retention.test.ts` 23/23: every `gr-g-*` /
+`gr-h-*` vector verbatim from the mapping, incl. the c9-M12
+nested-blob vector (passes (1)–(3), fails (4)) on BOTH the
+scripted fake and a real-git adapter (real v3 bundles, isolated
+clones, real gitlink refusal naming `vendor/sub`).
+NEXT: G5 step 8 (`deferral.ts`, GR-l/m/n) when the owner says go.
+
 ## 2026-12-09 — FA-round audit fixes: GA-1/GA-2 (wrapper conversion, snapshot-core verdicts)
 
 Fresh audit of `eb41acc` (complete verdict): FA fixes verified
@@ -7,7 +35,7 @@ provenance at the boundary that owns it), snapshot-core reads
 join the guarded try (GA-2 verdicts, not throws), docs
 superlative scoped (GA-3).
 
-**NEXT:** G5 step 7 (`retention.ts`, GR-g/h) when the owner says go.
+**NEXT:** G5 step 7 (landed below).
 
 ## 2026-12-09 — step-6 audit cycle 4 (final): FA-1/FA-2 fixed — sequence complete
 
@@ -38,6 +66,16 @@ option screen (EA-5), docs counts corrected (EA-6). Suites
 escape-gate + ingress green targeted.
 
 **NEXT:** cycle 4 (final) on this HEAD.
+
+## 2026-12-09 — step-6 surface FROZEN (owner-approved); G5 step 7 next
+
+Nine audit rounds on step 6 (SA→KA) converged in severity to
+MINOR-only agreement nits with zero verdict-core defects; the
+loop had become a spelling generator. Frozen under the
+extractor/finite-doors terms (docs/22 "Step-6 FREEZE"): suites
+enforce invariants per commit; findings during step 7/8 work are
+hardening fixes, not restarts; reopening requires a
+verdict-relevant defect.
 
 ## 2026-12-09 — KA-round audit: LA-1 fixed (gate/validator number-screen agreement)
 

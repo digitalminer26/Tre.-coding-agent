@@ -2391,3 +2391,67 @@ defect found by the orchestrator's sweep + worker candidate:
   vocabulary, snapshot one-touch discipline.
 
 Suite targeted green at commit. Full gate at commit.
+
+## Step-6 FREEZE (2026-12-09, owner-approved) — audit loop ends; hardening continues in-band
+
+After nine audit rounds on the step-6 surface (SA→CA→DA→EA→FA→GA→
+IA→JA→KA, each round one class narrower, findings MINOR-only for
+the last two rounds with zero verdict-core defects in any round),
+the step-6 surface is **frozen under the same terms as the
+extractor and the finite doors**: suites enforce the invariants
+per commit (escape-gate 26 + ingress 11 targeted pins, ledger
+gate, policy gate); new agreement defects found during step 7/8
+work are ordinary hardening fixes, not convergence restarts.
+Reopening criteria: a verdict-relevant defect (wrong gate verdict
+on honest carriers, forged tip identity accepted, ingress slot
+leak reachable without hostile carriers) or a regression in a
+pinned invariant. Rationale: the audit loop had become a
+spelling generator — each fix correct, each round narrower, but
+the stopping rule (two clean rounds) measures auditor turn
+budget, not residual risk. The remaining risk is accepted and
+documented (ep-band over-refusal, duck-Set honors, container-
+dispatch reads in the extractor — all previously recorded).
+
+
+## G5 step 7 — retention lane (GR-g/h) landed (2026-12-09)
+
+`src/partition/retention.ts` implements §14.14.4's retention
+lane over injected `BundleIfc` / `RefStoreIfc` / `S5LogLike`
+seams (no I/O of its own; the production git adapter lives with
+the supervisor wiring, the test suite carries a real-git one):
+
+- **Ref obligation.** `establishRefObligation` pins
+  `refs/tre/task/<episodeId>/<taskTip>` from gate until
+  integration/abandon; the retention domain extends through the
+  replay horizon. Object ids are exactly 40/64 hex, normalized
+  lowercase at the door (escape-gate CA-13 semantics).
+- **Archive.** `archiveTaskTip`: create prerequisite-free v3
+  bundle at the temp path → closure (1)–(5) in isolation →
+  publish (write-temp→fsync→rename-excl→fsync, adapter) →
+  append `task-tip-archived` (conforming-ULID id, single-writer
+  S5 lane, one record per gate) → prune the ref ONLY after
+  sha256 re-verification. Append/prune throws convert to typed
+  refusals with the ref kept (published-but-unrecorded orphan
+  and recorded-but-unpruned ref are the two documented crash
+  windows; neither loses history).
+- **Closure (1)–(5).** (1) header pristine + tip ref present;
+  (2) recorded identity present — tip commit, ITS tree (present
+  AND named by the tip object AND equal to the recorded
+  `taskTipTree`), each recorded parent commit AND its tree;
+  (3) parent-list agreement (root vacuous only on declared
+  `parents: []`; merge extra parents must resolve); (4) FULL
+  RECURSIVE REACHABILITY c9-M12 — commit→tree edges walked,
+  gitlinks classified BEFORE presence naming the full tree
+  path (D3-a), padding tolerated, missing never; (5) bounds:
+  bundle bytes, adapter-reported object count and summed stored
+  object sizes (an object reporting no size fails the walk
+  closed — byte accounting, never estimates).
+- **Replay (GR-h).** `replayVerify` probes ref existence at
+  replay: present ⇒ ref-backed (target must equal the recorded
+  tip); absent ⇒ named bundle re-runs (1)–(5) + sha256 digest
+  gate; ANY failure ⇒ `task-tip-lost`, fail-closed.
+
+Admission discipline mirrors the frozen step-6 surface:
+recorded identity materialized once (guarded length + own-keys
+length cross-check), one-touch guarded reads, failures as
+typed refusals/verdicts, never raw.
