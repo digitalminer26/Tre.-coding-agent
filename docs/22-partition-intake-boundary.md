@@ -2296,7 +2296,7 @@ MINOR residuals, orchestrator-reproduced + fixed:
   by construction and now guarded by the DA-4 pattern anyway);
   cycle-2/3 suite counts corrected to the run counts.
 
-Suite: escape-gate 26/26, ingress 9/9... targeted 37/37 with GA
+Suite: escape-gate 26/26, ingress 11/11... targeted 37/37 with GA
 pins. Full gate at commit.
 
 ## Step-6 audit cycle 2 (2026-12-09, on `c853afe`) — IA-1..IA-6 fixed
@@ -2348,3 +2348,27 @@ fixed by class:
 
 Suite targeted 43/43 (escape-gate + ingress with JA pins). Full
 gate at commit. NEXT: cycle 4 (final) on this HEAD.
+
+## Step-6 audit cycle 4 (final, 2026-12-09, on `e2301ab`) — KA-1/KA-2 fixed; sequence complete
+
+Final cycle (complete worker verdict): EA fixes verified closed;
+two MINOR residuals, orchestrator-reproduced + fixed:
+
+- **KA-1**: the JA-1 kind guard's catch still examined the caught
+  value (`instanceof EscapeGateError` → `e.message`). Conversion
+  is now unconditional with constant evidence (the IA-4
+  discipline applied to the last examination site).
+- **KA-2**: a mid-stream non-finite clock reading was remapped to
+  the generic deadline message (shared expiryFlag) — misattributed
+  to producer slowness. Separate clockBadFlag now attributes it
+  to the clock.
+- **KA-3 (docs)**: FA-round suite line corrected (26+11=37).
+
+Suite targeted 45/45 (escape-gate + ingress with KA pins). Full
+gate at commit. **4-cycle audit sequence complete**: SA (snapshot
+discipline) → CA (verify-window forks) → DA (mirror door +
+provenance) → EA (length/clock-output fencing) → FA (last bare
+coercions) → GA (conversion sites) → IA (merge TOCTOU, segments,
+kind) → JA (kind guard, watchdog) → KA (catch discipline) — each
+round one class narrower, no verdict-core defect in any cycle.
+NEXT: G5 step 7 (`retention.ts`, GR-g/h).

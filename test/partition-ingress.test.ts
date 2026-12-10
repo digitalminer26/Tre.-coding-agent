@@ -197,3 +197,15 @@ test("JA-2: real-time watchdog cuts slow-drip under a frozen injected clock (slo
   assert.ok(Date.now() - t0 < 1500, "JA-2: watchdog cuts near the real deadline, not indefinitely");
   assert.equal(ing.inFlight, 0);
 });
+
+test("KA-2: mid-stream non-finite clock reading refuses as clock fault (not deadline), slot freed", async () => {
+  let calls = 0;
+  const ing = new PartitionIngress({ now: () => { calls++; return calls === 1 ? 1000 : Number.NaN; } });
+  async function* gen() { yield enc('{"a":'); yield enc("1}"); }
+  await assert.rejects(
+    ing.ingest(gen()),
+    (e: unknown) => e instanceof TypeError && /non-finite/.test((e as Error).message) && !/deadline exceeded/.test((e as Error).message),
+    "KA-2: read-#2 non-finite attributed to the clock, not producer slowness",
+  );
+  assert.equal(ing.inFlight, 0);
+});

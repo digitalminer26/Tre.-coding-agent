@@ -360,11 +360,10 @@ export function gateTaskDelta(args: {
   let liveKind: unknown;
   try {
     liveKind = readField(authorization, "kind", "authorization");
-  } catch (e) {
-    if (e instanceof EscapeGateError) {
-      return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: e.message };
-    }
-    throw e;
+  } catch {
+    // KA-1: unconditional conversion — never examine the caught
+    // value (the IA-4 discipline; constant evidence, no e.message).
+    return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: "escape-gate: authorization.kind is unreadable (throwing getter)" };
   }
   if (liveKind !== "dispatch-authorization") {
     return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: `authorization kind ${safeShow(liveKind)} is not "dispatch-authorization"` };

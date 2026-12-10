@@ -507,3 +507,15 @@ test("JA-1: throwing kind getter refuses as bad-authorization verdict (never a t
   assert.equal(v.verdict, "refuse");
   if (v.verdict === "refuse") assert.equal(v.reason, "bad-authorization");
 });
+
+test("KA-1: kind-guard catch converts unconditionally (forged EscapeGateError never surfaces via evidence)", () => {
+  const a = auth(["src/a.ts"], "A071");
+  const hostile = { ...a };
+  Object.defineProperty(hostile, "kind", { enumerable: true, configurable: true, get() { throw new Error("boom-kind"); } });
+  const v = gateTaskDelta(gateArgs({ authorization: hostile as never }));
+  assert.equal(v.verdict, "refuse");
+  if (v.verdict === "refuse") {
+    assert.equal(v.reason, "bad-authorization");
+    assert.ok(!v.evidenceRef.includes("boom"), "evidence is constant — the caught value is never examined");
+  }
+});

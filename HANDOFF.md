@@ -39,6 +39,18 @@ escape-gate + ingress green targeted.
 
 **NEXT:** cycle 4 (final) on this HEAD.
 
+## 2026-12-09 — step-6 audit cycle 4 (final): KA-1/KA-2 fixed — sequence complete
+
+Final cycle on `e2301ab` (complete verdict): EA fixes verified
+closed; two MINOR discipline residuals fixed (docs/22 "Step-6
+audit cycle 4"): kind-guard catch converts unconditionally
+(KA-1), mid-stream non-finite clock attributed to the clock via
+its own flag (KA-2), docs counts corrected (KA-3).
+
+**4-cycle audit sequence complete** (SA→CA→DA→EA→FA→GA→IA→JA→KA,
+each round one class narrower, no verdict-core defect in any
+cycle). NEXT: G5 step 7 (`retention.ts`, GR-g/h).
+
 ## 2026-12-09 — step-6 audit cycle 3: JA-1/JA-2 fixed (kind guard, real-time watchdog)
 
 Fresh audit of `8835cdf` (complete verdict): DA fixes verified
