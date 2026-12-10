@@ -323,7 +323,8 @@ test("gr-m-frozen-until-disposition: frozen chain refuses appends until disposit
     dispositions: [disp({ decision: "close-terminal-outcome" })],
     receiptTerminal: false, maxConfirmingCycles: 10,
   });
-  assert.equal(directed.ok, true, "a disposition unfreezes the chain for the directed drain");
+  assert.equal(directed.ok, false, "close-terminal-outcome directs a TERMINAL drain — a successor deferral is not that outcome (cycle-2 T2#5)");
+  if (!directed.ok) assert.equal(directed.reason, "frozen-chain");
 });
 
 test("gr-m-two-exits-only: terminal outcome or owner disposition are the only frozen exits", () => {
@@ -542,6 +543,78 @@ test("TA-7: note range head = receipt window; frozen notes carry loopRecordId (T
   const frozenState = deriveReceiptState({ chain: chain3(), loops: [loop1()], dispositions: [], terminal: null });
   const notes = standingNotes({ receipts: [{ submissionId: SUB, state: frozenState, chain: chain3() }], cycle: 3 });
   assert.equal(notes[0]!.loopRecordId, "loop-1", "frozen note cites the loop record");
+});
+
+
+/* ============================ cycle-2 audit pins (TB-1..) ============================ */
+
+test("TB-1: remaining exports snapshot their carriers (T2#1/E2#3)", () => {
+  assert.equal(validateLoopDispositionShape(null as never).ok, false);
+  assert.equal(segmentGenerations([null] as never).length, 0);
+  assert.equal(deferralRecordsSince(undefined as never), 0);
+  const evil = { decision: "waive-receipt" } as Record<string, unknown>;
+  Object.defineProperty(evil, "decision", { enumerable: true, get() { throw new Error("boom"); } });
+  assert.equal(validateLoopDispositionShape(evil as never).ok, false, "throwing decision getter refuses checked");
+});
+
+test("TB-2: absent newWindowId never launders a waiver valid (T2#2)", () => {
+  const bareWaive = { id: "a1", loopRecordId: "loop-1", decision: "waive-receipt" } as LoopDispositionEntry;
+  assert.equal(validateLoopDispositionShape(bareWaive).ok, false);
+  const st = deriveReceiptState({ chain: chain3(), loops: [loop1()], dispositions: [bareWaive], terminal: null });
+  assert.equal(st.state, "deferred", "malformed waiver never terminalizes");
+});
+
+test("TB-3: waiver bound to active generation + this submission (T2#3/E2#1)", () => {
+  const foreign = deriveReceiptState({
+    chain: chain3(), loops: [loop1({ submissionId: "other", receiptId: "rcpt-X" })],
+    dispositions: [disp({ decision: "waive-receipt" })], terminal: null,
+  });
+  assert.equal(foreign.state, "deferred", "foreign loop waiver never terminalizes");
+  const afterReset = [
+    ...chain3(),
+    entry({ id: "d4", deferralOf: null, resetOfLoopId: "loop-1", windowOf: { cycle: 5, partitionId: null } }),
+  ];
+  const staleWaive = deriveReceiptState({
+    chain: afterReset, loops: [loop1()], dispositions: [disp({ decision: "waive-receipt" })], terminal: null,
+  });
+  assert.equal(staleWaive.state, "deferred", "prior-generation waiver never terminalizes the active generation");
+});
+
+test("TB-4: append honors disposition semantics (T2#5)", () => {
+  const cand = entry({ id: "d4", deferralOf: "d3", windowOf: { cycle: 4, partitionId: null } });
+  const args = {entries: chain3(), loops: [loop1()], receiptTerminal: false, maxConfirmingCycles: 10};
+  assert.deepEqual(
+    validateDeferralAppend({ candidate: cand, dispositions: [disp({ decision: "waive-receipt" })], ...args }),
+    { ok: false, reason: "terminal-receipt" }, "waived receipt gains no successor");
+  assert.equal(
+    validateDeferralAppend({ candidate: cand, dispositions: [disp({ decision: "close-terminal-outcome" })], ...args }).ok,
+    false, "directed drain is terminal, not successor-bearing");
+});
+
+test("TB-5: malformed loop/disposition carriers fail CLOSED frozen (E2#2/T2#4)", () => {
+  const badLoop = deriveReceiptState({ chain: chain3(), loops: [{ id: "loop-1" } as never], dispositions: [], terminal: null });
+  assert.equal(badLoop.state, "deferred");
+  if (badLoop.state === "deferred") assert.equal(badLoop.frozen, true, "unreadable loop record derives frozen, never clean");
+  const badDisp = deriveReceiptState({ chain: chain3(), loops: [loop1()], dispositions: [null] as never, terminal: null });
+  if (badDisp.state === "deferred") assert.equal(badDisp.frozen, true);
+});
+
+test("TB-6: concrete windowOf required at append (T2#7)", () => {
+  const args = { entries: chain3(), loops: [], dispositions: [], receiptTerminal: false, maxConfirmingCycles: 10 };
+  for (const w of [null, undefined, "bad", { cycle: "x", partitionId: null }, { cycle: 4, partitionId: "p" }]) {
+    const cand = entry({ id: "d4", deferralOf: "d3", windowOf: w as never });
+    assert.equal(validateDeferralAppend({ candidate: cand, ...args }).ok, false, `windowOf=${JSON.stringify(w)} refuses`);
+  }
+});
+
+test("TB-7: blocksClean malformed blocks; settleForward preserves reasons (T2#10/E2#5/E2#6)", () => {
+  assert.equal(blocksClean({ receipts: [null] as never }), true);
+  assert.equal(blocksClean({ receipts: [{ state: null }] as never }), true);
+  const mismatched = settleForward({
+    citation: { episodeId: EP, submissionId: "other", receiptId: RCPT, viaDeferralId: "d3" },
+    entries: chain3(), alreadyTerminal: false, tailFinalized: false,
+  });
+  assert.deepEqual(mismatched, { verdict: "refused", reason: "submission-mismatch" });
 });
 
 /* ============================ builders ============================ */

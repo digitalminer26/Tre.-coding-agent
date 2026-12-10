@@ -274,8 +274,8 @@ export function validateDeferralViewIntegrity(
   for (const raw of arr) {
     const id = snapField(raw, "id");
     const ep = snapField(raw, "episodeId");
-    if (typeof id === "string") counts.set(id, (counts.get(id) ?? 0) + 1);
-    else errors.push("a view entry has no readable string id (malformed carrier)");
+    if (isUsableId(id)) counts.set(id, (counts.get(id) ?? 0) + 1);
+    else errors.push("a view entry has no readable non-blank string id (malformed carrier)");
     if (isUsableEpisode(ep as string)) episodes.add(ep as string);
     else invalidEpisodes++;
   }
@@ -672,9 +672,12 @@ function snapshotDisposition(raw: unknown): DispSnap | null {
   const decision = snapField(raw, "decision");
   const nw = snapField(raw, "newWindowId");
   if (!isUsableId(id) || !isUsableId(loopRecordId) || typeof decision !== "string") return null;
+  // Raw presence is preserved for the shape door (cycle-2 T2#2):
+  // absent/non-string newWindowId must NOT normalize to null
+  // before validation (that laundered malformed waivers valid).
   const entry: LoopDispositionEntry = {
     id, loopRecordId, decision,
-    newWindowId: typeof nw === "string" ? nw : null,
+    newWindowId: nw as string | null,
   };
   return {
     id, loopRecordId, decision,
@@ -710,6 +713,22 @@ function validDispositions(disps: readonly DispSnap[]): DispSnap[] {
   return out;
 }
 
+/** Occurrence-precise valid-disposition indices (cycle-2 T2#9):
+ * identity is BY OCCURRENCE in append order, never by act id —
+ * a malformed earlier disposition sharing an id with a later
+ * valid one must not admit the malformed (or refuse the valid). */
+function validDispositionIndices(disps: readonly DispSnap[]): Set<number> {
+  const seenLoops = new Set<string>();
+  const out = new Set<number>();
+  for (let i = 0; i < disps.length; i++) {
+    const d = disps[i]!;
+    if (!d.shape.ok || seenLoops.has(d.loopRecordId)) continue;
+    seenLoops.add(d.loopRecordId);
+    out.add(i);
+  }
+  return out;
+}
+
 /** Screen a cap parameter (cycle-1 E1-8): nonnegative integer in
  * the canonical domain, or null. NaN/Infinity/string never
  * silently disable the cap. */
@@ -720,14 +739,14 @@ function screenMaxConfirmingCycles(v: unknown): number | null {
 export function validateLoopDispositionShape(
   d: LoopDispositionEntry,
 ): { ok: true } | { ok: false; reason: LoopDispositionFailure } {
-  const decision = (d as { decision?: unknown }).decision;
+  const decision = snapField(d, "decision");
   if (typeof decision === "string" && (RETIRED_LOOP_DECISIONS as readonly string[]).includes(decision)) {
     return { ok: false, reason: "retired-vocabulary" };
   }
   if (typeof decision !== "string" || !(LOOP_DECISION_CLOSED_SET as readonly string[]).includes(decision)) {
     return { ok: false, reason: "unknown-decision" };
   }
-  const nw = (d as { newWindowId?: unknown }).newWindowId;
+  const nw = snapField(d, "newWindowId");
   if (decision === "grant-new-window") {
     if (typeof nw !== "string" || nw.trim() === "") return { ok: false, reason: "missing-new-window" };
   } else if (nw !== null) {
@@ -762,9 +781,11 @@ export interface DeferralGeneration {
 /** Segment a resolved chain into generations (append order).
  * Precondition: resolveChain succeeded (linear, parents earlier). */
 export function segmentGenerations(chain: readonly DeferralChainEntry[]): DeferralGeneration[] {
+  const snaps = snapshotEntries(chain) ?? [];
   const gens: DeferralGeneration[] = [];
   let current: DeferralChainEntry[] = [];
-  for (const e of chain) {
+  const chain2 = snaps as unknown as DeferralChainEntry[];
+  for (const e of chain2) {
     if (e.deferralOf === null && current.length > 0) {
       gens.push(makeGen(gens.length, current));
       current = [];
@@ -831,9 +852,14 @@ export function deriveReceiptState(input: ReceiptFoldInput): ReceiptDerivedState
   const dispsRaw = snapField(input, "dispositions");
   const terminalRaw = snapField(input, "terminal");
   const chainSnaps = snapshotEntries(chainRaw);
-  const loopSnaps = snapshotLoops(loopsRaw) ?? [];
-  const dispSnaps = snapshotDispositions(dispsRaw) ?? [];
-  const validDisps = validDispositions(dispSnaps);
+  const loopSnaps = snapshotLoops(loopsRaw);
+  const dispSnaps = snapshotDispositions(dispsRaw);
+  // Malformed loop/disposition carriers fail CLOSED (cycle-2
+  // T2#4/E2#2): an unreadable loop record means the freeze state
+  // is UNKNOWN — derive frozen, never silently dropped. A
+  // malformed disposition list likewise cannot unfreeze.
+  const foldMalformed = loopSnaps === null || dispSnaps === null;
+  const validDisps = dispSnaps === null ? [] : validDispositions(dispSnaps);
   if (chainSnaps === null || (chainSnaps.length > 0 && snapshotEntries(chainRaw) === null)) {
     return { state: "deferred", activeWindowCycle: null, recordsSinceReset: 0, frozen: false, frozenLoopId: null, settled: false };
   }
@@ -854,10 +880,20 @@ export function deriveReceiptState(input: ReceiptFoldInput): ReceiptDerivedState
       terminal = { outcome, waived: waivedRaw === true };
     }
   }
-  // Waiver fold: a valid waive-receipt disposition on this chain's
-  // loop derives terminal-refused(waived) when no terminal stands.
+  // Waiver fold (cycle-2 T2#3/E2#1): bound to THIS submission +
+  // receipt + episode, on the ACTIVE generation, over a chain
+  // that resolves. A foreign/superseded waiver never terminalizes.
+  const chainResolved = chain.length > 0
+    ? resolveChain(chain as unknown as DeferralChainEntry[], chain[0]!.submissionId, chain[0]!.receiptId)
+    : null;
+  const activeGens = chainResolved !== null && chainResolved.ok ? segmentGenerations(chainResolved.chain) : [];
+  const activeGenIds = new Set((activeGens[activeGens.length - 1]?.members ?? []).map((e) => e.id));
   const waivedLoop = validDisps.find((d) => d.decision === "waive-receipt"
-    && loopSnaps.some((l) => l.id === d.loopRecordId && l.chainTipId !== "" && chain.some((c) => c.id === l.chainTipId)));
+    && (loopSnaps ?? []).some((l) => l.id === d.loopRecordId
+      && l.submissionId === chain[0]?.submissionId
+      && l.receiptId === chain[0]?.receiptId
+      && (l.episodeId === null || l.episodeId === chain[0]?.episodeId)
+      && activeGenIds.has(l.chainTipId)));
   if (terminal !== null) {
     return { state: "terminal", outcome: terminal.outcome, waived: terminal.waived };
   }
@@ -869,16 +905,23 @@ export function deriveReceiptState(input: ReceiptFoldInput): ReceiptDerivedState
   const active = gens[gens.length - 1]!;
   const activeIds = new Set(active.members.map((e) => e.id));
   let frozenLoopId: string | null = null;
-  for (const loop of loopSnaps) {
+  for (const loop of loopSnaps ?? []) {
     if (!activeIds.has(loop.chainTipId)) continue;
     if (!validDisps.some((d) => d.loopRecordId === loop.id)) frozenLoopId = loop.id;
+  }
+  if (foldMalformed && frozenLoopId === null && loopSnaps !== null && loopSnaps.length > 0) {
+    frozenLoopId = loopSnaps[0]!.id;
+  } else if (foldMalformed && frozenLoopId === null && dispSnaps === null) {
+    // disposition carrier malformed while loops exist: unknown
+    // disposition state — fail closed frozen on the first loop.
+    frozenLoopId = (loopSnaps ?? [])[0]?.id ?? null;
   }
   const tailSnap = chainSnaps.find((c) => c.id === active.tail.id);
   return {
     state: "deferred",
     activeWindowCycle: tailSnap?.windowCycle ?? null,
-    recordsSinceReset: active.members.length,
-    frozen: frozenLoopId !== null,
+    recordsSinceReset: chainResolved !== null && chainResolved.ok ? active.members.length : chain.length,
+    frozen: frozenLoopId !== null || foldMalformed,
     frozenLoopId,
     settled: false,
   };
@@ -976,14 +1019,20 @@ export function validateDeferralAppend(args: {
   if (candSnap.windowMalformed) return fail("bad-shape");
   const cand = candSnap;
   if (entrySnaps.some((e) => e.id === cand.id)) return fail("bad-shape");
-  // Whole-view integrity even for a first member (cycle-1 T1#9):
-  // admitting into a mixed-episode/duplicate-id prefix bricks the
-  // resulting chain for every later reader — refuse here.
+  // Whole-view integrity even for a first member (cycle-1 T1#9,
+  // cycle-2 T2#8): the candidate's episode must match the WHOLE
+  // prefix's episode, or the resulting view is mixed-episode for
+  // every later reader.
   {
     const ids = new Set<string>();
     for (const e of entrySnaps) { if (ids.has(e.id)) return fail("bad-shape"); ids.add(e.id); }
-    if (new Set(entrySnaps.map((e) => e.episodeId)).size > 1) return fail("bad-shape");
+    if (entrySnaps.some((e) => e.episodeId !== cand.episodeId)) return fail("cross-episode");
   }
+  // Concrete windowOf required at append (cycle-2 T2#7): the wire
+  // record carries windowOf:{cycle,partitionId:null} — absent/
+  // malformed windows refuse bad-shape instead of skipping the
+  // strictly-later screen.
+  if (cand.windowCycle === null) return fail("bad-shape");
   if (receiptTerminal) return fail("terminal-receipt");
   const members = entrySnaps.filter((e) => e.submissionId === cand.submissionId);
   if (members.some((e) => e.episodeId !== cand.episodeId)) return fail("cross-episode");
@@ -1002,6 +1051,22 @@ export function validateDeferralAppend(args: {
       if (activeIds.has(loop.chainTipId) && !validDisps.some((d) => d.loopRecordId === loop.id)) {
         return fail("frozen-chain");
       }
+    }
+  }
+  // Disposition semantics (cycle-2 T2#5): a valid waiver makes
+  // the receipt terminal; a close-terminal-outcome DIRECTS the
+  // next drain to a terminal outcome (a successor deferral is
+  // not that outcome); a grant authorizes reset heads only.
+  {
+    const activeIds2 = resolved !== null && resolved.ok
+      ? new Set(segmentGenerations(resolved.chain)[segmentGenerations(resolved.chain).length - 1]!.members.map((e) => e.id))
+      : new Set<string>();
+    for (const d of validDisps) {
+      const loop = loopSnaps.find((l) => l.id === d.loopRecordId);
+      if (loop === undefined || !activeIds2.has(loop.chainTipId)) continue;
+      if (d.decision === "waive-receipt") return fail("terminal-receipt");
+      if (d.decision === "close-terminal-outcome" && cand.deferralOf !== null) return fail("frozen-chain");
+      if (d.decision === "grant-new-window" && cand.deferralOf !== null) return fail("frozen-chain");
     }
   }
   if (cand.deferralOf === null) {
@@ -1083,6 +1148,9 @@ export function buildSubmissionDeferral(args: BuildDeferralArgs): SubmissionDefe
   const demand = (cond: boolean, what: string): void => {
     if (!cond) throw new RetentionFrameworkError(what);
   };
+  demand(typeof args?.envelope?.schema === "string" && args.envelope.schema !== "", "envelope.schema must be a non-empty string");
+  demand(typeof args?.envelope?.ts === "number" && Number.isInteger(args.envelope.ts) && args.envelope.ts >= 0, "envelope.ts must be a nonnegative integer");
+  demand(isUsableEpisode(args?.envelope?.episodeId), "envelope.episodeId must be a non-blank string");
   demand(isUsableId(args?.envelope?.id), "envelope.id must be a non-blank string");
   demand(isUsableId(args?.receiptId), "receiptId must be a non-blank string");
   demand(isUsableId(args?.submissionId), "submissionId must be a non-blank string");
@@ -1119,7 +1187,10 @@ export function buildDeferralLoopRecord(args: {
   readonly limit: number;
   readonly receiptId: string;
 }): DeferralLoopRecord {
-  if (!isUsableId(args?.envelope?.id) || !isUsableId(args?.submissionId) || !isUsableId(args?.chainTipId)
+  if (typeof args?.envelope?.schema !== "string" || args.envelope.schema === ""
+    || typeof args?.envelope?.ts !== "number" || !Number.isInteger(args.envelope.ts) || args.envelope.ts < 0
+    || !isUsableEpisode(args?.envelope?.episodeId)
+    || !isUsableId(args?.envelope?.id) || !isUsableId(args?.submissionId) || !isUsableId(args?.chainTipId)
     || !isUsableId(args?.receiptId) || typeof args?.limit !== "number" || !Number.isInteger(args.limit) || args.limit < 1) {
     throw new RetentionFrameworkError("loop record args are malformed (ids non-blank, limit a positive integer)");
   }
@@ -1140,7 +1211,7 @@ export function buildDeferralLoopRecord(args: {
 
 export type SettlementVerdict =
   | { readonly verdict: "settled"; readonly forward: boolean }
-  | { readonly verdict: "refused"; readonly reason: "stale-deferral-lineage" | "not-tail" | "chain-broken" | "terminal-receipt" | "no-such-deferral" };
+  | { readonly verdict: "refused"; readonly reason: TailCitationFailure | "terminal-receipt" };
 
 /**
  * Validate a terminal outcome's lineage citation against the
@@ -1158,21 +1229,15 @@ export function settleForward(args: {
   /** the tail window already finalized (B→O / frozen boundary) */
   readonly tailFinalized: boolean;
 }): SettlementVerdict {
-  if (args.alreadyTerminal) return { verdict: "refused", reason: "terminal-receipt" };
+  const alreadyTerminal = snapField(args, "alreadyTerminal") === true;
+  if (alreadyTerminal) return { verdict: "refused", reason: "terminal-receipt" };
   const check = validateActiveTailCitation(args.citation, args.entries);
   if (check.ok === false) {
-    // Preserve the step-1 door's discrimination (cycle-1 E1-14):
-    // structural faults collapse to chain-broken; lineage faults
-    // keep their names.
-    const reason = check.reason === "stale-deferral-lineage" ? "stale-deferral-lineage"
-      : check.reason === "not-tail" ? "not-tail"
-      : check.reason === "no-such-deferral" ? "no-such-deferral"
-      : check.reason === "submission-mismatch" ? "no-such-deferral"
-      : check.reason === "receipt-mismatch" ? "not-tail"
-      : "chain-broken";
-    return { verdict: "refused", reason };
+    // Preserve the step-1 door's discrimination verbatim
+    // (cycle-2 E2#6): mismatch reasons are facts, not aliases.
+    return { verdict: "refused", reason: check.reason };
   }
-  return { verdict: "settled", forward: args.tailFinalized };
+  return { verdict: "settled", forward: snapField(args, "tailFinalized") === true };
 }
 
 /**
@@ -1218,13 +1283,12 @@ export function foldLoopDispositions(args: {
     const idv = snapField(raw, "id");
     if (typeof idv === "string") dispById.set(idv, raw as LoopDispositionEntry);
   }
-  const valid = validDispositions(dispSnaps);
-  const validIds = new Set(valid.map((d) => d.id));
-  for (const d of dispSnaps) {
-    const original = dispById.get(d.id);
-    if (original === undefined) continue;
+  const validIdx = validDispositionIndices(dispSnaps);
+  for (let di = 0; di < dispSnaps.length; di++) {
+    const d = dispSnaps[di]!;
+    const original = rawDisps[di] as LoopDispositionEntry;
     const cur = byLoop.get(d.loopRecordId);
-    if (!validIds.has(d.id) || cur === undefined || cur.disposition !== null || cur.dischargedByTerminal) {
+    if (!validIdx.has(di) || cur === undefined || cur.disposition !== null || cur.dischargedByTerminal) {
       refused.push(original);
       continue;
     }
@@ -1261,7 +1325,7 @@ function cleanRangeLo(r: ReceiptCleanInput, chainSnaps: readonly EntrySnap[]): n
   if (gens.length === 0) return null;
   const active = gens[gens.length - 1]!;
   if (active.index === 0) {
-    const rw = r.receiptWindowCycle;
+    const rw = snapField(r, "receiptWindowCycle");
     if (typeof rw === "number" && Number.isInteger(rw) && rw >= 0) return rw;
   }
   const headSnap = chainSnaps.find((c) => c.id === active.head.id);
@@ -1302,7 +1366,11 @@ export function blocksClean(args: {
   if (arr === null) return true;
   return arr.some((raw) => {
     const st = snapField(raw, "state");
-    return st !== null && typeof st === "object" && snapField(st, "state") === "deferred";
+    // Malformed element/state blocks (cycle-2 T2#10): a clean
+    // predicate over unreadable input fails CLOSED.
+    if (st === null || typeof st !== "object") return true;
+    const kind = snapField(st, "state");
+    return kind === "deferred" || kind !== "terminal" && kind !== "open";
   });
 }
 

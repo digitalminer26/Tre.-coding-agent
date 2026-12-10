@@ -1,3 +1,8 @@
+## 2026-12-09 — step-8 audit cycle 2: TB fixes (snapshot completeness, bound waiver/reset)
+
+All cycle-2 classes fixed by class; pins TB-1..TB-7; suite 99/99.
+**NEXT:** cycle 3 audit.
+
 ## 2026-12-09 — step-8 audit cycle 1: TA fixes (snapshot doors, validating fold)
 
 Cycle-1 defects reproduced + fixed by class (see docs/22

@@ -2644,3 +2644,17 @@ receipt window, frozen notes omitting the loop id. All fixed by
 class (snapshot-every-door, validating fold, bound reset,
 numeric screens, receipt-window range head); step-1 reasons
 preserved. Pins TA-1..TA-7. Suite 92/92 (step-1 + step-8).
+
+## Step-8 audit cycle 2 (2026-12-09) — TB-1..TB-7 fixed
+
+Snapshot completeness at the remaining exports; disposition
+snapshot no longer launders absent newWindowId; waiver bound to
+(this submission/receipt/episode, active generation, resolved
+chain); malformed loop/disposition carriers derive FROZEN
+(fail-closed), never silently dropped; append honors disposition
+semantics (waiver ⇒ terminal-receipt, close-directed/grant ⇒
+successor refuses); concrete windowOf required at append;
+whole-view episode screen incl. candidate; occurrence-precise
+disposition identity; blocksClean malformed-blocks;
+settleForward preserves mismatch reasons; builders screen
+envelopes. Pins TB-1..TB-7. Suite 99/99 (step-1 + step-8).
