@@ -1,3 +1,15 @@
+## 2026-12-10 — step-9 spawn-wall repair: empty-alternative fault removed, full gate green
+
+The ZD-1 bracket-arm edit had introduced an empty regex alternative
+(`...?.\(||...`) into the GR-o spawn arm, making it match every
+file at index 0. Removed the stray alternation; verified the wall
+cells directly: evidenced RegExp receivers pass, adapter/sibling/
+default-shadow `.exec` calls trip, and all bracket spawn forms trip.
+Inventory + retention suites pass (122 combined in the targeted run),
+GR selfcheck PASS, and the full gate is green (4281 tests: 4267 pass,
+0 fail, 14 skipped). **NEXT:** final confirmatory read on this HEAD,
+then step-9 close-out judgment.
+
 ## 2026-12-09 — step-9 audit cycle 17: ZC fixes (confirmatory)
 
 Bracket spawnSync/execFile + default-shadow revocation. Pins

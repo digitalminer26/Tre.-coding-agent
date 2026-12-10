@@ -2972,3 +2972,15 @@ Pins ZB-1/ZB-2. Inventory suite 64/64.
 
 Bracket spawnSync/execFile forms trip; default-initializer
 parameters shadow RegExp evidence. Pins ZC-1/ZC-2. Suite 66/66.
+
+## Step-9 audit cycle 18 (repair) — ZD-1 empty-alternative fault removed
+
+The cycle-17 bracket-arm edit introduced an empty alternative
+(`||`) into the spawn-shaped regex, which matched empty at index 0
+and therefore fired on every file. The stray alternation was
+removed without narrowing any operative arm: bracket spawn/exec
+forms (including optional invocation) still trip, member spawn
+calls still trip, evidenced RegExp `.exec` receivers remain lawful,
+and sibling/default-initializer shadows still revoke that evidence.
+Targeted wall probes, the inventory suite, the retention suite, the
+GR selfcheck, and the full test gate pass on the repaired HEAD.
