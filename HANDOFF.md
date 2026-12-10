@@ -1,3 +1,8 @@
+## 2026-12-09 — step-9 audit cycle 3: UD fixes (walls/selfcheck exactness, refusal closure)
+
+All cycle-3 classes fixed; suite 22/22 inventory. **NEXT:**
+cycle 4 audit.
+
 ## 2026-12-09 — step-9 audit cycle 2: UC fixes (walls + selfcheck soundness)
 
 All cycle-2 classes fixed; pin UC-1; suite 21/21. **NEXT:**

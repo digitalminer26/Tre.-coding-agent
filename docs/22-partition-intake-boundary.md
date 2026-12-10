@@ -2762,7 +2762,7 @@ invisible to the same-gate scan by construction).
 `src/partition/inventory.ts`: the two §14.14 conditions
 registered into the shared canonical registry at import
 (`scope-escape-open` O episode-global; `deferred-receipt-owed`
-B with B→O conversion text), the nine-kind closure against
+O per §14.12.2's O row — corrected in cycle 1, see below), the nine-kind closure against
 `RECORD_KIND_CLOSED_SET`/`KIND_TABLE`, the §14.14 refusal-class
 table (producer + condition per class), GR-o non-goal walls as
 pure (path,source) predicates (code-only scans; the defining
@@ -2772,7 +2772,7 @@ the mapping and hard-fails on any id missing from
 src/partition/ or a test name; quality-check check 11 enforces
 it (Q4=A hard-enable). The hard-enable exposed 13 mapped
 vectors never pinned verbatim — pinned honestly in
-test/partition-inventory.test.ts (20 tests, incl. the three
+test/partition-inventory.test.ts (incl. the three
 gr-o walls), several of which corrected my first-read
 misunderstandings of the shipped intersection contract.
 
@@ -2822,3 +2822,15 @@ selfcheck PASS (15 rows, 98 vectors).
 Qwen cycle-2 verdict: clean (post-UC state judged). One docstring
 minor fixed: the module header's CONTENTS bullet now states the
 class-O registration. Suite unchanged (21/21 inventory).
+
+## Step-9 audit cycle 3 (2026-12-09) — UD fixes
+
+Walls: exact-basename self-exemptions; spawn/merge arms in the
+effects wall; fragment-assembly boundary arm; per-receiver seam
+evidence over string-stripped code. Selfcheck: exact test-name
+tokens (substring/comment presence fails), reformat-tolerant +
+section-scoped derivation, glob-prefix phantom excluded.
+Refusal table completed to the emitted set (16 deferral reasons
+added; task-tip-lost honestly unconditioned). Landed-section
+drift corrected. Pins UD-1 (+ UA/UB/UC suites). Inventory suite
+22/22; selfcheck PASS (15 rows, 98 vectors).

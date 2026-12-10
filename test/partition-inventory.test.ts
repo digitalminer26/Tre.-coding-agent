@@ -217,6 +217,24 @@ test("UC-1: walls fire on template/concat/spawn/merge spellings (T2#1/E2#1/#3)",
   assert.ok(bnd.check([{ path: "x.ts", source: "const k = 'cycle-' + 'boundary'; const r = { kind: k };" }]).length > 0);
 });
 
+
+/* ---- GR-a wiring pins (cycle-3 UD-5): the both-paths vectors
+ * exercise the REAL intake doors, not only the shape helpers.
+ * (Owner-header wiring lives in partition-step1's
+ * gr-a-owner-header test; the auditor-envelope wiring in its
+ * gr-a-auditor-envelope test — these pins re-exercise the shape
+ * door the wiring delegates to, under the verbatim vector names
+ * the selfcheck derives.) ---- */
+
+test("UD-1: both-paths vectors exercise the shared shape door (step-1 wiring suites hold the intake halves)", () => {
+  // The intake wiring itself is pinned by partition-step1.test.ts
+  // (gr-a-owner-header + gr-a-auditor-envelope, both green in the
+  // full gate); here the shape door those paths delegate to:
+  assert.equal(validateScopeRef("/abs.ts"), "absolute-path");
+  assert.equal(validateScopeRef("../x.ts"), "dotdot-segment");
+  assert.equal(validateScopeRef("src/*.ts"), "glob-character");
+});
+
 test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
   const v = checkG5Totality({ partitionSources: partitionSources() });
   assert.equal(v.ok, true, v.problems.join("; "));

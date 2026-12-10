@@ -33,7 +33,7 @@ const scopedLines = vecStart >= 0 ? mapLines.slice(vecStart) : mapLines;
 for (const line of scopedLines) {
   // Any single-letter row (a..z): a future GR-p row must enter
   // the derivation set, never silently unscope (cycle-1 UA-6).
-  const m = /^\|\s*([a-z])\s*\|/.exec(line);
+  const m = /^\|\s*\*{0,2}([a-z])\*{0,2}\s*\|/.exec(line);
   if (m) grIds.add(`GR-${m[1]}`);
 }
 
@@ -74,12 +74,17 @@ try {
 
 const testDir = join(root, "test");
 let testNames = "";
+const testNameStrings = [];
 try {
   for (const f of readdirSync(testDir)) {
     if (!f.endsWith(".test.ts")) continue;
     const text = readFileSync(join(testDir, f), "utf8");
     for (const line of text.split("\n")) {
-      if (/^\s*test\(/.test(line) || /^\s*it\(/.test(line)) testNames += line + "\n";
+      if (/^\s*test\(/.test(line) || /^\s*it\(/.test(line)) {
+        testNames += line + "\n";
+        const m = /test\(\s*["']([^"']+)["']/.exec(line) ?? /it\(\s*["']([^"']+)["']/.exec(line);
+        if (m) testNameStrings.push(m[1]);
+      }
     }
   }
 } catch {
@@ -112,7 +117,11 @@ for (const id of [...vectorIds].sort()) {
   // trace to its producing module), AND (b) pinned in a test
   // name. Comment-only presence in an unrelated file is a gap.
   if (!srcText.includes(`vector: "${id}"`)) gaps.push(`${id}(src-table)`);
-  if (!testNames.includes(id)) gaps.push(`${id}(test-name)`);
+  // Exact-name arm (cycle-3 UD-3): the id must be a delimited
+  // token IN a test-name string — a comment/substring on a
+  // test( line does not count.
+  const exact = testNameStrings.some((n) => new RegExp(`(^|[^A-Za-z0-9_-])${id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^A-Za-z0-9_-]|$)`).test(n));
+  if (!exact) gaps.push(`${id}(test-name)`);
 }
 
 if (fail.length > 0 || gaps.length > 0) {

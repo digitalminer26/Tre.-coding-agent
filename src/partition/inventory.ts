@@ -152,6 +152,22 @@ export const G5_REFUSAL_CLASSES: readonly G5RefusalClassRow[] = Object.freeze([
   { refusalClass: "backwards-window", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 window order" },
   { refusalClass: "same-window", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 window order (same-window = livelock attempt)" },
   { refusalClass: "cap-exceeded", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 laundering cap refusal" },
+  { refusalClass: "bad-shape", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 append shape door" },
+  { refusalClass: "receipt-mismatch", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 receipt immutability" },
+  { refusalClass: "submission-mismatch", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 lineage binding" },
+  { refusalClass: "terminal-receipt", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 terminal receipts never gain successors" },
+  { refusalClass: "reset-head-violation", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 reset-head authorization" },
+  { refusalClass: "cross-episode", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 one-episode-per-chain at append" },
+  { refusalClass: "chain-broken", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 chain linearity (broken predecessor)" },
+  { refusalClass: "chain-receipt-mismatch", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 original-receipt retention" },
+  { refusalClass: "duplicate-entry-id", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 view id uniqueness" },
+  { refusalClass: "invalid-episode", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 episode screens" },
+  { refusalClass: "mixed-episode", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 one-episode-per-chain" },
+  { refusalClass: "no-such-deferral", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 lineage citation existence" },
+  { refusalClass: "missing-new-window", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.10.3 disposition shape (grant requires newWindowId)" },
+  { refusalClass: "unexpected-new-window", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.10.3 disposition shape (non-grant forbids newWindowId)" },
+  { refusalClass: "retired-vocabulary", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.14.5 retired cap-exit vocabulary refused" },
+  { refusalClass: "unknown-decision", producerModule: "deferral.ts", conditionCode: DEFERRED_RECEIPT_OWED_CODE, ref: "§14.10.3 closed decision vocabulary" },
 ]);
 
 export const G5_VECTOR_PRODUCERS: readonly { readonly vector: string; readonly producerModule: string }[] = Object.freeze([
@@ -306,7 +322,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // only (the import-specifier arm above is universal).
         // Template-literal and concatenated specifiers included
         // (cycle-2 UC-1): any `child` process reference trips.
-        if (!f.path.endsWith("inventory.ts")
+        if (!(f.path === "inventory.ts" || f.path.endsWith("/partition/inventory.ts"))
           && (/["'`]child_process["'`]/.test(code) || /["'`]node:child_process["'`]/.test(code)
             || /child["'`]\s*\+\s*["'`]_process/.test(code)
             || /require\s*\(/.test(code) && /child/.test(code))) {
@@ -350,11 +366,11 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // Spawn/merge arms (row o: no worker-spawn, no merge):
         // spawn-shaped calls and merge-shaped identifiers in code.
         if (/\bspawn\s*\(|\bspawnSync\s*\(|\bexec\s*\(|\bexecSync\s*\(|\bexecFile/.test(code)
-          && !f.path.endsWith("inventory.ts")) {
+          && !(f.path === "inventory.ts" || f.path.endsWith("/partition/inventory.ts"))) {
           violations.push(`${f.path}: spawn-shaped call`);
         }
         if (/\bmerge[A-Z]\w*\s*\(|\bdoMerge\b|\bgit\.merge\b|\bmerge\w*\s*\(/.test(code)
-          && !f.path.endsWith("inventory.ts")) {
+          && !(f.path === "inventory.ts" || f.path.endsWith("/partition/inventory.ts"))) {
           violations.push(`${f.path}: merge-shaped call`);
         }
         // Seam evidence must be a TYPE import of S5LogLike — a
@@ -381,7 +397,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // The wall's own defining module (inventory.ts) is exempt
         // from the P13 arm: its regex literal necessarily names
         // the pattern; every OTHER module is scanned.
-        if (!f.path.endsWith("inventory.ts") && /mintExchange\s*\(|P13Exchange/.test(code)) {
+        if (!(f.path === "inventory.ts" || f.path.endsWith("/partition/inventory.ts")) && /mintExchange\s*\(|P13Exchange/.test(code)) {
           violations.push(`${f.path}: references a P13 exchange mint`);
         }
       }
@@ -439,8 +455,10 @@ export function checkG5Totality(args: {
     if (src === undefined) {
       problems.push(`GR row ${row.grId} producer ${row.producerModule} not in the supplied module set`);
     } else if (!src.source.includes(row.grId)) {
-      // GR row ids live in section headers (structural markers);
-      // comment-inclusive presence is the honest check here.
+      // GR row ids live in section-header comments (structural
+      // markers naming the row's home module) — header-inclusive
+      // presence is the check; code-only presence for ROWS would
+      // be vacuous (rows are owned by headers by design).
       problems.push(`GR row ${row.grId} does not occur in producer ${row.producerModule}`);
     }
   }
