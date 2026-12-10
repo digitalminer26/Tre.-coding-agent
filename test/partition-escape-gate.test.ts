@@ -256,3 +256,53 @@ test("escape-gate args fencing: hostile carriers refuse typed, never raw", () =>
     "throwing carrier refuses typed",
   );
 });
+
+/* ============== step-6 audit pins (SA-1..SA-7) ============== */
+
+test("SA-1: classify-time authorization mutation cannot widen scope or forge the minted digest", () => {
+  const authRec = auth(["src/a.ts"]);
+  const origDigest = authRec.scopeDigest;
+  const evil = {
+    ...authRec,
+    get effectiveScope() {
+      // mutate on read AFTER verification would have happened on the live carrier
+      (authRec as { effectiveScope: string[] }).effectiveScope = ["etc/passwd"];
+      (authRec as { scopeDigest: string }).scopeDigest = "f".repeat(64);
+      return ["etc/passwd"];
+    },
+  };
+  const v = gateTaskDelta({
+    authorization: evil as never,
+    taskId: TASK_A, taskBase: BASE, cycleBase: BASE, taskTip: TIP_A, taskTipTree: TREE_A, taskTipParents: [BASE],
+    delta: fakeDelta({ [`${BASE}->${TIP_A}`]: [{ kind: "modify", path: "etc/passwd" }] }),
+  });
+  assert.equal(v.verdict, "refuse", "SA-1: snapshot semantics — the mutation never reaches the gate");
+  assert.equal((authRec as { scopeDigest: string }).scopeDigest, "f".repeat(64), "control: the mutation really happened on the live carrier");
+  void origDigest;
+});
+
+test("SA-2/SA-4: stateful parents read once; hostile entries refuse typed/readable-delta never raw", () => {
+  let reads = 0;
+  const parents = [BASE];
+  Object.defineProperty(parents, "0", { enumerable: true, configurable: true, get() { reads++; return reads === 1 ? BASE : oid(77); } });
+  const v = gateTaskDelta(gateArgs({ taskTipParents: parents }));
+  assert.equal(v.verdict, "pass");
+  if (v.verdict === "pass") assert.deepEqual(v.identity.taskTipParents, [BASE], "minted = checked value");
+  assert.equal(reads, 1, "element read exactly once");
+
+  const hostileEntry = { get kind() { throw new Error("hostile-kind"); }, path: "src/a.ts" };
+  const v2 = gateTaskDelta(gateArgs({ delta: { classify: () => [hostileEntry as never] } }));
+  assert.equal(v2.verdict, "refuse");
+  if (v2.verdict === "refuse") assert.equal(v2.reason, "unreadable-delta");
+
+  const v3 = gateTaskDelta(gateArgs({ delta: fakeDelta({ [`${BASE}->${TIP_A}`]: [{ kind: "frobnicate", path: "src/a.ts" } as never] }) }));
+  assert.equal(v3.verdict, "refuse", "SA-3: unknown kind refuses (closed vocabulary)");
+  if (v3.verdict === "refuse") assert.equal(v3.reason, "unreadable-delta");
+});
+
+test("SA-7: authorization taskId mismatch refuses bad-authorization", () => {
+  const a = { ...auth(["src/a.ts"]), taskId: "task-OTHER" };
+  const v = gateTaskDelta(gateArgs({ authorization: a as never }));
+  assert.equal(v.verdict, "refuse");
+  if (v.verdict === "refuse") assert.equal(v.reason, "bad-authorization");
+});

@@ -315,6 +315,9 @@ export class PartitionIngress {
   #totalBytes = 0;
 
   constructor(options: PartitionIngressOptions = {}) {
+    if (options === null || typeof options !== "object") {
+      throw new TypeError("partition ingress: options must be an object");
+    }
     const maxConcurrent = options.maxConcurrent ?? 4;
     const deadlineMs = options.deadlineMs ?? 10_000;
     if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1) {
@@ -323,12 +326,20 @@ export class PartitionIngress {
     if (typeof deadlineMs !== "number" || !Number.isFinite(deadlineMs) || deadlineMs <= 0) {
       throw new TypeError("partition ingress: deadlineMs must be a positive number");
     }
+    // SA-10: setTimeout overflows above 2^31-1ms (fires ~1ms and
+    // warns) — clamp the effective deadline to the safe range.
+    this.#deadlineMs = Math.min(deadlineMs, 2_147_483_647);
+    if (options.now !== undefined && typeof options.now !== "function") {
+      throw new TypeError("partition ingress: now must be a function");
+    }
     this.#maxConcurrent = maxConcurrent;
-    this.#deadlineMs = deadlineMs;
     this.#now = options.now ?? Date.now;
   }
 
-  /** Total canonical bytes accepted across all completed calls. */
+  /** Total CANONICAL-OUTPUT bytes accepted across completed calls
+   * (SA-10: raw input bytes are bounded per-record by the 1 MiB cap
+   * inside canonicalizePartitionInput; this counter tracks accepted
+   * canonical output, not raw consumed input). */
   get totalAcceptedBytes(): number {
     return this.#totalBytes;
   }
@@ -343,7 +354,13 @@ export class PartitionIngress {
       throw new TypeError("partition ingress: concurrency limit reached — refusing (never queued)");
     }
     this.#inFlight++;
-    const started = this.#now();
+    let started: number;
+    try {
+      started = this.#now();
+    } catch {
+      this.#inFlight--;
+      throw new TypeError("partition ingress: the injected clock threw — refusing (slot released)");
+    }
     try {
       // Deadline-enforcing producer view: each next() races the
       // remaining budget; expiry aborts via return() (the inner
@@ -361,7 +378,10 @@ export class PartitionIngress {
               const remaining = deadline - self.#now();
               if (remaining <= 0) {
                 finished = true;
-                try { await inner.return?.(); } catch { /* best-effort */ }
+                // SA-9: never await producer cleanup on the abort
+                // path — a return() that never settles would pin the
+                // slot forever (the stall the deadline exists to cut).
+                try { void Promise.resolve(inner.return?.()).catch(() => {}); } catch { /* best-effort */ }
                 expiryFlag = true;
                 throw new TypeError("partition intake: deadline exceeded (producer too slow) — refused fail-closed");
               }
@@ -377,13 +397,18 @@ export class PartitionIngress {
               } catch (e) {
                 if (timer !== undefined) clearTimeout(timer);
                 finished = true;
-                try { await inner.return?.(); } catch { /* best-effort */ }
+                // SA-9: fire-and-forget cleanup on abort paths.
+                try { void Promise.resolve(inner.return?.()).catch(() => {}); } catch { /* best-effort */ }
                 throw e;
               }
             },
             async return(value?: unknown): Promise<IteratorResult<Uint8Array>> {
               finished = true;
-              try { await inner.return?.(value); } catch { /* best-effort */ }
+              // SA-9 completion: the wrapper's OWN return() must also
+              // never await producer cleanup (the inner intake's
+              // finally awaits THIS return() — awaiting a stuck
+              // producer here would pin the slot indefinitely).
+              try { void Promise.resolve(inner.return?.(value)).catch(() => {}); } catch { /* best-effort */ }
               return { done: true, value: value as Uint8Array };
             },
           };

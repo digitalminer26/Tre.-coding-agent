@@ -2128,3 +2128,47 @@ agreement MINOR.
   slow-producer aborts), cumulative byte accounting — over
   `canonicalizePartitionInput` unchanged underneath. Tests:
   partition-escape-gate (12) + partition-ingress (5).
+
+## Step-6 audit (2026-12-09, fresh worker on `7a32689`) — SA-1..SA-10 fixed; SA-11 docs-only
+
+A fresh-context READ-ONLY audit of the step-6 change set returned
+FINDINGS (1 BLOCKER, 7 MAJOR, 2 MINOR) — all carrier-fencing /
+snapshot-discipline defects in the NEW code, the exact class the
+island's older doors were hardened against during cycles 10-22.
+Every claim re-probed by the orchestrator before fixing
+(`.tre/delegation/audit-step6/probes/p1-p6`):
+
+- **SA-1 (BLOCKER)**: `gateTaskDelta` verified the authorization
+  digest, then re-read the LIVE carrier after `classify()` — an
+  adapter mutating `effectiveScope`/`scopeDigest` during
+  classification defeated the gate and minted a pass with a forged
+  digest. Authorization now snapshotted once (verify +
+  materialize scope/digest/taskId) BEFORE classify; never re-read.
+- **SA-2**: stateful `taskTipParents` element read twice (checked
+  ≠ minted). Materialized once under guard.
+- **SA-3**: unknown delta kinds silently interpolated as modifies
+  (gate passed them; merge predicate confined them). Closed
+  vocabulary enforced (`unreadable-delta` / typed throw).
+- **SA-4/SA-5**: entry/gated/presented carriers read bare —
+  throwing getters and revoked proxies escaped raw. Every entry
+  snapshot once under guard; `verifyGatedCommitIdentity` fences
+  gated + materializes presented parents.
+- **SA-6**: merge predicate called `pathAuthorized` on live
+  carriers per path (mid-scan widening). Authorizations snapshotted.
+- **SA-7**: no taskId binding — an authorization naming a different
+  task gated this task. Present taskId must equal the gate's.
+- **SA-8**: ingress slot leaked when the injected clock threw
+  (increment outside try) + unvalidated `now`/null options.
+  Validated in constructor; slot accounting inside try.
+- **SA-9**: deadline abort awaited producer `return()` — a
+  never-settling cleanup pinned the slot forever (the stall the
+  deadline exists to cut). Abort paths are fire-and-forget,
+  including the wrapper's own `return()`.
+- **SA-10 (MINOR)**: byte accounting counts canonical OUTPUT (now
+  labeled honestly); `deadlineMs` clamped to ≤2^31−1.
+- **SA-11 (MINOR, docs)**: step-6 docs wording tightened;
+  c2 vectors verified genuinely red-for-right-reason (mutant
+  demonstration in probes/p6).
+
+Suites: escape-gate 15/15, ingress 6/6 (SA pins added). Full gate
+at commit. NEXT: G5 step 7 (`retention.ts`).

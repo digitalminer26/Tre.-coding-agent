@@ -91,3 +91,28 @@ test("ingress: per-record byte cap still applies inside the wrapper", async () =
   await assert.rejects(ing.ingest(streamOf([big])));
   assert.equal(ing.totalAcceptedBytes, 0, "refused records do not account");
 });
+
+test("SA-8/SA-9/SA-10: clock failure releases the slot; never-settling return() cannot pin past deadline; options validated", async () => {
+  assert.throws(() => new PartitionIngress({ now: "nope" as never }), (e: unknown) => e instanceof TypeError);
+  assert.throws(() => new PartitionIngress(null as never), (e: unknown) => e instanceof TypeError);
+  const ing = new PartitionIngress({ deadlineMs: 60, now: () => { throw new Error("clock-hostile"); } });
+  await assert.rejects(ing.ingest(streamOf([enc("{}")])), (e: unknown) => e instanceof TypeError && /clock threw/.test((e as Error).message));
+  assert.equal(ing.inFlight, 0, "SA-8: slot released after clock failure (no wedge)");
+
+  const ing2 = new PartitionIngress({ deadlineMs: 60 });
+  const neverReturn = {
+    [Symbol.asyncIterator]() {
+      return {
+        next: () => new Promise<IteratorResult<Uint8Array>>(() => {}),
+        return: () => new Promise<IteratorResult<Uint8Array>>(() => {}),
+      };
+    },
+  };
+  const t0 = Date.now();
+  await assert.rejects(
+    Promise.race([ing2.ingest(neverReturn), new Promise((_, rej) => setTimeout(() => rej(new Error("watchdog")), 2000))]),
+    (e: unknown) => e instanceof TypeError && /deadline/.test((e as Error).message),
+  );
+  assert.ok(Date.now() - t0 < 1500, "SA-9: settles near the deadline, not indefinitely");
+  assert.equal(ing2.inFlight, 0, "SA-9: slot released despite stuck cleanup");
+});

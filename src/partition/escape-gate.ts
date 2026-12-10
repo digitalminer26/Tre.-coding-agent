@@ -100,6 +100,37 @@ function readField(carrier: unknown, key: string, what: string): unknown {
   }
 }
 
+/** The closed delta vocabulary (SA-3): an entry kind outside this
+ * set is malformed adapter output, never interpolated as a modify. */
+const DELTA_KINDS = new Set(["add", "modify", "delete", "mode", "type", "rename", "gitlink", "ambiguous"]);
+
+/** One-touch guarded entry snapshot (SA-4): kind + path fields read
+ * EXACTLY ONCE into locals; any throwing getter refuses typed
+ * (EscapeGateError) at the merge predicate and unreadable-delta at
+ * the gate (callers convert). Returns null on any fault. */
+interface EntrySnap { readonly kind: string; readonly paths: readonly unknown[] }
+function snapshotEntry(raw: unknown): EntrySnap | null {
+  if (raw === null || typeof raw !== "object") return null;
+  try {
+    const kind = (raw as Record<string, unknown>)["kind"];
+    if (typeof kind !== "string" || !DELTA_KINDS.has(kind)) return null;
+    if (kind === "rename") {
+      const from = (raw as Record<string, unknown>)["from"];
+      const to = (raw as Record<string, unknown>)["to"];
+      return { kind, paths: [from, to] };
+    }
+    if (kind === "ambiguous") {
+      const paths = (raw as Record<string, unknown>)["paths"];
+      if (!Array.isArray(paths)) return null;
+      return { kind, paths: [...paths] };
+    }
+    const path = (raw as Record<string, unknown>)["path"];
+    return { kind, paths: [path] };
+  } catch {
+    return null;
+  }
+}
+
 /** Every path an entry touches (rename = both endpoints). */
 function entryPaths(entry: TaskDeltaEntry): readonly string[] {
   switch (entry.kind) {
@@ -145,16 +176,68 @@ export function gateTaskDelta(args: {
   if (!isObjectId(taskTip) || !isObjectId(taskTipTree)) {
     throw new EscapeGateError("bad-args", "taskTip/taskTipTree must be object ids");
   }
-  if (!Array.isArray(taskTipParents) || !taskTipParents.every((p) => isObjectId(p))) {
+  // SA-2: materialize parents ONCE under a guard — validated and
+  // minted values are the same reads (no stateful-element fork).
+  if (!Array.isArray(taskTipParents)) {
     throw new EscapeGateError("bad-args", "taskTipParents must be an array of object ids (complete ordered list)");
   }
-  const parentsSnap = [...taskTipParents];
+  const parentsSnap: string[] = [];
+  for (let i = 0; i < taskTipParents.length; i++) {
+    let el: unknown;
+    try { el = taskTipParents[i]; } catch {
+      throw new EscapeGateError("bad-args", "taskTipParents element is unreadable (throwing getter)");
+    }
+    if (!isObjectId(el)) {
+      throw new EscapeGateError("bad-args", "taskTipParents must be an array of object ids (complete ordered list)");
+    }
+    parentsSnap.push(el as string);
+  }
 
-  // The authorization must itself be internally consistent —
-  // a digest-forged authorization grants nothing.
+  // SA-1 (TOCTOU): snapshot the authorization ONCE — verify, then
+  // materialize id/scopeDigest/effectiveScope/taskId into frozen
+  // locals BEFORE classify runs. The live carrier is never re-read
+  // after verification (a classify-time mutation cannot widen the
+  // scope or forge the minted scopeDigest).
   if (authorization === null || typeof authorization !== "object" || !verifyScopeDigest(authorization)) {
     return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: "authorization scopeDigest does not verify" };
   }
+  let authIdSnap = ""; let authScopeDigest = ""; let authTaskId: unknown; let authScopeSnap: readonly string[] = [];
+  try {
+    authIdSnap = readField(authorization, "id", "authorization") as string;
+    authScopeDigest = readField(authorization, "scopeDigest", "authorization") as string;
+    authTaskId = readField(authorization, "taskId", "authorization");
+    const scopeRaw = readField(authorization, "effectiveScope", "authorization");
+    if (!Array.isArray(scopeRaw)) {
+      return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: "authorization effectiveScope is not an array" };
+    }
+    const scopeCopy: string[] = [];
+    for (let i = 0; i < scopeRaw.length; i++) {
+      const el = scopeRaw[i];
+      if (typeof el !== "string") {
+        return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: "authorization effectiveScope has a non-string entry" };
+      }
+      scopeCopy.push(el);
+    }
+    authScopeSnap = scopeCopy;
+  } catch (e) {
+    if (e instanceof EscapeGateError) {
+      return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: e.message };
+    }
+    throw e;
+  }
+  // SA-7: when the authorization names a task, it must be THIS task
+  // (constructDispatchAuthorization records carry no taskId today —
+  // the null case is caller-discipline, documented here).
+  if (typeof authTaskId === "string" && authTaskId !== taskId) {
+    return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: `authorization taskId ${authTaskId} != gate taskId ${String(taskId)}` };
+  }
+  const authSnap: DispatchAuthorizationRecord = {
+    ...(authorization as DispatchAuthorizationRecord),
+    id: authIdSnap,
+    scopeDigest: authScopeDigest,
+    effectiveScope: [...authScopeSnap],
+  } as DispatchAuthorizationRecord;
+  const inScope = (p: string): boolean => pathAuthorized(authSnap, p);
 
   // Base-equality: the gate's base MUST equal the cycle's declared
   // base — verified, not assumed (a wrong base hides escapes
@@ -175,18 +258,18 @@ export function gateTaskDelta(args: {
 
   const offending: string[] = [];
   for (const raw of entries) {
-    const entry = raw as TaskDeltaEntry;
-    if (entry === null || typeof entry !== "object" || typeof entry.kind !== "string") {
-      return { verdict: "refuse", reason: "unreadable-delta", paths: [], evidenceRef: "delta entry is malformed (not a classified entry)" };
+    const snap = snapshotEntry(raw);
+    if (snap === null) {
+      return { verdict: "refuse", reason: "unreadable-delta", paths: [], evidenceRef: "delta entry is malformed or outside the closed vocabulary (unreadable classification refuses fail-closed)" };
     }
-    if (entry.kind === "ambiguous") {
+    if (snap.kind === "ambiguous") {
       // Conservative by policy: ambiguous classification is
       // OUT-of-scope regardless of authorization coverage.
-      for (const p of entryPaths(entry)) offending.push(typeof p === "string" ? p : String(p));
+      for (const p of snap.paths) offending.push(typeof p === "string" ? p : String(p));
       continue;
     }
-    for (const p of entryPaths(entry)) {
-      if (typeof p !== "string" || p === "" || !isCanonicalString(p) || !pathAuthorized(authorization, p)) {
+    for (const p of snap.paths) {
+      if (typeof p !== "string" || p === "" || !isCanonicalString(p) || !inScope(p)) {
         offending.push(typeof p === "string" ? p : String(p));
       }
     }
@@ -196,7 +279,7 @@ export function gateTaskDelta(args: {
       verdict: "refuse",
       reason: "scope-escape",
       paths: [...offending],
-      evidenceRef: `delta paths outside the governing authorization (auth ${authorization.id}): ${offending.join(", ")}`,
+      evidenceRef: `delta paths outside the governing authorization (auth ${authIdSnap}): ${offending.join(", ")}`,
     };
   }
   return {
@@ -207,7 +290,7 @@ export function gateTaskDelta(args: {
       taskTipTree: taskTipTree as string,
       taskTipParents: parentsSnap,
       taskBase: taskBase as string,
-      scopeDigest: authorization.scopeDigest,
+      scopeDigest: authScopeDigest,
     },
   };
 }
@@ -226,22 +309,41 @@ export type IdentityVerdict =
  * parents mismatch (rebased/amended/re-created tip).
  */
 export function verifyGatedCommitIdentity(
-  gated: GatedTipIdentity,
+  gatedIn: GatedTipIdentity,
   presented: { readonly objectId: string; readonly tree: string; readonly parents: readonly string[] },
 ): IdentityVerdict {
+  // SA-5: BOTH carriers fenced — gated fields read once via
+  // readField; presented parents materialized once (element
+  // getters read exactly once, snapshot compared).
+  const gatedTip = readField(gatedIn, "taskTip", "gated identity");
+  const gatedTree = readField(gatedIn, "taskTipTree", "gated identity");
+  const gatedParentsRaw = readField(gatedIn, "taskTipParents", "gated identity");
+  if (!Array.isArray(gatedParentsRaw)) {
+    throw new EscapeGateError("bad-args", "gated taskTipParents must be an array");
+  }
+  const gatedParents: unknown[] = [];
+  for (let i = 0; i < gatedParentsRaw.length; i++) {
+    try { gatedParents.push(gatedParentsRaw[i]); }
+    catch { throw new EscapeGateError("bad-args", "gated taskTipParents element is unreadable (throwing getter)"); }
+  }
   const objectId = readField(presented, "objectId", "presented commit");
   const tree = readField(presented, "tree", "presented commit");
   const parents = readField(presented, "parents", "presented commit");
   if (!Array.isArray(parents)) {
     throw new EscapeGateError("bad-args", "presented parents must be an array");
   }
-  if (objectId !== gated.taskTip) {
-    return { verdict: "candidate-substitution", reason: `presented object ${String(objectId)} != gated tip ${gated.taskTip} (a new commit on top of T is not the gated commit)` };
+  const parentsSnap: unknown[] = [];
+  for (let i = 0; i < parents.length; i++) {
+    try { parentsSnap.push(parents[i]); }
+    catch { throw new EscapeGateError("bad-args", "presented parents element is unreadable (throwing getter)"); }
   }
-  if (tree !== gated.taskTipTree) {
-    return { verdict: "candidate-substitution", reason: `presented tree ${String(tree)} != gated tree ${gated.taskTipTree}` };
+  if (objectId !== gatedTip) {
+    return { verdict: "candidate-substitution", reason: `presented object ${String(objectId)} != gated tip ${String(gatedTip)} (a new commit on top of T is not the gated commit)` };
   }
-  if (parents.length !== gated.taskTipParents.length || parents.some((p, i) => p !== gated.taskTipParents[i])) {
+  if (tree !== gatedTree) {
+    return { verdict: "candidate-substitution", reason: `presented tree ${String(tree)} != gated tree ${String(gatedTree)}` };
+  }
+  if (parentsSnap.length !== gatedParents.length || parentsSnap.some((p, i) => p !== gatedParents[i])) {
     return { verdict: "candidate-substitution", reason: "presented parents differ from the gated parents (recorded parents unchanged is the contract)" };
   }
   return { verdict: "match" };
@@ -268,22 +370,46 @@ export function checkMergeResultScope(
   if (!Array.isArray(integratedAuthorizations)) {
     throw new EscapeGateError("bad-args", "integratedAuthorizations must be an array");
   }
-  // Every participant authorization must verify — a forged one
-  // grants nothing (fail-closed: its scope contributes empty).
-  const verified = integratedAuthorizations.filter((a) => a !== null && typeof a === "object" && verifyScopeDigest(a));
+  // Every participant authorization must verify AND be snapshot
+  // (SA-6 TOCTOU mirror): materialize each verified scope once so
+  // a path-getter mid-scan cannot widen a participant's scope.
+  const verifiedScopes: (readonly string[])[] = [];
+  for (const a of integratedAuthorizations) {
+    if (a === null || typeof a !== "object" || !verifyScopeDigest(a)) continue;
+    try {
+      const scopeRaw = readField(a, "effectiveScope", "authorization");
+      if (!Array.isArray(scopeRaw)) continue;
+      const copy: string[] = [];
+      let bad = false;
+      for (let i = 0; i < scopeRaw.length; i++) {
+        const el = scopeRaw[i];
+        if (typeof el !== "string") { bad = true; break; }
+        copy.push(el);
+      }
+      if (!bad) verifiedScopes.push(copy);
+    } catch {
+      continue; // unreadable carrier grants nothing
+    }
+  }
+  const inUnion = (p: string): boolean => verifiedScopes.some((scope) => {
+    for (const entryPath of scope) {
+      if (entryPath === "*") return true;
+      if (p === entryPath || p.startsWith(entryPath + "/")) return true;
+    }
+    return false;
+  });
   const offending: string[] = [];
   for (const raw of mergeDelta) {
-    const entry = raw as TaskDeltaEntry;
-    if (entry === null || typeof entry !== "object" || typeof entry.kind !== "string") {
-      throw new EscapeGateError("bad-args", "merge delta entry is malformed");
+    const snap = snapshotEntry(raw);
+    if (snap === null) {
+      throw new EscapeGateError("bad-args", "merge delta entry is malformed or outside the closed vocabulary");
     }
-    if (entry.kind === "ambiguous") {
-      for (const p of entryPaths(entry)) offending.push(typeof p === "string" ? p : String(p));
+    if (snap.kind === "ambiguous") {
+      for (const p of snap.paths) offending.push(typeof p === "string" ? p : String(p));
       continue;
     }
-    for (const p of entryPaths(entry)) {
-      const ok = typeof p === "string" && p !== "" && isCanonicalString(p)
-        && verified.some((a) => pathAuthorized(a, p));
+    for (const p of snap.paths) {
+      const ok = typeof p === "string" && p !== "" && isCanonicalString(p) && inUnion(p);
       if (!ok) offending.push(typeof p === "string" ? p : String(p));
     }
   }

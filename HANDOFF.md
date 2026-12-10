@@ -1,3 +1,15 @@
+## 2026-12-09 — step-6 audit fixes: SA-1..SA-10 (snapshot discipline in escape-gate + ingress)
+
+Fresh audit of `7a32689` returned FINDINGS (1 BLOCKER TOCTOU, 7
+MAJOR fencing, 2 MINOR) — all reproduced + fixed by class
+(docs/22 "Step-6 audit"): authorization snapshot before classify
+(SA-1), one-touch parents/entries (SA-2/SA-4/SA-5), closed delta
+vocabulary (SA-3), taskId binding (SA-7), merge-predicate
+snapshots (SA-6), ingress slot/clock/deadline-cleanup accounting
+(SA-8/SA-9/SA-10). Suites escape-gate 15/15, ingress 6/6.
+
+**NEXT:** G5 step 7 (`retention.ts`, GR-g/h).
+
 ## 2026-12-09 — G5 STEP 6: escape-gate.ts + first-ingress PartitionIngress wiring
 
 GR-e/f landed (`src/partition/escape-gate.ts`): `gateTaskDelta`
