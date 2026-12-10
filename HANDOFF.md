@@ -1,3 +1,9 @@
+## 2026-12-09 — step-9 audit cycle 15: ZA fixes (confirmatory)
+
+Evidenced-RegExp member-exec exemption, bracket-spawn arm,
+shorthand needs-owner arm. Pins ZA-1..ZA-3. **NEXT:** final
+confirmatory read on this HEAD, then close-out judgment.
+
 ## 2026-12-09 — step-9 audit cycle 14: ZP fixes (confirmatory)
 
 Member-exec arm, optional-bracket arm, needs-owner verdict.

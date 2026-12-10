@@ -594,8 +594,14 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         const code = (f.path === "inventory.ts" || f.path.endsWith("/partition/inventory.ts")) ? blankWallPatternLiterals(rawCode) : rawCode;
         // Spawn/merge arms (row o: no worker-spawn, no merge):
         // spawn-shaped calls and merge-shaped identifiers in code.
-        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|fork)\s*\(|\.fork\s*\(|\.spawn\s*\(|\.spawnSync\s*\(|\.execFileSync\s*\(|\.execFile\s*\(|\.execSync\s*\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(/.test(code)
-          || Array.from(code.matchAll(/([A-Za-z_$][\w$]*)\.exec\s*\(/g)).some((mm) => !/(?:re|regex|regexp|pattern)$/i.test(mm[1]!))) {
+        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|fork)\s*\(|\.fork\s*\(|\.spawn\s*\(|\.spawnSync\s*\(|\.execFileSync\s*\(|\.execFile\s*\(|\.execSync\s*\(|\[\s*["'`]spawn["'`]\s*\]\s*\(|\[\s*["'`]exec["'`]\s*\]\s*\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(/.test(code)
+          || Array.from(code.matchAll(/([A-Za-z_$][\w$]*)\.exec\s*\(/g)).some((mm) => {
+            const recv = mm[1]!;
+            const esc = recv.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const evidenced = new RegExp(`\\b${esc}\\s*(?::[^=;\\n]*\\bRegExp\\b|=[^;\\n]*/[^/\\n]*/)`).test(code)
+              || new RegExp(`\\b${esc}\\s*:\\s*RegExp\\b`).test(code);
+            return !evidenced;
+          })) {
           violations.push(`${f.path}: spawn-shaped call`);
         }
         if (/\bmerge[A-Z]\w*\s*\(|\bdoMerge\b|\bgit\.merge\b|\bmerge\w*\s*\(|\bdoMerge\s*\(|\bgitMerge\s*\(|\brunMerge\s*\(|\bMerge\s*\(/.test(code)) {
@@ -607,7 +613,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // Verdict CONSTRUCTION literals only (cycle-5 VG-2
         // adjudicated): the shipped `boundaryVerdict` PREDICATE
         // (escapes.ts, GR-i) is a door, not a verdict append.
-        if (/\{\s*verdict\s*[,}]/.test(code) && /\bverdict\s*=\s*[`"'](?:clean|unclean)[`"']/.test(code)) {
+        if (/\{\s*verdict\s*[,}]/.test(code) && /\bverdict\s*=\s*[`"'](?:clean|unclean|needs-owner)[`"']/.test(code)) {
           violations.push(`${f.path}: boundary verdict construction`);
         }
         for (const vm of code.matchAll(/verdict\s*:\s*([`"'A-Za-z_$][^,;\n}]*)/g)) {

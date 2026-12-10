@@ -2954,3 +2954,9 @@ Member exec trips (RegExp-shaped receivers exempt by suffix —
 fnRe/declRe/litRe/bareRe stay lawful); optional bracket
 invocation trips; verdict vocabulary includes needs-owner.
 Pins ZP-1..ZP-3. Inventory suite 59/59.
+
+## Step-9 audit cycle 15 (confirmatory) — ZA fixes
+
+Member-exec exemption requires in-file RegExp evidence for that
+receiver (regex assignment or RegExp type); bracket-spawn forms
+trip; shorthand needs-owner verdicts trip. Pins ZA-1..ZA-3.

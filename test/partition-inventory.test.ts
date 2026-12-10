@@ -505,7 +505,7 @@ test("ZP-1: member exec trips; RegExp exec stays lawful (T14#1)", () => {
   const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
   assert.ok(eff.check([{ path: "x.ts", source: `function f(adapter:any){adapter.exec('git merge branch')}` }]).length > 0);
   assert.equal(eff.check([{ path: "x.ts", source: `const m=/x/.exec(s);` }]).length, 0);
-  assert.equal(eff.check([{ path: "x.ts", source: `while ((m = fnRe.exec(s)) !== null) {}` }]).length, 0);
+  assert.equal(eff.check([{ path: "x.ts", source: `const fnRe = /x/g; while ((m = fnRe.exec(s)) !== null) {}` }]).length, 0);
 });
 
 test("ZP-2: optional bracket invocation trips (T14#2)", () => {
@@ -516,6 +516,26 @@ test("ZP-2: optional bracket invocation trips (T14#2)", () => {
 test("ZP-3: verdict vocabulary includes needs-owner (T14#3)", () => {
   const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
   assert.ok(eff.check([{ path: "x.ts", source: "const x={verdict:'needs-owner'};" }]).length > 0);
+});
+
+
+/* ============================ cycle-15 confirmatory pins (ZA-1..) ============================ */
+
+test("ZA-1: regex-named any-typed exec trips; evidenced RegExp stays lawful (T15#1)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `function f(regex:any){regex.exec('git merge branch')}` }]).length > 0);
+  assert.equal(eff.check([{ path: "x.ts", source: `const re=/x/; const m=re.exec(s);` }]).length, 0);
+  assert.equal(eff.check([{ path: "x.ts", source: `function f(re: RegExp){ return re.exec(s); }` }]).length, 0);
+});
+
+test("ZA-2: bracket spawn trips (T15#1b)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `adapter['spawn']('worker');` }]).length > 0);
+});
+
+test("ZA-3: shorthand needs-owner verdict trips (T15#2)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `function f(){const verdict='needs-owner'; return {verdict};}` }]).length > 0);
 });
 
 test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
