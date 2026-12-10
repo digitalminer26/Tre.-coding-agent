@@ -2711,3 +2711,11 @@ settleForward/builder carriers snapshotted; reset-marked first
 entry refuses (gen-0 has no reset); receiptWindowCycle REQUIRED
 for the gen-0 note-range head (unknown ⇒ no fabricated range).
 Ember: clean. Pins TH-1..TH-4. Suite 116/116.
+
+## Step-8 audit cycle 5 (addendum, qwen interim probe) — TI fix
+
+The waiver fold now respects the homogeneity gate: a spliced
+(non-homogeneous) chain + waiver derives deferred, never
+terminal (qwen5 interim probe confirmed pre-fix). Pin TI-1.
+Suite 117/117. Qwen5's full verdict pending; cycle 6 (final)
+judges post-TI state.

@@ -821,6 +821,19 @@ test("TH-4: settleForward snapshots its args carrier (T5#2)", () => {
   assert.equal(v.verdict, "refused", "throwing citation carrier refuses checked, never raw");
 });
 
+
+test("TI-1: waiver never terminalizes a spliced (non-homogeneous) chain (cycle-5 qwen)", () => {
+  const spliced = [
+    entry({ id: "d1", submissionId: SUB }),
+    entry({ id: "X", submissionId: "sub-9" }),
+  ];
+  const st = deriveReceiptState({
+    chain: spliced, loops: [loop1({ chainTipId: "d1" })],
+    dispositions: [disp({ loopRecordId: "loop-1", decision: "waive-receipt" })], terminal: null,
+  });
+  assert.equal(st.state, "deferred", "spliced chain + waiver derives deferred, never terminal");
+});
+
 /* ============================ builders ============================ */
 
 test("builders: wire shapes are exact; loop record carries the cap limit", () => {

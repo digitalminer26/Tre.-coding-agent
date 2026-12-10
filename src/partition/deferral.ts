@@ -882,12 +882,12 @@ export function deriveReceiptState(input: ReceiptFoldInput): ReceiptDerivedState
     : null;
   const activeGens = chainResolved !== null && chainResolved.ok ? segmentGenerations(chainResolved.chain) : [];
   const activeGenIds = new Set((activeGens[activeGens.length - 1]?.members ?? []).map((e) => e.id));
-  const waivedLoop = validDisps.find((d) => d.decision === "waive-receipt"
+  const waivedLoop = homogeneous ? validDisps.find((d) => d.decision === "waive-receipt"
     && (loopSnaps ?? []).some((l) => l.id === d.loopRecordId
       && l.submissionId === chain[0]?.submissionId
       && l.receiptId === chain[0]?.receiptId
       && (l.episodeId !== null && l.episodeId === chain[0]?.episodeId)
-      && activeGenIds.has(l.chainTipId)));
+      && activeGenIds.has(l.chainTipId))) : undefined;
   if (terminal !== null) {
     return { state: "terminal", outcome: terminal.outcome, waived: terminal.waived };
   }
