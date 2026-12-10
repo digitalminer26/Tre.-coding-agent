@@ -594,7 +594,8 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         const code = (f.path === "inventory.ts" || f.path.endsWith("/partition/inventory.ts")) ? blankWallPatternLiterals(rawCode) : rawCode;
         // Spawn/merge arms (row o: no worker-spawn, no merge):
         // spawn-shaped calls and merge-shaped identifiers in code.
-        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|fork)\s*\(|\.fork\s*\(|\.spawn\s*\(|\.spawnSync\s*\(|\.execFileSync\s*\(|\.execFile\s*\(|\.execSync\s*\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(/.test(code)) {
+        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|fork)\s*\(|\.fork\s*\(|\.spawn\s*\(|\.spawnSync\s*\(|\.execFileSync\s*\(|\.execFile\s*\(|\.execSync\s*\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(/.test(code)
+          || Array.from(code.matchAll(/([A-Za-z_$][\w$]*)\.exec\s*\(/g)).some((mm) => !/(?:re|regex|regexp|pattern)$/i.test(mm[1]!))) {
           violations.push(`${f.path}: spawn-shaped call`);
         }
         if (/\bmerge[A-Z]\w*\s*\(|\bdoMerge\b|\bgit\.merge\b|\bmerge\w*\s*\(|\bdoMerge\s*\(|\bgitMerge\s*\(|\brunMerge\s*\(|\bMerge\s*\(/.test(code)) {
@@ -610,7 +611,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
           violations.push(`${f.path}: boundary verdict construction`);
         }
         for (const vm of code.matchAll(/verdict\s*:\s*([`"'A-Za-z_$][^,;\n}]*)/g)) {
-          if (/clean|unclean|needs-owner/i.test(vm[1]!)) {
+          if (/clean|unclean|needs-owner|budget-exhausted|exhausted|blocked|continue/i.test(vm[1]!)) {
             violations.push(`${f.path}: boundary verdict construction`);
             break;
           }
@@ -712,7 +713,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         for (const m of codeNoStrings.matchAll(/appendUnit\.call\s*\(\s*([A-Za-z_$][\w$]*)/g)) {
           if (!isSeamReceiverAt(m[1]!, m.index)) violations.push(`${f.path}: appendUnit.call on non-seam receiver ${m[1]}`);
         }
-        if (/\[\s*["'`]appendUnit["'`]\s*\]\s*(?:\(|\.call\s*\()/.test(code)
+        if (/\[\s*["'`]appendUnit["'`]\s*\]\s*(?:\?\.|\(|\.call\s*\()/.test(code)
           || /\[\s*["'`]appendUnit["'`]\s*\]\s*\.call\s*\(/.test(code)) {
           violations.push(`${f.path}: bracket appendUnit access`);
         }

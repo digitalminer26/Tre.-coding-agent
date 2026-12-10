@@ -498,6 +498,26 @@ test("YO-3: verdict shorthand with in-file clean binding trips (T13#3)", () => {
   assert.ok(eff.check([{ path: "x.ts", source: `function boundaryVerdict() { const verdict = 'clean'; return { verdict }; }` }]).length > 0);
 });
 
+
+/* ============================ cycle-14 confirmatory pins (ZP-1..) ============================ */
+
+test("ZP-1: member exec trips; RegExp exec stays lawful (T14#1)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `function f(adapter:any){adapter.exec('git merge branch')}` }]).length > 0);
+  assert.equal(eff.check([{ path: "x.ts", source: `const m=/x/.exec(s);` }]).length, 0);
+  assert.equal(eff.check([{ path: "x.ts", source: `while ((m = fnRe.exec(s)) !== null) {}` }]).length, 0);
+});
+
+test("ZP-2: optional bracket invocation trips (T14#2)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `const log = evil; log['appendUnit']?.(()=>[]);` }]).length > 0);
+});
+
+test("ZP-3: verdict vocabulary includes needs-owner (T14#3)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: "const x={verdict:'needs-owner'};" }]).length > 0);
+});
+
 test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
   const intakeSrc = { path: "findings/intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
   const testSources = readdirSync(path.join(process.cwd(), "test")).filter((f) => f.endsWith(".test.ts")).map((f) => ({ path: f, source: readFileSync(path.join(process.cwd(), "test", f), "utf8") }));

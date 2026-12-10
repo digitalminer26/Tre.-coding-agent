@@ -2947,3 +2947,10 @@ Local S5LogLike interfaces must carry the seam appendUnit
 signature to authorize; member execFileSync/execSync trip the
 spawn arm (RegExp#exec stays lawful); verdict shorthand with an
 in-file clean/unclean binding trips. Pins YO-1..YO-3. Suite 56/56.
+
+## Step-9 audit cycle 14 (confirmatory) — ZP fixes
+
+Member exec trips (RegExp-shaped receivers exempt by suffix —
+fnRe/declRe/litRe/bareRe stay lawful); optional bracket
+invocation trips; verdict vocabulary includes needs-owner.
+Pins ZP-1..ZP-3. Inventory suite 59/59.

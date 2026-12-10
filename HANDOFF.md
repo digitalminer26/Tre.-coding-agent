@@ -1,3 +1,9 @@
+## 2026-12-09 — step-9 audit cycle 14: ZP fixes (confirmatory)
+
+Member-exec arm, optional-bracket arm, needs-owner verdict.
+Pins ZP-1..ZP-3; inventory 59/59. **NEXT:** final confirmatory
+read on this HEAD, then close-out judgment.
+
 ## 2026-12-09 — step-9 audit cycle 13: YO fixes (confirmatory)
 
 Local-interface seam signature, member execFileSync arm,
