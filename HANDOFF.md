@@ -39,6 +39,17 @@ escape-gate + ingress green targeted.
 
 **NEXT:** cycle 4 (final) on this HEAD.
 
+## 2026-12-09 — KA-round audit: LA-1 fixed (gate/validator number-screen agreement)
+
+Fresh audit of `eb41acc` (worker budget-lost, batches retained):
+FA/GA fixes verified closed; one agreement defect found +
+fixed (docs/22 "KA-round audit"): bigint-ts authorizations
+passed the gate (canonicalValue serializes bigint; digest
+verifies) while the validator refuses them — gate now screens
+snapshot ts with isCanonicalNumber. Suites targeted green.
+
+**NEXT:** re-audit or G5 step 7 (`retention.ts`) — owner's call.
+
 ## 2026-12-09 — step-6 audit cycle 4 (final): KA-1/KA-2 fixed — sequence complete
 
 Final cycle on `e2301ab` (complete verdict): EA fixes verified

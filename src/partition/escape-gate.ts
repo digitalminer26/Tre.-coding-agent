@@ -30,7 +30,7 @@
  * this module performs no I/O.
  */
 import { pathAuthorized, verifyScopeDigest } from "./authorize.js";
-import { isCanonicalString } from "./screen.js";
+import { isCanonicalNumber, isCanonicalString } from "./screen.js";
 import type { DispatchAuthorizationRecord } from "../findings/records.js";
 
 /* ============================ delta vocabulary ============================ */
@@ -367,6 +367,13 @@ export function gateTaskDelta(args: {
   }
   if (liveKind !== "dispatch-authorization") {
     return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: `authorization kind ${safeShow(liveKind)} is not "dispatch-authorization"` };
+  }
+  // LA-1 (audit-ka): ts must pass the SAME number screen the
+  // validator applies — canonicalValue accepts in-domain bigint
+  // (digest verifies) while canonicalNumberToken refuses it; the
+  // gate previously passed records its own validator refuses.
+  if (!isCanonicalNumber(authSnapCore.ts)) {
+    return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: "authorization ts is not a finite number in the canonical domain" };
   }
   if (!verifyScopeDigest(authSnapCore)) {
     return { verdict: "refuse", reason: "bad-authorization", paths: [], evidenceRef: "authorization scopeDigest does not verify" };

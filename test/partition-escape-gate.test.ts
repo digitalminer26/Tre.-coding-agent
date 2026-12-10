@@ -519,3 +519,15 @@ test("KA-1: kind-guard catch converts unconditionally (forged EscapeGateError ne
     assert.ok(!v.evidenceRef.includes("boom"), "evidence is constant — the caught value is never examined");
   }
 });
+
+test("LA-1: bigint-ts authorization refuses bad-authorization (gate/validator agreement on the number screen)", () => {
+  const rec = {
+    kind: "dispatch-authorization" as const, schema: "tre-supervisor/1",
+    id: "01J0000000000000000000A001", ts: 1000n, episodeId: "ep-1", snapshotId: "snap-1",
+    groupIndex: 0, retainedFindings: ["f1"], effectiveScope: ["src"], scopeDigest: "",
+  } as never;
+  (rec as { scopeDigest: string }).scopeDigest = digestExcluding(rec as never, "scopeDigest");
+  const v = gateTaskDelta(gateArgs({ authorization: rec }));
+  assert.equal(v.verdict, "refuse", "LA-1: bigint ts refuses (was: pass — canonicalValue accepts bigint where the number screen refuses)");
+  if (v.verdict === "refuse") assert.equal(v.reason, "bad-authorization");
+});

@@ -2372,3 +2372,22 @@ coercions) → GA (conversion sites) → IA (merge TOCTOU, segments,
 kind) → JA (kind guard, watchdog) → KA (catch discipline) — each
 round one class narrower, no verdict-core defect in any cycle.
 NEXT: G5 step 7 (`retention.ts`, GR-g/h).
+
+## KA-round audit (2026-12-09, on `eb41acc`) — LA-1 fixed
+
+Fresh audit (worker rc=3 after batches; verdict in c4-style
+status): FA-1/FA-2/GA-1/GA-2 verified closed; one agreement
+defect found by the orchestrator's sweep + worker candidate:
+
+- **LA-1**: the gate passed authorizations whose `ts` is a bigint
+  (canonicalValue serializes in-domain bigint, so the digest
+  verifies) while `validateDispatchAuthorizationRecord` refuses
+  them (`ts must be a finite number…`). Gate/validator agreement
+  restored: snapshot ts screened with `isCanonicalNumber` before
+  verification (bad-authorization verdict).
+- Everything else probed clean: provenance conversions, watchdog
+  (frozen/backward clocks — timer is the floor, injected clock can
+  only shorten), slot accounting on every exit, byte cap,
+  vocabulary, snapshot one-touch discipline.
+
+Suite targeted green at commit. Full gate at commit.
