@@ -2021,3 +2021,24 @@ orchestrator-verified + fixed:
 Suite targeted: authorize 44/44. Full gate at commit.
 **Finite CLEAN×0 stands** (HE-1 finding). NEXT: confirmation on
 this HEAD (CLEAN×1), then byte-identical ×2.
+
+## Finite confirmation round 2 (2026-12-09, on `4091165`) — HE-2 fixed
+
+Round 1 (same HEAD): worker batches 0-2 complete — prior matrices
+re-run green (330/330 escapes agreement, 313/313 snap/auth),
+candidates F (snapshot validator extra-field laxness — chain
+safe via wire-shape door at replay; settled posture, not filed)
+and G (drop envelope mutations — payload-bound-by-design,
+mirrors escapes) adjudicated NOT-defects by the orchestrator.
+Round 2 (byte-identical prompt): batch 1 agreement 652 checks
+clean; one candidate HE-2, orchestrator-verified + fixed:
+
+- **HE-2 (authorize, MINOR)**: `dropDispatchAuthorization` never
+  screened `authorizationId` — a surrogate id raw-threw
+  `CanonError` at the payload digest; a numeric id minted a dead
+  act. Screened as a payload field (non-empty canonical string),
+  typed refusal.
+
+**Finite CLEAN×0 stands** (HE-2 finding restarts the count).
+NEXT: finite confirmation on this HEAD (CLEAN×1), then
+byte-identical ×2. Extractor stays frozen.

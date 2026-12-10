@@ -911,3 +911,20 @@ test("finite HE-1: revalidateAndAuthorize fences the prefix carrier (typed refus
   const ok = revalidateAndAuthorize(args, PREFIX_OPEN);
   assert.equal(ok.outcome, "authorized", "non-vacuity: clean prefix authorizes");
 });
+
+test("finite HE-2: drop authorizationId screened as a payload field (surrogate/numeric refuse typed, never raw CanonError)", () => {
+  const rec = constructDispatchAuthorization({ id: AUTH_ID_B, ts: 1740, episodeId: "ep-1", snapshotId: "snap-1", groupIndex: 0, retainedFindings: ["f1"], effectiveScope: ["src"] });
+  const env = { id: ACT_ID_1, ts: 1741, episodeId: "ep-1", channel: "tty:x", sessionRef: null };
+  assert.throws(
+    () => dropDispatchAuthorization(env, "bad\ud800id", [rec]),
+    (e: unknown) => e instanceof AuthorizationArgsError && /authorizationId/.test((e as Error).message),
+    "HE-2: surrogate authorizationId refuses typed (was: raw CanonError at payload digest)",
+  );
+  assert.throws(
+    () => dropDispatchAuthorization(env, 42 as never, [rec]),
+    (e: unknown) => e instanceof AuthorizationArgsError,
+    "HE-2: numeric authorizationId refuses typed (was: dead mint)",
+  );
+  const ok = dropDispatchAuthorization(env, AUTH_ID_B, [rec]);
+  assert.equal(ok.op, "dispatch-authorization-drop", "non-vacuity: clean drop mints");
+});

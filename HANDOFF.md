@@ -63,6 +63,20 @@ Boundary 46/46 incl. both new gates. **Status: CLEAN×0** (count
 restarts on this HEAD regardless). NEXT: confirmation (CLEAN×1),
 then byte-identical ×2.
 
+## 2026-12-09 — finite confirmation round 2: HE-2 fixed — finite CLEAN×0
+
+Byte-identical round on `4091165`: batch-1 agreement 652 checks
+clean; one candidate HE-2 (drop `authorizationId` unscreened —
+surrogate raw-threw CanonError, numeric minted dead acts),
+orchestrator-verified in the matching-prefix shape + fixed.
+Round-1 candidates F (validator extra-field laxness — replay
+wire-shape refuses, chain-safe) and G (drop envelope mutations —
+payload-bound by design) adjudicated not-defects. Docs: docs/22
+"Finite confirmation round 2".
+
+**NEXT:** finite confirmation on this HEAD (CLEAN×1), then
+byte-identical ×2. Extractor stays frozen.
+
 ## 2026-12-09 — finite confirmation: HE-1 fixed (revalidate prefix fence) — finite CLEAN×0
 
 Worker on `2dc64cf` (budget-lost after batch 1): escapes

@@ -1009,6 +1009,13 @@ export function dropDispatchAuthorization(
   // GE-5 fence: one-touch guarded snapshot (typed refusal on a
   // throwing carrier instead of a raw escape).
   const env = snapshotFields<DropActEnvelope>(envIn, ["id", "ts", "episodeId", "channel", "sessionRef"], "envelope");
+  // HE-2 (finite confirmation): authorizationId is a payload
+  // field — screened like every other (a surrogate id raw-threw
+  // CanonError at the payload digest; a numeric id minted a dead
+  // act its own validator refuses).
+  if (!canonicalStringToken(authorizationId) || authorizationId === "") {
+    throw new AuthorizationArgsError("bad-envelope", "authorizationId must be a non-empty canonical string");
+  }
   if (!isUlid(env.id)) {
     throw new AuthorizationArgsError("bad-envelope", `owner-act id "${env.id}" is not a conforming ULID`);
   }
