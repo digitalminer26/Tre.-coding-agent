@@ -479,6 +479,45 @@ function assemblesTarget(code: string, target: string, requireAssembly = false):
 }
 
 
+/** True when `code` invokes a walled effect name through a COMPUTED
+ * bracket key assembled from fragments (`adapter['sp'+'awn'](...)`, or
+ * a template key `adapter[`sp${'awn'}`](...)`) — the direct bracket
+ * forms are pinned in the spawn regex, the assembled forms are the
+ * same call spelled sideways (cycle-19 confirmatory F4). */
+function assemblesComputedCall(code: string, targets: readonly string[]): boolean {
+  const litRe = /("[^"\n]*"|'[^'\n]*'|`[^`\n]*`)/g;
+  const lits: { value: string; index: number; end: number }[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = litRe.exec(code)) !== null) {
+    const raw = m[1]!;
+    const v = raw.slice(1, -1).replace(/\$\{[^}]*\}/g, (whole19: string) => {
+      // Template interpolation of a plain string literal contributes
+      // its text (`sp${'awn'}` assembles "spawn"); a non-literal
+      // interpolation contributes nothing decidable.
+      const inner = whole19.slice(2, -1).trim();
+      const quoted = /^"([^"\n]*)"$/.test(inner) ? inner.slice(1, -1)
+        : /^'([^'\n]*)'$/.test(inner) ? inner.slice(1, -1)
+        : "";
+      return quoted;
+    });
+    lits.push({ value: v, index: m.index, end: m.index + m[0]!.length });
+  }
+  for (let i = 0; i < lits.length; i++) {
+    let joined = "";
+    for (let j = i; j < lits.length; j++) {
+      joined += lits[j]!.value;
+      const assembledHere = j > i || (lits[i]!.value !== "" && /`[^`\n]*\$\{/.test(code.slice(lits[i]!.index, lits[i]!.index + 1) + code.slice(lits[i]!.index, lits[j]!.end)));
+      if (targets.includes(joined) && assembledHere) {
+        const after = code.slice(lits[j]!.end, lits[j]!.end + 24);
+        if (/^\s*\]\s*(?:\?\.)?\(/.test(after)) return true;
+      }
+      if (!targets.some((t) => t.startsWith(joined))) break;
+      if (lits[j + 1] !== undefined && !/^\s*(\+|\$\{)/.test(code.slice(lits[j]!.end, lits[j + 1]!.index))) break;
+    }
+  }
+  return false;
+}
+
 /** Blank inventory.ts's own wall-pattern regex literals (only) so the
  * defining module is scanned universally without self-tripping on the
  * patterns it exists to enforce. A literal is blanked only when it
@@ -489,7 +528,7 @@ function assemblesTarget(code: string, target: string, requireAssembly = false):
 function blankWallPatternLiterals(code: string): string {
   return code.split("\n").map((line) => {
     const isPatternLine = /\.test\(|matchAll\(|RegExp|description\s*:|assemblesTarget\(|child_process|worker_threads/.test(line);
-    const isOperative = /require\s*\(|import\s*\(|new\s+Worker|mintExchange\s*\(|kind\s*:|\b\w+\s*=\s*["'`]/.test(line);
+    const isOperative = /require\s*\(|import\s*\(|new\s+Worker|mintExchange\s*\(|kind\s*:|\b\w+\s*=\s*["'`]|\breturn\s*\{|[{,]\s*(?:verdict|kind)\s*:\s*["'`]/.test(line);
     if (!isPatternLine || isOperative) return line;
     // Pattern-definition line: blank only string/template literal
     // CONTENTS (operative code on the line survives — cycle-8 WJ-1:
@@ -598,6 +637,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // Spawn/merge arms (row o: no worker-spawn, no merge):
         // spawn-shaped calls and merge-shaped identifiers in code.
         if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|fork)\s*\(|\.fork\s*\(|\.spawn\s*\(|\.spawnSync\s*\(|\.execFileSync\s*\(|\.execFile\s*\(|\.execSync\s*\(|\[\s*["'`]spawn["'`]\s*\]\s*\(|\[\s*["'`]exec["'`]\s*\]\s*\(|\[\s*["'`]fork["'`]\s*\]\s*\(|\[\s*["'`]execSync["'`]\s*\]\s*\(|\[\s*["'`]execFileSync["'`]\s*\]\s*\(|\[\s*["'`]spawnSync["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]execFile["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]spawn["'`]\s*\]\s*\?\.\(|\[\s*["'`]exec["'`]\s*\]\s*\?\.\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(/.test(code)
+          || assemblesComputedCall(code, ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"])
           || Array.from(codeNoStrings.matchAll(/([A-Za-z_$][\w$]*)\.exec\s*\(/g)).some((mm) => {
             const recv = mm[1]!;
             const esc = recv.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -609,27 +649,69 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
               new RegExp(`\\b${esc}\\s*:\\s*RegExp\\b`),
             ];
             const callPos = mm.index ?? 0;
-            // Evidence (position-independent, cycle-14 ZB-2 simplified):
-            // receiver is evidenced when ANY RegExp declaration /
-            // regex-literal assignment / RegExp-typed binding for it
-            // exists in the file, unless a same-name non-RegExp
-            // declaration shadows it anywhere (sibling-span cell).
-            const evidencedAnywhere = declRes.some((re) => re.test(codeNoStrings))
-              || new RegExp(`\\bfor\\s*\\(\\s*(?:const|let|var)\\s+${esc}\\b[^)]*\\bof\\s+[^)]*(?:RegExp|/[^/\\n]*/)`).test(codeNoStrings)
+            // Span-local evidence (cycle-19 confirmatory F1/F2): the
+            // cycle-18 file-wide test let sibling-span evidence exempt
+            // an untyped receiver (F1) and let an unrelated sibling
+            // shadow revoke lawful evidence (F2). Evidence and shadow
+            // are now judged in the call's INNERMOST containing span
+            // (file scope counts as its own span): a RegExp declaration
+            // for this receiver inside that span evidences it; a
+            // same-name non-RegExp binding (typed otherwise, untyped
+            // parameter, destructured parameter, or non-regex
+            // initializer) inside the same span revokes it. Declarations
+            // in sibling spans neither evidence nor revoke.
+            const spans19 = ((): { start: number; end: number }[] => {
+              const out: { start: number; end: number }[] = [{ start: 0, end: codeNoStrings.length }];
+              const fnRe19 = /(?:^|\n)\s*(?:export\s+)?(?:async\s+)?function\s+\w*\s*\([^)]*\)\s*(?::[^{;]*)?\{|\b\w+\s*\([^)]*\)\s*(?::[^{;]*)?\{|=>\s*\{|\(\s*[^)]*\)\s*=>\s*\{/g;
+              let f19: RegExpExecArray | null;
+              while ((f19 = fnRe19.exec(codeNoStrings)) !== null) {
+                const braceIdx = codeNoStrings.indexOf("{", f19.index);
+                if (braceIdx === -1) continue;
+                let depth = 0;
+                for (let i2 = braceIdx; i2 < codeNoStrings.length; i2++) {
+                  const c2 = codeNoStrings[i2]!;
+                  if (c2 === "{") depth++;
+                  else if (c2 === "}") { depth--; if (depth === 0) { out.push({ start: f19.index, end: i2 }); break; } }
+                }
+              }
+              return out;
+            })();
+            let span19 = spans19[0]!;
+            for (const sp19 of spans19) {
+              if (callPos >= sp19.start && callPos <= sp19.end && sp19.end - sp19.start < span19.end - span19.start) span19 = sp19;
+            }
+            const spanText19 = codeNoStrings.slice(span19.start, span19.end + 1);
+            const relPos19 = callPos - span19.start;
+            const evidencedInSpan =
+              declRes.some((re) => {
+                let dm19: RegExpExecArray | null;
+                const reG19 = new RegExp(re.source, "g");
+                while ((dm19 = reG19.exec(spanText19)) !== null) {
+                  if (dm19.index <= relPos19) return true;
+                }
+                return false;
+              })
+              // `const x = new RegExp(...)` / `: RegExp =` bindings inside
+              // the span evidence the receiver (the declRes literal arm
+              // only covers regex-literal initializers).
+              || new RegExp(`\\b${esc}\\b[^;\\n]{0,80}\\bnew\\s+RegExp\\b`).test(spanText19.slice(0, relPos19 + 1))
+              || new RegExp(`\\b${esc}\\b\\s*:\\s*RegExp\\b[^;\\n]{0,40}=`).test(spanText19.slice(0, relPos19 + 1))
+              || new RegExp(`\\bfor\\s*\\(\\s*(?:const|let|var)\\s+${esc}\\b[^)]*\\bof\\s+[^)]*(?:RegExp|/[^/\\n]*/)`).test(spanText19.slice(0, relPos19 + 1))
               || (() => {
-                const fm = new RegExp(`\\bfor\\s*\\(\\s*(?:const|let|var)\\s+${esc}\\b[^)]*\\bof\\s+([A-Za-z_$][\\w$]*)`).exec(codeNoStrings);
-                if (fm === null) return false;
-                const iterName = fm[1]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-                return new RegExp(`\\b(?:const|let|var)\\s+${iterName}\\b[^;]*(?:RegExp|/[^/\\n]*/)`).test(codeNoStrings);
+                const fm19 = new RegExp(`\\bfor\\s*\\(\\s*(?:const|let|var)\\s+${esc}\\b[^)]*\\bof\\s+([A-Za-z_$][\\w$]*)`).exec(spanText19.slice(0, relPos19 + 1));
+                if (fm19 === null) return false;
+                const iterName19 = fm19[1]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                return new RegExp(`\\b(?:const|let|var)\\s+${iterName19}\\b[^;]*(?:RegExp|/[^/\\n]*/)`).test(spanText19.slice(0, relPos19 + 1));
               })();
-            if (!evidencedAnywhere) return true;
+            if (!evidencedInSpan) return true;
             const shadowRes = [
+              new RegExp(`[{,]\\s*${esc}\\s*(?::[^,)=}]*)?(?:=|[,})])`),
               new RegExp(`\\b${esc}\\s*:\\s*(?!RegExp\\b)[A-Za-z_$][\\w$<>\\[\\], ]*`),
               new RegExp(`\\b(?:const|let|var)\\s+${esc}\\s*[:=](?![^;\\n]*(?:\\bRegExp\\b|/))`),
               new RegExp(`[(,]\\s*${esc}\\s*=(?![^;\\n]*(?:\\bRegExp\\b|/))`),
             ];
-            const shadowed = shadowRes.some((re) => re.test(codeNoStrings));
-            return shadowed;
+            const shadowedInSpan = shadowRes.some((re) => re.test(spanText19.slice(0, relPos19 + 1)));
+            return shadowedInSpan;
           })) {
           violations.push(`${f.path}: spawn-shaped call`);
         }

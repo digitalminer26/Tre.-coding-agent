@@ -49,6 +49,18 @@ for (const m of mapping.matchAll(/gr-([a-z])-[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*/g)
   vectorIds.add(m[0]);
 }
 
+// Closed row inventory (cycle-19 confirmatory F5): the GR rows are
+// a..o (15 rows; inventory.ts G5_GR_ROWS is the same closed set). A
+// malformed/relabeled mapping row must FAIL here — deriving purely
+// from the doc let `| GR-o |` silently drop the row and still PASS
+// at 14. A future GR-p row enters by extending BOTH inventories in
+// the same commit, never by derivation alone.
+const GR_CLOSED = new Set(Array.from({ length: 15 }, (_, i) => `GR-${String.fromCharCode(97 + i)}`));
+const grMissing = [...GR_CLOSED].filter((id) => !grIds.has(id));
+if (grMissing.length > 0) fail.push(`GR row derivation incomplete — missing ${grMissing.join(", ")} (closed inventory a..o; a malformed row label refuses, never silently drops)`);
+const grExtra = [...grIds].filter((id) => !GR_CLOSED.has(id));
+if (grExtra.length > 0) fail.push(`GR row derivation has rows outside the closed inventory: ${grExtra.join(", ")} (extend GR_CLOSED + G5_GR_ROWS together)`);
+
 if (grIds.size === 0) fail.push("GR row derivation empty (scrape broken — refusing to certify over an empty id set)");
 if (vectorIds.size === 0) fail.push("GR vector derivation empty (scrape broken — refusing to certify over an empty id set)");
 

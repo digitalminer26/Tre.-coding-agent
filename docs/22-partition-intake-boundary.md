@@ -2984,3 +2984,16 @@ calls still trip, evidenced RegExp `.exec` receivers remain lawful,
 and sibling/default-initializer shadows still revoke that evidence.
 Targeted wall probes, the inventory suite, the retention suite, the
 GR selfcheck, and the full test gate pass on the repaired HEAD.
+
+## Step-9 audit cycle 19 (confirmatory) — ZD fixes (F1–F5)
+
+Independent terra confirmatory read on `a0b6e01` returned FINDINGS;
+all five MAJORs reproduced locally and fixed: span-local RegExp
+evidence/shadow for member `.exec` (sibling spans inert in both
+directions); operative-line protection extended to `return {` and
+verdict/kind constructions in the defining-module blanker;
+assembled computed bracket invocations trip the spawn arm; the GR
+selfcheck enforces the closed row inventory a..o so a malformed row
+label fails closed instead of silently dropping a row. Pins
+ZD-1..ZD-5. Inventory suite 71/71; retention 56/56; selfcheck PASS;
+full gate green. **NEXT:** fresh confirmatory read, then close-out.

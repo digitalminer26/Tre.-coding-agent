@@ -1,3 +1,25 @@
+## 2026-12-10 — step-9 confirmatory read: FINDINGS (5 MAJOR, all reproduced + fixed)
+
+Independent terra read on `a0b6e01` returned FINDINGS; every claim
+reproduced locally before fixing:
+- F1/F2: cycle-18 file-wide RegExp evidence let sibling evidence
+  exempt an untyped receiver and let an unrelated sibling shadow
+  revoke lawful evidence. Evidence/shadow are now span-local
+  (innermost containing span; untyped/destructured parameters in
+  the same span revoke; sibling spans neither evidence nor revoke).
+- F3: the defining-module blanker ate an operative verdict literal
+  on a `.test(` line. `return {` / `verdict:`/`kind:` constructions
+  now make a line operative (never blanked).
+- F4: computed assembled names (`adapter['sp'+'awn'](...)`, template
+  keys) bypassed the spawn arm. `assemblesComputedCall` now trips
+  assembled computed invocations.
+- F5: a relabeled mapping row (`| GR-o |`) silently dropped GR-o
+  while check 11 passed at 14 rows. The selfcheck now enforces the
+  closed GR inventory a..o (missing/extra rows fail).
+Pins ZD-1..ZD-5; inventory 71/71; retention 56/56; selfcheck PASS;
+full gate 4286 tests (4272 pass / 0 fail / 14 skipped). **NEXT:**
+fresh confirmatory read on this HEAD, then step-9 close-out judgment.
+
 ## 2026-12-10 — step-9 spawn-wall repair: empty-alternative fault removed, full gate green
 
 The ZD-1 bracket-arm edit had introduced an empty regex alternative

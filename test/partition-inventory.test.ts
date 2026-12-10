@@ -568,6 +568,41 @@ test("ZC-2: default-initializer shadow revokes RegExp evidence (T17#2)", () => {
   assert.equal(eff.check([{ path: "x.ts", source: `function f(re: RegExp){ return re.exec(s); }` }]).length, 0);
 });
 
+/* ============================ cycle-19 confirmatory pins (ZD-1..) ============================ */
+
+test("ZD-1: sibling-span RegExp evidence does not exempt an untyped receiver (F1)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `function safe(re: RegExp){}; function bad(re){re.exec('git status')}` }]).length > 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `function safe(re: RegExp){}; function bad({re}){re.exec('git status')}` }]).length > 0);
+  assert.equal(eff.check([{ path: "x.ts", source: `function f(re: RegExp){ return re.exec(s); }` }]).length, 0);
+});
+
+test("ZD-2: unrelated sibling shadow does not revoke lawful evidence (F2)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.equal(eff.check([{ path: "x.ts", source: `function safe(re: RegExp){return re.exec('x')}; function other(re: string){return re.length}` }]).length, 0);
+  assert.equal(eff.check([{ path: "x.ts", source: `const re=/x/; const m=re.exec(s); function other(re: string){return re.length}` }]).length, 0);
+});
+
+test("ZD-3: operative verdict literal on a pattern line survives blanking (F3)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "inventory.ts", source: `return { verdict: 'clean' }; /x/.test(value);` }]).length > 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `return { verdict: 'clean' }; /x/.test(value);` }]).length > 0);
+});
+
+test("ZD-4: computed concatenated bracket spawn invocation trips (F4)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `adapter['sp'+'awn']('worker')` }]).length > 0);
+  assert.ok(eff.check([{ path: "x.ts", source: "adapter[`sp${'awn'}`]('worker')" }]).length > 0);
+  assert.equal(eff.check([{ path: "x.ts", source: `adapter['sp'+'awn']` }]).length, 0, "assembly without invocation is data, not a call");
+});
+
+test("ZD-5: same-span shadow still revokes RegExp evidence (ZB-1/ZC-2 hold)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `function safe(re: RegExp){}; function bad(re: any){re.exec('git merge x')}` }]).length > 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `function safe(re: RegExp){}; function bad(re = adapter){re.exec('git merge x')}` }]).length > 0);
+  assert.equal(eff.check([{ path: "x.ts", source: `const re=/x/; const m=re.exec(s);` }]).length, 0);
+});
+
 test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
   const intakeSrc = { path: "findings/intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
   const testSources = readdirSync(path.join(process.cwd(), "test")).filter((f) => f.endsWith(".test.ts")).map((f) => ({ path: f, source: readFileSync(path.join(process.cwd(), "test", f), "utf8") }));
