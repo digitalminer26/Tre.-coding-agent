@@ -1,3 +1,9 @@
+## 2026-12-09 — step-8 audit cycle 1: TA fixes (snapshot doors, validating fold)
+
+Cycle-1 defects reproduced + fixed by class (see docs/22
+"Step-8 audit cycle 1"); pins TA-1..TA-7; suite 92/92 across
+step-1 + step-8. **NEXT:** cycle 2 audit.
+
 ## 2026-12-09 — G5 step 8 landed: deferral.ts extension (GR-l/m/n)
 
 Generations + reset heads + stale-lineage, the one-counter

@@ -2630,3 +2630,17 @@ never the head; prior-generation notes superseded by reset).
 Boundary/quiesce consumption stays G3 (mapping Q5=A). Pins:
 every gr-l/gr-m/gr-n mapping vector in
 test/partition-deferral.test.ts. Suite 84/84 across step-1+8.
+
+## Step-8 audit cycle 1 (2026-12-09) — TA-1..TA-7 fixed
+
+Terra+ember converged: unguarded carrier reads at every door
+(throwing getters/null/sparse views raw-threw instead of
+refusing), fold trusting unvalidated terminals (bogus outcome
+derived clean), invalid dispositions unfreezing chains, unbound
+reset authorization, malformed window/cap numerics disabling
+screens, whitespace reset links, reset markers on non-heads,
+note range starting at the deferral target instead of the
+receipt window, frozen notes omitting the loop id. All fixed by
+class (snapshot-every-door, validating fold, bound reset,
+numeric screens, receipt-window range head); step-1 reasons
+preserved. Pins TA-1..TA-7. Suite 92/92 (step-1 + step-8).

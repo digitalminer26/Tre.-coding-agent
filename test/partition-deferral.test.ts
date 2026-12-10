@@ -440,6 +440,110 @@ test("gr-n-boundary-appendable-never-clean: deferred receipts derive unclean inp
   assert.equal(owedWorkInWindow({ receipts: [{ submissionId: SUB, state, chain }], cycle: 3 }).length, 1);
 });
 
+
+/* ============================ cycle-1 audit pins (TA-1..) ============================ */
+
+test("TA-1: malformed carriers refuse checked at every door, never raw (T1#1/E1-1/E1-2)", () => {
+  const evil = { id: "d1", receiptId: RCPT, submissionId: SUB, deferralOf: null, episodeId: EP };
+  Object.defineProperty(evil, "id", { enumerable: true, get() { throw new Error("boom"); } });
+  assert.deepEqual(validateActiveTailCitation({ episodeId: EP, submissionId: SUB, receiptId: RCPT, viaDeferralId: "d1" }, [evil as never]), { ok: false, reason: "chain-broken" });
+  assert.equal(resolveChain([null] as never, SUB).ok, false);
+  assert.equal(resolveChain(undefined as never, SUB).ok, false);
+  const v = validateDeferralAppend({
+    candidate: { get submissionId() { throw new Error("x"); } } as never,
+    entries: [], loops: [], dispositions: [], receiptTerminal: false, maxConfirmingCycles: 3,
+  });
+  assert.deepEqual(v, { ok: false, reason: "bad-shape" });
+  assert.equal(deriveReceiptState(null as never).state, "deferred", "null fold input derives fail-closed deferred");
+  assert.equal(blocksClean(null as never), true, "malformed clean input blocks clean (fail-closed)");
+});
+
+test("TA-2: fold validates terminal lineage; bogus/non-tail outcomes derive deferred, never terminal (T1#2/E1-16)", () => {
+  const bogus = deriveReceiptState({
+    chain: chain3(), loops: [], dispositions: [],
+    terminal: { outcome: "bogus" as never, viaDeferralId: "d3" },
+  });
+  assert.notEqual(bogus.state, "terminal");
+  const stale = deriveReceiptState({
+    chain: chain3(), loops: [], dispositions: [],
+    terminal: { outcome: "filed", viaDeferralId: "d1" },
+  });
+  assert.equal(stale.state, "deferred", "non-tail terminal citation is not believed");
+  const good = deriveReceiptState({
+    chain: chain3(), loops: [], dispositions: [],
+    terminal: { outcome: "filed", viaDeferralId: "d3" },
+  });
+  assert.equal(good.state, "terminal");
+});
+
+test("TA-3: only shape-valid first dispositions unfreeze; waiver folds to terminal (T1#4/E1-3)", () => {
+  for (const decision of ["bogus", "force-file", "force-waive"]) {
+    const st = deriveReceiptState({ chain: chain3(), loops: [loop1()], dispositions: [disp({ decision })], terminal: null });
+    assert.equal(st.state, "deferred");
+    if (st.state === "deferred") assert.equal(st.frozen, true, `"${decision}" never unfreezes`);
+  }
+  const waived = deriveReceiptState({
+    chain: chain3(), loops: [loop1()], dispositions: [disp({ decision: "waive-receipt" })], terminal: null,
+  });
+  assert.deepEqual(waived, { state: "terminal", outcome: "refused", waived: true }, "waiver disposition folds to terminal without a caller-synthesized outcome");
+});
+
+test("TA-4: reset authorization binds loop identity + first grant + strictly-later window (T1#3/E1-4/E1-5)", () => {
+  const granted = [disp({ decision: "grant-new-window", newWindowId: "w-9" })];
+  const mk = (over: Partial<DeferralFoldEntry> = {}) => entry({ id: "d4", deferralOf: null, resetOfLoopId: "loop-1", windowOf: { cycle: 4, partitionId: null }, ...over });
+  const base = { entries: chain3(), dispositions: granted, receiptTerminal: false, maxConfirmingCycles: 10 };
+  assert.deepEqual(validateDeferralAppend({ candidate: mk(), loops: [loop1()], ...base }), { ok: true },
+    "bound reset (this loop, first grant, strictly-later window) admits");
+});
+
+test("TA-4b: foreign loop / backwards reset window refuse", () => {
+  const granted = [disp({ decision: "grant-new-window", newWindowId: "w-9" })];
+  const args = { entries: chain3(), dispositions: granted, receiptTerminal: false, maxConfirmingCycles: 10 };
+  const foreign = validateDeferralAppend({
+    candidate: entry({ id: "d4", deferralOf: null, resetOfLoopId: "loop-1", windowOf: { cycle: 4, partitionId: null } }),
+    loops: [loop1({ submissionId: "other" })], ...args,
+  });
+  assert.deepEqual(foreign, { ok: false, reason: "reset-head-violation" });
+  const backwards = validateDeferralAppend({
+    candidate: entry({ id: "d4", deferralOf: null, resetOfLoopId: "loop-1", windowOf: { cycle: 2, partitionId: null } }),
+    loops: [loop1()], ...args,
+  });
+  assert.deepEqual(backwards, { ok: false, reason: "backwards-window" });
+  const good = validateDeferralAppend({
+    candidate: entry({ id: "d4", deferralOf: null, resetOfLoopId: "loop-1", windowOf: { cycle: 4, partitionId: null } }),
+    loops: [loop1()], ...args,
+  });
+  assert.deepEqual(good, { ok: true });
+});
+
+test("TA-5: malformed windows/caps refuse bad-shape; cap screens NaN (T1#7/E1-6/E1-8)", () => {
+  assert.deepEqual(capVerdictForSuccessor(chain3(), Number.NaN).wouldExceed, true);
+  assert.deepEqual(capVerdictForSuccessor(chain3(), "2" as never).wouldExceed, true);
+  const badWin = entry({ id: "d4", deferralOf: "d3", windowOf: { cycle: "bad" as never, partitionId: "p" as never } });
+  const v = validateDeferralAppend({ candidate: badWin, entries: chain3(), loops: [], dispositions: [], receiptTerminal: false, maxConfirmingCycles: 10 });
+  assert.deepEqual(v, { ok: false, reason: "bad-shape" });
+});
+
+test("TA-6: resetOfLoopId grammar — whitespace links and non-head carriers refuse at resolve (E1-7/E1-10)", () => {
+  const ws = [entry({ id: "d1" }), entry({ id: "d2", deferralOf: null, resetOfLoopId: " " })];
+  assert.equal(resolveChain(ws, SUB, RCPT).ok, false);
+  const nonHead = [entry({ id: "d1" }), entry({ id: "d2", deferralOf: "d1", resetOfLoopId: "loop-1" })];
+  const r = resolveChain(nonHead, SUB, RCPT);
+  assert.equal(r.ok, false);
+  if (!r.ok) assert.equal(r.reason, "chain-broken");
+});
+
+test("TA-7: note range head = receipt window; frozen notes carry loopRecordId (T1#6/T1#10/E1-17)", () => {
+  const chain = [entry({ id: "d1", windowOf: { cycle: 2, partitionId: null } })];
+  const state = deriveReceiptState({ chain, loops: [], dispositions: [], terminal: null });
+  const receipts = [{ submissionId: SUB, state, chain, receiptWindowCycle: 1 }];
+  assert.deepEqual(owedWorkInWindow({ receipts, cycle: 1 }), [SUB], "owed from the receipt's window, before the deferral target");
+  assert.deepEqual(owedWorkInWindow({ receipts, cycle: 0 }), []);
+  const frozenState = deriveReceiptState({ chain: chain3(), loops: [loop1()], dispositions: [], terminal: null });
+  const notes = standingNotes({ receipts: [{ submissionId: SUB, state: frozenState, chain: chain3() }], cycle: 3 });
+  assert.equal(notes[0]!.loopRecordId, "loop-1", "frozen note cites the loop record");
+});
+
 /* ============================ builders ============================ */
 
 test("builders: wire shapes are exact; loop record carries the cap limit", () => {
