@@ -1,3 +1,18 @@
+## 2026-12-10 — step-9 confirmatory cycle 3 on 428378d: FINDINGS (F1–F3) fixed
+
+Fresh terra read: 3 MAJORs, all reproduced locally.
+- F1: direct bracket `.call`/`.apply` (`adapter['spawn'].call(...)`)
+  bypassed the wall — direct-key regex arms now accept call/apply
+  continuations incl. optional forms.
+- F2: evidence survived reassignment (`r = adapter; r.exec(...)`) —
+  a plain reassignment to a non-evidenced RHS revokes evidence;
+  regex-literal / `new RegExp` reassignment re-evidences.
+- F3: shorthand verdict vocabulary lagged the explicit arm —
+  `blocked`/`continue`/`budget-exhausted` (+`exhausted`) now trip
+  in shorthand form too.
+Pins ZG-1..ZG-3; inventory+retention 138/138; selfcheck PASS.
+**NEXT:** confirmatory cycle 4.
+
 ## 2026-12-10 — step-9 confirmatory cycle 2 on b584c84: FINDINGS (F1–F5) fixed
 
 Fresh terra read: 5 MAJORs, all reproduced locally.

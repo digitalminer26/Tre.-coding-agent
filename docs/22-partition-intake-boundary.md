@@ -3019,3 +3019,13 @@ resolves outward through containing spans, stopping at a recorded
 shadow; shorthand verdicts trip at any property position. Function
 span detection tolerates destructured params. Pins ZF-1..ZF-5.
 Inventory+retention 135/135; selfcheck PASS. **NEXT:** cycle 3.
+
+## Step-9 audit cycle 22 (confirmatory cycle 3) — ZG fixes (F1–F3)
+
+Fresh terra read on `428378d`: direct computed bracket keys accept
+`.call`/`.apply` continuations in the spawn arm; RegExp evidence is
+revoked by reassignment to a non-evidenced value (regex-literal and
+`new RegExp` RHS re-evidence); the shorthand-verdict arm carries the
+same closed vocabulary as the explicit-property arm. Pins
+ZG-1..ZG-3. Inventory+retention 138/138; selfcheck PASS. **NEXT:**
+confirmatory cycle 4.

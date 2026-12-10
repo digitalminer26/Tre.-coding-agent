@@ -546,7 +546,7 @@ function assemblesComputedCall(code: string, targets: readonly string[]): boolea
  * pattern-definition lines; blank string/template literals on them. */
 function blankWallPatternLiterals(code: string): string {
   return code.split("\n").map((line) => {
-    const isPatternLine = /\.test\(|matchAll\(|RegExp|description\s*:|assemblesTarget\(|child_process|worker_threads/.test(line);
+    const isPatternLine = /\.test\(|matchAll\(|RegExp|description\s*:|assemblesTarget\(|child_process|worker_threads|assemblesComputedCall\(/.test(line);
     const isOperative = /require\s*\(|import\s*\(|new\s+Worker|mintExchange\s*\(|kind\s*:|\b\w+\s*=\s*["'`]|\breturn\s*\{|[{,]\s*(?:verdict|kind)\s*:\s*["'`]/.test(line);
     if (!isPatternLine || isOperative) return line;
     // Pattern-definition line: blank only string/template literal
@@ -655,7 +655,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
           .replace(/`([^`]*)`/g, (_whole, tpl: string) => "`" + tpl.replace(/\$\{([^{}]*)\}/g, (_m: string, expr: string) => expr) + "`");
         // Spawn/merge arms (row o: no worker-spawn, no merge):
         // spawn-shaped calls and merge-shaped identifiers in code.
-        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|fork)\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)\s*(?:\?\.)?\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)(?:\?\.|\.)(?:call|apply)\s*\(|\.(?:exec)\s*(?:\?\.)\s*\(|\.(?:exec)(?:\?\.|\.)(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\]\s*\(|\[\s*["'`]exec["'`]\s*\]\s*\(|\[\s*["'`]fork["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execSync["'`]\s*\]\s*\(|\[\s*["'`]execFileSync["'`]\s*\]\s*\(|\[\s*["'`]spawnSync["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]execFile["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]spawn["'`]\s*\]\s*\?\.\(|\[\s*["'`]exec["'`]\s*\]\s*\?\.\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(/.test(code)
+        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|fork)\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)\s*(?:\?\.)?\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)(?:\?\.|\.)(?:call|apply)\s*\(|\.(?:exec)\s*(?:\?\.)\s*\(|\.(?:exec)(?:\?\.|\.)(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\]\s*\(|\[\s*["'`]exec["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]exec["'`]\s*\]\s*\(|\[\s*["'`]fork["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]fork["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execSync["'`]\s*\]\s*\(|\[\s*["'`]execFileSync["'`]\s*\]\s*\(|\[\s*["'`]spawnSync["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]execFile["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]spawn["'`]\s*\]\s*\?\.\(|\[\s*["'`]exec["'`]\s*\]\s*\?\.\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(/.test(code)
           || assemblesComputedCall(code, ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"])
           || Array.from(codeNoStrings.matchAll(/([A-Za-z_$][\w$]*)\.exec\s*\(/g)).some((mm) => {
             const recv = mm[1]!;
@@ -752,6 +752,30 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
               if (evidenceIn19(sp19)) { resolved19 = true; break; }
             }
             if (!resolved19) return true;
+            // Reassignment revocation (cycle-22 confirmatory F2): a
+            // plain `esc = <non-evidenced>` between the last evidence
+            // and the call revokes it, in the innermost containing
+            // span's own text. `esc = /lit/` and `esc = new RegExp`
+            // re-evidence instead.
+            {
+              const inner19 = containing19[0];
+              if (inner19 !== undefined) {
+                const text19 = spanTextOwn19(inner19);
+                const head19 = text19.slice(0, Math.min(text19.length, callPos - inner19.start + 1));
+                const assignRes19 = new RegExp(`(?<![\\w$.])${esc}\\s*=(?![=>])\\s*([^;\\n]*)`, "g");
+                let am19: RegExpExecArray | null;
+                while ((am19 = assignRes19.exec(head19)) !== null) {
+                  const rhs19 = am19[1] ?? "";
+                  // Only the FIRST (declaration) assignment may evidence;
+                  // a later plain reassignment must be judged on its own
+                  // RHS — but the declaration site itself is exempt here
+                  // because evidence was already resolved above. Skip any
+                  // match that is the declaration introducing a regex.
+                  if (/^\s*(?:new\s+RegExp\b|\/)/.test(rhs19)) continue;
+                  if (!/^\s*(?:new\s+RegExp\b|\/|RegExp\b)/.test(rhs19)) return true;
+                }
+              }
+            }
             return false;
           })) {
           violations.push(`${f.path}: spawn-shaped call`);
@@ -765,7 +789,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // Verdict CONSTRUCTION literals only (cycle-5 VG-2
         // adjudicated): the shipped `boundaryVerdict` PREDICATE
         // (escapes.ts, GR-i) is a door, not a verdict append.
-        if (/[{,]\s*verdict\s*[,}]/.test(code) && /\bverdict\s*=\s*[`"'](?:clean|unclean|needs-owner)[`"']/.test(code)) {
+        if (/[{,]\s*verdict\s*[,}]/.test(code) && /\bverdict\s*=\s*[`"'](?:clean|unclean|needs-owner|budget-exhausted|exhausted|blocked|continue)[`"']/.test(code)) {
           violations.push(`${f.path}: boundary verdict construction`);
         }
         for (const vm of code.matchAll(/verdict\s*:\s*([`"'A-Za-z_$][^,;\n}]*)/g)) {
