@@ -2526,3 +2526,24 @@ header refs array-carrier refuses; tag entries mode-classified;
 replay ref-target coercion guarded. Pins SC-1..SC-6. (The step-7
 landed section's "(5) adapter-reported count" wording is
 superseded by SB-6: recorded count is the enumerated reachable set.)
+
+## Step-7 audit cycle 4 (2026-12-09) — SD-1..SD-5 fixed
+
+Doctoral convergence (ember: 0 majors; terra: 3 majors, all
+boundary cells of cycles 1-3): visits TERMINATION VALVE decoupled
+from the distinct-object policy bound (honest sharing at the
+bound passes; cyclic graphs still terminate checked); bounds
+co-faults name collected gitlinks; `loadIsolated` seam contract
+now states store immutability for one closure (memoized snapshots
+judge presence coherently — check (2)/(2c) read via snapshots,
+not live has()); req carrier snapshotted inside
+checkBundleClosure (throwing parents = check-(3) verdict);
+same-gate records screened whole (closed wire fields +
+canonical-size) before adoption; STANDING-ARTIFACT-FIRST retry
+convergence (a published-but-unrecorded bundle whose closure
+passes is adopted — no byte-identical regeneration required);
+modeClass comment corrected. Accepted residuals (diagnostic
+only, fail-closed direction): gitlinks behind faulted/unexpanded
+subtrees refuse naming the hiding fault; verifiedAt values on
+retry records are the original closure's ts (domain-screened,
+not this run's). Pins SD-1..SD-5. Suite 54/54.

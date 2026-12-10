@@ -1,3 +1,12 @@
+## 2026-12-09 — step-7 audit cycle 4: SD-1..SD-5 fixed
+
+Boundary cells of cycles 1-3 (visits valve vs object bound,
+bounds-masking gitlinks, req-carrier snapshot, whole-record
+same-gate screen, standing-artifact retry convergence). Pins
+SD-1..SD-5; suite 54/54. Ember cycle-4: zero majors. Exit bar
+(≤2 minors, zero above) judged on the next cycle's verdict.
+**NEXT:** cycle 5 audit.
+
 ## 2026-12-09 — step-7 audit cycle 3: SC-1..SC-6 fixed
 
 Walker visits bound (cyclic/exponential sharing), header tip-set

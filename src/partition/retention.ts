@@ -74,7 +74,12 @@ export interface BundleIfc {
    * Throws on malformed bundles. */
   readBundleHeader(path: string): { readonly version: number; readonly prerequisites: readonly string[]; readonly refs: Readonly<Record<string, string>> };
   /** Load a bundle into an isolated store (NO alternates) and
-   * return its object reader. Throws on failure. */
+   * return its object reader. CONTRACT: the returned store is an
+   * IMMUTABLE snapshot for the duration of one closure call —
+   * objects do not appear, vanish, or change between reads (a
+   * real adapter materializes an isolated clone; a store that
+   * mutates mid-closure is adapter fiction the lane cannot
+   * detect). Throws on failure. */
   loadIsolated(path: string): BundleStoreIfc;
   /** Publish `tempPath` to `finalPath` durably:
    * write-temp→fsync→rename-excl→fsync. Returns the stored bytes'
@@ -314,10 +319,10 @@ function snapshotObject(raw: unknown): ObjectSnap | null {
   return { oid: oidV.toLowerCase(), kind: kindV, sizeBytes: sizeV, treeId, parents, entries };
 }
 
-/** Mode classification (audit E10): gitlink modes spell 160000 in
- * every ls-tree dialect — accept the canonical string form, the
- * zero-padded form, and the numeric form; everything else 16xxxx
- * is refused as unknown-mode by the caller, never walked. */
+/** Mode classification (cycle-1 E10, cycle-2 SB-5): modes are
+ * DATA — canonical string spellings only (160000/0160000 gitlink,
+ * 40000/040000 tree, the four blob modes); non-string modes refuse
+ * at snapshot (never coerced), everything else is unknown-mode. */
 function modeClass(mode: string): "gitlink" | "tree" | "blob" | "other" {
   if (mode === "160000" || mode === "0160000") return "gitlink";
   if (mode === "40000" || mode === "040000") return "tree";
@@ -355,10 +360,21 @@ interface ClosureRequest {
  */
 export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): ClosureVerdict {
   const fail = (failure: ClosureFailure): ClosureVerdict => ({ ok: false, failure });
-  const tipSha = normalizeObjectId(req.tipSha);
-  const recordedTree = normalizeObjectId(req.taskTipTree);
-  const parents = req.parents;
-  const bounds = req.bounds;
+  // req carrier snapshot (cycle-4 E4#5): the exported door reads
+  // every req field exactly once under guard; parents are
+  // normalized through the same materializer the doors use, and
+  // a malformed list is a check-(3) verdict, never a raw throw.
+  const tipShaRaw = readField(req, "tipSha", "closure request");
+  const recordedTreeRaw = readField(req, "taskTipTree", "closure request");
+  const parentsRaw = readField(req, "parents", "closure request");
+  const bundleBytesRaw = readField(req, "bundleBytes", "closure request");
+  const bundlePathRaw = readField(req, "bundlePath", "closure request");
+  const bundleCarrier = readField(bundle, "loadIsolated", "bundle adapter");
+  void bundleCarrier;
+  const tipSha = normalizeObjectId(tipShaRaw);
+  const recordedTree = normalizeObjectId(recordedTreeRaw);
+  const parents = materializeParents(parentsRaw);
+  const bounds = readField(req, "bounds", "closure request") as RetentionBounds;
   if (tipSha === null || recordedTree === null) {
     throw new RetentionError("bad-args", "tipSha/taskTipTree must be object ids");
   }
@@ -372,13 +388,16 @@ export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): Clos
   if (boundsSnap === null) {
     throw new RetentionError("bad-args", "retention bounds must be positive integers (or omitted for the contract defaults)");
   }
-  if (typeof req.bundleBytes !== "number" || !Number.isInteger(req.bundleBytes) || req.bundleBytes < 0) {
+  if (typeof bundleBytesRaw !== "number" || !Number.isInteger(bundleBytesRaw) || bundleBytesRaw < 0) {
     return fail({ check: 5, reason: "bundle byte size is not a finite nonnegative integer (unaccountable — refused before any load)" });
   }
 
+  if (parents === null) {
+    return fail({ check: 3, reason: "recorded parent list is malformed (not a dense list of object ids) — check (3) cannot be satisfied" });
+  }
   // (5a) archive byte bound — checked before any load work.
-  if (req.bundleBytes > boundsSnap.maxArchiveBytes) {
-    return fail({ check: 5, reason: `bundle bytes ${req.bundleBytes} exceed maxArchiveBytes ${boundsSnap.maxArchiveBytes}` });
+  if (bundleBytesRaw > boundsSnap.maxArchiveBytes) {
+    return fail({ check: 5, reason: `bundle bytes ${bundleBytesRaw} exceed maxArchiveBytes ${boundsSnap.maxArchiveBytes}` });
   }
 
   // (1) header/tip agreement + prerequisite-free v3 form. The
@@ -386,7 +405,7 @@ export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): Clos
   // field or a malformed shape fails check (1), never raw.
   let headerSnap: { version: number; prerequisites: readonly string[]; refValues: readonly string[] } | null = null;
   try {
-    const h = bundle.readBundleHeader(req.bundlePath) as unknown;
+    const h = bundle.readBundleHeader(bundlePathRaw as string) as unknown;
     if (h !== null && typeof h === "object") {
       const hr = h as Record<string, unknown>;
       const version = hr["version"];
@@ -443,7 +462,7 @@ export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): Clos
   // what the bundle carries; that is what makes (4) meaningful).
   let storeRaw: unknown;
   try {
-    storeRaw = bundle.loadIsolated(req.bundlePath);
+    storeRaw = bundle.loadIsolated(bundlePathRaw as string);
   } catch {
     return fail({ check: 2, reason: "bundle does not load into an isolated store" });
   }
@@ -490,10 +509,11 @@ export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): Clos
   if (tipObj.treeId === null || tipObj.treeId !== recordedTree) {
     return fail({ check: 2, reason: "tip object's tree differs from the recorded taskTipTree" });
   }
-  {
-    const p = hasOid(recordedTree);
-    if (p === null) return fail({ check: 2, reason: "recorded tree presence probe failed (store unreadable)" });
-    if (!p) return fail({ check: 2, reason: "recorded tip tree is absent from the isolated store" });
+  // Tree presence via the memoized snapshot channel (cycle-4
+  // E4#4): has() and get() are two channels into one live store;
+  // presence is judged by the same snapshot the walk consumes.
+  if (getSnap(recordedTree) === null) {
+    return fail({ check: 2, reason: "recorded tip tree is absent from the isolated store (or unreadable)" });
   }
 
   // (3) parent-list resolution: every DECLARED parent present;
@@ -516,11 +536,7 @@ export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): Clos
     if (pObj === null || pObj.oid !== pp || pObj.kind !== "commit" || pObj.treeId === null) {
       return fail({ check: 3, reason: `recorded parent ${pp} is absent or names no tree` });
     }
-    const pTreePresent = hasOid(pObj.treeId);
-    if (pTreePresent === null) {
-      return fail({ check: 3, reason: `parent tree presence probe failed for ${pp}` });
-    }
-    if (!pTreePresent) {
+    if (getSnap(pObj.treeId) === null) {
       return fail({ check: 3, reason: `recorded parent ${pp}'s tree is absent from the isolated store` });
     }
   }
@@ -567,8 +583,15 @@ export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): Clos
     if (seenKeys.has(seenKey)) continue;
     seenKeys.add(seenKey);
     visits++;
-    if (visits > boundsSnap.maxArchiveObjects) {
-      return fail({ check: 5, reason: `reachability walk visits ${visits} exceed maxArchiveObjects ${boundsSnap.maxArchiveObjects} (cyclic/exponential tree sharing refused — bounded walk)` });
+    // Termination valve (cycle-4 T4#2): expansions per distinct
+    // object are bounded work, not policy objects — the valve is
+    // a generous multiple of the object bound so honest sharing
+    // at the bound passes, while cyclic/exponential graphs still
+    // terminate checked. Distinct-object policy enforcement is
+    // reachableCount below.
+    if (visits > boundsSnap.maxArchiveObjects * 16 + 1024) {
+      if (gitlinkPaths.length > 0) break;
+      return fail({ check: 5, reason: `reachability walk visits ${visits} exceed the bounded-walk valve (cyclic/exponential tree sharing refused)` });
     }
     const obj = getSnap(oid);
     if (obj === null) {
@@ -638,9 +661,11 @@ export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): Clos
       defer({ check: 4, reason: `object ${oid} has unknown kind "${obj.kind}" — unclassifiable object refused fail-closed` });
     }
     if (walkBytes > boundsSnap.maxArchiveWalkBytes) {
+      if (gitlinkPaths.length > 0) break;
       return fail({ check: 5, reason: `reachability walk bytes ${walkBytes} exceed maxArchiveWalkBytes ${boundsSnap.maxArchiveWalkBytes}` });
     }
     if (reachableCount > boundsSnap.maxArchiveObjects) {
+      if (gitlinkPaths.length > 0) break;
       return fail({ check: 5, reason: `reachable objects exceed maxArchiveObjects ${boundsSnap.maxArchiveObjects}` });
     }
   }
@@ -807,6 +832,54 @@ export function archiveTaskTip(args: {
   const door = snapshotDoor(args, "archive");
   const { bundle, refs, log } = door;
 
+  // Standing-artifact convergence FIRST (cycle-4 T4#6): a prior
+  // attempt may have published bundle A (different pack bytes
+  // than a regeneration B would produce — pack order is not
+  // canonical). If bytes stand at the final path AND close over
+  // the recorded identity, adopt them: skip create+publish. The
+  // durable-record agreement below then binds the record to A.
+  {
+    let standing = false;
+    try { standing = bundle.exists(door.bundlePath) === true; } catch { standing = false; }
+    if (standing) {
+      let sBytes = -1;
+      try { sBytes = bundle.sizeOf(door.bundlePath); } catch { sBytes = -1; }
+      if (Number.isInteger(sBytes) && sBytes >= 0) {
+        const sClosure = checkBundleClosure(bundle, {
+          bundlePath: door.bundlePath,
+          tipSha: door.taskTipN,
+          taskTipTree: door.taskTipTreeN,
+          parents: door.parentsSnap,
+          bounds: door.bounds,
+          bundleBytes: sBytes,
+        });
+        if (sClosure.ok) {
+          let sSha = "";
+          try { sSha = bundle.sha256Of(door.bundlePath); } catch { sSha = ""; }
+          if (isSha256Hex(sSha)) {
+            const record2: TaskTipArchivedRecord = {
+              kind: "task-tip-archived",
+              schema: ENVELOPE_SCHEMA,
+              id: mintUlid(),
+              ts: door.now,
+              episodeId: door.episodeId,
+              gateId: door.gateId,
+              bundleRef: door.bundlePath,
+              sha256: sSha,
+              tipSha: door.taskTipN,
+              objectCount: sClosure.objectCount,
+              verifiedAt: door.now,
+            };
+            if (!isCanonicalSized(record2)) {
+              return { verdict: "refused", failure: { check: 0, reason: "minted task-tip-archived record exceeds the canonical-size cap — refusing before append (standing bundle unrecorded; ref kept)" } };
+            }
+            return finishArchive(door, bundle, refs, log, record2);
+          }
+        }
+      }
+    }
+  }
+
   // Create the bundle at the temp path (prerequisite-free form is
   // the adapter's contract; closure (1) verifies it). The
   // adapter's reported digest/bytes are screened before use
@@ -903,13 +976,6 @@ export function archiveTaskTip(args: {
     }
   }
 
-  // Append INSIDE the lock against the DURABLE prefix (audit
-  // T1/E1, the cycle-1 blocker): an existing task-tip-archived
-  // record for this gate is honored ONLY when it agrees on
-  // (episodeId, gateId, bundleRef, sha256, tipSha) — the prune
-  // below then targets the DURABLE record's bundle, never a
-  // same-gate lookalike with different bytes. A divergent
-  // same-gate record refuses (replay-integrity class).
   const record: TaskTipArchivedRecord = {
     kind: "task-tip-archived",
     schema: ENVELOPE_SCHEMA,
@@ -930,6 +996,30 @@ export function archiveTaskTip(args: {
   if (!isCanonicalSized(record)) {
     return { verdict: "refused", failure: { check: 0, reason: "minted task-tip-archived record exceeds the canonical-size cap — refusing before append (bundle published, unrecorded; ref kept)" } };
   }
+  return finishArchive(door, bundle, refs, log, record);
+}
+
+/**
+ * The append+prune tail shared by the publish path and the
+ * standing-artifact path (cycle-4 T4#6): append INSIDE the lock
+ * against the DURABLE prefix, agreement-screen every same-gate
+ * record, then prune only against the durable record's own
+ * bundle after sha256 re-verification.
+ */
+function finishArchive(
+  door: DoorSnap,
+  bundle: BundleIfc,
+  refs: RefStoreIfc,
+  log: S5LogLike,
+  record: TaskTipArchivedRecord,
+): ArchiveVerdict {
+  // Append INSIDE the lock against the DURABLE prefix (audit
+  // T1/E1, the cycle-1 blocker): an existing task-tip-archived
+  // record for this gate is honored ONLY when it agrees on
+  // (episodeId, gateId, bundleRef, sha256, tipSha) — the prune
+  // below then targets the DURABLE record's bundle, never a
+  // same-gate lookalike with different bytes. A divergent
+  // same-gate record refuses (replay-integrity class).
   let durableRecord: TaskTipArchivedRecord = record;
   try {
     log.appendUnit((prefix) => {
@@ -949,7 +1039,10 @@ export function archiveTaskTip(args: {
           e.sha256 === record.sha256 &&
           e.tipSha === record.tipSha &&
           e.objectCount === record.objectCount;
+        const WIRE_FIELDS = new Set(["kind", "schema", "id", "ts", "episodeId", "taskId", "gateId", "bundleRef", "sha256", "tipSha", "objectCount", "verifiedAt"]);
+        const closedKeys = Object.keys(e as unknown as Record<string, unknown>).every((k) => WIRE_FIELDS.has(k));
         const wellFormed =
+          closedKeys && isCanonicalSized(e) &&
           e.schema === ENVELOPE_SCHEMA &&
           isUlid(e.id) &&
           Number.isInteger(e.ts) && (e.ts as number) >= 0 && isCanonicalNumber(e.ts) &&

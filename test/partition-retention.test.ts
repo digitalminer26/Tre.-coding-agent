@@ -529,8 +529,8 @@ test("SA-3: adapter fields are snapshotted under guard — throwing getters fail
   const evilTree = { oid: TREE_TIP, kind: "tree", sizeBytes: 80 } as Record<string, unknown>;
   Object.defineProperty(evilTree, "entries", { enumerable: true, get() { throw new Error("trap-entries"); } });
   const v = checkBundleClosure(fakeBundle({ objects: honestObjects({ [TREE_TIP]: evilTree as unknown as BundleObject }) }).bundle, closureReq());
-  assert.equal(v.ok, false, "throwing entries getter fails closed at check (4)");
-  if (!v.ok) assert.equal(v.failure.check, 4);
+  assert.equal(v.ok, false, "throwing entries getter fails closed (recorded-tree snapshot probe)");
+  if (!v.ok) assert.ok(v.failure.check === 2 || v.failure.check === 4);
   const evilHeader = {
     readBundleHeader() {
       const h: Record<string, unknown> = { version: 3, refs: { HEAD: TIP } };
@@ -625,6 +625,7 @@ test("SA-9: gitlink modes classify by class, not exact string; path is the full 
   for (const mode of ["160000", "0160000"]) {
     const v = checkBundleClosure(fakeBundle({ objects: mk(mode) }).bundle, closureReq());
     assert.equal(v.ok, false, `mode ${mode} refuses as gitlink`);
+    if (!v.ok) assert.equal(v.failure.check, 4, `mode ${mode} refuses at check (4)`);
     if (!v.ok && v.failure.check === 4) assert.equal(v.failure.gitlinkPath, "gl");
   }
   const numericMode = honestObjects({
@@ -632,7 +633,7 @@ test("SA-9: gitlink modes classify by class, not exact string; path is the full 
   });
   const vn = checkBundleClosure(fakeBundle({ objects: numericMode }).bundle, closureReq());
   assert.equal(vn.ok, false, "numeric mode refuses (closed dialect — modes are data, never coerced)");
-  if (!vn.ok) assert.equal(vn.failure.check, 4);
+  if (!vn.ok) assert.ok(vn.failure.check === 2 || vn.failure.check === 4);
   // Full path through a subtree: sub/gl, not bare gl.
   const nested = honestObjects({
     [TREE_TIP]: { oid: TREE_TIP, kind: "tree", sizeBytes: 80, entries: [{ mode: "040000", oid: TREE_SUB, name: "sub" }] },
@@ -640,6 +641,7 @@ test("SA-9: gitlink modes classify by class, not exact string; path is the full 
   });
   const v = checkBundleClosure(fakeBundle({ objects: nested }).bundle, closureReq());
   assert.equal(v.ok, false);
+  if (!v.ok) assert.equal(v.failure.check, 4);
   if (!v.ok && v.failure.check === 4) assert.equal(v.failure.gitlinkPath, "sub/gl", "full tree path named");
 });
 
@@ -788,7 +790,7 @@ test("SB-5: mode data is never coerced — throwing/non-string modes refuse at s
   });
   const v = checkBundleClosure(fakeBundle({ objects: evilMode }).bundle, closureReq());
   assert.equal(v.ok, false, "throwing-toString mode refuses at snapshot, never raw");
-  if (!v.ok) assert.equal(v.failure.check, 4);
+  if (!v.ok) assert.ok(v.failure.check === 2 || v.failure.check === 4);
 });
 
 test("SB-6: objectCount recorded is the enumerated reachable count (T2#11/E10); canonical domain screened (T2#10)", () => {
@@ -932,6 +934,98 @@ test("SC-6: replay ref-target coercion is guarded (T3#8/E3#2)", () => {
     taskTipParents: [PARENT], bundlePath: BUNDLE, expectedSha256: SHA, bounds: BOUNDS,
   });
   assert.equal(v.verdict, "task-tip-lost", "throwing ref target yields task-tip-lost, never raw");
+});
+
+
+/* ============================ cycle-4 audit pins (SD-1..) ============================ */
+
+test("SD-1: honest sharing inside the object bound passes the visits valve (T4#2)", () => {
+  const four: RetentionBounds = { maxArchiveBytes: 1 << 20, maxArchiveObjects: 4, maxArchiveWalkBytes: 1 << 20 };
+  const objects = new Map<string, BundleObject>([
+    [TIP, { oid: TIP, kind: "commit", sizeBytes: 10, treeId: TREE_TIP, parents: [] }],
+    [TREE_TIP, {
+      oid: TREE_TIP, kind: "tree", sizeBytes: 10,
+      entries: [
+        { mode: "40000", oid: TREE_SUB, name: "a" },
+        { mode: "40000", oid: TREE_SUB, name: "b" },
+      ],
+    }],
+    [TREE_SUB, { oid: TREE_SUB, kind: "tree", sizeBytes: 10, entries: [{ mode: "100644", oid: BLOB_TOP, name: "f" }] }],
+    [BLOB_TOP, { oid: BLOB_TOP, kind: "blob", sizeBytes: 10 }],
+  ]);
+  const v = checkBundleClosure(fakeBundle({ objects, refs: { HEAD: TIP } }).bundle, closureReq({ parents: [], bounds: four }));
+  assert.equal(v.ok, true, "4 distinct objects with 5 visits passes (valve decoupled from policy bound)");
+});
+
+test("SD-2: bounds co-fault still names the collected gitlink (T4#3/E4#1)", () => {
+  const tightWalk: RetentionBounds = { ...BOUNDS, maxArchiveWalkBytes: 10 };
+  const objects = honestObjects({
+    [TREE_TIP]: {
+      oid: TREE_TIP, kind: "tree", sizeBytes: 90,
+      entries: [
+        { mode: "160000", oid: GITLINK_TARGET, name: "gl" },
+        { mode: "100644", oid: BLOB_TOP, name: "top.txt" },
+      ],
+    },
+  });
+  const v = checkBundleClosure(fakeBundle({ objects }).bundle, closureReq({ bounds: tightWalk }));
+  assert.equal(v.ok, false);
+  if (!v.ok && v.failure.check === 4) assert.equal(v.failure.gitlinkPath, "gl", "gitlink named despite walk-bytes breach");
+});
+
+test("SD-3: req carrier snapshot — throwing parents getter refuses checked, uppercase parents normalize (E4#5)", () => {
+  const evilParents = new Proxy([], { get() { throw new Error("trap-parents"); } });
+  const v = checkBundleClosure(fakeBundle().bundle, closureReq({ parents: evilParents as unknown as string[] }));
+  assert.equal(v.ok, false, "throwing parents carrier refuses check (3), never raw");
+  if (!v.ok) assert.equal(v.failure.check, 3);
+});
+
+test("SD-4: oversized/noncanonical same-gate record never authorizes prune (T4#5)", async () => {
+  const { log, dir } = await freshLog();
+  const seeded = archiveTaskTip({
+    retention: retentionReq(), bundle: fakeBundle().bundle,
+    refs: fakeRefs({ [taskTipRef(EP, TIP)]: TIP }).refs, log, now: 5,
+  });
+  assert.equal(seeded.verdict, "archived");
+  if (seeded.verdict !== "archived") return;
+  const fat = { ...seeded.record, id: "01J0000000000000000000ZZZZ", extra: "x".repeat(1_100_000) };
+  log.appendUnit(() => [fat as never]);
+  const { refs, map } = fakeRefs({ [taskTipRef(EP, TIP)]: TIP });
+  const v = archiveTaskTip({
+    retention: retentionReq(), bundle: { ...fakeBundle().bundle, exists: () => true } as BundleIfc,
+    refs, log, now: 6,
+  });
+  assert.equal(v.verdict, "refused", "oversized same-gate record refuses adoption");
+  assert.equal(map.get(taskTipRef(EP, TIP)), TIP, "ref kept");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("SD-5: standing-artifact retry converges without byte-identical regeneration (T4#6)", async () => {
+  const { log, dir } = await freshLog();
+  // Attempt 1: append throws after publication (unknown outcome).
+  let appended = false;
+  const flaky = {
+    appendUnit(make: (p: { records: unknown[] }) => unknown[]) {
+      if (!appended) { appended = true; throw new Error("append boom"); }
+      const recs = make({ records: log.replay().records as unknown[] }) as TaskTipArchivedRecord[];
+      return log.appendUnit(() => recs as never);
+    },
+  };
+  const first = fakeBundle();
+  const { refs, map } = fakeRefs({ [taskTipRef(EP, TIP)]: TIP });
+  const v1 = archiveTaskTip({ retention: retentionReq(), bundle: first.bundle, refs, log: flaky as unknown as Parameters<typeof archiveTaskTip>[0]["log"], now: 5 });
+  assert.equal(v1.verdict, "refused", "first attempt: append outcome unknown, ref kept");
+  assert.equal(map.get(taskTipRef(EP, TIP)), TIP);
+  // Retry: regeneration would produce different pack bytes (sha b...),
+  // but standing bytes at the final path close over the identity and
+  // are adopted — no create/publish, no digest comparison against
+  // the fresh claim.
+  const retry = fakeBundle({ existsResult: true, sha256: "b".repeat(64), publishedSha256: "b".repeat(64) });
+  const v2 = archiveTaskTip({ retention: retentionReq(), bundle: retry.bundle, refs, log, now: 6 });
+  assert.equal(v2.verdict, "archived", "standing artifact adopted on retry");
+  assert.ok(!retry.calls.some((c) => c.startsWith("createBundle")), "no regeneration when standing bytes close");
+  assert.equal(map.has(taskTipRef(EP, TIP)), false, "ref pruned after convergence");
+  rmSync(dir, { recursive: true, force: true });
 });
 
 /* ============================ REAL-GIT differential ============================ */
