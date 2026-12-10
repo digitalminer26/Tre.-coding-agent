@@ -1,3 +1,12 @@
+## 2026-12-09 — G5 step 9 landed: inventory.ts + GR-o walls + check 11 hard-enforced
+
+The two §14.14 conditions registered in the shared registry;
+kind/refusal closure + totality; source-scan non-goal walls;
+g5-gr-selfcheck hard-enforced as quality-check check 11. The
+hard-enable surfaced 13 never-verbatim-pinned mapping vectors —
+pinned honestly (partition-inventory.test.ts, 17 tests).
+**NEXT:** 6-cycle audit of the step-9 surface.
+
 ## 2026-12-09 — step-8 audit COMPLETE: 6 cycles + confirmatory reads, exit met
 
 Final confirmatory cycle: ember/qwen clean modulo the TL

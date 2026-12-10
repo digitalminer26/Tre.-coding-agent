@@ -250,7 +250,23 @@ if [ -d "$ROOT/src/findings" ]; then
   fi
 fi
 
-if [ "$DEPS_STATUS" -ne 0 ] || [ "$SCAN_STATUS" -ne 0 ] || [ "$CC_STATUS" -ne 0 ] || [ "$NDR10_STATUS" -ne 0 ]; then
+# Check 11 — G5 GR coverage (mapping Q4=A; HARD-ENFORCED from
+#    step 9 — the check-10 graduated shape): every GR id AND every
+#    mapped vector id appears in src/partition/ AND in a test name.
+#    The derivation lives in scripts/g5-gr-selfcheck.mjs (register-
+#    derived from the mapping, empty derivation fails closed).
+GR11_STATUS=0
+if [ -f "$ROOT/scripts/g5-gr-selfcheck.mjs" ]; then
+  if ! node "$ROOT/scripts/g5-gr-selfcheck.mjs" "$ROOT" >/dev/null 2>&1; then
+    GR11_STATUS=1
+    echo "quality-check: check 11 FAILED — G5 GR coverage gaps (see scripts/g5-gr-selfcheck.mjs)" >&2
+    node "$ROOT/scripts/g5-gr-selfcheck.mjs" "$ROOT" >&2 2>&1 | head -5
+  else
+    echo "quality-check: check 11 OK — G5 GR rows + vectors covered in src/partition and test names" >&2
+  fi
+fi
+
+if [ "$DEPS_STATUS" -ne 0 ] || [ "$SCAN_STATUS" -ne 0 ] || [ "$CC_STATUS" -ne 0 ] || [ "$NDR10_STATUS" -ne 0 ] || [ "$GR11_STATUS" -ne 0 ]; then
   echo "quality-check: FAILED — dependency freeze, source scan, contract, and/or NDR-coverage check failed (see messages above)" >&2
   exit 1
 fi

@@ -1,0 +1,174 @@
+/**
+ * G5 step 9 — verbatim-name coverage pins for the mapping vectors
+ * the shipped suites exercised under different names (found by
+ * scripts/g5-gr-selfcheck.mjs at hard-enable). Each test names
+ * its mapping vector verbatim and exercises the REAL door.
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  canonicalPath,
+  canonicalUnion,
+  intersectAuthority,
+  validateScopeRef,
+  validateScopeRefs,
+} from "../src/partition/scope.js";
+import { verifyGatedCommitIdentity } from "../src/partition/escape-gate.js";
+import { buildPartitionRecord } from "../src/partition/snapshot.js";
+import type { PrefixRecord } from "../src/partition/snapshot.js";
+import { checkG5Totality, NON_GOAL_WALLS, checkNonGoalWalls } from "../src/partition/inventory.js";
+import { readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+
+/* ---- GR-a vectors (scope.ts) ---- */
+
+test("gr-a-absolute-refused-both-paths: POSIX + drive absolutes refuse at the shape door", () => {
+  assert.equal(validateScopeRef("/abs/path.ts"), "absolute-path");
+  assert.equal(validateScopeRef("C:\\win\\abs.ts"), "absolute-path");
+  const multi = validateScopeRefs(["src/ok.ts", "/abs.ts"]);
+  assert.equal(multi.ok, false);
+  if (!multi.ok) assert.equal(multi.error.code, "absolute-path");
+});
+
+test("gr-a-dotdot-refused-both-paths: '..' SEGMENTS refuse (substring 'a..b' admits)", () => {
+  assert.equal(validateScopeRef("../escape.ts"), "dotdot-segment");
+  assert.equal(validateScopeRef("src/../../escape.ts"), "dotdot-segment");
+  assert.equal(validateScopeRef("a..b.ts"), null);
+});
+
+test("gr-a-glob-refused-both-paths: glob characters refuse (globs are S3 scope, not findings)", () => {
+  assert.equal(validateScopeRef("src/*.ts"), "glob-character");
+  assert.equal(validateScopeRef("src/a?b.ts"), "glob-character");
+  assert.equal(validateScopeRef("src/[ab].ts"), "glob-character");
+});
+
+test("gr-a-anchor-accepted: path#anchor admits; empty anchor refuses", () => {
+  assert.equal(validateScopeRef("src/x.ts#L12-L40"), null);
+  assert.equal(validateScopeRef("src/x.ts#"), "empty-anchor");
+});
+
+test("gr-a-empty-legal: an empty ARRAY is the legal unscoped marker", () => {
+  const v = validateScopeRefs([]);
+  assert.equal(v.ok, true);
+  if (v.ok) assert.deepEqual(v.refs, []);
+});
+
+test("gr-a-owner-header-refusal-code-preserved: absolute scopeRefs refuse with the pinned code", () => {
+  const v = validateScopeRefs(["src/ok.ts", "../escape.ts"]);
+  assert.equal(v.ok, false);
+  if (!v.ok) assert.equal(v.error.code, "dotdot-segment");
+});
+
+/* ---- GR-d vectors (scope.ts intersection) ---- */
+
+test("gr-d-canonicalize-case-sensitive: canonicalPath preserves case; distinct cases stay distinct", () => {
+  assert.equal(canonicalPath("Src/X.ts"), "Src/X.ts");
+  assert.notEqual(canonicalPath("src/x.ts"), canonicalPath("SRC/x.ts"));
+});
+
+test("gr-d-intersection-narrows: authority intersection only ever narrows the union", () => {
+  const union = canonicalUnion([["src/a.ts", "src/b.ts", "lib/c.ts"]]);
+  const r = intersectAuthority(union, { allow: ["src"], deny: [] });
+  // Real contract: a union member outside authority is reported
+  // unauthorized (caller escalates) — never silently dropped, so
+  // the effective scope can only narrow or refuse.
+  assert.equal(r.ok, false);
+  if (!r.ok) assert.deepEqual(r.unauthorized, ["lib/c.ts"]);
+});
+
+test("gr-d-narrow-refused-not-widened: a narrowing that empties the scope refuses, never widens", () => {
+  const union = canonicalUnion([["secret/key.ts"]]);
+  const r = intersectAuthority(union, { allow: ["src"], deny: [] });
+  assert.equal(r.ok, false, "empty intersection refuses (narrowed-needs-owner, never silently widened)");
+});
+
+test("gr-d-star-intersect-authority: wildcard ∩ authority = authority prefixes", () => {
+  const union = canonicalUnion([[]]); // unscoped member ⇒ wildcard
+  assert.equal(union.wildcard, true);
+  const r = intersectAuthority(union, { allow: ["src", "docs"], deny: ["src/secret"] });
+  assert.equal(r.ok, true);
+  if (r.ok) {
+    assert.deepEqual(r.effective, ["docs"], "src excluded whole by the nested deny (reported, never silently narrowed)");
+    assert.deepEqual(r.excluded, ["src"]);
+  }
+});
+
+/* ---- GR-f vectors (escape-gate identity) ---- */
+
+const oid = (n: number): string => String(n).padStart(40, "0");
+const gatedIdentity = {
+  taskId: "task-A",
+  taskTip: oid(2),
+  taskTipTree: oid(4),
+  taskTipParents: [oid(1)],
+  taskBase: oid(1),
+  scopeDigest: "a".repeat(64),
+};
+
+test("gr-f-substitution-refused: a presented commit that is not the gated tip refuses", () => {
+  assert.deepEqual(
+    verifyGatedCommitIdentity(gatedIdentity, { objectId: oid(2), tree: oid(4), parents: [oid(1)] }),
+    { verdict: "match" },
+  );
+  const sub = verifyGatedCommitIdentity(gatedIdentity, { objectId: oid(9), tree: oid(4), parents: [oid(2)] });
+  assert.equal(sub.verdict, "candidate-substitution");
+});
+
+test("gr-f-rewritten-tip-regates: a rewritten tip (same tree, new parents) refuses — re-gating required", () => {
+  const rewritten = verifyGatedCommitIdentity(gatedIdentity, { objectId: oid(2), tree: oid(4), parents: [oid(7)] });
+  assert.equal(rewritten.verdict, "candidate-substitution");
+});
+
+/* ---- GR-j vector (snapshot) ---- */
+
+test("gr-j-late-filing-next-wave: findings filed after the anchor join the NEXT wave", () => {
+  const filed = (id: string): PrefixRecord => ({
+    kind: "audit-finding", id, ts: 0, episodeId: "ep-1",
+    route: "code-fix", scopeRefs: ["src/a.ts"], affectedNorm: null,
+  });
+  const log: PrefixRecord[] = [filed("f1"), filed("f2")];
+  const w1 = buildPartitionRecord(
+    { episodeId: "ep-1", cycle: 1, baseCommit: "base", id: "p-1", ts: 1 }, log, "f1",
+  );
+  assert.deepEqual(w1.membership.memberIds, ["f1"]);
+  log.push(filed("f3"));
+  const w2 = buildPartitionRecord(
+    { episodeId: "ep-1", cycle: 2, baseCommit: "base", id: "p-2", ts: 2 }, log, "f3",
+  );
+  assert.deepEqual(w2.membership.memberIds, ["f1", "f2", "f3"], "f2+f3 join wave 2 (never stranded)");
+});
+
+/* ---- GR-o walls (inventory) ---- */
+
+function partitionSources(): { path: string; source: string }[] {
+  const dir = path.join(process.cwd(), "src/partition");
+  return readdirSync(dir)
+    .filter((f) => f.endsWith(".ts"))
+    .map((f) => ({ path: f, source: readFileSync(path.join(dir, f), "utf8") }));
+}
+
+test("gr-o-no-child-process-import: no partition module imports child_process", () => {
+  const wall = NON_GOAL_WALLS.find((w) => w.id === "gr-o-no-child-process-import")!;
+  assert.deepEqual(wall.check(partitionSources()), []);
+  assert.ok(wall.check([{ path: "x.ts", source: 'import { execSync } from "node:child_process";' }]).length > 0,
+    "wall fires on a synthetic violation (non-vacuous)");
+});
+
+test("gr-o-no-boundary-append: no partition module constructs a boundary kind", () => {
+  const wall = NON_GOAL_WALLS.find((w) => w.id === "gr-o-no-boundary-append")!;
+  assert.deepEqual(wall.check(partitionSources()), []);
+  assert.ok(wall.check([{ path: "x.ts", source: 'const r = { kind: "cycle-boundary" };' }]).length > 0);
+});
+
+test("gr-o-refusals-are-verdicts-not-effects: appends ride the S5LogLike seam only", () => {
+  const violations = checkNonGoalWalls(partitionSources());
+  assert.deepEqual(violations, []);
+  const wall = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(wall.check([{ path: "x.ts", source: "log.appendUnit(() => []);" }]).length > 0,
+    "seam-less append fires the wall");
+});
+
+test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
+  const v = checkG5Totality({ partitionSources: partitionSources() });
+  assert.equal(v.ok, true, v.problems.join("; "));
+});

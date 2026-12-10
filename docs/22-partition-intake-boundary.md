@@ -2756,3 +2756,22 @@ residuals documented at their pins (reset-grant window naming
 has no wire field to bind against; retry verifiedAt/ts are the
 original closure's stamps, domain-screened; gateId:"" records
 invisible to the same-gate scan by construction).
+
+## G5 step 9 — inventory + GR-o walls + check-11 landed (2026-12-09)
+
+`src/partition/inventory.ts`: the two §14.14 conditions
+registered into the shared canonical registry at import
+(`scope-escape-open` O episode-global; `deferred-receipt-owed`
+B with B→O conversion text), the nine-kind closure against
+`RECORD_KIND_CLOSED_SET`/`KIND_TABLE`, the §14.14 refusal-class
+table (producer + condition per class), GR-o non-goal walls as
+pure (path,source) predicates (code-only scans; the defining
+module exempt from its own P13 arm), and `checkG5Totality`.
+`scripts/g5-gr-selfcheck.mjs` derives GR rows + vector ids from
+the mapping and hard-fails on any id missing from
+src/partition/ or a test name; quality-check check 11 enforces
+it (Q4=A hard-enable). The hard-enable exposed 13 mapped
+vectors never pinned verbatim — pinned honestly in
+test/partition-inventory.test.ts (17 tests, incl. the three
+gr-o walls), several of which corrected my first-read
+misunderstandings of the shipped intersection contract.
