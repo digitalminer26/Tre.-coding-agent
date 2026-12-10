@@ -491,9 +491,11 @@ function blankWallPatternLiterals(code: string): string {
     const isPatternLine = /\.test\(|matchAll\(|RegExp|description\s*:|assemblesTarget\(|child_process|worker_threads/.test(line);
     const isOperative = /require\s*\(|import\s*\(|spawn\s*\(|exec\w*\s*\(|fork\s*\(|new\s+Worker|mintExchange\s*\(|kind\s*:/.test(line);
     if (!isPatternLine || isOperative) return line;
-    // Pattern-definition line: blank it wholesale (wording placeholders
-    // would otherwise leave fragments that re-assemble the target).
-    return "";
+    // Pattern-definition line: blank only string/template literal
+    // CONTENTS (operative code on the line survives — cycle-8 WJ-1:
+    // a real construction sharing a line with a pattern test must
+    // still be visible to the walls).
+    return line.replace(/"([^"\n]*)"|'([^'\n]*)'|`([^`]*)`/g, '""');
   }).join("\n");
 }
 
@@ -603,9 +605,11 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // Verdict CONSTRUCTION literals only (cycle-5 VG-2
         // adjudicated): the shipped `boundaryVerdict` PREDICATE
         // (escapes.ts, GR-i) is a door, not a verdict append.
-        const verdictLit = /verdict\s*:\s*([`"'A-Za-z_$][^,;\n}]*)/.exec(code);
-        if (verdictLit !== null && /clean|unclean/i.test(verdictLit[1]!)) {
-          violations.push(`${f.path}: boundary verdict construction`);
+        for (const vm of code.matchAll(/verdict\s*:\s*([`"'A-Za-z_$][^,;\n}]*)/g)) {
+          if (/clean|unclean/i.test(vm[1]!)) {
+            violations.push(`${f.path}: boundary verdict construction`);
+            break;
+          }
         }
         // Seam evidence must be a TYPE import of S5LogLike — a
         // bare token/string mention anywhere exempts nothing.
@@ -615,7 +619,9 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // exempt only when ITS receiver identifier is declared
         // with an S5LogLike type in this file (parameter, field,
         // or local) — file-level import alone exempts nothing.
-        const codeNoStrings = code.replace(/"[^"\n]*"|'[^'\n]*'|`[^`\n]*`/g, '""');
+        const codeNoStrings = code
+          .replace(/"([^"\n]*)"|'([^'\n]*)'/g, '""')
+          .replace(/`([^`]*)`/g, (_whole, tpl: string) => "`" + tpl.replace(/\$\{([^{}]*)\}/g, (_m: string, expr: string) => expr) + "`");
         // Seam authority (WH-A): exact seam imports only — either
         // findings/s5log.ts directly, or partition/snapshot.ts (the
         // local re-export/definition owner) — plus a local
@@ -669,7 +675,8 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         for (const m of codeNoStrings.matchAll(/appendUnit\.call\s*\(\s*([A-Za-z_$][\w$]*)/g)) {
           if (!isSeamReceiverAt(m[1]!, m.index)) violations.push(`${f.path}: appendUnit.call on non-seam receiver ${m[1]}`);
         }
-        if (/\[\s*["'`]appendUnit["'`]\s*\]\s*\(/.test(code)) {
+        if (/\[\s*["'`]appendUnit["'`]\s*\]\s*(?:\(|\.call\s*\()/.test(code)
+          || /\[\s*["'`]appendUnit["'`]\s*\]\s*\.call\s*\(/.test(code)) {
           violations.push(`${f.path}: bracket appendUnit access`);
         }
         void hasSeamImport;

@@ -1,3 +1,9 @@
+## 2026-12-09 — step-9 audit cycle 8: WJ fixes (confirmatory read)
+
+Terra confirmatory majors all fixed (blanker scope, verdict scan
+completeness, interpolation seam scan, bracket-call arm).
+Pins WJ-1..WJ-4. **NEXT:** final confirmatory read, then close-out.
+
 ## 2026-12-09 — step-9 audit cycles 6-7 close-out: WH fixes (seam scope, universal walls, structural trace)
 
 All cycle-6 opens addressed (exact seam imports, span-bound receivers

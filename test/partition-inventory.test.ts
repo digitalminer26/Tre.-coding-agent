@@ -386,6 +386,29 @@ test("WH-6: totality fails when a declared producer is renamed away (E6#1/T6#3)"
   assert.equal(v.ok, false, "renamed producerModule must fail totality");
 });
 
+
+/* ============================ cycle-8 confirmatory pins (WJ-1..) ============================ */
+
+test("WJ-1: pattern-line blanking never hides operative constructions (T8#1)", () => {
+  const bnd = NON_GOAL_WALLS.find((w) => w.id === "gr-o-no-boundary-append")!;
+  assert.ok(bnd.check([{ path: "inventory.ts", source: "const k = 'cycle-boundary'; /x/.test(k); const r = { kind: k };" }]).length > 0);
+});
+
+test("WJ-2: verdict arm scans every verdict value (T8#2)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: 'const a={verdict:"ok"}; const b={verdict:"clean"};' }]).length > 0);
+});
+
+test("WJ-3: template interpolation is code to the seam scan (T8#3)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: 'const x = `${log.appendUnit(()=>[])}`;' }]).length > 0);
+});
+
+test("WJ-4: bracket appendUnit.call invocation trips (T8#4)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: 'log["appendUnit"].call(log, ()=>[]);' }]).length > 0);
+});
+
 test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
   const intakeSrc = { path: "findings/intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
   const testSources = readdirSync(path.join(process.cwd(), "test")).filter((f) => f.endsWith(".test.ts")).map((f) => ({ path: f, source: readFileSync(path.join(process.cwd(), "test", f), "utf8") }));

@@ -2904,3 +2904,11 @@ testSources enforce producer→pinning-suite trace; producer renaming
 fails. Residuals documented at their pins (vector-string census is
 table-level trace; regex walls remain heuristics against arbitrary
 obfuscation). Pins WH-1..WH-6. Inventory suite 39/39; selfcheck PASS.
+
+## Step-9 audit cycle 8 (confirmatory) — WJ fixes
+
+Pattern-line blanking now blanks only literal contents (operative
+code on pattern lines survives); verdict arm scans every verdict
+value; seam scan preserves template interpolations as code;
+bracket `.call` invocation trips. Pins WJ-1..WJ-4. Inventory
+suite 43/43.
