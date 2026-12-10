@@ -310,23 +310,6 @@ function spansMultipleEpisodesSnaps(snaps: readonly EntrySnap[]): boolean {
   return false;
 }
 
-/** Cycle-3 audit (of daee2af, F1): the view must stay inside ONE
- * episode — the schema's one-episode-per-chain rule, enforced here
- * rather than assumed from the producer's slicing. A cross-episode
- * splice of SAME-submission records would otherwise derive a tail
- * from foreign-episode lineage.
- * (Cycle-3 audit of d1fdae8, F1): the FIRST-entry check uses an
- * explicit index, NOT `undefined` as a sentinel — a missing
- * episodeId used to poison the comparison (the sentinel swallowed
- * the first entry and a chain starting with an episode-less record
- * sailed through). Call `hasInvalidEpisode` FIRST: this function
- * assumes every entry carries a real string episodeId. */
-function spansMultipleEpisodes(entries: readonly DeferralChainEntry[]): boolean {
-  for (let i = 1; i < entries.length; i++) {
-    if (entries[i]!.episodeId !== entries[0]!.episodeId) return true;
-  }
-  return false;
-}
 
 /** Cycle-3 audit (of d1fdae8, F1): episode fields are CHECKED at
  * runtime, not just typed — the `episodeId` on entries (and on a
@@ -343,12 +326,6 @@ function isUsableEpisode(value: string | undefined): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
-/** Report-form counterpart of hasInvalidEpisode (kept in lockstep —
- * validateDeferralViewIntegrity flags what the entry points refuse
- * so the two never disagree). */
-function hasInvalidEpisode(entries: readonly DeferralChainEntry[]): boolean {
-  return entries.some((e) => !isUsableEpisode(e.episodeId));
-}
 
 /**
  * Resolve the chain (linear path) for one submission over the view,
@@ -387,7 +364,6 @@ export function resolveChain(
   if (spansMultipleEpisodesSnaps(snaps)) {
     return { ok: false, reason: "mixed-episode" };
   }
-  void hasInvalidEpisode; void spansMultipleEpisodes;
   // Members in append order; ids unique in a log, but defend the
   // view contract: duplicate ids ⇒ ambiguous ⇒ broken.
   const members: EntrySnap[] = [];
@@ -679,9 +655,10 @@ function snapshotDisposition(raw: unknown): DispSnap | null {
     id, loopRecordId, decision,
     newWindowId: nw as string | null,
   };
+  const epRaw = snapField(raw, "episodeId");
   return {
     id, loopRecordId, decision,
-    episodeId: isUsableEpisode(snapField(raw, "episodeId") as string) ? (snapField(raw, "episodeId") as string) : null,
+    episodeId: isUsableEpisode(epRaw as string) ? (epRaw as string) : null,
     newWindowId: typeof nw === "string" ? nw : null,
     shape: validateLoopDispositionShape(entry),
   };
@@ -707,10 +684,10 @@ function validDispositions(disps: readonly DispSnap[], episodeId?: string | null
   const out: DispSnap[] = [];
   for (const d of disps) {
     if (!d.shape.ok || seen.has(d.loopRecordId)) continue;
-    // Episode binding (cycle-2 TC-1): a disposition from another
-    // (or no) episode never counts, even when the chain episode
-    // is unknown to this selection (null chain episode binds
-    // nothing — callers with a chain pass its episode).
+    // Episode binding (cycle-2 TC-1, cycle-3 T3#1): a foreign-
+    // episode disposition never counts AND does not consume the
+    // first-valid slot — a later same-episode disposition for
+    // the same loop still counts.
     if (episodeId !== undefined && episodeId !== null && d.episodeId !== episodeId) continue;
     seen.add(d.loopRecordId);
     out.push(d);
@@ -883,7 +860,12 @@ export function deriveReceiptState(input: ReceiptFoldInput): ReceiptDerivedState
         terminal = { outcome, waived: waivedRaw === true };
       }
     } else if (chain.length === 0 && (outcome === "filed" || outcome === "refused")) {
-      terminal = { outcome, waived: waivedRaw === true };
+      // Empty-chain (direct) outcome: viaDeferralId must be ABSENT
+      // or null (the direct-outcome shape) — a present garbage
+      // lineage is never believed (cycle-3 E3#2).
+      if (via === undefined || via === null) {
+        terminal = { outcome, waived: waivedRaw === true };
+      }
     }
   }
   // Waiver fold (cycle-2 T2#3/E2#1): bound to THIS submission +
@@ -1049,7 +1031,10 @@ export function validateDeferralAppend(args: {
     const active = gens[gens.length - 1]!;
     const activeIds = new Set(active.members.map((e) => e.id));
     for (const loop of loopSnaps) {
-      if (activeIds.has(loop.chainTipId) && !validDisps.some((d) => d.loopRecordId === loop.id)) {
+      if (!activeIds.has(loop.chainTipId)) continue;
+      if (loop.submissionId !== cand.submissionId || loop.receiptId !== cand.receiptId) continue;
+      if (loop.episodeId !== null && loop.episodeId !== cand.episodeId) continue;
+      if (!validDisps.some((d) => d.loopRecordId === loop.id)) {
         return fail("frozen-chain");
       }
     }
@@ -1065,6 +1050,8 @@ export function validateDeferralAppend(args: {
     for (const d of validDisps) {
       const loop = loopSnaps.find((l) => l.id === d.loopRecordId);
       if (loop === undefined || !activeIds2.has(loop.chainTipId)) continue;
+      if (loop.submissionId !== cand.submissionId || loop.receiptId !== cand.receiptId) continue;
+      if (loop.episodeId !== null && loop.episodeId !== cand.episodeId) continue;
       if (d.decision === "waive-receipt") return fail("terminal-receipt");
       if (d.decision === "close-terminal-outcome" && cand.deferralOf !== null) return fail("frozen-chain");
       if (d.decision === "grant-new-window" && cand.deferralOf !== null) return fail("frozen-chain");
@@ -1083,7 +1070,7 @@ export function validateDeferralAppend(args: {
     if (rst === null) return fail("chain-broken");
     const loop = loopSnaps.find((l) => l.id === rst);
     if (loop === undefined || loop.submissionId !== cand.submissionId || loop.receiptId !== cand.receiptId
-      || (loop.episodeId !== null && loop.episodeId !== cand.episodeId)) {
+      || loop.episodeId !== cand.episodeId) {
       return fail("reset-head-violation");
     }
     const activeTip = resolved !== null && resolved.ok ? resolved.tail.id : null;
@@ -1094,10 +1081,9 @@ export function validateDeferralAppend(args: {
     // Strictly-later window vs the active tail (cycle-1 E1-4).
     const tailSnap = resolved !== null && resolved.ok
       ? entrySnaps.find((e) => e.id === resolved.tail.id) : undefined;
-    if (tailSnap !== undefined && tailSnap.windowCycle !== null && cand.windowCycle !== null) {
-      if (cand.windowCycle < tailSnap.windowCycle) return fail("backwards-window");
-      if (cand.windowCycle === tailSnap.windowCycle) return fail("same-window");
-    }
+    if (tailSnap === undefined || tailSnap.windowCycle === null) return fail("bad-shape");
+    if (cand.windowCycle < tailSnap.windowCycle) return fail("backwards-window");
+    if (cand.windowCycle === tailSnap.windowCycle) return fail("same-window");
     return { ok: true };
   }
   // Successor.
@@ -1110,14 +1096,14 @@ export function validateDeferralAppend(args: {
   }
   if (members.some((e) => e.deferralOf === cand.deferralOf)) return fail("deferral-branch");
   const tailSnap = entrySnaps.find((e) => e.id === resolved.tail.id);
-  const predWin = tailSnap?.windowCycle ?? null;
+  // Predecessor window concrete (cycle-3 TD-1): a tail whose
+  // windowOf is absent/malformed is a corrupt prefix — the
+  // strictly-later screen cannot be skipped one-sidedly.
+  if (tailSnap === undefined || tailSnap.windowCycle === null) return fail("bad-shape");
+  const predWin = tailSnap.windowCycle;
   const candWin = cand.windowCycle;
-  if (candWin !== null && predWin !== null) {
-    if (candWin < predWin) return fail("backwards-window");
-    if (candWin === predWin) return fail("same-window");
-  } else if (candWin !== null && tailSnap?.windowMalformed === true) {
-    return fail("bad-shape");
-  }
+  if (candWin < predWin) return fail("backwards-window");
+  if (candWin === predWin) return fail("same-window");
   const cap = capVerdictForSuccessor(resolved.chain, maxCC);
   if (cap.wouldExceed) return fail("cap-exceeded");
   return { ok: true };
@@ -1149,10 +1135,17 @@ export function buildSubmissionDeferral(args: BuildDeferralArgs): SubmissionDefe
   const demand = (cond: boolean, what: string): void => {
     if (!cond) throw new RetentionFrameworkError(what);
   };
-  demand(typeof args?.envelope?.schema === "string" && args.envelope.schema !== "", "envelope.schema must be a non-empty string");
-  demand(typeof args?.envelope?.ts === "number" && Number.isInteger(args.envelope.ts) && args.envelope.ts >= 0, "envelope.ts must be a nonnegative integer");
-  demand(isUsableEpisode(args?.envelope?.episodeId), "envelope.episodeId must be a non-blank string");
-  demand(isUsableId(args?.envelope?.id), "envelope.id must be a non-blank string");
+  // One-touch envelope snapshot (cycle-3 TD-7): every envelope
+  // field is read exactly once into locals before screening —
+  // a changing getter cannot stamp an unscreened value.
+  const envSchema = snapField(args?.envelope, "schema");
+  const envTs = snapField(args?.envelope, "ts");
+  const envEp = snapField(args?.envelope, "episodeId");
+  const envId = snapField(args?.envelope, "id");
+  demand(typeof envSchema === "string" && envSchema !== "", "envelope.schema must be a non-empty string");
+  demand(typeof envTs === "number" && Number.isInteger(envTs) && envTs >= 0, "envelope.ts must be a nonnegative integer");
+  demand(isUsableEpisode(envEp as string), "envelope.episodeId must be a non-blank string");
+  demand(isUsableId(envId), "envelope.id must be a non-blank string");
   demand(isUsableId(args?.receiptId), "receiptId must be a non-blank string");
   demand(isUsableId(args?.submissionId), "submissionId must be a non-blank string");
   demand(args?.deferralOf === null || isUsableId(args?.deferralOf), "deferralOf must be null or a non-blank string");
@@ -1161,10 +1154,10 @@ export function buildSubmissionDeferral(args: BuildDeferralArgs): SubmissionDefe
   demand(typeof args?.reason === "string", "reason must be a string");
   return {
     kind: "submission-deferral",
-    schema: args.envelope.schema as SubmissionDeferralRecord["schema"],
-    id: args.envelope.id,
-    ts: args.envelope.ts,
-    episodeId: args.envelope.episodeId,
+    schema: envSchema as SubmissionDeferralRecord["schema"],
+    id: envId as string,
+    ts: envTs as number,
+    episodeId: envEp as string,
     receiptId: args.receiptId,
     submissionId: args.submissionId,
     deferralOf: args.deferralOf,
@@ -1188,22 +1181,27 @@ export function buildDeferralLoopRecord(args: {
   readonly limit: number;
   readonly receiptId: string;
 }): DeferralLoopRecord {
-  if (typeof args?.envelope?.schema !== "string" || args.envelope.schema === ""
-    || typeof args?.envelope?.ts !== "number" || !Number.isInteger(args.envelope.ts) || args.envelope.ts < 0
-    || !isUsableEpisode(args?.envelope?.episodeId)
-    || !isUsableId(args?.envelope?.id) || !isUsableId(args?.submissionId) || !isUsableId(args?.chainTipId)
-    || !isUsableId(args?.receiptId) || typeof args?.limit !== "number" || !Number.isInteger(args.limit) || args.limit < 1) {
+  const envSchema = snapField(args?.envelope, "schema");
+  const envTs = snapField(args?.envelope, "ts");
+  const envEp = snapField(args?.envelope, "episodeId");
+  const envId = snapField(args?.envelope, "id");
+  const lim = snapField(args, "limit");
+  if (typeof envSchema !== "string" || envSchema === ""
+    || typeof envTs !== "number" || !Number.isInteger(envTs) || envTs < 0
+    || !isUsableEpisode(envEp as string)
+    || !isUsableId(envId) || !isUsableId(args?.submissionId) || !isUsableId(args?.chainTipId)
+    || !isUsableId(args?.receiptId) || typeof lim !== "number" || !Number.isInteger(lim) || lim < 1) {
     throw new RetentionFrameworkError("loop record args are malformed (ids non-blank, limit a positive integer)");
   }
   return {
     kind: "deferral-loop",
-    schema: args.envelope.schema as DeferralLoopRecord["schema"],
-    id: args.envelope.id,
-    ts: args.envelope.ts,
-    episodeId: args.envelope.episodeId,
+    schema: envSchema as DeferralLoopRecord["schema"],
+    id: envId as string,
+    ts: envTs as number,
+    episodeId: envEp as string,
     submissionId: args.submissionId,
     chainTipId: args.chainTipId,
-    limit: args.limit,
+    limit: lim as number,
     receiptId: args.receiptId,
   };
 }
@@ -1254,8 +1252,17 @@ export function foldLoopDispositions(args: {
   readonly dispositions: readonly LoopDispositionEntry[];
   readonly dischargedLoopIds?: readonly string[];
 }): { readonly states: readonly LoopRecordState[]; readonly refused: readonly LoopDispositionEntry[] } {
-  const loopSnaps = snapshotLoops(snapField(args, "loops")) ?? [];
-  const dispSnaps = snapshotDispositions(snapField(args, "dispositions")) ?? [];
+  const loopSnapsOrNull = snapshotLoops(snapField(args, "loops"));
+  const dispSnapsOrNull = snapshotDispositions(snapField(args, "dispositions"));
+  const carrierRefused: LoopDispositionEntry[] = [];
+  if (loopSnapsOrNull === null) {
+    carrierRefused.push({ id: "<malformed-loops-carrier>", loopRecordId: "<malformed-loops-carrier>", decision: "malformed-carrier" });
+  }
+  if (dispSnapsOrNull === null) {
+    carrierRefused.push({ id: "<malformed-dispositions-carrier>", loopRecordId: "<malformed-dispositions-carrier>", decision: "malformed-carrier" });
+  }
+  const loopSnaps = loopSnapsOrNull ?? [];
+  const dispSnaps = dispSnapsOrNull ?? [];
   const discharged = new Set<string>(
     (snapArray(snapField(args, "dischargedLoopIds")) ?? []).filter((v): v is string => typeof v === "string"),
   );
@@ -1284,13 +1291,22 @@ export function foldLoopDispositions(args: {
     const idv = snapField(raw, "id");
     if (typeof idv === "string") dispById.set(idv, raw as LoopDispositionEntry);
   }
-  const validIdx = validDispositionIndices(dispSnaps, null);
-  // Per-loop episode binding in the fold: a disposition whose
-  // episode differs from its loop record's episode never counts.
-  for (let i = 0; i < dispSnaps.length; i++) {
-    const d = dispSnaps[i]!;
-    const loopEp = loopSnaps.find((l) => l.id === d.loopRecordId)?.episodeId;
-    if (loopEp !== null && loopEp !== undefined && d.episodeId !== loopEp) validIdx.delete(i);
+  // Per-loop episode binding BEFORE slot consumption (cycle-3
+  // T3#1): a foreign-episode disposition for a loop never counts
+  // and never consumes that loop's first-valid slot.
+  const loopEpisodeOf = (loopId: string): string | null | undefined =>
+    loopSnaps.find((l) => l.id === loopId)?.episodeId;
+  const validIdx = new Set<number>();
+  {
+    const seenLoops = new Set<string>();
+    for (let i = 0; i < dispSnaps.length; i++) {
+      const d = dispSnaps[i]!;
+      if (!d.shape.ok || seenLoops.has(d.loopRecordId)) continue;
+      const loopEp = loopEpisodeOf(d.loopRecordId);
+      if (loopEp !== null && loopEp !== undefined && d.episodeId !== loopEp) continue;
+      seenLoops.add(d.loopRecordId);
+      validIdx.add(i);
+    }
   }
   for (let di = 0; di < dispSnaps.length; di++) {
     const d = dispSnaps[di]!;
@@ -1307,7 +1323,7 @@ export function foldLoopDispositions(args: {
       waived: d.decision === "waive-receipt",
     });
   }
-  return { states: [...byLoop.values()], refused };
+  return { states: [...byLoop.values()], refused: [...carrierRefused, ...refused] };
 }
 
 /* ================= clean-predicate inputs (GR-n) ================= */

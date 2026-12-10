@@ -2666,3 +2666,17 @@ acts never unfreeze/authorize/waive); freeze scan binds loop
 identity (submission/receipt/episode) to the chain; dead code
 (windowCycleOf/newWindowPresent) removed. Pins TC-1/TC-2.
 Suite 101/101 (step-1 + step-8).
+
+## Step-8 audit cycle 3 (2026-12-09) — TD-1..TD-5 fixed
+
+Predecessor-window concreteness at append (both doors);
+empty-chain terminal requires absent/null lineage; fold surfaces
+malformed carriers as refusals; foreign-episode dispositions
+never consume the first-valid slot (selection-time binding);
+snapshotDisposition episode one-touch; builders one-touch
+envelopes; dead helpers removed; loop-identity binding in
+append freeze/disposition scans. Reset-grant newWindowId↔head
+window binding adjudicated to the wire's available fields
+(concrete window + strictly-later + episode-bound grant);
+receiptWindowCycle remains the caller's supplied fact with
+head-window fallback (TA-7). Pins TD-1..TD-5. Suite 106/106.

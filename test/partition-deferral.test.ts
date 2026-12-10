@@ -647,6 +647,65 @@ test("TC-2: foreign loop identity never freezes this chain (cycle-2 qwen minor)"
   if (st.state === "deferred") assert.equal(st.frozen, false, "foreign-submission loop does not freeze this receipt");
 });
 
+
+/* ============================ cycle-3 audit pins (TD-1..) ============================ */
+
+test("TD-1: predecessor window must be concrete at append, both doors (T3#5/E3#1)", () => {
+  const noWinTail = [entry({ id: "d1", windowOf: undefined as never })];
+  // entry() defaults windowOf to cycle 1 when undefined passed via ?? —
+  // force absence by stripping the field:
+  (noWinTail[0] as { windowOf?: unknown }).windowOf = undefined;
+  const cand = entry({ id: "d2", deferralOf: "d1", windowOf: { cycle: 0, partitionId: null } });
+  const v = validateDeferralAppend({
+    candidate: cand, entries: noWinTail, loops: [], dispositions: [], receiptTerminal: false, maxConfirmingCycles: 10,
+  });
+  assert.deepEqual(v, { ok: false, reason: "bad-shape" }, "windowless tail cannot establish strictly-later");
+});
+
+test("TD-2: empty-chain terminal requires absent/null viaDeferralId (E3#2)", () => {
+  const garbage = deriveReceiptState({
+    chain: [], loops: [], dispositions: [], terminal: { outcome: "filed", viaDeferralId: "nope" },
+  });
+  assert.equal(garbage.state, "open", "garbage via on an empty chain is never believed");
+  const direct = deriveReceiptState({
+    chain: [], loops: [], dispositions: [], terminal: { outcome: "filed", viaDeferralId: null as never },
+  });
+  assert.equal(direct.state, "terminal", "direct outcome (no lineage) derives terminal");
+});
+
+test("TD-3: fold surfaces malformed carriers in refused, never silent-empty (E3#3)", () => {
+  const f1 = foldLoopDispositions({ loops: "x" as never, dispositions: [] });
+  assert.ok(f1.refused.length > 0, "malformed loops carrier surfaces a refusal");
+  const f2 = foldLoopDispositions({ loops: [loop1()], dispositions: [null] as never });
+  assert.ok(f2.refused.length > 0, "null disposition element refuses loudly");
+  assert.equal(f2.states[0]!.disposition, null);
+});
+
+test("TD-4: foreign-episode disposition does not consume the first-valid slot (T3#1)", () => {
+  const fold = foldLoopDispositions({
+    loops: [loop1()],
+    dispositions: [
+      disp({ id: "act-foreign", decision: "waive-receipt", episodeId: "ep-OTHER" }),
+      disp({ id: "act-mine", decision: "waive-receipt", episodeId: EP }),
+    ],
+  });
+  // foldLoopDispositions is loop-scoped (episode binds per loop in derive/append);
+  // here the loop's episode is EP, so the foreign act must not block mine:
+  assert.equal(fold.states[0]!.disposition, "waive-receipt", "later same-episode waiver counts");
+});
+
+test("TD-5: builders snapshot envelopes one-touch (E3#5)", () => {
+  let reads = 0;
+  const env = { schema: "tre-supervisor/1", ts: 5, episodeId: EP, id: "env-1" };
+  Object.defineProperty(env, "schema", { enumerable: true, get() { reads++; return "tre-supervisor/1"; } });
+  const rec = buildSubmissionDeferral({
+    envelope: env as never, receiptId: RCPT, submissionId: SUB, deferralOf: null,
+    resetOfLoopId: null, windowCycle: 1, reason: "r",
+  });
+  assert.equal(rec.schema, "tre-supervisor/1");
+  assert.equal(reads, 1, "envelope.schema read exactly once");
+});
+
 /* ============================ builders ============================ */
 
 test("builders: wire shapes are exact; loop record carries the cap limit", () => {

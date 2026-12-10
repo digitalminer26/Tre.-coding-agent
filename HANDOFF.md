@@ -1,3 +1,8 @@
+## 2026-12-09 — step-8 audit cycle 3: TD fixes (predecessor windows, fold fail-closed, episode slots)
+
+All cycle-3 classes fixed; pins TD-1..TD-5; suite 106/106.
+**NEXT:** cycle 4 audit.
+
 ## 2026-12-09 — step-8 audit cycle 2: TB fixes (snapshot completeness, bound waiver/reset)
 
 All cycle-2 classes fixed by class; pins TB-1..TB-7; suite 99/99.
