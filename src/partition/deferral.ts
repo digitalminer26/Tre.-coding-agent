@@ -183,6 +183,19 @@ function snapField(carrier: unknown, key: string): unknown {
   } catch { return undefined; }
 }
 
+/** Sentinel for "the read THREW" (cycle-8 TL-1): snapField
+ * conflates absent with unreadable; the two steering reads that
+ * decide claim-vs-no-claim (input.terminal, empty-chain via)
+ * must distinguish them — an unreadable claim is garbage, never
+ * an absent one. */
+const SNAP_UNREADABLE = Symbol("snap-unreadable");
+function snapFieldStrict(carrier: unknown, key: string): unknown {
+  try {
+    if (carrier === null || typeof carrier !== "object") return SNAP_UNREADABLE;
+    return (carrier as Record<string, unknown>)[key];
+  } catch { return SNAP_UNREADABLE; }
+}
+
 function snapArray(v: unknown): readonly unknown[] | null {
   try {
     if (!Array.isArray(v)) return null;
@@ -835,7 +848,7 @@ export function deriveReceiptState(input: ReceiptFoldInput): ReceiptDerivedState
   const chainRaw = snapField(input, "chain");
   const loopsRaw = snapField(input, "loops");
   const dispsRaw = snapField(input, "dispositions");
-  const terminalRaw = snapField(input, "terminal");
+  const terminalRaw = snapFieldStrict(input, "terminal");
   const chainSnaps = snapshotEntries(chainRaw);
   const loopSnaps = snapshotLoops(loopsRaw);
   const dispSnaps = snapshotDispositions(dispsRaw);
@@ -856,7 +869,9 @@ export function deriveReceiptState(input: ReceiptFoldInput): ReceiptDerivedState
     && c.receiptId === chain[0]!.receiptId && c.episodeId === chain[0]!.episodeId);
   let terminal: { outcome: "filed" | "refused"; waived: boolean } | null = null;
   let garbageTerminal = false;
-  if (terminalRaw !== null && terminalRaw !== undefined) {
+  if (terminalRaw === SNAP_UNREADABLE) {
+    garbageTerminal = true;
+  } else if (terminalRaw !== null && terminalRaw !== undefined) {
     // Symmetric garbage handling (cycle-7 TK-1): ANY terminal
     // carrier that does not fully validate — bogus/missing/
     // unreadable outcome, garbage/non-tail via, non-object or
@@ -865,7 +880,7 @@ export function deriveReceiptState(input: ReceiptFoldInput): ReceiptDerivedState
     // waiver: an unreadable rival claim is a CONFLICT, never
     // evidence the waiver won).
     const outcome = snapField(terminalRaw, "outcome");
-    const via = snapField(terminalRaw, "viaDeferralId");
+    const via = snapFieldStrict(terminalRaw, "viaDeferralId");
     const waivedRaw = snapField(terminalRaw, "waived");
     let validated = false;
     if ((outcome === "filed" || outcome === "refused") && typeof via === "string"
@@ -883,6 +898,9 @@ export function deriveReceiptState(input: ReceiptFoldInput): ReceiptDerivedState
         terminal = { outcome, waived: waivedRaw === true };
         validated = true;
       }
+      // via === SNAP_UNREADABLE (throwing getter) does NOT
+      // satisfy the absent test — validated stays false and the
+      // carrier derives deferred via garbageTerminal (TL-3).
     }
     if (!validated) garbageTerminal = true;
   }

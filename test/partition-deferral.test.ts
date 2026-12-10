@@ -906,6 +906,28 @@ test("TK-2: garbage terminal + waiver is a conflict — deferred, never waiver-w
   }
 });
 
+
+/* ============================ cycle-8 confirmatory pins (TL-1..) ============================ */
+
+test("TL-1: throwing input.terminal getter is garbage, never absent (E8#1)", () => {
+  const inp = { chain: [] as never[], loops: [] as never[], dispositions: [] as never[] } as Record<string, unknown>;
+  Object.defineProperty(inp, "terminal", { enumerable: true, get() { throw new Error("boom"); } });
+  const st = deriveReceiptState(inp as never);
+  assert.equal(st.state, "deferred", "unreadable terminal claim derives deferred, never open");
+  assert.equal(blocksClean({ receipts: [{ submissionId: SUB, state: st }] }), true);
+  const inp2 = { chain: chain3(), loops: [loop1()], dispositions: [disp({ decision: "waive-receipt" })] } as Record<string, unknown>;
+  Object.defineProperty(inp2, "terminal", { enumerable: true, get() { throw new Error("boom"); } });
+  const st2 = deriveReceiptState(inp2 as never);
+  assert.equal(st2.state, "deferred", "unreadable rival never lets the waiver win by default");
+});
+
+test("TL-2: throwing viaDeferralId getter never validates as direct outcome (E8#2)", () => {
+  const t = { outcome: "filed" } as Record<string, unknown>;
+  Object.defineProperty(t, "viaDeferralId", { enumerable: true, get() { throw new Error("b"); } });
+  const st = deriveReceiptState({ chain: [], loops: [], dispositions: [], terminal: t as never });
+  assert.equal(st.state, "deferred", "throwing via derives deferred, never terminal");
+});
+
 /* ============================ builders ============================ */
 
 test("builders: wire shapes are exact; loop record carries the cap limit", () => {

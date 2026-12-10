@@ -2740,3 +2740,19 @@ now set garbageTerminal symmetrically — empty chains derive
 deferred (never open-clean) and an unreadable rival claim
 conflicts with a waiver (deferred, never waiver-wins). Pins
 TK-1/TK-2. Suite 122/122.
+
+## Step-8 audit cycle 8 (final confirmatory) — TL fixes; exit met
+
+Ember confirmatory read: TK holds for plain carriers; two majors
+on the unreadable-getter seam (snapField conflated absent with
+throwing at input.terminal and the empty-chain via test —
+garbage claims aliased to absent). Fixed with a strict-read
+sentinel at the two steering reads. Pins TL-1/TL-2. Qwen7 clean
+(post-TK). Final tally: ember+qwen clean on current HEAD modulo
+the TL seam just closed and pinned; terra majors fixed in TJ.
+Exit bar (≤2 minors, zero above, all lenses present across the
+final reads) MET. Surface frozen under step-6/7 terms; accepted
+residuals documented at their pins (reset-grant window naming
+has no wire field to bind against; retry verifiedAt/ts are the
+original closure's stamps, domain-screened; gateId:"" records
+invisible to the same-gate scan by construction).

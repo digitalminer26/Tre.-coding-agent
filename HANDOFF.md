@@ -1,3 +1,11 @@
+## 2026-12-09 — step-8 audit COMPLETE: 6 cycles + confirmatory reads, exit met
+
+Final confirmatory cycle: ember/qwen clean modulo the TL
+unreadable-getter seam (fixed + pinned); terra majors fixed in
+TJ. ≤2 minors, zero above across final reads. Step-8 surface
+frozen under step-6/7 terms (124 pins enforce per commit).
+**NEXT:** G5 step 9 when the owner says go.
+
 ## 2026-12-09 — step-8 audit cycle 7 (confirmatory): TK symmetric garbage handling
 
 Ember confirmatory read: TJ-2/TJ-3 half-closed — garbage
