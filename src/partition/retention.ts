@@ -36,7 +36,7 @@
  * refusals, never raw); the module performs no I/O itself.
  */
 import { isCanonicalNumber, isCanonicalString } from "./screen.js";
-import { ENVELOPE_SCHEMA, isSha256Hex } from "../findings/records.js";
+import { ENVELOPE_SCHEMA, isSha256Hex, isUlid } from "../findings/records.js";
 import { mintUlid } from "../findings/intake.js";
 import type { TaskTipArchivedRecord } from "../findings/records.js";
 import type { S5LogLike } from "./snapshot.js";
@@ -301,8 +301,12 @@ function snapshotObject(raw: unknown): ObjectSnap | null {
       } catch { return null; }
       const eo = normalizeObjectId(eoidV);
       if (eo === null) return null;
-      if (typeof nameV !== "string") return null;
-      out.push({ mode: String(modeV), oid: eo, name: nameV });
+      if (typeof nameV !== "string" || nameV === "" || nameV.includes("/") || nameV.includes("\0")) return null;
+      // Mode is read as DATA, never coerced (cycle-2 T2#8/E4/E12):
+      // a non-string mode (throwing toString included) refuses at
+      // snapshot — no foreign coercion ever runs.
+      if (typeof modeV !== "string") return null;
+      out.push({ mode: modeV, oid: eo, name: nameV });
     }
     entries = out;
   }
@@ -314,10 +318,9 @@ function snapshotObject(raw: unknown): ObjectSnap | null {
  * zero-padded form, and the numeric form; everything else 16xxxx
  * is refused as unknown-mode by the caller, never walked. */
 function modeClass(mode: string): "gitlink" | "tree" | "blob" | "other" {
-  const m = mode.trim();
-  if (m === "160000" || m === "0160000") return "gitlink";
-  if (m === "40000" || m === "040000") return "tree";
-  if (m === "100644" || m === "100664" || m === "100755" || m === "120000") return "blob";
+  if (mode === "160000" || mode === "0160000") return "gitlink";
+  if (mode === "40000" || mode === "040000") return "tree";
+  if (mode === "100644" || mode === "100664" || mode === "100755" || mode === "120000") return "blob";
   return "other";
 }
 
@@ -442,10 +445,19 @@ export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): Clos
     return fail({ check: 2, reason: "isolated store is not an object (adapter fault — refused fail-closed)" });
   }
   const store = storeRaw as BundleStoreIfc;
+  // Memoized snapshots (cycle-2 audit E6): each oid is read from
+  // the adapter exactly once per closure call — checks (2)/(2c)
+  // and the walk share the snapshot, so a stateful get() cannot
+  // pass check (3) and shed edges on the walk's re-read.
+  const snapCache = new Map<string, ObjectSnap | null>();
   const getSnap = (oid: string): ObjectSnap | null => {
+    const hit = snapCache.get(oid);
+    if (hit !== undefined) return hit;
     let raw: unknown;
-    try { raw = store.get(oid); } catch { return null; }
-    return snapshotObject(raw);
+    try { raw = store.get(oid); } catch { snapCache.set(oid, null); return null; }
+    const snap = snapshotObject(raw);
+    snapCache.set(oid, snap);
+    return snap;
   };
   const hasOid = (oid: string): boolean | null => {
     try { return store.has(oid) === true; } catch { return null; }
@@ -456,8 +468,8 @@ export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): Clos
   try { count = store.objectCount(); } catch {
     return fail({ check: 5, reason: "store object count unreadable" });
   }
-  if (!Number.isInteger(count) || count < 0) {
-    return fail({ check: 5, reason: "store object count is malformed" });
+  if (!Number.isInteger(count) || count < 0 || !isCanonicalNumber(count)) {
+    return fail({ check: 5, reason: "store object count is malformed (outside the canonical integer domain the record must encode)" });
   }
   if (count > boundsSnap.maxArchiveObjects) {
     return fail({ check: 5, reason: `object count ${count} exceeds maxArchiveObjects ${boundsSnap.maxArchiveObjects}` });
@@ -509,17 +521,21 @@ export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): Clos
 
   // (4) FULL RECURSIVE REACHABILITY — walk every object reachable
   // from the tip in the isolated store. Edges are KIND-CHECKED
-  // (audit T2/E2): a commit edge must resolve to a commit/tree
-  // as claimed, a tree entry must resolve to the kind its mode
-  // claims, a tag must name its target — an object whose claimed
-  // descendants cannot be enumerated (missing edge list) fails
-  // closed. Gitlink edges (mode 160000, any spelling) are
-  // classified BEFORE presence and refuse naming the full path.
-  const seen = new Set<string>();
-  // Stack entries carry the tree-path prefix AND the expected
-  // kind class from the claiming edge, so the refusal names the
-  // full path regardless of which edge reached the object
-  // first (audit E11: seen is keyed by (oid, prefix) for trees).
+  // (cycle-1 T2): a commit edge must resolve to a commit/tree as
+  // claimed, a tree entry to the kind its mode claims, a tag must
+  // name its target — missing edge lists fail closed by kind.
+  // Accounting is per DISTINCT physical object (cycle-2 T2#3/E2):
+  // git legitimately shares subtrees, so a tree reached under two
+  // prefixes is walked for edges under both (gitlink paths need
+  // every prefix) but its bytes/count are charged once. Seen
+  // keys are (expect,oid,prefix-for-trees): a blob visited first
+  // never skips a later commit edge (cycle-2 T2#1/E7).
+  // Gitlink candidates are collected and refused AFTER the walk
+  // with the longest full path found (cycle-2 E3) — first-visit
+  // order must not choose the named path.
+  const seenKeys = new Set<string>();
+  const chargedOids = new Set<string>();
+  const gitlinkPaths: string[] = [];
   type Frame = { oid: string; prefix: string; expect: "commit" | "tree" | "blob" | "any" };
   const stack: Frame[] = [{ oid: tipSha, prefix: "", expect: "commit" }];
   let walkBytes = 0;
@@ -527,10 +543,9 @@ export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): Clos
   while (stack.length > 0) {
     const frame = stack.pop() as Frame;
     const oid = frame.oid;
-    const seenKey = frame.expect === "tree" ? `${oid}@${frame.prefix}` : oid;
-    if (seen.has(seenKey)) continue;
-    seen.add(seenKey);
-    reachableCount++;
+    const seenKey = frame.expect === "tree" ? `tree:${oid}@${frame.prefix}` : `${frame.expect}:${oid}`;
+    if (seenKeys.has(seenKey)) continue;
+    seenKeys.add(seenKey);
     const obj = getSnap(oid);
     if (obj === null) {
       return fail({ check: 4, reason: `reachable object ${oid} is missing or malformed in the isolated store`, missing: oid });
@@ -539,16 +554,21 @@ export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): Clos
       return fail({ check: 4, reason: `object at ${oid} names itself ${obj.oid} — store identity mismatch refused fail-closed` });
     }
     if (frame.expect !== "any" && obj.kind !== frame.expect) {
-      return fail({ check: 4, reason: `reachable object ${oid} is a ${obj.kind}, but the claiming edge expects a ${frame.expect} (kind-checked edges, audit T2)` });
+      return fail({ check: 4, reason: `reachable object ${oid} is a ${obj.kind}, but the claiming edge expects a ${frame.expect} (kind-checked edges, cycle-1 T2)` });
     }
-    walkBytes += obj.sizeBytes;
+    // Charge bytes/count once per physical object.
+    if (!chargedOids.has(oid)) {
+      chargedOids.add(oid);
+      reachableCount++;
+      walkBytes += obj.sizeBytes;
+    }
     if (obj.kind === "commit") {
       if (obj.treeId === null) {
         return fail({ check: 4, reason: `commit ${oid} names no tree — its tree edge cannot be verified (fail-closed)` });
       }
       stack.push({ oid: obj.treeId, prefix: "", expect: "tree" });
-      if (obj.parents === null && oid === tipSha) {
-        return fail({ check: 4, reason: `tip commit ${oid} names no parent list — unreachable parent edges refused fail-closed` });
+      if (oid !== tipSha && obj.parents === null) {
+        return fail({ check: 4, reason: `ancestor commit ${oid} names no parent list — its ancestry cannot be verified (fail-closed; absent field is NOT a root claim)` });
       }
       for (const par of obj.parents ?? []) stack.push({ oid: par, prefix: "", expect: "commit" });
     } else if (obj.kind === "tree") {
@@ -559,7 +579,8 @@ export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): Clos
         const fullPath = frame.prefix === "" ? e.name : `${frame.prefix}/${e.name}`;
         const cls = modeClass(e.mode);
         if (cls === "gitlink") {
-          return fail({ check: 4, reason: `gitlink edge at tree path "${fullPath}" (mode 160000) — archival refusal naming the path (D3-a); the ref is kept`, gitlinkPath: fullPath });
+          gitlinkPaths.push(fullPath);
+          continue;
         }
         if (cls === "other") {
           return fail({ check: 4, reason: `tree entry "${fullPath}" carries unknown mode "${e.mode}" — unclassifiable edge refused fail-closed` });
@@ -583,15 +604,25 @@ export function checkBundleClosure(bundle: BundleIfc, req: ClosureRequest): Clos
       return fail({ check: 5, reason: `reachable objects exceed maxArchiveObjects ${boundsSnap.maxArchiveObjects}` });
     }
   }
+  if (gitlinkPaths.length > 0) {
+    // Longest full path (ties: lexicographic) — deterministic and
+    // independent of visit order.
+    gitlinkPaths.sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0));
+    const gp = gitlinkPaths[0] as string;
+    return fail({ check: 4, reason: `gitlink edge at tree path "${gp}" (mode 160000) — archival refusal naming the path (D3-a); the ref is kept`, gitlinkPath: gp });
+  }
   // The enumerated reachable set must fit inside the bundle's
-  // object set (audit T10): objectCount from the adapter is a
+  // object set (cycle-1 T10): objectCount from the adapter is a
   // claim; the walk just enumerated `reachableCount` distinct
   // objects the bundle provably holds — a count below that is a
   // lying adapter and the recorded count would be fiction.
   if (count < reachableCount) {
     return fail({ check: 5, reason: `store object count ${count} is below the ${reachableCount} objects the reachability walk enumerated — adapter count refused as fiction` });
   }
-  return { ok: true, objectCount: count, walkBytes };
+  // §14.14.4: objectCount is FROM enumeration step (4) — the
+  // distinct reachable set (padding is in the store count, not
+  // in the record).
+  return { ok: true, objectCount: reachableCount, walkBytes };
 }
 
 /* ============================ the retention lane ============================ */
@@ -655,6 +686,7 @@ function snapshotDoor(args: unknown, what: string): DoorSnap {
   const taskTip = readField(reqC, "taskTip", `${what} retention request`);
   const taskTipTree = readField(reqC, "taskTipTree", `${what} retention request`);
   const parentsRaw = readField(reqC, "taskTipParents", `${what} retention request`);
+  const taskBase = readField(reqC, "taskBase", `${what} retention request`);
   const bundlePath = readField(reqC, "bundlePath", `${what} retention request`);
   const tempPath = readField(reqC, "tempPath", `${what} retention request`);
   const boundsRaw = readField(reqC, "bounds", `${what} retention request`);
@@ -670,6 +702,10 @@ function snapshotDoor(args: unknown, what: string): DoorSnap {
   if (taskTipTreeN === null) return bad("taskTipTree must be an object id");
   const parentsSnap = materializeParents(parentsRaw);
   if (parentsSnap === null) return bad("taskTipParents must be an array of object ids (complete ordered list)");
+  // taskBase is part of the gate identity payload (§14.14.4) —
+  // screened as an object id even though closure does not consume
+  // it, so a miswired base refuses loudly (cycle-2 E11).
+  if (normalizeObjectId(taskBase) === null && taskBase !== undefined) return bad("taskBase must be an object id");
   if (typeof bundlePath !== "string" || bundlePath === "" || !isCanonicalString(bundlePath)) return bad("bundlePath must be a non-empty canonical string");
   if (typeof tempPath !== "string" || tempPath === "" || !isCanonicalString(tempPath)) return bad("tempPath must be a non-empty canonical string");
   const bounds = snapshotBounds(boundsRaw);
@@ -731,14 +767,29 @@ export function archiveTaskTip(args: {
   // the adapter's contract; closure (1) verifies it). The
   // adapter's reported digest/bytes are screened before use
   // (audit T10/E8): a malformed digest is never recorded.
+  // The creation result is snapshotted under guard, read once
+  // (cycle-2 T2#2-class): a throwing/changing getter refuses
+  // typed instead of raw-throwing or forking checked vs used
+  // values. The recorded digest is then bound to the TEMP BYTES
+  // THEMSELVES (cycle-2 E9): sha256Of(temp) must equal the claim,
+  // or the claim is adapter fiction and nothing is recorded.
   let created: { sha256: string; bytes: number };
   try {
-    created = bundle.createBundle(door.taskTipN, door.tempPath);
+    const raw = bundle.createBundle(door.taskTipN, door.tempPath) as unknown;
+    const sha = readField(raw, "sha256", "bundle creation result");
+    const bytes = readField(raw, "bytes", "bundle creation result");
+    if (typeof sha !== "string" || typeof bytes !== "number") throw new Error("shape");
+    created = { sha256: sha, bytes };
   } catch {
-    return { verdict: "refused", failure: { check: 0, reason: "bundle creation failed" } };
+    return { verdict: "refused", failure: { check: 0, reason: "bundle creation failed or reported an unreadable result — refusing typed" } };
   }
-  if (!isSha256Hex(created.sha256) || typeof created.bytes !== "number" || !Number.isInteger(created.bytes) || created.bytes < 0) {
+  if (!isSha256Hex(created.sha256) || !Number.isInteger(created.bytes) || created.bytes < 0) {
     return { verdict: "refused", failure: { check: 0, reason: "bundle creation reported a malformed digest/size — refusing to record adapter fiction" } };
+  }
+  let tempSha = "";
+  try { tempSha = bundle.sha256Of(door.tempPath); } catch { tempSha = ""; }
+  if (tempSha !== created.sha256) {
+    return { verdict: "refused", failure: { check: 0, reason: "creation digest does not match the temp bytes the closure verified — adapter fiction refused" } };
   }
   const closure = checkBundleClosure(bundle, {
     bundlePath: door.tempPath,
@@ -758,26 +809,46 @@ export function archiveTaskTip(args: {
   // reuse them (the exclusive publish would EEXIST forever
   // otherwise); divergent standing bytes refuse (corruption —
   // never overwritten, never recorded against).
+  // Seam contract (cycle-2 T2#6 adjudication): `exists` MUST
+  // report only durably published paths (fsync(temp)+rename-excl
+  // +fsync(dir) completed by the adapter's publish) — provenance
+  // is the adapter's to guarantee, the digest re-verify here is
+  // the lane's. A publish throw re-probes exists() (T2#7): a
+  // raced identical winner converges instead of refusing forever.
+  const standingSha = (): string => {
+    try { return bundle.sha256Of(door.bundlePath); } catch { return ""; }
+  };
   let publishedSha = created.sha256;
   let alreadyThere = false;
   try { alreadyThere = bundle.exists(door.bundlePath) === true; } catch { alreadyThere = false; }
   if (alreadyThere) {
-    let standing = "";
-    try { standing = bundle.sha256Of(door.bundlePath); } catch { standing = ""; }
-    if (standing !== created.sha256) {
+    if (standingSha() !== created.sha256) {
       return { verdict: "refused", failure: { check: 0, reason: "standing bytes at the bundle path digest-differs from the verified bundle — corruption refused (never overwritten)" } };
     }
   } else {
-    let published: { sha256: string; bytes: number };
+    let publishedSnap: { sha256: string; bytes: number } | null = null;
     try {
-      published = bundle.publish(door.tempPath, door.bundlePath);
+      const raw = bundle.publish(door.tempPath, door.bundlePath) as unknown;
+      const psha = readField(raw, "sha256", "bundle publication result");
+      const pbytes = readField(raw, "bytes", "bundle publication result");
+      if (typeof psha === "string" && typeof pbytes === "number") publishedSnap = { sha256: psha, bytes: pbytes };
     } catch {
-      return { verdict: "refused", failure: { check: 0, reason: "bundle publication failed (nothing recorded, ref kept)" } };
+      publishedSnap = null;
     }
-    if (!isSha256Hex(published.sha256) || published.sha256 !== created.sha256) {
+    if (publishedSnap === null) {
+      // Raced winner? (cycle-2 T2#7) — verify and converge.
+      let raced = false;
+      try { raced = bundle.exists(door.bundlePath) === true; } catch { raced = false; }
+      if (raced && standingSha() === created.sha256) {
+        publishedSha = created.sha256;
+      } else {
+        return { verdict: "refused", failure: { check: 0, reason: "bundle publication failed (nothing recorded, ref kept)" } };
+      }
+    } else if (!isSha256Hex(publishedSnap.sha256) || publishedSnap.sha256 !== created.sha256) {
       return { verdict: "refused", failure: { check: 0, reason: "published bundle sha256 differs from the verified bundle — refusing to record" } };
+    } else {
+      publishedSha = publishedSnap.sha256;
     }
-    publishedSha = published.sha256;
   }
 
   // Append INSIDE the lock against the DURABLE prefix (audit
@@ -803,19 +874,34 @@ export function archiveTaskTip(args: {
   let durableRecord: TaskTipArchivedRecord = record;
   try {
     log.appendUnit((prefix) => {
-      const existing = (prefix.records as readonly TaskTipArchivedRecord[]).find(
+      // EVERY same-gate record must agree on the full computed
+      // tuple AND pass the record-domain screen (cycle-2
+      // T2#4/#5/E5): a `find()` first-match reopens the cycle-1
+      // lookalike prune, and an agreeing-but-malformed durable
+      // record (missing counts, bogus envelope) must never be
+      // adopted as authoritative.
+      const sameGate = (prefix.records as readonly TaskTipArchivedRecord[]).filter(
         (r) => r.kind === "task-tip-archived" && r.gateId === record.gateId,
       );
-      if (existing !== undefined) {
-        const divergent =
-          existing.episodeId !== record.episodeId ||
-          existing.bundleRef !== record.bundleRef ||
-          existing.sha256 !== record.sha256 ||
-          existing.tipSha !== record.tipSha;
-        if (divergent) {
-          throw new RetentionError("bad-args", "a divergent task-tip-archived record already stands for this gate (replay-integrity refusal — refusing to prune against a lookalike)");
+      for (const e of sameGate) {
+        const agrees =
+          e.episodeId === record.episodeId &&
+          e.bundleRef === record.bundleRef &&
+          e.sha256 === record.sha256 &&
+          e.tipSha === record.tipSha;
+        const wellFormed =
+          e.schema === ENVELOPE_SCHEMA &&
+          isUlid(e.id) &&
+          Number.isInteger(e.ts) && (e.ts as number) >= 0 && isCanonicalNumber(e.ts) &&
+          isSha256Hex(e.sha256) &&
+          Number.isInteger(e.objectCount) && (e.objectCount as number) >= 0 && isCanonicalNumber(e.objectCount) &&
+          Number.isInteger(e.verifiedAt) && (e.verifiedAt as number) >= 0 && isCanonicalNumber(e.verifiedAt);
+        if (!agrees || !wellFormed) {
+          throw new RetentionError("bad-args", "a divergent or malformed task-tip-archived record already stands for this gate (replay-integrity refusal — refusing to prune against a lookalike)");
         }
-        durableRecord = existing;
+      }
+      if (sameGate.length > 0) {
+        durableRecord = sameGate[0] as TaskTipArchivedRecord;
         return [...prefix.records];
       }
       return [...prefix.records, record as never];

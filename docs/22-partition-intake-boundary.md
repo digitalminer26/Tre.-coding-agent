@@ -2494,3 +2494,20 @@ blockers + convergent majors, all reproduced before fixing:
   (2 GiB / 10^6 objects).
 
 Pins SA-1..SA-12 in test/partition-retention.test.ts. Suite 35/35.
+
+## Step-7 audit cycle 2 (2026-12-09) — SB-1..SB-8 fixed
+
+Adjacent cells of the cycle-1 fixes (terra/ember converged;
+qwen probes salvaged): kind-keyed walker seen (a blob visit never
+satisfies a later commit edge); distinct-object accounting (shared
+subtrees charge once — honest DAGs no longer refuse); absent
+`parents` on ancestors refuses fail-closed (tip judged once by
+check (3)'s declared-list agreement); gitlink refusal path is the
+longest found, collected post-walk (visit-order independent);
+snapshots memoized per closure (one adapter read per object);
+mode is data, never coerced (closed dialect, no trim/String());
+ALL same-gate durable records must agree and pass the
+record-domain screen before any prune; creation digest bound to
+the temp bytes themselves; publish races converge via exists
+re-probe; `taskBase` screened; recorded `objectCount` is the
+enumerated reachable count (§14.14.4 step 4). Pins SB-1..SB-8.

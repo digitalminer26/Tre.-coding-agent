@@ -1,3 +1,13 @@
+## 2026-12-09 — step-7 audit cycle 2: SB-1..SB-8 fixed
+
+Adjacent cells of cycle-1 (kind-keyed seen, distinct-object
+accounting, ancestor absent-parents refusal, longest-path gitlink
+naming, memoized snapshots, closed mode dialect, all-same-gate
+agreement screen, temp-bytes digest binding, publish-race
+convergence, taskBase screen, enumeration objectCount). Pins
+SB-1..SB-8; suite 43/43. Owner exit: ≤2 minors, zero above.
+**NEXT:** cycle 3 audit on this HEAD.
+
 ## 2026-12-09 — step-7 audit cycle 1: SA-1..SA-12 fixed (2 blockers)
 
 Fresh 3-auditor cycle on `3910129` (terra/muse-ember/qwen, repro-first):

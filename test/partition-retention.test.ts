@@ -270,7 +270,7 @@ test("gr-g-gitlink-refusal-names-path: gitlink classified BEFORE presence, tree 
     oid: TREE_TIP, kind: "tree", sizeBytes: 90,
     entries: [
       { mode: "100644", oid: BLOB_TOP, name: "top.txt" },
-      { mode: "160000", oid: GITLINK_TARGET, name: "vendor/sub" },
+      { mode: "160000", oid: GITLINK_TARGET, name: "sub" },
     ],
   };
   const { bundle } = fakeBundle({ objects: honestObjects({ [TREE_TIP]: treeWithGitlink }) });
@@ -279,7 +279,7 @@ test("gr-g-gitlink-refusal-names-path: gitlink classified BEFORE presence, tree 
   if (!v.ok) {
     assert.equal(v.failure.check, 4);
     if (v.failure.check === 4) {
-      assert.equal(v.failure.gitlinkPath, "vendor/sub");
+      assert.equal(v.failure.gitlinkPath, "sub");
       assert.equal(v.failure.missing, undefined, "gitlink refusal is NOT a missing-object failure (v13)");
     }
   }
@@ -289,7 +289,7 @@ test("gr-g-padding-tolerated: unreferenced padding objects never fail closure; m
   const withPad = honestObjects({ [PAD]: { oid: PAD, kind: "blob", sizeBytes: 10 } });
   const v = checkBundleClosure(fakeBundle({ objects: withPad }).bundle, closureReq());
   assert.equal(v.ok, true, "padding tolerated");
-  if (v.ok) assert.equal(v.objectCount, 10, "objectCount counts the bundle's whole set (padding included)");
+  if (v.ok) assert.equal(v.objectCount, 9, "objectCount is the enumerated reachable set (padding excluded — §14.14.4 step 4)");
 });
 
 test("closure check (2): recorded tree mismatch / absent tip refuses", () => {
@@ -631,8 +631,8 @@ test("SA-9: gitlink modes classify by class, not exact string; path is the full 
     [TREE_TIP]: { oid: TREE_TIP, kind: "tree", sizeBytes: 90, entries: [{ mode: 160000 as unknown as string, oid: GITLINK_TARGET, name: "gl" }] },
   });
   const vn = checkBundleClosure(fakeBundle({ objects: numericMode }).bundle, closureReq());
-  assert.equal(vn.ok, false, "numeric mode 160000 refuses as gitlink");
-  if (!vn.ok && vn.failure.check === 4) assert.equal(vn.failure.gitlinkPath, "gl");
+  assert.equal(vn.ok, false, "numeric mode refuses (closed dialect — modes are data, never coerced)");
+  if (!vn.ok) assert.equal(vn.failure.check, 4);
   // Full path through a subtree: sub/gl, not bare gl.
   const nested = honestObjects({
     [TREE_TIP]: { oid: TREE_TIP, kind: "tree", sizeBytes: 80, entries: [{ mode: "040000", oid: TREE_SUB, name: "sub" }] },
@@ -686,6 +686,150 @@ test("SA-12: door snapshot — swapped adapters/throwing carriers refuse typed, 
   assert.equal(reads, 1, "bundle carrier read exactly once (snapshot discipline)");
   assert.ok(a1.calls.some((c) => c.startsWith("createBundle")), "the snapshotted adapter serves create");
   assert.ok(!a2.calls.length && !a3.calls.length && !a4.calls.length, "no cross-adapter operation");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+
+/* ============================ cycle-2 audit pins (SB-1..) ============================ */
+
+test("SB-1: kind-keyed seen — a blob visited first never skips a later commit edge (T2#1/E7)", () => {
+  // TIP tree holds BASE as a blob entry; PARENT names BASE as its
+  // parent commit. The blob visit must not satisfy the commit edge.
+  const objects = honestObjects({
+    [BASE]: { oid: BASE, kind: "commit", sizeBytes: 180, treeId: TREE_BASE, parents: [] },
+    [TREE_TIP]: {
+      oid: TREE_TIP, kind: "tree", sizeBytes: 80,
+      entries: [
+        { mode: "100644", oid: BASE, name: "base-as-blob" },
+        { mode: "40000", oid: TREE_SUB, name: "sub" },
+      ],
+    },
+  });
+  const v = checkBundleClosure(fakeBundle({ objects }).bundle, closureReq());
+  assert.equal(v.ok, false, "blob edge claiming a commit oid refuses (kind-checked, not seen-satisfied)");
+  if (!v.ok) assert.equal(v.failure.check, 4);
+});
+
+test("SB-2: ancestor commit with absent parents field refuses (T2#2/E1); tip judged by declared list only (E8)", () => {
+  const absentAncestor = honestObjects({
+    [BASE]: { oid: BASE, kind: "commit", sizeBytes: 180, treeId: TREE_BASE } as unknown as BundleObject,
+  });
+  const v1 = checkBundleClosure(fakeBundle({ objects: absentAncestor }).bundle, closureReq());
+  assert.equal(v1.ok, false, "ancestor without parents field refuses");
+  if (!v1.ok) assert.equal(v1.failure.check, 4);
+  const rootTip = honestObjects({
+    [TIP]: { oid: TIP, kind: "commit", sizeBytes: 200, treeId: TREE_TIP } as unknown as BundleObject,
+  });
+  const v2 = checkBundleClosure(fakeBundle({ objects: rootTip, refs: { HEAD: TIP } }).bundle, closureReq({ parents: [] }));
+  assert.equal(v2.ok, true, "root tip + declared [] + absent field is consistent (one rule, check (3))");
+});
+
+test("SB-3: shared subtrees charge once; gitlink path is the longest found (T2#3/E2/E3)", () => {
+  const shared = honestObjects({
+    [TREE_TIP]: {
+      oid: TREE_TIP, kind: "tree", sizeBytes: 80,
+      entries: [
+        { mode: "100644", oid: BLOB_TOP, name: "top.txt" },
+        { mode: "40000", oid: TREE_SUB, name: "sub" },
+        { mode: "40000", oid: TREE_SUB, name: "sub2" },
+      ],
+    },
+  });
+  const v = checkBundleClosure(fakeBundle({ objects: shared }).bundle, closureReq());
+  assert.equal(v.ok, true, "shared subtree counts once (honest store passes)");
+  if (v.ok) assert.equal(v.objectCount, 9, "distinct reachable objects");
+  const gitlinked = honestObjects({
+    [TREE_TIP]: {
+      oid: TREE_TIP, kind: "tree", sizeBytes: 80,
+      entries: [
+        { mode: "100644", oid: BLOB_TOP, name: "top.txt" },
+        { mode: "40000", oid: TREE_SUB, name: "sub" },
+      ],
+    },
+    [TREE_SUB]: {
+      oid: TREE_SUB, kind: "tree", sizeBytes: 60,
+      entries: [{ mode: "160000", oid: GITLINK_TARGET, name: "gl" }],
+    },
+    [PARENT]: { oid: PARENT, kind: "commit", sizeBytes: 190, treeId: TREE_SUB, parents: [] },
+  });
+  const g = checkBundleClosure(fakeBundle({ objects: gitlinked }).bundle, closureReq({ parents: [] }));
+  assert.equal(g.ok, false);
+  if (!g.ok && g.failure.check === 4) assert.equal(g.failure.gitlinkPath, "sub/gl", "longest path wins regardless of visit order");
+});
+
+test("SB-4: snapshotObject memo — stateful get cannot shed edges between closure stages (E6)", () => {
+  const inner = honestObjects();
+  let tipReads = 0;
+  const flip = { ...inner.get(TIP)! } as Record<string, unknown>;
+  const store: BundleStoreIfc = {
+    has: (o) => inner.has(o),
+    get: (o) => {
+      if (o === TIP) {
+        tipReads++;
+        if (tipReads === 1) return flip as unknown as BundleObject;
+        return { ...flip, parents: [] } as unknown as BundleObject;
+      }
+      return inner.get(o) ?? null;
+    },
+    objectCount: () => inner.size,
+  };
+  const bundle = { ...fakeBundle().bundle, loadIsolated: () => store } as unknown as BundleIfc;
+  const v = checkBundleClosure(bundle, closureReq());
+  assert.equal(v.ok, true, "memoized snapshot: walk sees the same parents check (3) saw");
+  assert.equal(tipReads, 1, "tip read exactly once per closure");
+});
+
+test("SB-5: mode data is never coerced — throwing/non-string modes refuse at snapshot (T2#8/E4/E12)", () => {
+  const evilMode = honestObjects({
+    [TREE_TIP]: {
+      oid: TREE_TIP, kind: "tree", sizeBytes: 80,
+      entries: [{ mode: { toString() { throw new Error("trap"); } } as unknown as string, oid: BLOB_TOP, name: "x" }],
+    } as unknown as BundleObject,
+  });
+  const v = checkBundleClosure(fakeBundle({ objects: evilMode }).bundle, closureReq());
+  assert.equal(v.ok, false, "throwing-toString mode refuses at snapshot, never raw");
+  if (!v.ok) assert.equal(v.failure.check, 4);
+});
+
+test("SB-6: objectCount recorded is the enumerated reachable count (T2#11/E10); canonical domain screened (T2#10)", () => {
+  const padded = honestObjects({ [PAD]: { oid: PAD, kind: "blob", sizeBytes: 10 } });
+  const v = checkBundleClosure(fakeBundle({ objects: padded }).bundle, closureReq());
+  assert.equal(v.ok, true);
+  if (v.ok) assert.equal(v.objectCount, 9, "enumeration count, padding excluded (§14.14.4 step 4)");
+});
+
+test("SB-7: every same-gate durable record must agree and be well-formed (T2#4/#5/E5)", async () => {
+  const { log, dir } = await freshLog();
+  const seed = archiveTaskTip({
+    retention: retentionReq(), bundle: fakeBundle().bundle,
+    refs: fakeRefs({ [taskTipRef(EP, TIP)]: TIP }).refs, log, now: 5,
+  });
+  assert.equal(seed.verdict, "archived");
+  // A second divergent same-gate record stands (seeded directly):
+  const seedRec = (seed as { record: TaskTipArchivedRecord }).record;
+  const divergent = { ...seedRec, id: seedRec.id === "01J0000000000000000000ZZZZ" ? "01J0000000000000000000YYYY" : "01J0000000000000000000ZZZZ", sha256: "c".repeat(64) };
+  log.appendUnit(() => [divergent as never]);
+  const { refs } = fakeRefs({ [taskTipRef(EP, TIP)]: TIP });
+  const v = archiveTaskTip({
+    retention: retentionReq(), bundle: { ...fakeBundle().bundle, exists: () => true } as BundleIfc,
+    refs, log, now: 6,
+  });
+  assert.equal(v.verdict, "refused", "later divergent same-gate record refuses the prune");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("SB-8: created digest is bound to the temp bytes; taskBase screened (E9/E11)", async () => {
+  const { log, dir } = await freshLog();
+  const lying = fakeBundle({ sha256: "d".repeat(64) });
+  (lying.bundle as unknown as { sha256Of: (p: string) => string }).sha256Of = (p: string) => (p === TEMP ? "e".repeat(64) : "d".repeat(64));
+  const { refs } = fakeRefs({ [taskTipRef(EP, TIP)]: TIP });
+  const v1 = archiveTaskTip({ retention: retentionReq(), bundle: lying.bundle, refs, log, now: 5 });
+  assert.equal(v1.verdict, "refused", "creation claim vs temp bytes mismatch refuses");
+  assert.throws(
+    () => archiveTaskTip({ retention: retentionReq({ taskBase: "not-an-oid!!!" }), bundle: fakeBundle().bundle, refs, log, now: 5 }),
+    (e: unknown) => e instanceof RetentionError,
+    "garbage taskBase refuses at the door",
+  );
   rmSync(dir, { recursive: true, force: true });
 });
 
