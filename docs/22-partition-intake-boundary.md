@@ -2730,3 +2730,13 @@ newWindowId binding adjudicated to the wire's available fields
 (concrete window + strictly-later + episode-bound grant — no
 window-id field exists on the deferral record to bind against).
 Pins TJ-1..TJ-3. Suite 120/120 (step-1 + step-8).
+
+## Step-8 audit cycle 7 (confirmatory) — TK fixes
+
+Ember confirmatory read found TJ-2/TJ-3 half-closed on the
+garbage side: unvalidatable terminal carriers (bogus/missing/
+unreadable outcome, ghost/non-tail via, non-object terminal)
+now set garbageTerminal symmetrically — empty chains derive
+deferred (never open-clean) and an unreadable rival claim
+conflicts with a waiver (deferred, never waiver-wins). Pins
+TK-1/TK-2. Suite 122/122.

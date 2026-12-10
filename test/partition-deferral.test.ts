@@ -873,6 +873,39 @@ test("TJ-3: terminal+waiver conflicts derive deferred, never a guessed winner (T
   assert.deepEqual(agree, { state: "terminal", outcome: "refused", waived: true });
 });
 
+
+/* ============================ cycle-7 confirmatory pins (TK-1..) ============================ */
+
+test("TK-1: garbage terminal carriers derive deferred on empty chains, never open (E7#1)", () => {
+  for (const terminal of [
+    { outcome: "bogus", viaDeferralId: "ghost" },
+    { viaDeferralId: "ghost" },
+    {},
+    "filed",
+    42,
+  ]) {
+    const st = deriveReceiptState({ chain: [], loops: [], dispositions: [], terminal: terminal as never });
+    assert.equal(st.state, "deferred", `terminal ${JSON.stringify(terminal)} derives deferred`);
+    assert.equal(blocksClean({ receipts: [{ submissionId: SUB, state: st }] }), true);
+  }
+});
+
+test("TK-2: garbage terminal + waiver is a conflict — deferred, never waiver-wins (E7#2)", () => {
+  for (const terminal of [
+    { outcome: "bogus", viaDeferralId: "d3" },
+    { outcome: "filed", viaDeferralId: "d1" },
+    { outcome: "filed", viaDeferralId: "ghost" },
+    { outcome: "filed" },
+  ]) {
+    const st = deriveReceiptState({
+      chain: chain3(), loops: [loop1()],
+      dispositions: [disp({ decision: "waive-receipt" })],
+      terminal: terminal as never,
+    });
+    assert.equal(st.state, "deferred", `garbage terminal ${JSON.stringify(terminal)} + waiver derives deferred`);
+  }
+});
+
 /* ============================ builders ============================ */
 
 test("builders: wire shapes are exact; loop record carries the cap limit", () => {

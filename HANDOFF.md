@@ -1,3 +1,9 @@
+## 2026-12-09 — step-8 audit cycle 7 (confirmatory): TK symmetric garbage handling
+
+Ember confirmatory read: TJ-2/TJ-3 half-closed — garbage
+terminals now fail closed symmetrically (TK-1/TK-2 pins).
+Suite 122/122. **NEXT:** qwen7 verdict, then close-out.
+
 ## 2026-12-09 — step-8 audit cycle 6 (final fixes): TJ-1..TJ-3
 
 Builder schema stamping, empty-chain terminal fail-closed,

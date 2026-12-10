@@ -857,26 +857,34 @@ export function deriveReceiptState(input: ReceiptFoldInput): ReceiptDerivedState
   let terminal: { outcome: "filed" | "refused"; waived: boolean } | null = null;
   let garbageTerminal = false;
   if (terminalRaw !== null && terminalRaw !== undefined) {
+    // Symmetric garbage handling (cycle-7 TK-1): ANY terminal
+    // carrier that does not fully validate — bogus/missing/
+    // unreadable outcome, garbage/non-tail via, non-object or
+    // throwing carrier — marks garbageTerminal. Downstream it
+    // derives deferred (empty chain: never open-clean; with a
+    // waiver: an unreadable rival claim is a CONFLICT, never
+    // evidence the waiver won).
     const outcome = snapField(terminalRaw, "outcome");
     const via = snapField(terminalRaw, "viaDeferralId");
     const waivedRaw = snapField(terminalRaw, "waived");
+    let validated = false;
     if ((outcome === "filed" || outcome === "refused") && typeof via === "string"
       && chain.length > 0 && homogeneous) {
       const resolved = resolveChain(chain as unknown as DeferralChainEntry[], chain[0]!.submissionId, chain[0]!.receiptId);
       if (resolved.ok && resolved.tail.id === via) {
         terminal = { outcome, waived: waivedRaw === true };
+        validated = true;
       }
     } else if (chain.length === 0 && (outcome === "filed" || outcome === "refused")) {
       // Empty-chain (direct) outcome: viaDeferralId must be ABSENT
       // or null (the direct-outcome shape) — a present garbage
-      // lineage is never believed (cycle-3 E3#2) and derives
-      // deferred below, never open-clean (cycle-6 TJ-2).
+      // lineage is never believed (cycle-3 E3#2).
       if (via === undefined || via === null) {
         terminal = { outcome, waived: waivedRaw === true };
-      } else {
-        garbageTerminal = true;
+        validated = true;
       }
     }
+    if (!validated) garbageTerminal = true;
   }
   // Waiver fold (cycle-2 T2#3/E2#1): bound to THIS submission +
   // receipt + episode, on the ACTIVE generation, over a chain
@@ -897,6 +905,12 @@ export function deriveReceiptState(input: ReceiptFoldInput): ReceiptDerivedState
       state: "terminal", outcome: terminal.outcome,
       waived: terminal.waived || (waivedLoop !== undefined && terminal.outcome === "refused"),
     };
+  }
+  if (waivedLoop !== undefined && garbageTerminal) {
+    // Unreadable rival terminal claim + waiver (cycle-7 TK-1):
+    // a conflict the fold cannot order — derive deferred,
+    // never guess the waiver won.
+    return { state: "deferred", activeWindowCycle: null, recordsSinceReset: chain.length, frozen: false, frozenLoopId: null, settled: false };
   }
   if (waivedLoop !== undefined) {
     // Terminal + waiver both supplied (cycle-6 TJ-3): the fold
