@@ -157,40 +157,22 @@ export const G5_REFUSAL_CLASSES: readonly G5RefusalClassRow[] = Object.freeze([
 export const G5_VECTOR_PRODUCERS: readonly { readonly vector: string; readonly producerModule: string }[] = Object.freeze([
   { vector: "gr-a-absolute-refused-both-paths", producerModule: "scope.ts" },
   { vector: "gr-a-anchor-accepted", producerModule: "scope.ts" },
-  { vector: "gr-a-auditor-envelope", producerModule: "scope.ts" },
-  { vector: "gr-a-canonical", producerModule: "scope.ts" },
   { vector: "gr-a-dotdot-refused-both-paths", producerModule: "scope.ts" },
   { vector: "gr-a-empty-legal", producerModule: "scope.ts" },
   { vector: "gr-a-glob-refused-both-paths", producerModule: "scope.ts" },
-  { vector: "gr-a-overlap", producerModule: "scope.ts" },
-  { vector: "gr-a-owner-header", producerModule: "scope.ts" },
   { vector: "gr-a-owner-header-refusal-code-preserved", producerModule: "scope.ts" },
-  { vector: "gr-a-scope-refs-array", producerModule: "scope.ts" },
-  { vector: "gr-a-scope-shape", producerModule: "scope.ts" },
-  { vector: "gr-a-union", producerModule: "scope.ts" },
   { vector: "gr-b-deterministic-order", producerModule: "groups.ts" },
-  { vector: "gr-b-disjoint-paths-separate", producerModule: "groups.ts" },
-  { vector: "gr-b-group-scope-is-canonical-union", producerModule: "groups.ts" },
-  { vector: "gr-b-min-root", producerModule: "groups.ts" },
-  { vector: "gr-b-norm-digest-irrelevant-to-join", producerModule: "groups.ts" },
-  { vector: "gr-b-norm-join-requires-both-fields", producerModule: "groups.ts" },
-  { vector: "gr-b-null-norm-shares-nothing", producerModule: "groups.ts" },
   { vector: "gr-b-prefix-overlap-serializes", producerModule: "groups.ts" },
   { vector: "gr-b-same-file-diff-anchors-serialize", producerModule: "groups.ts" },
   { vector: "gr-b-shared-norm-joins", producerModule: "groups.ts" },
   { vector: "gr-b-transitive-join", producerModule: "groups.ts" },
   { vector: "gr-c-alone-last-flag", producerModule: "groups.ts" },
-  { vector: "gr-c-no-unscoped-no-wildcard", producerModule: "groups.ts" },
-  { vector: "gr-c-refuses-inconsistent-split", producerModule: "groups.ts" },
   { vector: "gr-c-unscoped-collapse-one-group", producerModule: "groups.ts" },
-  { vector: "gr-c-unscoped-propagates-through-component", producerModule: "groups.ts" },
   { vector: "gr-c-wildcard-not-empty-allowlist", producerModule: "groups.ts" },
   { vector: "gr-d-canonicalize-case-sensitive", producerModule: "scope.ts" },
-  { vector: "gr-d-intersect", producerModule: "scope.ts" },
   { vector: "gr-d-intersection-narrows", producerModule: "scope.ts" },
   { vector: "gr-d-narrow-refused-not-widened", producerModule: "scope.ts" },
   { vector: "gr-d-star-intersect-authority", producerModule: "scope.ts" },
-  { vector: "gr-e", producerModule: "escape-gate.ts" },
   { vector: "gr-e-ambiguous-rename-out-of-scope", producerModule: "escape-gate.ts" },
   { vector: "gr-e-base-mismatch-refused", producerModule: "escape-gate.ts" },
   { vector: "gr-e-clean-second-task-not-flagged", producerModule: "escape-gate.ts" },
@@ -198,8 +180,6 @@ export const G5_VECTOR_PRODUCERS: readonly { readonly vector: string; readonly p
   { vector: "gr-e-gitlink-in-scope-passes", producerModule: "escape-gate.ts" },
   { vector: "gr-e-merge-result-outside-union-escape", producerModule: "escape-gate.ts" },
   { vector: "gr-e-tip-moved-reruns-gate", producerModule: "escape-gate.ts" },
-  { vector: "gr-f", producerModule: "authorize.ts" },
-  { vector: "gr-f-child-of-", producerModule: "escape-gate.ts" },
   { vector: "gr-f-digest-excludes-self-field", producerModule: "canon.ts" },
   { vector: "gr-f-digest-nfc-equivalence", producerModule: "canon.ts" },
   { vector: "gr-f-digest-nfc-key-dup-refused", producerModule: "canon.ts" },
@@ -216,7 +196,6 @@ export const G5_VECTOR_PRODUCERS: readonly { readonly vector: string; readonly p
   { vector: "gr-h-no-ref-no-archive-task-tip-lost", producerModule: "retention.ts" },
   { vector: "gr-h-ref-preferred-archive-fallback", producerModule: "retention.ts" },
   { vector: "gr-h-replay-reruns-bounds", producerModule: "retention.ts" },
-  { vector: "gr-i", producerModule: "escapes.ts" },
   { vector: "gr-i-act-consumption-one-for-one", producerModule: "escapes.ts" },
   { vector: "gr-i-boundary-still-appendable", producerModule: "escapes.ts" },
   { vector: "gr-i-forged-act-recomputes-open", producerModule: "escapes.ts" },
@@ -225,25 +204,17 @@ export const G5_VECTOR_PRODUCERS: readonly { readonly vector: string; readonly p
   { vector: "gr-i-resolution-mismatch-refused-at-intake", producerModule: "escapes.ts" },
   { vector: "gr-i-waiver-distinct-from-resolution", producerModule: "escapes.ts" },
   { vector: "gr-i-waiver-validates-without-taskid", producerModule: "escapes.ts" },
-  { vector: "gr-j", producerModule: "snapshot.ts" },
   { vector: "gr-j-closures-dont-repartition", producerModule: "snapshot.ts" },
-  { vector: "gr-j-duplicate-filing-collapses-first-position", producerModule: "snapshot.ts" },
   { vector: "gr-j-late-filing-next-wave", producerModule: "snapshot.ts" },
   { vector: "gr-j-membership-append-atomic", producerModule: "snapshot.ts" },
   { vector: "gr-j-membership-is-filing-not-receipt", producerModule: "snapshot.ts" },
   { vector: "gr-j-no-snapshot-dispatch-refused", producerModule: "snapshot.ts" },
-  { vector: "gr-j-open-set", producerModule: "snapshot.ts" },
-  { vector: "gr-j-recompute-over-computed", producerModule: "snapshot.ts" },
   { vector: "gr-j-safety-precedence-deferral-keeps-holder", producerModule: "snapshot.ts" },
   { vector: "gr-j-two-cycle-budget-dispatches-filed", producerModule: "snapshot.ts" },
-  { vector: "gr-k-drop-envelope-rejects-prefix-id-reuse-across-record-kinds", producerModule: "authorize.ts" },
   { vector: "gr-k-drop-narrows-scope", producerModule: "authorize.ts" },
   { vector: "gr-k-dropped-path-touch-is-escape", producerModule: "authorize.ts" },
   { vector: "gr-k-empty-group-skipped", producerModule: "authorize.ts" },
-  { vector: "gr-k-envelope-rejects-prefix-id-reuse-and-episode-mismatch", producerModule: "authorize.ts" },
-  { vector: "gr-k-malformed-retained-scope-never-widens", producerModule: "authorize.ts" },
   { vector: "gr-k-narrowed-needs-owner-not-widened", producerModule: "authorize.ts" },
-  { vector: "gr-k-retained-scope-entries-face-the-intake-shape-screen", producerModule: "authorize.ts" },
   { vector: "gr-k-retained-wildcard-widens", producerModule: "authorize.ts" },
   { vector: "gr-k-stale-auth-authorizes-nothing", producerModule: "authorize.ts" },
   { vector: "gr-l-branch-refused", producerModule: "deferral.ts" },
@@ -260,7 +231,6 @@ export const G5_VECTOR_PRODUCERS: readonly { readonly vector: string; readonly p
   { vector: "gr-l-reset-notes-historical-only", producerModule: "deferral.ts" },
   { vector: "gr-l-reset-supersedes-stale-citation", producerModule: "deferral.ts" },
   { vector: "gr-l-stalled-drain-bo-convert-finalizes-tail-unclean", producerModule: "deferral.ts" },
-  { vector: "gr-l-tail-minimal", producerModule: "scope.ts" },
   { vector: "gr-l-terminal-never-gains-successor", producerModule: "deferral.ts" },
   { vector: "gr-m-cap-is-records-since-reset-head", producerModule: "deferral.ts" },
   { vector: "gr-m-counter-per-generation", producerModule: "deferral.ts" },
@@ -284,7 +254,6 @@ export const G5_VECTOR_PRODUCERS: readonly { readonly vector: string; readonly p
   { vector: "gr-f-tree-mismatch-refused", producerModule: "escape-gate.ts" },
   { vector: "gr-j-recompute-over-computedOverRecordId-only", producerModule: "snapshot.ts" },
   { vector: "gr-n-standing-note", producerModule: "deferral.ts" },
-  { vector: "gr-o-totality", producerModule: "inventory.ts" },
 ]);
 
 /** The producing module for one mapped vector id (undefined when
@@ -374,9 +343,22 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // bare token/string mention anywhere exempts nothing.
         const hasSeamImport = /import[^;]*S5LogLike/.test(code)
           || /interface\s+S5LogLike\b/.test(code);
-        if ((/\.appendUnit\s*\(/.test(code) || /\[\s*["']appendUnit["']\s*\]/.test(code)) && !hasSeamImport) {
-          violations.push(`${f.path}: appends without the S5LogLike seam`);
+        // Per-receiver seam evidence (cycle-1 UB-3): a call is
+        // exempt only when ITS receiver identifier is declared
+        // with an S5LogLike type in this file (parameter, field,
+        // or local) — file-level import alone exempts nothing.
+        const seamReceivers = new Set<string>();
+        for (const m of code.matchAll(/([A-Za-z_$][\w$]*)\s*(?::[^=;\n]*?)?\bS5LogLike\b/g)) seamReceivers.add(m[1]!);
+        for (const m of code.matchAll(/([A-Za-z_$][\w$]*)\??\.\s*appendUnit/g)) {
+          if (!seamReceivers.has(m[1]!)) violations.push(`${f.path}: appendUnit on non-seam receiver ${m[1]}`);
         }
+        for (const m of code.matchAll(/appendUnit\.call\s*\(\s*([A-Za-z_$][\w$]*)/g)) {
+          if (!seamReceivers.has(m[1]!)) violations.push(`${f.path}: appendUnit.call on non-seam receiver ${m[1]}`);
+        }
+        if (/\[\s*["']appendUnit["']\s*\]\s*\(/.test(code)) {
+          violations.push(`${f.path}: bracket appendUnit access`);
+        }
+        void hasSeamImport;
         // The wall's own defining module (inventory.ts) is exempt
         // from the P13 arm: its regex literal necessarily names
         // the pattern; every OTHER module is scanned.

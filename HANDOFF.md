@@ -4,7 +4,7 @@ deferred-receipt-owed corrected B→O (§14.12.2 O row); selfcheck
 derivation + presence hardened; walls de-bypassed; registration
 loud; refusal table honest + string-in-producer totality; check
 11 fail-closed on missing script. Pins UA-1..UA-3.
-**NEXT:** cycle 2 audit.
+**NEXT:** cycle 2 audit (UB fixes from qwen's resumed cycle-1 verdict landed).
 
 ## 2026-12-09 — G5 step 9 landed: inventory.ts + GR-o walls + check 11 hard-enforced
 
@@ -62,7 +62,7 @@ All cycle-2 classes fixed by class; pins TB-1..TB-7; suite 99/99.
 
 Cycle-1 defects reproduced + fixed by class (see docs/22
 "Step-8 audit cycle 1"); pins TA-1..TA-7; suite 92/92 across
-step-1 + step-8. **NEXT:** cycle 2 audit.
+step-1 + step-8. **NEXT:** cycle 2 audit (UB fixes from qwen's resumed cycle-1 verdict landed).
 
 ## 2026-12-09 — G5 step 8 landed: deferral.ts extension (GR-l/m/n)
 

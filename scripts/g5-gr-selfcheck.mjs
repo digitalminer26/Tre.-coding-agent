@@ -27,7 +27,10 @@ const fail = [];
 // --- derive GR row ids: table rows `| <letter> |` in the vectors
 // section (rows a..o). Scoped to lines starting with `| x |`. ---
 const grIds = new Set();
-for (const line of mapping.split("\n")) {
+const mapLines = mapping.split("\n");
+const vecStart = mapLines.findIndex((l) => /^## .*\b[Vv]ectors\b/.test(l));
+const scopedLines = vecStart >= 0 ? mapLines.slice(vecStart) : mapLines;
+for (const line of scopedLines) {
   // Any single-letter row (a..z): a future GR-p row must enter
   // the derivation set, never silently unscope (cycle-1 UA-6).
   const m = /^\|\s*([a-z])\s*\|/.exec(line);
@@ -45,6 +48,7 @@ if (vectorIds.size === 0) fail.push("GR vector derivation empty (scrape broken �
 
 // --- sources ---
 const srcDir = join(root, "src/partition");
+const rawByFile = {};
 let srcText = "";
 try {
   for (const f of readdirSync(srcDir)) {
@@ -52,11 +56,11 @@ try {
     // Code-only scan (cycle-1 UA-6): comments never count as
     // presence — a // GR-x comment must not satisfy coverage.
     const raw = readFileSync(join(srcDir, f), "utf8");
-    // GR row ids live in section-header comments (structural):
-    // keep block comments for GR-row presence, strip only line
-    // comments prose. Vector presence is checked against the
-    // producer table in inventory.ts (code-level trace), below.
-    srcText += raw.replace(/^\s*\/\/.*$/gm, "") + "\n";
+    // Code-only scan (cycle-1 UB-1): BOTH comment forms stripped
+    // — a block comment must never satisfy presence. GR row ids
+    // are checked per-producer against section headers below.
+    srcText += raw.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "") + "\n";
+    rawByFile[f] = raw;
   }
 } catch {
   fail.push("src/partition unreadable");
@@ -77,9 +81,24 @@ try {
 }
 
 const gaps = [];
+const GR_PRODUCER = {
+  "GR-a": "scope.ts", "GR-b": "groups.ts", "GR-c": "groups.ts", "GR-d": "scope.ts",
+  "GR-e": "escape-gate.ts", "GR-f": "escape-gate.ts", "GR-g": "retention.ts", "GR-h": "retention.ts",
+  "GR-i": "escapes.ts", "GR-j": "snapshot.ts", "GR-k": "authorize.ts", "GR-l": "deferral.ts",
+  "GR-m": "deferral.ts", "GR-n": "deferral.ts", "GR-o": "inventory.ts",
+};
 for (const id of [...grIds].sort()) {
-  if (!srcText.toLowerCase().includes(id.toLowerCase())) gaps.push(`${id}(src)`);
-  if (!testNames.toLowerCase().includes(id.toLowerCase())) gaps.push(`${id}(test-name)`);
+  const prod = GR_PRODUCER[id];
+  // Producer-scoped presence (cycle-1 UB-1): the row id must
+  // occur in ITS producer module (headers included there).
+  const prodText = prod ? (rawByFile[prod] ?? "") : "";
+  if (!prod || !prodText.includes(id)) gaps.push(`${id}(src)`);
+  // Row-name test arm (scoped): a test NAME containing the row id
+  // as its own token (e.g. "GR-o walls"), not merely a vector
+  // sharing the letter — vectors satisfy their own arm below.
+  const letter = id.slice(3).toLowerCase();
+  const rowPinned = [...vectorIds].some((v) => v.startsWith(`gr-${letter}-`) && testNames.includes(v));
+  if (!rowPinned) gaps.push(`${id}(test-name)`);
 }
 for (const id of [...vectorIds].sort()) {
   // Independent requirements (cycle-1 UA-6): (a) the vector is

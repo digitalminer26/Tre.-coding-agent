@@ -2794,3 +2794,13 @@ totality verifies strings in producer CODE + a 124-row
 vector→producer table). Check 11 fails closed when its script
 is missing. Pins UA-1..UA-3. Suite 20/20 (inventory) +
 selfcheck PASS 15 rows/99 vectors.
+
+## Step-9 audit cycle 1 (addendum, qwen-resumed) — UB fixes
+
+Selfcheck src scan strips BOTH comment forms (block-comment
+fakes fail); GR rows checked per-producer; row test arm derived
+from pinned vectors (non-vacuous); derivation scoped to the
+vectors section; 31 phantom producer-table rows pruned (table =
+scrape-derived ids + combined-name vectors only); seam wall is
+per-receiver (S5LogLike-typed declaration evidence). Suite 20/20;
+selfcheck PASS (15 rows, 99 vectors).
