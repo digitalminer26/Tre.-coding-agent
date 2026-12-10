@@ -1,3 +1,9 @@
+## 2026-12-09 — step-9 audit cycle 16: ZB fixes (confirmatory)
+
+Bracket spawn forms + position-scoped RegExp evidence. Pins
+ZB-1/ZB-2; inventory 64/64. **NEXT:** final confirmatory read
+on this HEAD, then close-out judgment.
+
 ## 2026-12-09 — step-9 audit cycle 15: ZA fixes (confirmatory)
 
 Evidenced-RegExp member-exec exemption, bracket-spawn arm,

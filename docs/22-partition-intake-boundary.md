@@ -2960,3 +2960,10 @@ Pins ZP-1..ZP-3. Inventory suite 59/59.
 Member-exec exemption requires in-file RegExp evidence for that
 receiver (regex assignment or RegExp type); bracket-spawn forms
 trip; shorthand needs-owner verdicts trip. Pins ZA-1..ZA-3.
+
+## Step-9 audit cycle 16 (confirmatory) — ZB fixes
+
+Bracket fork/execSync forms trip; RegExp evidence is
+position-scoped with shadow revocation (sibling-span evidence
+evidences nothing; for-of transitively-bound RegExps count).
+Pins ZB-1/ZB-2. Inventory suite 64/64.

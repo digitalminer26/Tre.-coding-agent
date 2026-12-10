@@ -538,6 +538,21 @@ test("ZA-3: shorthand needs-owner verdict trips (T15#2)", () => {
   assert.ok(eff.check([{ path: "x.ts", source: `function f(){const verdict='needs-owner'; return {verdict};}` }]).length > 0);
 });
 
+
+/* ============================ cycle-16 confirmatory pins (ZB-1..) ============================ */
+
+test("ZB-1: sibling-span RegExp evidence does not exempt (T16#2)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `function safe(re: RegExp){}; function bad(re: any){re.exec('git merge x')}` }]).length > 0);
+  assert.equal(eff.check([{ path: "x.ts", source: `function f(re: RegExp){ return re.exec(s); }` }]).length, 0);
+});
+
+test("ZB-2: bracket fork/execSync trip (T16#1)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `adapter['fork']('worker.js');` }]).length > 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `adapter['execSync']('git merge x');` }]).length > 0);
+});
+
 test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
   const intakeSrc = { path: "findings/intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
   const testSources = readdirSync(path.join(process.cwd(), "test")).filter((f) => f.endsWith(".test.ts")).map((f) => ({ path: f, source: readFileSync(path.join(process.cwd(), "test", f), "utf8") }));
