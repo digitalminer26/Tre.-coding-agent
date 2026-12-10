@@ -1,3 +1,16 @@
+## 2026-12-09 — finite confirmation: HE-3 fixed (pairing envelope canonicality) — finite CLEAN×0
+
+Rounds 1-2 on `52f8184` (workers budget-lost with evidence
+retained; orchestrator-adjudicated, docs/22 "Finite
+confirmation"): agreement matrices clean; candidates F/G
+not-defects; **HE-3** — pairing consumed acts with
+non-canonical envelopes (undigestible acts resolving CLEAN) —
+fixed at both pairing sites (whole-envelope screen, guarded
+reads) + pins.
+
+**NEXT:** finite confirmation on this HEAD (CLEAN×1), then
+byte-identical ×2. Extractor stays frozen.
+
 ## 2026-12-09 — convergence confirmation 1: MB-1..MB-6 fixed (orchestrator-adjudicated) — CLEAN count stays ×0
 
 Workers on `3ecc63b` again died on infrastructure (boundary turn

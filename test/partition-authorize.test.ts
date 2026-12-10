@@ -928,3 +928,13 @@ test("finite HE-2: drop authorizationId screened as a payload field (surrogate/n
   const ok = dropDispatchAuthorization(env, AUTH_ID_B, [rec]);
   assert.equal(ok.op, "dispatch-authorization-drop", "non-vacuity: clean drop mints");
 });
+
+test("finite HE-3: drop consumption refuses non-canonical envelopes (ts/sessionRef/effectRecordIds)", () => {
+  const rec = constructDispatchAuthorization({ id: AUTH_ID_B, ts: 1750, episodeId: "ep-1", snapshotId: "snap-1", groupIndex: 0, retainedFindings: ["f1"], effectiveScope: ["src"] });
+  const drop = dropDispatchAuthorization({ id: ACT_ID_1, ts: 1751, episodeId: "ep-1", channel: "tty:x", sessionRef: null }, AUTH_ID_B, [rec]);
+  assert.equal(authorizationStatus([rec, drop], AUTH_ID_B), "dropped", "control: clean drop drops");
+  for (const bad of [{ ...drop, ts: 1e21 }, { ...drop, sessionRef: "bad\ud800id" }, { ...drop, effectRecordIds: undefined }]) {
+    assert.equal(authorizationStatus([rec, bad], AUTH_ID_B), "governing", `non-canonical envelope never drops: ${String(bad.ts)}`);
+    assert.equal(validateDropConsumption([rec, bad]).ok, false, "validator refuses too");
+  }
+});

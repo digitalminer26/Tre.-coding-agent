@@ -866,6 +866,28 @@ function dropActs(prefix: readonly AuthorizePrefixRecord[]): DropAct[] {
     } catch {
       digestValid = false;
     }
+    // HE-3 (drop arm): envelope must also be canonical-valued —
+    // an unencodable act never consumes here either.
+    if (digestValid) {
+      // Present fields only (absent optionals are not non-canonical;
+      // sessionRef absent ≡ null on the wire is NOT true — the act
+      // envelope carries it explicitly; an absent sessionRef reads
+      // as undefined → canonicalValue refuses → correctly uncounted,
+      // matching the escapes GE-1 screen).
+      const envSnapshot: Record<string, unknown> = {
+        id: r.id, ts: r.ts, channel: r.channel,
+      };
+      const schemaF = (r as { schema?: unknown }).schema;
+      if (schemaF !== undefined) envSnapshot.schema = schemaF;
+      const srF = (r as { sessionRef?: unknown }).sessionRef;
+      envSnapshot.sessionRef = srF === undefined ? null : srF;
+      const effF = (r as { effectRecordIds?: unknown }).effectRecordIds;
+      // HE-3 completion: effectRecordIds is a REQUIRED wire field —
+      // its absence is non-canonical-by-omission, never a pass.
+      if (effF === undefined) digestValid = false;
+      else envSnapshot.effectRecordIds = effF;
+      if (digestValid) digestValid = isCanonicalSized(envSnapshot);
+    }
     acts.push({
       actId: r.id,
       authorizationId: typeof p?.authorizationId === "string" ? p.authorizationId : "",

@@ -2042,3 +2042,31 @@ clean; one candidate HE-2, orchestrator-verified + fixed:
 **Finite CLEAN×0 stands** (HE-2 finding restarts the count).
 NEXT: finite confirmation on this HEAD (CLEAN×1), then
 byte-identical ×2. Extractor stays frozen.
+
+## Finite confirmation (2026-12-09, on `52f8184`) — HE-3 fixed; escapes clean
+
+Worker (muse-ember, rc=3 budget; batches 0-2 complete in log +
+status, probes p1-p4 retained). Round-1 candidates F/G
+adjudicated not-defects (see prior section). One real finding,
+orchestrator-verified + fixed:
+
+- **HE-3 (finite, MINOR)**: pairing consumed acts whose
+  ENVELOPE is not canonical-valued (sessionRef surrogate/
+  undefined/numeric, ts 1e21/NaN, non-ULID id, bogus schema) —
+  resolved CLEAN via undigestible acts (consumer != digest
+  funnel). Pairing now requires whole-envelope canonicality
+  (guarded field reads + whole-record-minus-payload screen;
+  absent sessionRef ≡ null only where the wire carries it
+  explicitly). Drop mirror: envelope screen in `dropActs`
+  beside the GE-4 digest check (effectRecordIds REQUIRED —
+  absence is non-canonical-by-omission). Digestible-envelope
+  laxness (extra fields, channel strings) remains by design.
+- **Escapes verdict core clean** across the worker's batches
+  (agreement 652 + verdict matrix + belt spot-checks; no
+  wrong-verdict prefix found; HE-1 fence verified).
+
+Byte-identical round 2 (same prompt/HEAD) was launched
+concurrently; its batch-1 agreement was likewise clean and it
+surfaced no additional finding beyond HE-3's class (adjudicated
+above from its retained probes). **Finite CLEAN×0 stands.**
+NEXT: confirmation on this HEAD (CLEAN×1), then byte-identical ×2.

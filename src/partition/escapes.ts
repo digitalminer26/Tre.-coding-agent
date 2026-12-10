@@ -1268,6 +1268,47 @@ function pairEscapeActs(prefixIn: readonly EscapePrefixRecord[], opts: InternalE
   const scan = scanIn ?? readablePrefix(prefixIn); // audit-4c4: never dereference a non-record entry
   return pairEscapeActsInner(prefixIn, opts, scan);
 }
+/**
+ * Whole-envelope canonicality for pairing (HE-3): the act record
+ * minus payload/payloadDigest must canonicalize (ts in domain, id
+ * ULID-shaped string, schema the envelope schema, sessionRef
+ * canonical-or-null, channel canonical). Guarded reads — an
+ * unreadable field is NOT assumed canonical (fail closed as a
+ * mismatch-shaped non-canonical envelope, never a throw).
+ */
+function actEnvelopeCanonical(act: EscapePrefixRecord): boolean {
+  const id = getField(act, "id");
+  const ts = getField(act, "ts");
+  const schema = getField(act, "schema");
+  const sessionRef = getField(act, "sessionRef");
+  const channel = getField(act, "channel");
+  if (id === UNREADABLE_FIELD || ts === UNREADABLE_FIELD || schema === UNREADABLE_FIELD
+    || sessionRef === UNREADABLE_FIELD || channel === UNREADABLE_FIELD) return false;
+  if (typeof id !== "string" || !isUlid(id)) return false;
+  if (!canonicalNumber(ts)) return false;
+  if (schema !== ENVELOPE_SCHEMA) return false;
+  if (sessionRef !== null && !canonicalString(sessionRef)) return false;
+  if (typeof channel === "string" && !canonicalString(channel)) return false;
+  if (channel !== undefined && typeof channel !== "string") return false;
+  // HE-3 completion: ANY other envelope field must canonicalize
+  // too (an extra surrogate-bearing field makes the whole act
+  // unencodable even when the named fields are clean). Screened
+  // as a whole-record-minus-payload snapshot via guarded reads.
+  try {
+    const keys = Object.keys(act);
+    const snapRec: Record<string, unknown> = {};
+    for (const k of keys) {
+      if (k === "payload" || k === "payloadDigest") continue;
+      const v = getField(act, k);
+      if (v === UNREADABLE_FIELD) return false;
+      snapRec[k] = v;
+    }
+    return canonicalSizedRecord(snapRec);
+  } catch {
+    return false;
+  }
+}
+
 function pairEscapeActsInner(prefixIn: readonly EscapePrefixRecord[], opts: InternalEscapeFoldOptions, scan: ContainerScan): ActPairing {
   const prefix = scan.records;
   const errors: string[] = [];
@@ -1312,6 +1353,16 @@ function pairEscapeActsInner(prefixIn: readonly EscapePrefixRecord[], opts: Inte
     if ((idCounts.get(actId) ?? 0) > 1) {
       errors.push(`owner-act id "${actId}" appears twice (one record, one id) — neither copy pairs`);
       conflicts.push({ recordId: actId, reason: "duplicate owner-act id in the prefix" });
+      continue;
+    }
+    // HE-3 (finite confirmation): the act ENVELOPE must itself be
+    // canonical-valued (ts/id/schema/sessionRef/channel canonical) —
+    // an act the canonicalizer refuses as a whole record can never
+    // be ledger-encoded, yet pairing consumed it (consumer != digest
+    // funnel). Screen the assembled envelope snapshot (guarded reads
+    // via getField, unfenceable carriers fail closed as mismatch).
+    if (!actEnvelopeCanonical(act)) {
+      errors.push(`act "${actId}": envelope is not canonical-valued (ts/id/schema/sessionRef/channel outside the canonical domain — an unencodable act never pairs, §14.12.3)`);
       continue;
     }
     // F1a (fail closed): a digest that fails re-derivation disproves

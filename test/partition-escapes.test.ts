@@ -3615,3 +3615,22 @@ test("convergence NE-1s: resolution act whole-record size screen (big taskId/aut
   const okAct = constructResolutionAct({ id: ulid("ACG3"), ts: 811, episodeId: EP, channel: TTY, sessionRef: null }, RES1, { escapeId: ESC1, taskId: TASK_A, decision: "accepted-widen", authId: AUTH_A, note: "n" }, escapeAtCycle1());
   assert.equal(okAct.op, "scope-escape-resolution", "non-vacuity: clean act mints");
 });
+
+/* ============== finite HE-3 pin (envelope canonicality at pairing) ============== */
+
+test("finite HE-3: pairing refuses acts with non-canonical envelopes (undigestible acts never consume)", () => {
+  const rec = resolutionRecord();
+  const good = resolutionAct(rec, ACT_R1);
+  assert.equal(foldEscapeStates([...escapeAtCycle1(), rec, good], EP, OI).escapes[0]!.state, "resolved", "control: clean act consumes");
+  const SURR = "bad\ud800id";
+  for (const bad of [
+    { ...good, sessionRef: SURR },
+    { ...good, ts: 1e21 },
+    { ...good, sessionRef: 42 },
+    { ...good, extraSurrogate: SURR } as never,
+  ]) {
+    const f = foldEscapeStates([...escapeAtCycle1(), rec, bad as EscapePrefixRecord], EP, OI);
+    assert.equal(f.escapes[0]!.state, "open", `non-canonical envelope never consumes: ${JSON.stringify(bad).slice(0, 60)}`);
+    assert.ok(f.errors.some((e) => /envelope is not canonical/.test(e)), "cited at pairing");
+  }
+});
