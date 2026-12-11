@@ -1,3 +1,24 @@
+## 2026-12-10 — G2 increment-2 audit cycles C1-C4 (4 cycles, fresh areas)
+
+C1 (resume/aliasing/schema): resume silently rebound pins and a
+pinless resume erased the frozen set — fixed (inheritance + mismatch
+refusal, snapshot-before-gate) + pinned.
+C2 (provider joins/gate throws/taskRevision): malformed gate verdicts
+threw raw TypeErrors; throwing pin getters crashed the provider;
+join used HEAD state as pinnedState (in-flight pins would refuse
+after supersession, violating §14.11.4 v5) — fixed by freezing
+locant+snapshot-state into the wire pin + verdict validation +
+provider totality + pinned.
+C3 (cross-increment e2e): full lifecycle pin (dispatch -> supersede
+-> in-flight admit -> drift refuse -> regenerate) green, pinned.
+C4 (adversarial remainder): drafted-snapshot pins, pinless provider,
+NFC joins, lone-surrogate snapshots, full A1-C3 sweep — CLEAN.
+Severity within increment-2 scope: 0 BLOCKER / 0 MAJOR / 0 open
+MINOR. Standing limits unchanged (host prompt wiring, refusal
+protocol, group-plan, P13, production caller).
+**NEXT:** increment 3 scoping — refusal/filing protocol recommended
+(it completes the gate's owner-facing half).
+
 ## 2026-12-10 — G2 increment 2: dispatch pins + freshness gate
 
 Owner selected order: dispatch pins + freshness gate first.
