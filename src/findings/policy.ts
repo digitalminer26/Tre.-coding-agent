@@ -229,7 +229,7 @@ export interface PolicyRevisionInput {
 
 export type PolicyPublishResult =
   | { status: "published"; record: PolicyRevisionRecord }
-  | { status: "refused"; code: "duplicate-revision" | "regressed-revision" | "invalid-policy" | "canonicalizer-mismatch"; detail: string };
+  | { status: "refused"; code: "duplicate-revision" | "regressed-revision" | "invalid-policy" | "canonicalizer-mismatch" | "door-fault"; detail: string };
 
 /**
  * Publish a policy revision (§14.12.3): validate -> canonical bytes ->
@@ -263,12 +263,36 @@ export function publishPolicyRevision(
       !Number.isSafeInteger(input.ts) || input.ts < 0) {
     return { status: "refused", code: "invalid-policy", detail: "envelope id/episodeId must be non-blank strings, ts a non-negative safe integer" };
   }
-  for (const prior of deps.existingRevisions()) {
-    if (prior.revision === input.revision) {
+  // U6: the standing-revision door is read ONCE into an own-data
+  // snapshot inside a try — a throwing/hostile door refuses as
+  // door-fault (never a raw throw, never a silent empty read that
+  // would publish over a standing revision). The door contract is
+  // FRESHNESS: existingRevisions must reflect the log tip at publish
+  // time under the S5 writer lock; a stale door is a caller bug the
+  // resolver still catches (duplicate prefix = malformed), but the
+  // producer refuses first whenever it can see the conflict.
+  let priorRevs: number[];
+  try {
+    const raw = deps.existingRevisions() as unknown;
+    if (!Array.isArray(raw)) return { status: "refused", code: "door-fault", detail: "existingRevisions() did not return an array" };
+    priorRevs = [];
+    for (const prior of raw as unknown[]) {
+      if (prior === null || typeof prior !== "object") return { status: "refused", code: "door-fault", detail: "existingRevisions() returned a non-record entry" };
+      const d = Object.getOwnPropertyDescriptor(prior as object, "revision");
+      if (d === undefined || !("value" in d) || typeof d.value !== "number" || !Number.isSafeInteger(d.value)) {
+        return { status: "refused", code: "door-fault", detail: "existing revision record malformed (revision not own-data safe integer)" };
+      }
+      priorRevs.push(d.value as number);
+    }
+  } catch (e) {
+    return { status: "refused", code: "door-fault", detail: `existingRevisions() threw: ${e instanceof Error ? e.message.slice(0, 80) : "non-Error"}` };
+  }
+  for (const priorRev of priorRevs) {
+    if (priorRev === input.revision) {
       return { status: "refused", code: "duplicate-revision", detail: `revision ${input.revision} already stands` };
     }
-    if (prior.revision > input.revision) {
-      return { status: "refused", code: "regressed-revision", detail: `revision ${input.revision} <= standing ${prior.revision}` };
+    if (priorRev > input.revision) {
+      return { status: "refused", code: "regressed-revision", detail: `revision ${input.revision} <= standing ${priorRev}` };
     }
   }
   let bytes: Buffer; let digestHex: string;

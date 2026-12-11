@@ -373,6 +373,22 @@ test("g31-u4: closed policy shape — extra/circular keys refuse; hostile paths 
   assert.equal(validateConvergencePolicy(POLICY).ok, true, "healthy policy still validates");
 });
 
+test("g31-u6: hostile standing-revision door refuses as door-fault (never raw throw, never silent-empty)", () => {
+  const h = harness();
+  try {
+    const throwing = { appendRevision: (r: PolicyRevisionRecord) => { h.records.push(r); }, existingRevisions: (): PolicyRevisionRecord[] => { throw new Error("log gone"); } };
+    const r1 = publishPolicyRevision(throwing, h.dir, POLICY, { id: mintUlid(), ts: 1, episodeId: "ep-1", authority: "tty:x", revision: 1 });
+    assert.equal(r1.status, "refused"); if (r1.status === "refused") assert.equal(r1.code, "door-fault");
+    const nonArray = { appendRevision: (r: PolicyRevisionRecord) => { h.records.push(r); }, existingRevisions: () => 42 as unknown as PolicyRevisionRecord[] };
+    const r2 = publishPolicyRevision(nonArray, h.dir, POLICY, { id: mintUlid(), ts: 1, episodeId: "ep-1", authority: "tty:x", revision: 1 });
+    assert.equal(r2.status, "refused"); if (r2.status === "refused") assert.equal(r2.code, "door-fault");
+    const nullElem = { appendRevision: (r: PolicyRevisionRecord) => { h.records.push(r); }, existingRevisions: () => [null] as unknown as PolicyRevisionRecord[] };
+    const r3 = publishPolicyRevision(nullElem, h.dir, POLICY, { id: mintUlid(), ts: 1, episodeId: "ep-1", authority: "tty:x", revision: 1 });
+    assert.equal(r3.status, "refused"); if (r3.status === "refused") assert.equal(r3.code, "door-fault");
+    assert.equal(h.records.length, 0, "door-fault publishes nothing");
+  } finally { h.cleanup(); }
+});
+
 test("g31-u3: hostile evidence (throwing getter/evidenceOf, padded/control identity) refuses, never throws", () => {
   const list = ["docs/c.md"];
   const good = (p: string): PathIdentityEvidence => p === "docs/c.md" ? EV("i1", D_CONTRACT) : EV("i9", D_CODE);
