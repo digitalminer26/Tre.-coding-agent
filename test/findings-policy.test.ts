@@ -354,6 +354,17 @@ test("g31-u2: non-integer/NaN atIndex + duplicate/regressed prefixes refuse (mal
   } finally { h.cleanup(); }
 });
 
+test("g31-u4: closed policy shape — extra/circular keys refuse; hostile paths array refuses", () => {
+  assert.equal(validateConvergencePolicy({ ...POLICY, evilExtra: 1 }).ok, false);
+  const circ: Record<string, unknown> = { ...POLICY }; circ.self = circ;
+  assert.equal(validateConvergencePolicy(circ).ok, false, "circular self-key is an extra key — refused, never silently dropped");
+  const getterPaths = { ...POLICY, contractTextPaths: ["docs/a.md"] };
+  const arr: unknown[] = ["docs/a.md"];
+  Object.defineProperty(arr, "0", { enumerable: true, get: () => "docs/a.md" });
+  assert.equal(validateConvergencePolicy({ ...getterPaths, contractTextPaths: arr }).ok, false, "accessor element refuses");
+  assert.equal(validateConvergencePolicy(POLICY).ok, true, "healthy policy still validates");
+});
+
 test("g31-u3: hostile evidence (throwing getter/evidenceOf, padded/control identity) refuses, never throws", () => {
   const list = ["docs/c.md"];
   const good = (p: string): PathIdentityEvidence => p === "docs/c.md" ? EV("i1", D_CONTRACT) : EV("i9", D_CODE);

@@ -81,6 +81,13 @@ export function validateConvergencePolicy(p: unknown): { ok: true; policy: Conve
       q.families = famSnap;
     }
   } catch { return { ok: false, fails: ["policy-shape"] }; }
+  // U4 CLOSED SHAPE: exactly the six ConvergencePolicy members —
+  // an extra own key (incl. a circular self-key) refuses; the
+  // snapshot above would otherwise silently DROP it and publish a
+  // policy the caller never described.
+  const POLICY_KEYS = ["cleanRoundsRequired", "cleanRoundsRequiredProseContract", "minDistinctAuditorFamilies", "families", "contractTextPaths", "opinionBlockers"];
+  for (const k of Object.keys(q)) if (!POLICY_KEYS.includes(k)) fails.push(`extra-key:${k}`);
+  for (const k of POLICY_KEYS) if (!Object.hasOwn(q, k)) fails.push(`missing-key:${k}`);
   const posInt = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 1;
   if (!posInt(q.cleanRoundsRequired)) fails.push("cleanRoundsRequired");
   if (!posInt(q.cleanRoundsRequiredProseContract)) fails.push("cleanRoundsRequiredProseContract");
@@ -98,9 +105,20 @@ export function validateConvergencePolicy(p: unknown): { ok: true; policy: Conve
     }
   }
   const paths = q.contractTextPaths;
-  if (!Array.isArray(paths) || paths.length === 0 || paths.some((x) => typeof x !== "string" || normalizeContractPath(x) === null)) {
-    fails.push("contractTextPaths");
-  }
+  // U4: a hostile array (proxy/accessor elements) refuses — elements
+  // are read as own-data indices only; length must be a plain count.
+  let pathsOk = true; let pathsSnap: string[] = [];
+  try {
+    if (!Array.isArray(paths) || paths.length === 0) pathsOk = false;
+    else {
+      for (let i = 0; i < paths.length; i++) {
+        const d = Object.getOwnPropertyDescriptor(paths, String(i));
+        if (d === undefined || !d.enumerable || !("value" in d) || typeof d.value !== "string" || normalizeContractPath(d.value) === null) { pathsOk = false; break; }
+        pathsSnap.push(d.value as string);
+      }
+    }
+  } catch { pathsOk = false; }
+  if (!pathsOk) fails.push("contractTextPaths");
   if (q.opinionBlockers !== "owner-only") fails.push("opinionBlockers");
   if (fails.length > 0) return { ok: false, fails };
   return {
@@ -110,7 +128,7 @@ export function validateConvergencePolicy(p: unknown): { ok: true; policy: Conve
       cleanRoundsRequiredProseContract: q.cleanRoundsRequiredProseContract as number,
       minDistinctAuditorFamilies: q.minDistinctAuditorFamilies as number,
       families: { ...(fam as Record<string, string>) },
-      contractTextPaths: [...(paths as string[])],
+      contractTextPaths: pathsSnap,
       opinionBlockers: "owner-only",
     },
   };
