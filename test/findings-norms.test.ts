@@ -1770,3 +1770,26 @@ test("g2-audit S1: whitespace submissionId refused; null-digest prior refuses de
     assert.equal(out.status, "submission-conflict", "unprovable identity refuses dedup fail-closed");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("g2-audit S2: divergent pre-seeded blob refuses receipt (corruption, never overwritten)", async () => {
+  const { captureSubmission, produceReceipt, submissionBlobPath } = await import("../src/findings/receipts.js");
+  const { mkdirSync: mk2, writeFileSync: wf2 } = await import("node:fs");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g2s2-"));
+  try {
+    const bytes = Buffer.from('{"submission":"hello"}', "utf8");
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    mk2(path.join(dir, "submissions"), { recursive: true });
+    wf2(submissionBlobPath(dir, digest), Buffer.from("DIVERGENT", "utf8"));
+    const receipts: import("../src/findings/records.js").SubmissionReceiptRecord[] = [];
+    const deps = {
+      appendReceipt: (r: import("../src/findings/records.js").SubmissionReceiptRecord) => { receipts.push(r); },
+      existingFramed: () => receipts.filter((r) => r.submissionId !== null),
+      takenIds: () => new Set(receipts.map((r) => r.id)),
+    };
+    assert.throws(
+      () => produceReceipt(deps, dir, { episodeId: "ep-1", assignmentId: "a1", submissionId: "s1", capture: captureSubmission(bytes), now: 1 }),
+      /divergent bytes/,
+    );
+    assert.equal(receipts.length, 0, "no receipt appended on blob corruption");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
