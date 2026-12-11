@@ -1,3 +1,11 @@
+## 2026-12-10 — G3-0 audit T1 (freshness-first, clean)
+
+Fresh classes: stream buffer mutation/pooling (capture copies at
+yield — pinned), concurrent dedup, out-of-order ledger joins,
+chunking invariance, corrupt-history duplicate identity (fail-closed
+conflict). All correct. Severity within G3-0 scope remains
+0 BLOCKER / 0 MAJOR / 0 open MINOR.
+
 ## 2026-12-10 — G3-0 self-audits S1-S5 (5 cycles, self-run, fresh classes)
 
 S1 (capture/dedup/conflict): whitespace submissionId — fixed + pinned.

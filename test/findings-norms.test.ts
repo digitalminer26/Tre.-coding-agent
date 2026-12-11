@@ -1872,3 +1872,17 @@ test("g2-audit S5: non-Uint8Array stream chunks classify transport-read-error, n
   assert.equal(c.klass, "framed");
   assert.equal(c.captured.toString("utf8"), "{}");
 });
+
+test("g2-audit T1: stream capture copies at yield (producer mutation cannot rewrite history)", async () => {
+  const { captureSubmissionStream } = await import("../src/findings/receipts.js");
+  async function* gen() {
+    const b = Buffer.alloc(4);
+    b.write("AAAA");
+    yield b;
+    b.write("BBBB");
+    yield b;
+  }
+  const cap = await captureSubmissionStream(gen());
+  assert.equal(cap.captured.toString("utf8"), "AAAABBBB");
+  assert.equal(cap.klass, "framed");
+});
