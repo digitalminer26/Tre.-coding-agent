@@ -334,3 +334,22 @@ test("g31-u1: resolve refuses symlinked blob as digest-mismatch (integrity), not
     assert.equal(r.status, "digest-mismatch", "symlink blob is integrity fault form, never silently resolved");
   } finally { h.cleanup(); }
 });
+
+test("g31-u2: non-integer/NaN atIndex + duplicate/regressed prefixes refuse (malformed history)", () => {
+  const h = harness();
+  try {
+    assert.equal(pub(h, 2).status, "published");
+    assert.equal(pub(h, 5).status, "published");
+    assert.notEqual(resolvePolicyAt(h.dir, h.records, { atIndex: 1.5 }).status, "resolved");
+    assert.notEqual(resolvePolicyAt(h.dir, h.records, { atIndex: NaN }).status, "resolved");
+    assert.notEqual(resolvePolicyAt(h.dir, h.records, { atIndex: -1 }).status, "resolved");
+    assert.equal(resolvePolicyAt(h.dir, h.records, { revision: 2.5 }).status, "missing-revision");
+    const dup = [h.records[0]!, { ...h.records[1]!, revision: 2 }];
+    assert.equal(resolvePolicyAt(h.dir, dup, { revision: 2 }).status, "digest-mismatch", "duplicate revision in prefix is malformed");
+    const swapped = [h.records[1]!, h.records[0]!];
+    assert.equal(resolvePolicyAt(h.dir, swapped).status, "digest-mismatch", "regressed sequence is malformed");
+    // healthy prefixes still resolve
+    assert.equal(resolvePolicyAt(h.dir, h.records).status, "resolved");
+    assert.equal(resolvePolicyAt(h.dir, h.records, { atIndex: 1 }).status, "resolved");
+  } finally { h.cleanup(); }
+});

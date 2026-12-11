@@ -309,7 +309,10 @@ export function resolveBoundaryPolicy(
 ): PolicyResolution {
   const byRev = resolvePolicyAt(episodeRoot, revisions, { atIndex: opts.atIndex, revision: cited.revision });
   if (byRev.status !== "resolved") return byRev;
-  const scoped = revisions.slice(0, opts.atIndex === undefined ? revisions.length : Math.max(0, Math.min(opts.atIndex, revisions.length)));
+  if (opts.atIndex !== undefined && (!Number.isSafeInteger(opts.atIndex) || opts.atIndex < 0)) {
+    return { status: "digest-mismatch", detail: `atIndex must be a non-negative safe integer, got ${String(opts.atIndex)}` };
+  }
+  const scoped = revisions.slice(0, opts.atIndex === undefined ? revisions.length : Math.min(opts.atIndex, revisions.length));
   const rec = scoped.find((r) => r.revision === cited.revision);
   if (rec === undefined) return { status: "missing-revision", detail: `no policy-revision ${cited.revision} in prefix` };
   const citedHex = cited.digest.startsWith("sha256:") ? cited.digest.slice(7) : cited.digest;
@@ -325,8 +328,34 @@ export function resolvePolicyAt(
   revisions: readonly PolicyRevisionRecord[],
   opts: { atIndex?: number; revision?: number } = {},
 ): PolicyResolution {
-  const upto = opts.atIndex === undefined ? revisions.length : Math.max(0, Math.min(opts.atIndex, revisions.length));
+  // U2: a non-integer/NaN/negative atIndex is a caller bug — fail
+  // closed explicitly instead of slice-coercing to a wrong prefix.
+  if (opts.atIndex !== undefined && (!Number.isSafeInteger(opts.atIndex) || opts.atIndex < 0)) {
+    return { status: "digest-mismatch", detail: `atIndex must be a non-negative safe integer, got ${String(opts.atIndex)}` };
+  }
+  if (opts.revision !== undefined && (!Number.isSafeInteger(opts.revision) || opts.revision < 1)) {
+    return { status: "missing-revision", detail: `revision must be a positive safe integer, got ${String(opts.revision)}` };
+  }
+  const upto = opts.atIndex === undefined ? revisions.length : Math.min(opts.atIndex, revisions.length);
   const scoped = revisions.slice(0, upto);
+  // U2 CONTRACT (§14.12.3: "revision numbers are strictly increasing
+  // per episode (a duplicate or regressed revision => malformed,
+  // refused)"): a prefix violating monotonicity is malformed history
+  // — refuse in the digest-mismatch (history-fault) form rather than
+  // silently selecting first/last. Read via own-data only; a hostile
+  // revision field makes the whole prefix malformed (fail closed).
+  {
+    let prev = 0;
+    for (const r of scoped) {
+      let rev: unknown;
+      try { const d = Object.getOwnPropertyDescriptor(r as object, "revision"); rev = d !== undefined && "value" in d ? d.value : undefined; }
+      catch { rev = undefined; }
+      if (typeof rev !== "number" || !Number.isSafeInteger(rev) || rev < 1 || rev <= prev) {
+        return { status: "digest-mismatch", detail: `policy-revision sequence not strictly increasing in prefix (at revision ${String(rev)}) — malformed, refused` };
+      }
+      prev = rev;
+    }
+  }
   let chosen: PolicyRevisionRecord | undefined;
   if (opts.revision !== undefined) {
     chosen = scoped.find((r) => r.revision === opts.revision);
