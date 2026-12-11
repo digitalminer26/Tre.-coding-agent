@@ -10,7 +10,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
-  chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync,
+  chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, utimesSync,
   rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -208,6 +208,42 @@ test("g34-recovery: missing pre-acceptance abandonable; post-acceptance integrit
     assert.equal(rec.reason, "snapshot-missing-at-recovery");
     assert.equal(rec.manifestRecordId, "M1");
     assert.equal(rec.detectedAt, 7);
+  } finally { ws.cleanup(); }
+});
+
+test("g34-r1: malformed lock handle (null/number/no-release) refuses BEFORE resolution — exclusion unproven", () => {
+  const ws = workspace({ "src/code.ts": "code\n", "docs/11.md": "contract\n" });
+  try {
+    for (const ret of [null, 42, {}, { release: 5 }]) {
+      const { deps: d, appended } = deps(ws, { lock: { acquire: () => ret as never } });
+      const r = openManifest(req(ws), d);
+      assert.equal(r.status, "refused", `handle ${JSON.stringify(ret)} refuses`);
+      assert.equal(appended.length, 0);
+    }
+  } finally { ws.cleanup(); }
+});
+
+test("g34-r2: same-size mutation with restored mtime still refuses (ctime catches it); snapshot reuse is digest-bound", () => {
+  const ws = workspace({ "src/code.ts": "v1-bytes\n", "docs/11.md": "contract\n" });
+  try {
+    const tp = path.join(ws.root, "src/code.ts");
+    const st0 = statSync(tp);
+    const before = { atime: st0.atime, mtime: st0.mtime };
+    let mutated = false;
+    const evil: AclProbe = {
+      principalsWithModifyAuthority: (p) => {
+        if (!mutated && p.endsWith("code.ts")) {
+          mutated = true;
+          writeFileSync(tp, "v2-bytes\n");
+          utimesSync(tp, before.atime, before.mtime);
+        }
+        return [];
+      },
+    };
+    const { deps: d, appended } = deps(ws, { aclProbe: evil });
+    const r = openManifest(req(ws), d);
+    assert.equal(r.status, "refused", "ctime change refuses even with mtime restored");
+    assert.equal(appended.length, 0);
   } finally { ws.cleanup(); }
 });
 

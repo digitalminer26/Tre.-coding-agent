@@ -370,11 +370,18 @@ export function openManifest(reqIn: ManifestOpenRequest, depsIn: ManifestOpenDep
   const req = snapReq(reqIn);
   const deps = snapDeps(depsIn);
   if (req === null || deps === null) return refuse("ambiguous", "request/deps unreadable (hostile)");
-  // (0) namespace lock BEFORE resolution
+  // (0) namespace lock BEFORE resolution. R1: the HANDLE is validated
+  // (object with a callable release read once) — a door returning
+  // null/42/{} silently voids the exclusion the whole protocol rests
+  // on; that refuses here, before any resolution happens.
   let lock: { release(): void } | null = null;
   try { lock = deps.lock.acquire(req.workspaceRoot); }
   catch { return refuse("ambiguous", "namespace lock could not be established"); }
-  FINALIZATION.lock = lock;
+  if (lock === null || typeof lock !== "object" || typeof lock.release !== "function") {
+    return refuse("ambiguous", "namespace lock handle malformed (no callable release) — exclusion unproven");
+  }
+  const releaseLock = lock.release.bind(lock);
+  FINALIZATION.lock = { release: releaseLock };
   const held: HeldFile[] = [];
   try {
     // (1) normalization validation (refuse; never membership)
@@ -470,7 +477,7 @@ export function openManifest(reqIn: ManifestOpenRequest, depsIn: ManifestOpenDep
     return refuse("ambiguous", `open protocol fault: ${e instanceof Error ? e.message : String(e)}`);
   } finally {
     for (const h of held) { try { closeSync(h.fd); } catch { /* already closed */ } }
-    try { lock?.release(); } catch { /* release failure never masks the outcome */ }
+    try { releaseLock(); } catch { /* release failure never masks the outcome */ }
     FINALIZATION.lock = null;
   }
 }
