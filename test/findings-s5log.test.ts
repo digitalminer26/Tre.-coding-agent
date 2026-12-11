@@ -1993,3 +1993,15 @@ test("bounded read: aggregate includes the complete tail (wiring audit A2)", asy
   assert.ok(threw instanceof S5LogOverCapError, `expected S5LogOverCapError, got ${String(threw)}`);
   assert.match((threw as Error).message, /aggregate|per-record bound/);
 });
+
+test("bounded read: unspecified record cap clamps to aggregate (wiring audit A3-F1)", async () => {
+  const p = await freshLogPath("bounded-clamp");
+  // Only the aggregate is set (below the 1 MiB record default):
+  // construction must succeed with the record cap clamped to it,
+  // and an over-aggregate log still refuses.
+  const log = new S5Log<Rec>({ path: p, maxCompleteBytes: 100 });
+  log.append({ id: "a", kind: "k" });
+  assert.deepEqual(log.replay().records.map((x) => x.id), ["a"]);
+  // Explicit inconsistent pair still refuses.
+  assert.throws(() => new S5Log<Rec>({ path: p, maxCompleteBytes: 100, maxRecordBytes: 101 }), TypeError);
+});

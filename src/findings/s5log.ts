@@ -1789,7 +1789,12 @@ export class S5Log<T extends { id: string }> {
     // a non-finite or non-positive cap must never silently widen
     // into "unbounded".
     const maxCompleteBytes = options.maxCompleteBytes ?? S5_MAX_COMPLETE_BYTES;
-    const maxRecordBytes = options.maxRecordBytes ?? S5_MAX_RECORD_BYTES;
+    // An UNSPECIFIED record cap defaults to min(island default,
+    // aggregate): a single record can never exceed the aggregate
+    // region anyway, so clamping the default is semantics-
+    // preserving. An EXPLICIT pair with record > aggregate still
+    // refuses below (caller inconsistency, fail closed).
+    const maxRecordBytes = options.maxRecordBytes ?? Math.min(S5_MAX_RECORD_BYTES, maxCompleteBytes);
     if (typeof maxCompleteBytes !== "number" || !Number.isSafeInteger(maxCompleteBytes) || maxCompleteBytes < 1) {
       throw new TypeError("S5Log: maxCompleteBytes must be a positive safe integer");
     }
