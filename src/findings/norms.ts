@@ -1353,6 +1353,9 @@ export function applyNormRatificationAnswer(
   if (current.normId !== a.normId || current.revision !== a.expectedRevision) {
     return { status: "voided", reason: "CAS moved between parse and apply" };
   }
+  if (current.state === "rejected" || current.state === "superseded") {
+    return { status: "voided", reason: `norm is ${current.state} (terminal) — no transition applies` };
+  }
   if (a.choice === "revise") {
     return {
       status: "reissue",

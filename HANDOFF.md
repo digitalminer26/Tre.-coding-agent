@@ -1,3 +1,20 @@
+## 2026-12-10 — G2 increment-5 audits H1-H5 (5 cycles, freshness-first)
+
+H1 (forgery/CAS races): duplicate-key answers accepted — fixed
+(dup-key refusal) + pinned.
+H2 (evidence bounds/dedup): clean + boundary pin.
+H3 (hostile carriers): candidate predicate threw on getters —
+fixed (totality) + pinned.
+H4 (cross-increment): full blocker lifecycle clean; two-step id
+binding pinned.
+H5 (remainder): apply drafted transitions for terminal norms —
+MINOR fixed (terminal voiding) + pinned; sweep 515/515 clean.
+Severity within increment-5 scope: 0 BLOCKER / 0 MAJOR / 0 open
+MINOR. G2 normative surface is now complete (increments 1-5);
+remaining G2 work is production wiring only.
+**NEXT:** production-wiring increment scoping (supervisor doors +
+host gate caller + prompt headers), then G3.
+
 ## 2026-12-10 — G2 increment 5: P13 norm-ratification blocker
 
 - Channel: `norm-ratification` additive blocker kind + default

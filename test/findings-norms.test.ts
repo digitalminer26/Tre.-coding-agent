@@ -1503,3 +1503,18 @@ test("g2-audit H4: blocker lifecycle — raise mints the id answers CAS against 
   const applied = applyNormRatificationAnswer(right, folded.norms.get("N-1")!);
   assert.equal(applied.status, "transition");
 });
+
+test("g2-audit H5: apply voids on terminal norms (rejected/superseded)", async () => {
+  const { parseNormRatificationAnswer, applyNormRatificationAnswer } = await import("../src/findings/norms.js");
+  const req = { blockerId: "esc-0123456789abcdef", normId: "N-1", expectedRevision: 1, options: ["ratify", "reject", "revise"] as const };
+  const folded = foldNorms([created("N-1")]);
+  assert.equal(folded.ok, true);
+  if (!folded.ok) return;
+  const cur = folded.norms.get("N-1")!;
+  const parsed = parseNormRatificationAnswer(
+    JSON.stringify({ blockerId: req.blockerId, choice: "reject", normId: "N-1", expectedRevision: 1 }), req);
+  assert.equal(parsed.status, "ok");
+  assert.equal(applyNormRatificationAnswer(parsed, { ...cur, state: "rejected" }).status, "voided");
+  assert.equal(applyNormRatificationAnswer(parsed, { ...cur, state: "superseded" }).status, "voided");
+  assert.equal(applyNormRatificationAnswer(parsed, cur).status, "transition");
+});
