@@ -6,7 +6,35 @@
 
 The raw input limit is a policy separate from the 1 MiB canonical-output limit: whitespace or JSON escape spellings can make an otherwise canonicalizable document exceed the input limit. `canonicalize(string)` retains its original contract and is not a substitute for a bounded byte-stream intake.
 
-As of this change, no production caller of `src/partition/escapes.ts` or `src/partition/canon.ts` was found outside `src/partition`; the byte intake is **not wired to a production ledger or transport**. Future integration must connect the boundary before parsing or constructing untrusted records, and apply its limit per record as well as aggregate/rate limits. Do not claim existing ingress is protected by this helper until that integration is made and tested.
+**Production wiring (2026-12-10, G5 follow-on step 1):** the bounded
+intake is now wired into the S5 ledger read path
+(`src/findings/s5log.ts:readState`, the `readState`/`buildPrefix`
+transport every `S5Log` pass reads through). Each pass enforces, in
+order: (1) an **aggregate cap** on the complete (newline-terminated)
+region (`S5LogOptions.maxCompleteBytes`, default 64 MiB) — refused
+whole with `S5LogOverCapError` before any line is parsed; (2) a
+**per-record raw cap** (`maxRecordBytes`, default 1 MiB, never above
+the island ceiling) checked on raw line bytes before transport
+validation; (3) every transport-valid line's raw bytes pass through
+`PartitionIngress.ingestSyncChunks` (the same bounded door as the
+async intake) before `lineIsValid`/`JSON.parse` downstream — so no
+untrusted record reaches the value tree un-bounded. The stored
+line TEXT is preserved byte-for-byte (the intake's canonical output
+is discarded): rewriting writer bytes would forge NDR-r divergences
+against JSON.stringify-serialized redeliveries. Transport-
+invalid lines (blank/BOM/CR/non-object) deliberately stay on their
+raw text so the established V-g4 corrupt-line diagnostics are
+unchanged; a transport-valid line outside the canonical domain
+stays raw for the same reason (NDR-r owns that verdict on original
+bytes). Invalid cap options fail closed at construction. What this
+does NOT do: bound the initial whole-file `readFileSync` allocation
+(inherent to this transport — a streaming transport would inherit
+the same refusal points), or bound the unterminated tail beyond the
+existing tail classification. PTA-1's importer tripwire
+(`test/partition-boundary.test.ts`) covers the new
+findings→partition edge: `src/findings/` remains an accountable
+importer, exercised by the bounded-read tests in
+`test/findings-s5log.test.ts`.
 
 ## PTA-1 — Partition input trust statement (owner decision 2026-11-30, cycle-22 round-6)
 

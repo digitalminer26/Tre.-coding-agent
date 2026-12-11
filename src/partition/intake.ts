@@ -305,12 +305,18 @@ export interface PartitionIngressOptions {
   readonly maxConcurrent?: number;
   readonly deadlineMs?: number;
   readonly now?: () => number;
+  /** Per-record RAW input cap in bytes (tightens, never widens, the
+   *  1 MiB island ceiling). Default PARTITION_MAX_INPUT_BYTES. A
+   *  record whose raw bytes exceed this refuses over-cap before
+   *  any decoding. Must be a positive safe integer. */
+  readonly maxRecordBytes?: number;
 }
 
 export class PartitionIngress {
   readonly #maxConcurrent: number;
   readonly #deadlineMs: number;
   readonly #now: () => number;
+  readonly #maxRecordBytes: number;
   #inFlight = 0;
   #totalBytes = 0;
 
@@ -322,15 +328,16 @@ export class PartitionIngress {
     if (optionsIn === null || typeof optionsIn !== "object") {
       throw new TypeError("partition ingress: options must be an object");
     }
-    let maxConcurrentV: unknown; let deadlineMsV: unknown; let nowV: unknown;
+    let maxConcurrentV: unknown; let deadlineMsV: unknown; let nowV: unknown; let maxRecordBytesV: unknown;
     let unknownKey: string | null = null;
     try {
       maxConcurrentV = (optionsIn as Record<string, unknown>)["maxConcurrent"];
       deadlineMsV = (optionsIn as Record<string, unknown>)["deadlineMs"];
       nowV = (optionsIn as Record<string, unknown>)["now"];
+      maxRecordBytesV = (optionsIn as Record<string, unknown>)["maxRecordBytes"];
       for (const k of Reflect.ownKeys(optionsIn)) {
         if (typeof k !== "string") { unknownKey = String(k); break; }
-        if (k !== "maxConcurrent" && k !== "deadlineMs" && k !== "now") { unknownKey = k; break; }
+        if (k !== "maxConcurrent" && k !== "deadlineMs" && k !== "now" && k !== "maxRecordBytes") { unknownKey = k; break; }
       }
     } catch {
       // DA-4: provenance by construction — the guarded region throws
@@ -350,6 +357,11 @@ export class PartitionIngress {
     if (typeof deadlineMs !== "number" || !Number.isFinite(deadlineMs) || deadlineMs <= 0) {
       throw new TypeError("partition ingress: deadlineMs must be a positive number");
     }
+    const maxRecordBytes: unknown = maxRecordBytesV === undefined ? PARTITION_MAX_INPUT_BYTES : maxRecordBytesV;
+    if (typeof maxRecordBytes !== "number" || !Number.isSafeInteger(maxRecordBytes) || maxRecordBytes < 1 || maxRecordBytes > PARTITION_MAX_INPUT_BYTES) {
+      throw new TypeError("partition ingress: maxRecordBytes must be a positive safe integer (<= the 1 MiB island ceiling)");
+    }
+    this.#maxRecordBytes = maxRecordBytes;
     // SA-10: setTimeout overflows above 2^31-1ms (fires ~1ms and
     // warns) — clamp the effective deadline to the safe range.
     this.#deadlineMs = Math.min(deadlineMs, 2_147_483_647);
@@ -368,9 +380,49 @@ export class PartitionIngress {
     return this.#totalBytes;
   }
 
+  /** Per-record raw cap in force (bytes). */
+  get maxRecordBytes(): number {
+    return this.#maxRecordBytes;
+  }
+
   /** Records currently in flight (diagnostics/tests). */
   get inFlight(): number {
     return this.#inFlight;
+  }
+
+  /**
+   * Synchronous bounded ingest for callers that already hold the
+   * record's raw bytes in memory (the S5 ledger read path). The
+   * raw cap is enforced BEFORE decoding; deadline/concurrency
+   * accounting does not apply (bytes are already resident — the
+   * async door remains the boundary for streamed producers).
+   * Throws CanonError("over-cap") past the cap, CanonError
+   * ("malformed") on invalid UTF-8, and otherwise returns the
+   * canonical form via the same canonicalize door.
+   */
+  ingestSyncChunks(chunks: readonly Uint8Array[]): string {
+    let total = 0;
+    const parts: Buffer[] = [];
+    for (const chunk of chunks) {
+      const screened = screenChunk(chunk);
+      if (!screened.ok) {
+        throw new CanonError("malformed", "partition ingress: chunk is not a real byte view");
+      }
+      total += screened.length;
+      if (total > this.#maxRecordBytes) {
+        throw new CanonError("over-cap", "partition ingress: record exceeds the raw byte limit");
+      }
+      parts.push(Buffer.from(screened.buffer, screened.offset, screened.length));
+    }
+    let source: string;
+    try {
+      source = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(parts, total));
+    } catch {
+      throw new CanonError("malformed", "partition ingress: record is not valid UTF-8");
+    }
+    const out = canonicalize(source);
+    this.#totalBytes += Buffer.byteLength(out, "utf8");
+    return out;
   }
 
   async ingest(chunks: AsyncIterable<Uint8Array>): Promise<string> {

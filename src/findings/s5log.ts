@@ -328,10 +328,40 @@ import {
 import { createHash, randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 import { TextDecoder } from "node:util";
+import { PartitionIngress } from "../partition/intake.js";
+import { CanonError } from "../partition/canon.js";
 
 /* ------------------------------------------------------------------ *
  * Options & errors                                                    *
  * ------------------------------------------------------------------ */
+
+/** Per-record raw-input cap for the bounded read path (docs/22):
+ * one ledger line's raw bytes (terminator excluded) may not exceed
+ * the partition intake cap (1 MiB). A complete region longer than
+ * the aggregate cap is refused before parsing (see readState). */
+export const S5_MAX_RECORD_BYTES = 1024 * 1024;
+
+/** Aggregate complete-region cap for one readState pass (docs/22
+ * aggregate limit): the terminated region is refused whole when it
+ * exceeds this bound, instead of materializing an unbounded file
+ * into memory. Default: 64 records at the per-record cap. */
+export const S5_MAX_COMPLETE_BYTES = 64 * S5_MAX_RECORD_BYTES;
+
+/** Refusal raised when the bounded read path in readState refuses
+ * the log bytes (per-record or aggregate cap). Callers keying on
+ * S5LogCorruptionError for corrupt content keep that throw for
+ * validation failures; an over-cap read is a resource refusal,
+ * not corruption, and is typed separately so it is never mistaken
+ * for one. */
+export class S5LogOverCapError extends Error {
+  readonly path: string;
+  readonly code: "over-cap" = "over-cap";
+  constructor(path: string, detail: string) {
+    super(`${path}: ${detail}`);
+    this.name = "S5LogOverCapError";
+    this.path = path;
+  }
+}
 
 /** Labeled fsync sink (test seam; see the `sync` option). */
 export type SyncFn = (fd: number, label: S5SyncLabel) => void;
@@ -363,6 +393,16 @@ export interface S5LogOptions {
    *  class) or count calls (V-g13 one-fsync-per-pass). Production
    *  code never passes this. */
   readonly sync?: SyncFn;
+  /** Bounded read path (docs/22): aggregate cap on the complete
+   *  (newline-terminated) region one readState pass will
+   *  materialize, in raw bytes (default S5_MAX_COMPLETE_BYTES).
+   *  Exceeding it refuses the pass with S5LogOverCapError before
+   *  any parsing. Must be a positive safe integer. */
+  readonly maxCompleteBytes?: number;
+  /** Per-record raw-input cap applied through PartitionIngress to
+   *  each complete-region line (default S5_MAX_RECORD_BYTES). Must
+   *  be a positive safe integer not exceeding maxCompleteBytes. */
+  readonly maxRecordBytes?: number;
 }
 
 /** The lock is held by a live (or at least fresh) contender. */
@@ -1456,7 +1496,7 @@ interface FileState {
   readonly contentDigest: string | null;
 }
 
-function readState(logPath: string): FileState {
+function readState(logPath: string, maxCompleteBytes: number, ingress: PartitionIngress): FileState {
   const empty: FileState = {
     lines: [],
     completeBytes: 0,
@@ -1493,7 +1533,20 @@ function readState(logPath: string): FileState {
   // read (see FileState.contentDigest).
   const contentDigest = createHash("sha256").update(buf).digest("hex");
   if (buf.length === 0) return { ...empty, identity, contentDigest };
+  // BOUNDED READ (docs/22 wiring): the aggregate cap refuses the
+  // pass on SIZE alone, before any line is materialized into the
+  // caller's value tree. The whole file was already read into
+  // memory by readFileSync above (inherent to this transport);
+  // the cap bounds what the pass then PARSES and hands on, and a
+  // future streaming transport inherits the same refusal points.
   const lastNl = buf.lastIndexOf(0x0a);
+  const completeLen = lastNl < 0 ? 0 : lastNl + 1;
+  if (completeLen > maxCompleteBytes) {
+    throw new S5LogOverCapError(
+      logPath,
+      `complete region is ${completeLen} bytes, exceeding the aggregate bound ${maxCompleteBytes} — pass REFUSED before parsing (docs/22 bounded intake)`,
+    );
+  }
   const complete = lastNl < 0 ? buf.subarray(0, 0) : buf.subarray(0, lastNl + 1);
   const tail = lastNl < 0 ? Buffer.from(buf) : Buffer.from(buf.subarray(lastNl + 1));
   if (complete.length === 0) {
@@ -1525,7 +1578,56 @@ function readState(logPath: string): FileState {
   // Keep empty lines: `a\n\nb\n` → ["a", "", "b"]; the artifact after
   // the trailing newline is dropped, interior blanks survive as
   // validation targets.
-  const lines = completeText.slice(0, -1).split("\n");
+  //
+  // BOUNDED PER-RECORD INTAKE (docs/22 wiring): every complete-region
+  // line's raw bytes pass through the partition island's bounded
+  // ingress (PartitionIngress over canonicalizePartitionInput)
+  // BEFORE lineIsValid/JSON.parse see them. The ingress enforces
+  // the per-record raw cap, a wall-clock deadline, and a
+  // concurrency bound per S5Log instance; its canonical output is
+  // what transport validation then checks. A line the ingress
+  // refuses (over-cap) surfaces as a pass-level S5LogOverCapError,
+  // never as a silently dropped or truncated record.
+  const rawLines = completeText.slice(0, -1).split("\n");
+  const lines: string[] = [];
+  for (const rawLine of rawLines) {
+    const rawBytes = Buffer.from(rawLine, "utf8");
+    if (rawBytes.length > ingress.maxRecordBytes) {
+      throw new S5LogOverCapError(
+        logPath,
+        `record raw input exceeds the per-record bound — pass REFUSED (docs/22 bounded intake)`,
+      );
+    }
+    // Transport-shape lines (empty, BOM-led, CRtrailed, or not
+    // object-with-string-id JSON) are NOT canonicalized: they stay
+    // on the raw text so the existing V-g4 validation below refuses
+    // them as corrupt-line with its established diagnostics. The
+    // bounded intake's job here is ONLY the raw-size bound: every
+    // line's raw bytes pass through ingestSyncChunks (which refuses
+    // over-cap before decoding), but the TEXT handed downstream
+    // stays the original line bytes. Canonicalizing the stored text
+    // would rewrite writer bytes (key order, spacing, NFC) and
+    // forge NDR-r divergences between the stored line and an
+    // incoming redelivery serialized by JSON.stringify — the
+    // transport compares ORIGINAL bytes, so the read path must
+    // preserve them exactly. Lines the canonicalizer refuses
+    // (outside the canonical domain) likewise stay raw for the
+    // same byte-fidelity reason; their verdicts remain V-g4/NDR-r's.
+    if (!lineIsValid(rawLine)) { lines.push(rawLine); continue; }
+    try {
+      ingress.ingestSyncChunks([rawBytes]);
+    } catch (e) {
+      if (e instanceof CanonError && e.code === "over-cap") {
+        throw new S5LogOverCapError(
+          logPath,
+          `record raw input exceeds the per-record bound — pass REFUSED (docs/22 bounded intake)`,
+        );
+      }
+      if (e instanceof CanonError) { lines.push(rawLine); continue; }
+      throw e;
+    }
+    lines.push(rawLine);
+  }
   if (tail.length === 0) {
     return { lines, completeBytes: lastNl + 1, tailKind: "none", tailText: null, tailBytes: 0, tailCorrupt: false, invalidUtf8: false, identity, contentDigest };
   }
@@ -1650,7 +1752,36 @@ export class S5Log<T extends { id: string }> {
   private provenThrough = 0;
   private provenOn: { dev: number; ino: number } | null = null;
 
+  private readonly ingress: PartitionIngress;
+  private readonly maxCompleteBytes: number;
+
   constructor(options: S5LogOptions) {
+    // Bounded-read caps (docs/22): fail closed on invalid values —
+    // a non-finite or non-positive cap must never silently widen
+    // into "unbounded".
+    const maxCompleteBytes = options.maxCompleteBytes ?? S5_MAX_COMPLETE_BYTES;
+    const maxRecordBytes = options.maxRecordBytes ?? S5_MAX_RECORD_BYTES;
+    if (typeof maxCompleteBytes !== "number" || !Number.isSafeInteger(maxCompleteBytes) || maxCompleteBytes < 1) {
+      throw new TypeError("S5Log: maxCompleteBytes must be a positive safe integer");
+    }
+    if (typeof maxRecordBytes !== "number" || !Number.isSafeInteger(maxRecordBytes) || maxRecordBytes < 1) {
+      throw new TypeError("S5Log: maxRecordBytes must be a positive safe integer");
+    }
+    if (maxRecordBytes > maxCompleteBytes) {
+      throw new TypeError("S5Log: maxRecordBytes must not exceed maxCompleteBytes");
+    }
+    this.maxCompleteBytes = maxCompleteBytes;
+    // Per-instance bounded ingress for readState's per-record raw
+    // path (docs/22): concurrency 1 (reads are serialized by the
+    // log claim), a generous real-time deadline (local bytes), and
+    // a per-record raw cap forwarded into the island intake. The
+    // island's own 1 MiB constants remain the hard ceilings; the
+    // options only tighten them for this instance.
+    this.ingress = new PartitionIngress({
+      maxConcurrent: 1,
+      deadlineMs: 30_000,
+      maxRecordBytes,
+    });
     this.opts = {
       path: options.path,
       lockWaitMs: options.lockWaitMs ?? 5000,
@@ -1745,7 +1876,7 @@ export class S5Log<T extends { id: string }> {
   appendUnit(make: (prefix: ReplayResult<T>) => readonly T[]): UnitResult<T> {
     const held = acquireLock(this.opts.path, this.opts, this.opts.sync);
     try {
-      const state = readState(this.opts.path);
+      const state = readState(this.opts.path, this.maxCompleteBytes, this.ingress);
 
       // (c0) VALIDATION WITHOUT MUTATION (V-g4): blank/corrupt
       // mid-file lines and invalid UTF-8 in the complete region
@@ -2069,7 +2200,7 @@ export class S5Log<T extends { id: string }> {
   replay(): ReplayResult<T> {
     const held = acquireLock(this.opts.path, this.opts, this.opts.sync);
     try {
-      const state = readState(this.opts.path);
+      const state = readState(this.opts.path, this.maxCompleteBytes, this.ingress);
       // Cycle-3 fold: a complete region that is not valid UTF-8 has
       // NO line decomposition at all — report it as corruption
       // (throw, matching the pass path) rather than a clean empty

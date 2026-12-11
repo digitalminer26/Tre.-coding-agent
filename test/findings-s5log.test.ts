@@ -39,6 +39,7 @@ import {
   S5LockBusyError,
   S5LockLostError,
   S5LogCorruptionError,
+  S5LogOverCapError,
   S5LogIdentityError,
   S5ReplayIntegrityError,
   classifyRedelivery,
@@ -1909,4 +1910,51 @@ test("c22 F2 contract: legacy regular file at <log>.lock ⇒ deterministic ENOTD
   assert.equal((threw as NodeJS.ErrnoException).code, "ENOTDIR", "deterministic, stable code (c15-F2 plumbing)");
   // The legacy file is NEVER deleted — removal is an operator call.
   assert.ok(existsSync(p + ".lock"), "foreign file preserved");
+});
+
+/* ---- bounded read path (docs/22 wiring: aggregate + per-record caps) ---- */
+
+test("bounded read: aggregate complete-region cap refuses the pass before parsing (docs/22)", async () => {
+  const p = await freshLogPath("bounded-aggregate");
+  const big = { id: "big-" + "x".repeat(2000), kind: "k" };
+  const log = new S5Log<Rec>({ path: p, maxCompleteBytes: 300, maxRecordBytes: 300 });
+  log.append({ id: "a", kind: "k" });
+  // Hand-append a transport-valid line far beyond the aggregate cap
+  // (raw append, bypassing the wrapper's own bounded read on write).
+  const { appendFileSync } = await import("node:fs");
+  appendFileSync(p, JSON.stringify(big) + "\n");
+  let threw: unknown = undefined;
+  try { log.replay(); } catch (e) { threw = e; }
+  assert.ok(threw instanceof S5LogOverCapError, `expected S5LogOverCapError, got ${String(threw)}`);
+  assert.equal((threw as S5LogOverCapError).code, "over-cap");
+});
+
+test("bounded read: per-record raw cap refuses an over-cap record (docs/22)", async () => {
+  const p = await freshLogPath("bounded-record");
+  const { appendFileSync } = await import("node:fs");
+  appendFileSync(p, JSON.stringify({ id: "a", kind: "k" }) + "\n");
+  appendFileSync(p, JSON.stringify({ id: "b-" + "y".repeat(500), kind: "k" }) + "\n");
+  const log = new S5Log<Rec>({ path: p, maxCompleteBytes: 100_000, maxRecordBytes: 128 });
+  let threw: unknown = undefined;
+  try { log.replay(); } catch (e) { threw = e; }
+  assert.ok(threw instanceof S5LogOverCapError, `expected S5LogOverCapError, got ${String(threw)}`);
+});
+
+test("bounded read: invalid caps fail closed at construction (docs/22)", async () => {
+  const p = await freshLogPath("bounded-caps");
+  assert.throws(() => new S5Log<Rec>({ path: p, maxCompleteBytes: 0 }), TypeError);
+  assert.throws(() => new S5Log<Rec>({ path: p, maxCompleteBytes: Number.NaN }), TypeError);
+  assert.throws(() => new S5Log<Rec>({ path: p, maxRecordBytes: -5 }), TypeError);
+  assert.throws(() => new S5Log<Rec>({ path: p, maxCompleteBytes: 100, maxRecordBytes: 101 }), TypeError, "record cap must not exceed aggregate cap");
+  assert.throws(() => new S5Log<Rec>({ path: p, maxRecordBytes: 1024 * 1024 + 1 }), TypeError, "record cap must not exceed the island ceiling");
+});
+
+test("bounded read: within-cap logs replay unchanged (docs/22 wiring is transparent)", async () => {
+  const p = await freshLogPath("bounded-ok");
+  const log = new S5Log<Rec>({ path: p });
+  log.append({ id: "a", kind: "k" });
+  log.append({ id: "b", kind: "k2" });
+  const r = log.replay();
+  assert.deepEqual(r.records.map((x) => x.id), ["a", "b"]);
+  assert.deepEqual(r.corruptLines, []);
 });

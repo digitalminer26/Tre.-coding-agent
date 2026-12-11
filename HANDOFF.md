@@ -1,3 +1,20 @@
+## 2026-12-10 — G5 follow-on step 1: bounded intake wired to S5 ledger read path
+
+Owner selected track 1 (follow-on integration). `readState` now
+enforces the docs/22 delegated limits on the production S5 transport:
+aggregate complete-region cap (default 64 MiB, S5LogOverCapError
+before parsing), per-record raw cap (default/none-above 1 MiB island
+ceiling) checked pre-validation, and transport-valid lines
+canonicalized through PartitionIngress.ingestSyncChunks (new sync
+door; async door unchanged) before JSON.parse downstream. Transport-
+invalid lines stay raw so V-g4 diagnostics are byte-identical;
+invalid cap options fail closed at construction. Limits of the
+wiring (documented in docs/22): whole-file readFileSync allocation
+is inherent to this transport; unterminated tail bounded only by
+existing classification. Tests: 4 bounded-read pins in
+findings-s5log + full s5log/intake/boundary suites green.
+**NEXT:** 5-cycle audit (owner instruction), then reassess.
+
 ## 2026-12-10 — step-9 CLOSE-OUT: dependency-policy acceptance (isolation not claimed)
 
 Close-out recorded per owner direction after cycles 1-7. The gate-entry
