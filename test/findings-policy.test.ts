@@ -271,7 +271,7 @@ test("g31-derive: unavailable/malformed evidence refuses; missing policy refuses
 
 test("g31-derive: normalization failures refuse (target + listed); normalization never classifies", () => {
   const ev = () => EV("i1", D_CONTRACT);
-  for (const bad of ["../evil", "./docs/x.md", "/abs/x.md", "docs//x.md", "docs/x.md/", "docs/./x.md", "docs\\x.md", "", "docs/x.md y"]) {
+  for (const bad of ["../evil", "./docs/x.md", "/abs/x.md", "docs//x.md", "docs/x.md/", "docs/./x.md", "docs\\x.md", "", "docs/x.md\\u0000y"]) {
     assert.equal(deriveRoundKind(bad, ["docs/a.md"], ev).status, "refused", `target ${JSON.stringify(bad)}`);
   }
   const r = deriveRoundKind("docs/a.md", ["../evil.md"], ev);
@@ -407,4 +407,26 @@ test("g31-u3: hostile evidence (throwing getter/evidenceOf, padded/control ident
   const nulId = "i9" + String.fromCharCode(0) + "x";
   const nul = (p: string) => p === "docs/c.md" ? EV("i1", D_CONTRACT) : EV(nulId, D_CODE);
   assert.equal(deriveRoundKind("src/x.ts", list, nul).status, "refused");
+});
+
+test("g31-u7: episode binding (publish door + resolve) and 1MiB blob cap", () => {
+  const h = harness();
+  try {
+    assert.equal(pub(h, 1).status, "published");
+    const depsMixed = {
+      appendRevision: (r: PolicyRevisionRecord) => { h.records.push(r); },
+      existingRevisions: () => [{ ...h.records[0]!, revision: 1, episodeId: "ep-OTHER" }] as unknown as PolicyRevisionRecord[],
+    };
+    const rMixed = publishPolicyRevision(depsMixed, h.dir, POLICY, { id: mintUlid(), ts: 2, episodeId: "ep-1", authority: "tty:x", revision: 2 });
+    assert.equal(rMixed.status, "refused"); if (rMixed.status === "refused") assert.equal(rMixed.code, "door-fault");
+    const mixedList = [h.records[0]!, { ...h.records[0]!, id: mintUlid(), revision: 2, episodeId: "ep-OTHER" }];
+    assert.equal(resolvePolicyAt(h.dir, mixedList, { episodeId: "ep-1" }).status, "digest-mismatch");
+    assert.equal(resolvePolicyAt(h.dir, h.records, { episodeId: "ep-1" }).status, "resolved");
+    assert.equal(resolvePolicyAt(h.dir, h.records, { episodeId: "ep-WRONG" }).status, "digest-mismatch");
+    const big = Buffer.alloc(2 * 1024 * 1024, 0x61);
+    const bigHex = createHash("sha256").update(big).digest("hex");
+    writeFileSync(policyBlobPath(h.dir, bigHex), big);
+    const bigRec: PolicyRevisionRecord = { schema: "tre-supervisor/1", id: mintUlid(), ts: 1, episodeId: "ep-1", kind: "policy-revision", revision: 9, digest: `sha256:${bigHex}`, policyRef: `policies/${bigHex}.json`, canonicalizer: "tre-canonical-json/1", authority: "tty:x" };
+    assert.equal(resolvePolicyAt(h.dir, [bigRec]).status, "digest-mismatch", "over-cap blob refused");
+  } finally { h.cleanup(); }
 });

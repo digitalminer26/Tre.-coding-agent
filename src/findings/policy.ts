@@ -171,15 +171,21 @@ let tmpSeq = 0;
 // snapshot-store rule generalized: non-regular entry is never
 // followed, never overwritten). Hard links to identical bytes remain
 // regular files and are accepted (inode content is what verifies).
-function readRegularNoFollow(p: string): Buffer | null {
+/** Contract canonical cap (§14.12.3: max canonical bytes 1 MiB;
+ *  policyRef blobs count against it). A larger stored blob can never
+ *  be a conforming policy — reads refuse past cap+1 without
+ *  materializing the whole file (U7). */
+export const POLICY_BLOB_MAX_BYTES = 1024 * 1024;
+function readRegularNoFollow(p: string, maxBytes: number = POLICY_BLOB_MAX_BYTES): Buffer | null {
   let fd: number;
   try { fd = openSync(p, constants.O_RDONLY | constants.O_NOFOLLOW); }
   catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return null; throw e; }
   try {
     const info = fstatSync(fd);
     if (!info.isFile()) throw new Error(`content-addressed entry is not a regular file: ${p}`);
-    const chunks: Buffer[] = []; const buf = Buffer.alloc(64 * 1024);
-    for (;;) { const n = readSync(fd, buf, 0, buf.length, null); if (n <= 0) break; chunks.push(Buffer.from(buf.subarray(0, n))); }
+    if (info.size > maxBytes) throw new Error(`content-addressed entry exceeds ${maxBytes}-byte cap (${info.size} bytes): ${p}`);
+    const chunks: Buffer[] = []; const buf = Buffer.alloc(64 * 1024); let total = 0;
+    for (;;) { const n = readSync(fd, buf, 0, buf.length, null); if (n <= 0) break; total += n; if (total > maxBytes) throw new Error(`content-addressed entry exceeds ${maxBytes}-byte cap while reading (growing file): ${p}`); chunks.push(Buffer.from(buf.subarray(0, n))); }
     return Buffer.concat(chunks);
   } finally { closeSync(fd); }
 }
@@ -271,7 +277,7 @@ export function publishPolicyRevision(
   // time under the S5 writer lock; a stale door is a caller bug the
   // resolver still catches (duplicate prefix = malformed), but the
   // producer refuses first whenever it can see the conflict.
-  let priorRevs: number[];
+  let priorRevs: number[]; let priorEpisodes: string[] = [];
   try {
     const raw = deps.existingRevisions() as unknown;
     if (!Array.isArray(raw)) return { status: "refused", code: "door-fault", detail: "existingRevisions() did not return an array" };
@@ -282,10 +288,20 @@ export function publishPolicyRevision(
       if (d === undefined || !("value" in d) || typeof d.value !== "number" || !Number.isSafeInteger(d.value)) {
         return { status: "refused", code: "door-fault", detail: "existing revision record malformed (revision not own-data safe integer)" };
       }
+      const epD = Object.getOwnPropertyDescriptor(prior as object, "episodeId");
+      priorEpisodes.push(epD !== undefined && "value" in epD && typeof epD.value === "string" ? epD.value : "");
       priorRevs.push(d.value as number);
     }
   } catch (e) {
     return { status: "refused", code: "door-fault", detail: `existingRevisions() threw: ${e instanceof Error ? e.message.slice(0, 80) : "non-Error"}` };
+  }
+  // U7 episode binding: the durable store is PER-EPISODE — a standing
+  // revision from another episode in the door snapshot means the
+  // door/log pairing is wrong; refuse (never publish into a mixed log).
+  for (const ep of priorEpisodes) {
+    if (ep !== input.episodeId) {
+      return { status: "refused", code: "door-fault", detail: `standing revision episode ${JSON.stringify(ep)} != publish episode ${JSON.stringify(input.episodeId)} — mixed-episode door refused` };
+    }
   }
   for (const priorRev of priorRevs) {
     if (priorRev === input.revision) {
@@ -347,9 +363,9 @@ export function resolveBoundaryPolicy(
   episodeRoot: string,
   revisions: readonly PolicyRevisionRecord[],
   cited: { revision: number; digest: string },
-  opts: { atIndex?: number } = {},
+  opts: { atIndex?: number; episodeId?: string } = {},
 ): PolicyResolution {
-  const byRev = resolvePolicyAt(episodeRoot, revisions, { atIndex: opts.atIndex, revision: cited.revision });
+  const byRev = resolvePolicyAt(episodeRoot, revisions, { atIndex: opts.atIndex, revision: cited.revision, episodeId: opts.episodeId });
   if (byRev.status !== "resolved") return byRev;
   if (opts.atIndex !== undefined && (!Number.isSafeInteger(opts.atIndex) || opts.atIndex < 0)) {
     return { status: "digest-mismatch", detail: `atIndex must be a non-negative safe integer, got ${String(opts.atIndex)}` };
@@ -368,8 +384,16 @@ export function resolveBoundaryPolicy(
 export function resolvePolicyAt(
   episodeRoot: string,
   revisions: readonly PolicyRevisionRecord[],
-  opts: { atIndex?: number; revision?: number } = {},
+  opts: { atIndex?: number; revision?: number; episodeId?: string } = {},
 ): PolicyResolution {
+  // U7 episode binding: when the caller names the episode (the store
+  // is per-episode), every scoped revision must carry it — a
+  // mixed-episode prefix is malformed history, never resolved across
+  // episodes. Absent opts.episodeId preserves the legacy unbound read
+  // (callers that hold a single-episode log list); new callers bind.
+  if (opts.episodeId !== undefined && (typeof opts.episodeId !== "string" || opts.episodeId === "")) {
+    return { status: "digest-mismatch", detail: "episodeId binding must be a non-empty string when given" };
+  }
   // U2: a non-integer/NaN/negative atIndex is a caller bug — fail
   // closed explicitly instead of slice-coercing to a wrong prefix.
   if (opts.atIndex !== undefined && (!Number.isSafeInteger(opts.atIndex) || opts.atIndex < 0)) {
@@ -392,6 +416,14 @@ export function resolvePolicyAt(
       let rev: unknown;
       try { const d = Object.getOwnPropertyDescriptor(r as object, "revision"); rev = d !== undefined && "value" in d ? d.value : undefined; }
       catch { rev = undefined; }
+      if (opts.episodeId !== undefined) {
+        let ep: unknown;
+        try { const d = Object.getOwnPropertyDescriptor(r as object, "episodeId"); ep = d !== undefined && "value" in d ? d.value : undefined; }
+        catch { ep = undefined; }
+        if (ep !== opts.episodeId) {
+          return { status: "digest-mismatch", detail: `scoped revision episode ${String(ep)} != bound episode ${opts.episodeId} — mixed-episode prefix refused` };
+        }
+      }
       if (typeof rev !== "number" || !Number.isSafeInteger(rev) || rev < 1 || rev <= prev) {
         return { status: "digest-mismatch", detail: `policy-revision sequence not strictly increasing in prefix (at revision ${String(rev)}) — malformed, refused` };
       }
