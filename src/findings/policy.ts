@@ -456,10 +456,25 @@ export function deriveRoundKind(
     }
     listed.push(n);
   }
-  const targetEv = evidenceOf(target) as PathIdentityEvidence | null | undefined;
-  if (targetEv === null || targetEv === undefined || typeof targetEv !== "object" ||
-      !(targetEv.identity === null || (typeof targetEv.identity === "string" && targetEv.identity !== "")) ||
-      !(targetEv.contentDigest === null || (typeof targetEv.contentDigest === "string" && /^[0-9a-f]{64}$/.test(targetEv.contentDigest)))) {
+  // U3: evidence is read through OWN-DATA descriptors only inside a
+  // try — a throwing getter / revoked proxy / throwing evidenceOf
+  // REFUSES (identity-unavailable), never propagates to the caller.
+  const readEvidence = (path: string): PathIdentityEvidence | null => {
+    let raw: unknown;
+    try { raw = evidenceOf(path); } catch { return null; }
+    if (raw === null || raw === undefined || typeof raw !== "object") return null;
+    try {
+      const idD = Object.getOwnPropertyDescriptor(raw, "identity");
+      const dgD = Object.getOwnPropertyDescriptor(raw, "contentDigest");
+      if (idD === undefined || dgD === undefined || !("value" in idD) || !("value" in dgD)) return null;
+      return { identity: idD.value as PathIdentityEvidence["identity"], contentDigest: dgD.value as PathIdentityEvidence["contentDigest"] };
+    } catch { return null; }
+  };
+  const evidenceShapeOk = (ev: PathIdentityEvidence): boolean =>
+    (ev.identity === null || (typeof ev.identity === "string" && ev.identity !== "" && !/[\u0000-\u001f\u007f]/.test(ev.identity) && ev.identity.trim() === ev.identity)) &&
+    (ev.contentDigest === null || (typeof ev.contentDigest === "string" && /^[0-9a-f]{64}$/.test(ev.contentDigest)));
+  const targetEv = readEvidence(target);
+  if (targetEv === null || !evidenceShapeOk(targetEv)) {
     return { status: "refused", reason: "identity-unavailable", detail: "target evidence malformed (identity/digest shape)" };
   }
   if (targetEv.identity === null || targetEv.contentDigest === null) {
@@ -467,10 +482,8 @@ export function deriveRoundKind(
   }
   const listedEvidence: { path: string; ev: PathIdentityEvidence }[] = [];
   for (const p of listed) {
-    const ev = evidenceOf(p) as PathIdentityEvidence | null | undefined;
-    if (ev === null || ev === undefined || typeof ev !== "object" ||
-        !(ev.identity === null || (typeof ev.identity === "string" && ev.identity !== "")) ||
-        !(ev.contentDigest === null || (typeof ev.contentDigest === "string" && /^[0-9a-f]{64}$/.test(ev.contentDigest)))) {
+    const ev = readEvidence(p);
+    if (ev === null || !evidenceShapeOk(ev)) {
       return { status: "refused", reason: "identity-unavailable", detail: `listed entry evidence malformed: ${p}` };
     }
     if (ev.identity === null || ev.contentDigest === null) {

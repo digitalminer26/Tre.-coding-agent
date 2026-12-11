@@ -353,3 +353,23 @@ test("g31-u2: non-integer/NaN atIndex + duplicate/regressed prefixes refuse (mal
     assert.equal(resolvePolicyAt(h.dir, h.records, { atIndex: 1 }).status, "resolved");
   } finally { h.cleanup(); }
 });
+
+test("g31-u3: hostile evidence (throwing getter/evidenceOf, padded/control identity) refuses, never throws", () => {
+  const list = ["docs/c.md"];
+  const good = (p: string): PathIdentityEvidence => p === "docs/c.md" ? EV("i1", D_CONTRACT) : EV("i9", D_CODE);
+  assert.equal(deriveRoundKind("src/x.ts", list, good).status, "derived");
+  const throwing = () => { throw new Error("fs boom"); };
+  assert.equal(deriveRoundKind("src/x.ts", list, throwing as never).status, "refused");
+  const getterEv = (p: string) => {
+    const o: Record<string, unknown> = {};
+    Object.defineProperty(o, "identity", { enumerable: true, get: () => { throw new Error("getter boom"); } });
+    Object.defineProperty(o, "contentDigest", { value: p === "docs/c.md" ? D_CONTRACT : D_CODE });
+    return o as unknown as PathIdentityEvidence;
+  };
+  assert.equal(deriveRoundKind("src/x.ts", list, getterEv).status, "refused");
+  const padded = (p: string) => p === "docs/c.md" ? EV("i1", D_CONTRACT) : EV(" i9 ", D_CODE);
+  assert.equal(deriveRoundKind("src/x.ts", list, padded).status, "refused", "padded identity refuses (no silent string miss)");
+  const nulId = "i9" + String.fromCharCode(0) + "x";
+  const nul = (p: string) => p === "docs/c.md" ? EV("i1", D_CONTRACT) : EV(nulId, D_CODE);
+  assert.equal(deriveRoundKind("src/x.ts", list, nul).status, "refused");
+});
