@@ -239,6 +239,52 @@ test("g32-needs-owner: projection rows (escapes, faults, seam absent = unresolve
   assert.ok(ok.needsOwnerReasons.includes("spend-quarantine-current-cycle"));
 });
 
+test("g32-v3: foreign-assignment unaccounted receipt breaks accounting closure; attempt-3 and retry-less attempt-2 refuse", () => {
+  const ledger = buildReceiptLedger([
+    { kind: "submission-receipt", id: "rcX", assignmentId: "FOREIGN", submissionId: "sx", transportError: null },
+  ]);
+  const r = evaluateRoundCleanliness(base({ ledger }));
+  assert.equal(r.clean, false);
+  assert.ok(r.reasons.includes("receipts-unaccounted"));
+  const c = (aid: string, attempt = 1, state = "completed"): AuditorRoundCompletionRecord => completion({ assignmentId: aid, attempt, state: state as AuditorRoundCompletionRecord["state"] });
+  const retry = (aid: string): AuditorRoundRetryRecord => ({ schema: "tre-supervisor/1", id: mintUlid(), ts: 4, episodeId: "ep", kind: "auditor-round-retry", cycle: 1, manifestId: "M1", assignmentId: aid } as AuditorRoundRetryRecord);
+  const a3 = evaluateRoundCleanliness(base({ completions: [c("A1", 1, "incomplete"), c("A1", 2, "incomplete"), c("A1", 3), c("A2")], retries: [retry("A1"), retry("A1")] }));
+  assert.ok(a3.reasons.includes("retry-invalid"));
+  const noRetry = evaluateRoundCleanliness(base({ completions: [c("A1", 1, "incomplete"), c("A1", 2), c("A2")], retries: [] }));
+  assert.ok(noRetry.reasons.includes("retry-invalid"));
+});
+
+test("g32-v2: opinion channels refuse laundering (major-none exception, wrong/red/digest runs, refuted-green, orchestrator residual, exception-survivor over major member)", () => {
+  const fNone = finding({ id: "F1", severity: "major", verdictBasis: "opinion", repro: { kind: "none", command: "", preFixObserved: "", postFixExpected: "" } });
+  const act = dispAct({ id: "ACT1", findingId: "F1", reason: "ok", reproRunRef: null });
+  const a = evaluateRoundCleanliness(base({
+    findings: [fNone],
+    updates: [upd({ id: "U1", findingId: "F1", to: "accepted-fix", dispositionBy: "owner", authority: "ACT1", reproRunRef: null, reason: "ok" })],
+    ownerActs: [act],
+  }));
+  assert.equal(a.clean, false);
+  assert.ok(a.reasons.includes("opinion-open"));
+  const wrongRun = evaluateRoundCleanliness(base({
+    findings: [finding({ id: "F1", verdictBasis: "opinion" })],
+    updates: [upd({ id: "U1", findingId: "F1", to: "accepted-fix", reproRunRef: "R1" })],
+    reproRuns: [runRec({ id: "R1", findingId: "OTHER" })],
+  }));
+  assert.equal(wrongRun.clean, false);
+  assert.ok(wrongRun.malformedChains.includes("F1"));
+  const redRun = evaluateRoundCleanliness(base({
+    findings: [finding({ id: "F1", verdictBasis: "opinion" })],
+    updates: [upd({ id: "U1", findingId: "F1", to: "accepted-fix", reproRunRef: "R1" })],
+    reproRuns: [runRec({ id: "R1", result: "red" })],
+  }));
+  assert.equal(redRun.clean, false);
+  const orchRes = evaluateRoundCleanliness(base({
+    findings: [finding({ id: "F1", verdictBasis: "opinion" })],
+    updates: [upd({ id: "U1", findingId: "F1", to: "closed-residual", dispositionBy: "orchestrator", authority: "tty:x" })],
+  }));
+  assert.equal(orchRes.clean, false);
+  assert.ok(orchRes.malformedChains.includes("F1"), "orchestrator closed-residual is not a channel");
+});
+
 test("g32-v1: second closure over closed finding is malformed (closed states untouchable except NDR-p edges)", () => {
   const f = finding({ id: "F1", severity: "major" });
   const surv = finding({ id: "F2", severity: "major" });

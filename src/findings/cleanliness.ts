@@ -489,8 +489,23 @@ export function evaluateRoundCleanliness(inp: CleanlinessInputs): CleanlinessRes
     }
     if ((ledger?.duplicateSubmissionIds?.length ?? 0) > 0) addReason("receipts-unaccounted", "duplicate submission ids in ledger");
   }
-  // completions naming assignments NOT in the manifest are malformed
   const manifestSet = new Set(manifestAssignments.map((a) => a.assignmentId));
+  // V3: accounting closure is over the WHOLE frozen prefix ledger —
+  // an unaccounted receipt from a session outside this manifest is
+  // still an unaccounted receipt (rule 1: "an unaccounted receipt
+  // makes the round unclean"), never invisible because its
+  // assignmentId is foreign to this cycle.
+  for (const rid of unaccountedSet) {
+    let owner: string | null = null;
+    for (const [aid, list] of ledger?.byAssignment ?? []) {
+      if (list.some((e) => e.receiptId === rid)) { owner = aid; break; }
+    }
+    if (owner === null || !manifestSet.has(owner)) {
+      addReason("receipts-unaccounted", `receipt ${rid} unaccounted (foreign assignment ${owner ?? "unknown"})`);
+      break;
+    }
+  }
+  // completions naming assignments NOT in the manifest are malformed
   for (const aid of asgState.keys()) {
     if (manifestAssignments.length > 0 && !manifestSet.has(aid)) addReason("assignment-incomplete", `completion for unassigned ${aid}`);
   }
