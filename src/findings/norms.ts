@@ -739,6 +739,9 @@ export function buildNormTransitionAct(args: {
   if (args.to === "superseded" && args.supersedes === null) {
     throw new Error("norm-transition act: superseded requires supersedes non-null");
   }
+  if (args.supersedes !== null && args.supersedes === args.normId) {
+    throw new Error("norm-transition act: a norm cannot supersede itself");
+  }
   const payload = {
     normId: args.normId, from: args.from, to: args.to,
     expectedRevision: args.expectedRevision, sha256: args.sha256,

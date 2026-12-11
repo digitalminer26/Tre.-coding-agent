@@ -1,3 +1,17 @@
+## 2026-12-10 — G2 final audit B4: builder self-supersession fixed; clean close
+
+One final confirmatory cycle (fresh classes only): builder<->fold
+agreement matrix, projection drift honesty, per-call pin freshness,
+S5 interleaving, unicode snapshot round-trip, fold determinism.
+One MINOR found and fixed: the act builder minted a self-superseding
+transition the fold then refuses — builder now refuses at mint time
+(pinned). All prior suites (A1-A4, B1-B3) re-run clean.
+Final severity across 8 audit cycles (A1-A4, B1-B4) within the
+increment-1 scope: 0 BLOCKER / 0 MAJOR / 0 open MINOR — every
+confirmed finding fixed and pinned. Standing limits unchanged
+(pin-provider trust pending dispatch freezing; group-plan, refusal
+protocol, P13 blocker, production wiring later).
+
 ## 2026-12-10 — G2 audit cycles B1-B3 (3 cycles, complete)
 
 Fresh-class cycles after A4 (which found what A3's re-runs missed):

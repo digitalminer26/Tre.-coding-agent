@@ -554,3 +554,16 @@ test("g2-audit B2: builder refuses blank channel", async () => {
     current: folded.norms.get("N-1")!,
   }), /channel/);
 });
+
+test("g2-audit B4: builder refuses self-supersession at mint time", async () => {
+  const { buildNormTransitionAct } = await import("../src/findings/norms.js");
+  const folded = foldNorms([created("N-1")]);
+  assert.equal(folded.ok, true);
+  if (!folded.ok) return;
+  assert.throws(() => buildNormTransitionAct({
+    envelope: { id: mintUlid(), ts: 3, episodeId: "ep-1", channel: "tty:x", sessionRef: null },
+    transitionId: mintUlid(), normId: "N-1", from: "drafted", to: "superseded", expectedRevision: 1,
+    dispositionBy: "orchestrator", authority: null, sha256: null, anchorTextRef: null, supersedes: "N-1",
+    current: folded.norms.get("N-1")!,
+  }), /supersede itself/);
+});
