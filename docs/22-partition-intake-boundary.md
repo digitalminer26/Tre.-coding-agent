@@ -3114,3 +3114,19 @@ trusted authority, ambient/reflective paths beyond the named forms are not
 covered, and artifact integrity is not certified. Runtime capability isolation
 is not claimed and remains a separate architectural question. Existing GR-o
 regex walls remain heuristic tripwires.
+
+## Step-9 self-audit cycles 1-5 (2026-12-10, muse-ember-1.1)
+
+Five confirmatory self-audit cycles followed the structural hardening.
+Cycles 1-3 found and fixed named-form checker gaps (bare loader
+references, member/bracket loader spellings, global bracket access,
+uppercase extensions, ambient module declarations, reference
+directives), each pinned by regression tests. Cycles 4-5 returned
+CLEAN within the dependency-policy contract, including re-runs of
+all prior probe suites against the final HEAD. Residuals are MINOR
+or explicitly out of guarantee: shadow-named local bindings named
+require/eval/Function are rejected conservatively, ambient/
+reflective access beyond the named forms (globalThis.*, Reflect,
+concatenated computed names, ctor.constructor) is not covered, and
+injected adapters remain trusted authority. Runtime capability
+isolation is not claimed by the dependency-policy gate.

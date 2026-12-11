@@ -1,3 +1,24 @@
+## 2026-12-10 — step-9 self-audit cycles 1–5 (muse-ember-1.1 only)
+
+Five self-audit cycles on the hardened tree (530499a -> 6e9077a):
+- C1: bare require/eval/Function references, computed
+  process["getBuiltinModule"], uppercase .TS — fixed + pinned.
+- C2: member-form .require/.createRequire calls, bare createRequire,
+  globalThis["Function"] — fixed + pinned. Shadow-named locals
+  (param/local named eval/Function) false-fire: accepted fail-closed
+  conservatism (rename), MINOR.
+- C3: ambient `declare module` + triple-slash reference directives
+  rejected — fixed + pinned.
+- C4: trusted-boundary probes all correctly rejected; CLEAN.
+- C5: confirmatory re-runs of C1–C3 suites + regression probes;
+  CLEAN within contract scope (2 consecutive clean cycles).
+Severity reassessment: within the dependency-policy contract, the
+original BLOCKER and MAJORs are closed or closed-as-scope; residuals
+are MINOR/documented. Runtime capability isolation remains a
+separate unclaimed property (would be MAJOR if step 9 required it).
+**NEXT:** owner decision — close step 9 as dependency-policy
+acceptance with the isolation non-claim, or track isolation separately.
+
 ## 2026-12-10 — step-9 structural dependency-policy hardening (Phases 0–4)
 
 Owner-approved Option 2 executed in phases. A narrow dependency-policy gate
