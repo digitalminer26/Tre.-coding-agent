@@ -239,6 +239,23 @@ test("g32-needs-owner: projection rows (escapes, faults, seam absent = unresolve
   assert.ok(ok.needsOwnerReasons.includes("spend-quarantine-current-cycle"));
 });
 
+test("g32-v6: totality — garbage inputs never throw and never resolve clean; invalid boundaryPosition fails closed", () => {
+  for (const g of [null, undefined, 42, "x", [], {}, NaN]) {
+    const r = evaluateRoundCleanliness(g as never);
+    assert.equal(r.clean, false);
+  }
+  for (const bp of [-5, 1.5, NaN]) {
+    const r = evaluateRoundCleanliness(base({ boundaryPosition: bp }));
+    assert.equal(r.clean, false, `boundaryPosition ${bp} must not silently disable late checks`);
+    assert.ok(r.reasons.includes("late-event"));
+  }
+  const seam42 = evaluateRoundCleanliness(base({ seam: 42 as never }));
+  assert.ok(seam42.needsOwnerReasons.includes("unknown-spend-current-cycle"), "non-object seam is unresolved, never clean");
+  // determinism: identical inputs -> identical JSON
+  const inp = base({ faultsOpen: ["f1"] });
+  assert.equal(JSON.stringify(evaluateRoundCleanliness(inp)), JSON.stringify(evaluateRoundCleanliness(inp)));
+});
+
 test("g32-v5: partial/hostile seam snapshots to unresolved rows (missing field never silently resolved)", () => {
   const partial = evaluateRoundCleanliness(base({ seam: { unknownSpend: false } as never }));
   assert.ok(partial.needsOwnerReasons.includes("unknown-elapsed-current-cycle"), "missing elapsed field is unresolved");

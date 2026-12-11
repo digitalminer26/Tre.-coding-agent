@@ -345,8 +345,13 @@ export function evaluateRoundCleanliness(inp: CleanlinessInputs): CleanlinessRes
   if (familiesRaw !== null) for (const [k, v] of Object.entries(familiesRaw)) if (typeof v === "string" && v !== "") families.set(k, v);
   const minFam = typeof policySnap.minDistinctAuditorFamilies === "number" && Number.isSafeInteger(policySnap.minDistinctAuditorFamilies) && policySnap.minDistinctAuditorFamilies >= 1
     ? policySnap.minDistinctAuditorFamilies : -1;
-  const boundaryPos = typeof inp.boundaryPosition === "number" && Number.isSafeInteger(inp.boundaryPosition) && inp.boundaryPosition >= 0
-    ? inp.boundaryPosition : Number.MAX_SAFE_INTEGER;
+  // V6: an invalid boundaryPosition is a caller bug — fail CLOSED
+  // (every completion/retry counts late) rather than silently
+  // disabling the late-event check with MAX_SAFE_INTEGER. Callers
+  // with no boundary yet pass Number.MAX_SAFE_INTEGER explicitly.
+  const boundaryPosValid = typeof inp.boundaryPosition === "number" && Number.isSafeInteger(inp.boundaryPosition) && inp.boundaryPosition >= 0;
+  const boundaryPos = boundaryPosValid ? (inp.boundaryPosition as number) : -1;
+  if (!boundaryPosValid) addReason("late-event", `boundaryPosition invalid (${String(inp.boundaryPosition)}) — treated as at-boundary (fail closed)`);
   const implementerFamily = typeof inp.implementerFamily === "string" && inp.implementerFamily !== "" ? inp.implementerFamily : null;
   void inSnap;
 
@@ -804,6 +809,8 @@ export function evaluateRoundCleanliness(inp: CleanlinessInputs): CleanlinessRes
   // a MISSING seam field is UNRESOLVED (never silently resolved) —
   // absent evidence is failure of evidence, per condition row.
   const needs: NeedsOwnerCondition[] = [];
+  // V6: a non-object seam (42, "x", hostile) snapshots to null =>
+  // every seam row unresolved — never silently resolved-clean.
   const seamSnap = inp.seam === undefined ? null : snapObj(inp.seam);
   const seamField = (k: string): boolean | undefined => {
     if (seamSnap === null) return undefined;
