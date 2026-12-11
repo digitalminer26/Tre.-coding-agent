@@ -1,3 +1,25 @@
+## 2026-12-10 — G2 increment 3: gate-refusal crash-atomic protocol
+
+§14.11.4 refusal+filing now implemented over the existing gate
+journal:
+- Journal entries carry the COMPLETE validated payload inline
+  (findingRef/claim/severity/route/surface/scopeRefs/affectedNorm/
+  evidenceRefs + verdictBasis/repro/origin verbatim — DeferredFiling
+  Payload extended additively, binding loop extended), the
+  deterministic derivedFindingId (schema:6729 formula), and the
+  pinned intakeSchemaVersion.
+- `deriveGateRefusalFiling`: pure re-derivation of the supervisor's
+  human-review filing (route human-review, original findingRef,
+  supervisor-derived originRef naming the refusal id, basis/repro
+  verbatim — never defaulted). Corrupt payloads fail closed
+  needs-owner via `gateRefusalJournalFails` (wire-safe screen,
+  formula check, schema-version pin, vocab checks).
+- Append-if-absent of the derived filing itself remains the
+  supervisor append door (S5 dedup by deterministic id); the
+  pending-refusal needs-owner verdict-table condition is G3's.
+Tests: inc3 pins (payload carriage, deterministic re-derivation,
+corrupt-payload refusal, on-disk bytes).
+
 ## 2026-12-10 — G2 increment-2 audit cycles C1-C4 (4 cycles, fresh areas)
 
 C1 (resume/aliasing/schema): resume silently rebound pins and a

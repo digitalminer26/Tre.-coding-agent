@@ -8,7 +8,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -854,4 +854,56 @@ test("g2-audit C3: e2e pin lifecycle — dispatch, supersede, in-flight admit, s
       if (f3.ok) assert.deepEqual(verifyNormSnapshot(dir, f3.norms.get("N-2")!), { ok: true });
     } finally { runner.close(true); }
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("g2-inc3: gate refusal journal carries full payload; derived filing re-derives deterministically", async () => {
+  const { deriveGateRefusalFiling, gateRefusalJournalFails } = await import("../src/findings/intake.js");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g2inc3-"));
+  try {
+    const candidate = {
+      schema: ENVELOPE_SCHEMA, ts: 1000, episodeId: "ep-1", taskId: "t1", kind: "audit-finding", cycle: 1,
+      origin: "auditor", producer: { endpoint: "e", model: "m", sessionId: "s" }, ownerActRef: null,
+      originRef: { origin: "intake", receiptId: "r1" }, correctionOf: null, route: "code-fix", surface: "code",
+      severity: "major", verdictBasis: "repro",
+      repro: { kind: "probe", command: "npm t", preFixObserved: "bad", postFixExpected: "good" },
+      claim: "defect", scopeRefs: ["src/a.ts"], evidenceRefs: ["ev1"], cureActRef: null,
+      affectedNorm: { doc: "docs/11", anchor: "§14.11", sha256: null },
+    } as never;
+    const res = admitAuditorFinding(dir, {
+      episodeId: "ep-1", taskId: "t1", receiptId: "r1", candidate, now: 1000,
+    } as never, {
+      takenIds: new Set<string>(), artifactBytes: Buffer.from("prose"),
+      normGate: makePinGate(() => null), journalPath: path.join(dir, "j.jsonl"),
+    });
+    assert.equal(res.status, "refused-gate");
+    if (res.status !== "refused-gate") return;
+    const j = res.journal;
+    assert.equal(j.refusalCode, "norm-unpinned");
+    assert.equal(j.sourcePayload.claim, "defect");
+    assert.equal(j.sourcePayload.verdictBasis, "repro");
+    assert.equal(j.sourcePayload.origin, "auditor");
+    assert.deepEqual(j.sourcePayload.repro, { kind: "probe", command: "npm t", preFixObserved: "bad", postFixExpected: "good" });
+    assert.deepEqual(gateRefusalJournalFails(j), []);
+    const derived1 = deriveGateRefusalFiling(j);
+    const derived2 = deriveGateRefusalFiling(j);
+    assert.equal(derived1.status, "derived");
+    assert.deepEqual(derived1, derived2, "re-derivation is deterministic (restart-safe)");
+    if (derived1.status !== "derived") return;
+    assert.equal(derived1.filing.id, j.derivedFindingId);
+    assert.equal(derived1.filing.route, "human-review");
+    assert.equal(derived1.filing.findingRef, j.sourcePayload.findingRef, "carries the original findingRef (§14.11.4)");
+    assert.equal(derived1.filing.originRef?.origin, "supervisor-derived");
+    if (derived1.filing.originRef?.origin === "supervisor-derived") {
+      assert.equal(derived1.filing.originRef.fromRefusalId, j.id);
+    }
+    assert.equal(derived1.filing.verdictBasis, "repro", "basis preserved verbatim, never defaulted");
+    // Corrupt payload refuses derivation fail-closed.
+    const corrupt = { ...j, sourcePayload: { ...j.sourcePayload, claim: 42 as never } };
+    const bad = deriveGateRefusalFiling(corrupt as never);
+    assert.equal(bad.status, "needs-owner");
+    // Journal file on disk carries the payload too (durable bytes).
+    const onDisk = readFileSync(path.join(dir, "j.jsonl"), "utf8");
+    assert.match(onDisk, /derivedFindingId/);
+    assert.match(onDisk, /sourcePayload/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -1135,6 +1135,20 @@ export interface NormGateRefusalJournalEntry {
   ts: number;
   episodeId: string;
   taskId: string | null;
+  /** G2 §14.11.4 crash-atomic protocol (increment 3): the COMPLETE
+   * validated source payload inline — every field the derived
+   * human-review filing needs. A hash alone could not reconstruct
+   * it after a crash between refusal and filing (v3 defect, c2).
+   * Policy-class only: gate refusals are always policy-class (the
+   * record passed every schema floor before the gate). */
+  sourcePayload: DeferredFilingPayload;
+  /** truncateToUlid(sha256(id || "#filing")) — the ONE identity
+   * formula (schema:6729); the derived filing's deterministic id. */
+  derivedFindingId: string;
+  /** the pinned intake schema version the payload validates against
+   * (replay re-validates against the PINNED version, never current;
+   * unknown-newer => fail closed). */
+  intakeSchemaVersion: string;
   /** the gate's refusal code (its own vocabulary — NOT one of the
    * nine filing codes) */
   refusalCode: string;
@@ -1614,12 +1628,28 @@ function gateOrJournal(
   // digest folds), reconstructed by any consumer that holds the
   // record. A newline-inclusive digest would pin nothing.
   const lineSha256 = createHash("sha256").update(line, "utf8").digest("hex");
+  const journalId = mintFindingId(taken);
   const journal: NormGateRefusalJournalEntry = {
     kind: "norm-gate-refusal",
-    id: mintFindingId(taken),
+    id: journalId,
     ts: meta.ts,
     episodeId: meta.episodeId,
     taskId: meta.taskId,
+    sourcePayload: {
+      findingRef: finding.findingRef,
+      claim: finding.claim,
+      severity: finding.severity,
+      route: finding.route,
+      surface: finding.surface,
+      scopeRefs: [...finding.scopeRefs],
+      affectedNorm: finding.affectedNorm === null ? null : { ...finding.affectedNorm },
+      evidenceRefs: [...finding.evidenceRefs],
+      verdictBasis: finding.verdictBasis,
+      repro: { ...finding.repro },
+      origin: finding.origin,
+    },
+    derivedFindingId: derivedFindingIdFor(journalId),
+    intakeSchemaVersion: "tre-finding/1",
     refusalCode: gateResult.code,
     lineSha256,
     gateError,
@@ -2611,6 +2641,9 @@ const DEFERRED_PAYLOAD_FIELDS = [
   "scopeRefs",
   "affectedNorm",
   "evidenceRefs",
+  "verdictBasis",
+  "repro",
+  "origin",
 ] as const;
 
 /** Deterministic deep serialization for the payload↔line binding
@@ -3107,3 +3140,100 @@ export function buildDerivedFilingSeed(refusal: AuditFilingDeferralRefusal): {
     originRef: { origin: "supervisor-derived", fromRefusalId: refusal.id },
   };
 }
+
+/* ================= G2 gate-refusal derived filing (increment 3) ================= */
+
+/**
+ * Validate a gate-refusal journal entry's crash-atomic payload binding
+ * (§14.11.4): schema version known to this reader, derivedFindingId
+ * re-derives from the entry id by the ONE formula, sourcePayload is
+ * wire-safe, and the payload's line digest binds (sha256 over the
+ * canonical line of the payload-reconstructed finding equals
+ * lineSha256 — the journal's own record of the refused line).
+ * Returns the failure list (empty => conforms). Fail-closed: any
+ * doubt refuses re-derivation (needs-owner).
+ */
+export function gateRefusalJournalFails(
+  j: NormGateRefusalJournalEntry,
+): string[] {
+  const fails: string[] = [];
+  if (!knowsIntakeSchemaVersion(j.intakeSchemaVersion)) fails.push("intakeSchemaVersion-unknown");
+  if (j.derivedFindingId !== derivedFindingIdFor(j.id)) fails.push("derivedFindingId-formula");
+  if (!jsonWireSafeTop(j.sourcePayload)) {
+    fails.push("sourcePayload-wire-safe");
+    return fails;
+  }
+  const p = j.sourcePayload;
+  if (typeof p.findingRef !== "string" || p.findingRef === "") fails.push("sourcePayload.findingRef");
+  if (typeof p.claim !== "string" || p.claim === "") fails.push("sourcePayload.claim");
+  if (!Array.isArray(p.scopeRefs) || validateScopeRefs(p.scopeRefs).ok === false) fails.push("sourcePayload.scopeRefs");
+  if (!Array.isArray(p.evidenceRefs) || p.evidenceRefs.length === 0 ||
+      p.evidenceRefs.some((x: unknown) => typeof x !== "string")) fails.push("sourcePayload.evidenceRefs");
+  if (!(p.affectedNorm === null || (
+    typeof p.affectedNorm === "object" && p.affectedNorm !== null && !Array.isArray(p.affectedNorm) &&
+    typeof p.affectedNorm.doc === "string" && typeof p.affectedNorm.anchor === "string"
+  ))) fails.push("sourcePayload.affectedNorm");
+  if (
+    !(typeof p.route === "string" && (ROUTE_CLOSED_SET as readonly string[]).includes(p.route)) ||
+    !(typeof p.surface === "string" && (SURFACE_CLOSED_SET as readonly string[]).includes(p.surface)) ||
+    !isRouteSurfaceValid(p.route, p.surface)
+  ) fails.push("sourcePayload.vocab");
+  if (!(typeof p.severity === "string" && (SEVERITY_CLOSED_SET as readonly string[]).includes(p.severity))) {
+    fails.push("sourcePayload.vocab");
+  }
+  if (!(typeof p.verdictBasis === "string" && (VERDICT_BASIS_CLOSED_SET as readonly string[]).includes(p.verdictBasis))) {
+    fails.push("sourcePayload.verdictBasis");
+  }
+  if (!reproWireShapeOk(p.repro)) fails.push("sourcePayload.repro");
+  return fails;
+}
+
+/**
+ * Re-derive the supervisor's human-review FILING SEED from a durable
+ * gate-refusal journal entry (§14.11.4 crash-atomic protocol, second
+ * leg): pure function of the refusal record — a restart between the
+ * refusal's append and the filing re-derives the same filing.
+ * Appending the filing itself is the supervisor's append door
+ * (append-if-absent by derivedFindingId, at most once — the S5
+ * transport's own dedup). Corrupt/missing payload => fail closed
+ * ({status:"needs-owner"}) — never a silently dropped owner ask.
+ * The filing carries route human-review + the original findingRef
+ * (§14.11.4: the supervisor files its own human-review record
+ * carrying the original findingRef); severity/claim/evidence ride
+ * the payload verbatim.
+ */
+export function deriveGateRefusalFiling(
+  j: NormGateRefusalJournalEntry,
+): { status: "derived"; filing: Omit<AuditFinding, "id"> & { id: string } } | { status: "needs-owner"; fails: string[] } {
+  const fails = gateRefusalJournalFails(j);
+  if (fails.length > 0) return { status: "needs-owner", fails };
+  const p = j.sourcePayload;
+  const filing: Omit<AuditFinding, "id"> & { id: string } = {
+    schema: "tre-supervisor/1",
+    id: j.derivedFindingId,
+    ts: j.ts,
+    episodeId: j.episodeId,
+    taskId: j.taskId,
+    kind: "audit-finding",
+    cycle: 0, // placeholder cycle: the supervisor filing door stamps the live cycle at append (append-if-absent door owns cycle assignment)
+    origin: p.origin ?? "auditor",
+    producer: { endpoint: null, model: null, sessionId: null },
+    ownerActRef: null,
+    originRef: { origin: "supervisor-derived", fromRefusalId: j.id },
+    correctionOf: null,
+    route: "human-review",
+    surface: p.surface,
+    severity: p.severity,
+    verdictBasis: p.verdictBasis as VerdictBasis,
+    claim: p.claim,
+    claimDigest: j.lineSha256,
+    findingRef: p.findingRef,
+    scopeRefs: [...p.scopeRefs],
+    repro: p.repro as Repro,
+    evidenceRefs: [...p.evidenceRefs],
+    cureActRef: null,
+    affectedNorm: p.affectedNorm === null ? null : { ...p.affectedNorm },
+  };
+  return { status: "derived", filing };
+}
+

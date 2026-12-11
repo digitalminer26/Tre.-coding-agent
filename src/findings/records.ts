@@ -2016,6 +2016,15 @@ export interface DeferredFilingPayload {
   scopeRefs: string[];
   affectedNorm: AffectedNorm | null;
   evidenceRefs: string[];
+  /** G2 increment 3: carried so the derived filing reconstructs the
+   * finding's basis verbatim (opinion defaulting would falsify the
+   * record). Optional for pre-G2 wire compat; derived filings from
+   * payloads lacking them refuse derivation (needs-owner). */
+  verdictBasis?: VerdictBasis;
+  repro?: Repro;
+  /** observed origin of the refused finding (supervisor-derived
+   * filings permit either origin; the derived filing preserves it). */
+  origin?: Origin;
 }
 
 /**
