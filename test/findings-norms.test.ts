@@ -19,6 +19,7 @@ import {
   mintNormId,
   publishNormSnapshot,
   resolveAgainstPins,
+  screenNormCreated,
   verifyNormSnapshot,
   type NormPin,
 } from "../src/findings/norms.js";
@@ -388,4 +389,54 @@ test("g2-act: builder mints act+transition pair with re-derivable digest; CAS/au
     transitionId: tid, normId: "N-1", from: "drafted", to: "ratified", expectedRevision: 1,
     dispositionBy: "owner", authority: "tty:x", sha256: null, anchorTextRef: REF, supersedes: null, current,
   }), /sha256/);
+});
+
+test("g2-audit A1: envelope + closed keys + normId charset enforced at the screens", () => {
+  const noEnv = { ...created(), id: undefined, ts: undefined } as Record<string, unknown>;
+  delete noEnv.id; delete noEnv.ts;
+  assert.equal(screenNormCreated(noEnv).ok, false);
+  assert.equal(screenNormCreated(created("N-1", { schema: "evil/9" })).ok, false);
+  assert.equal(screenNormCreated(created("../etc/passwd")).ok, false);
+  assert.equal(screenNormCreated(created("N-1", { doc: "   " })).ok, false);
+  assert.equal(screenNormCreated(created("N-1", { admin: true })).ok, false);
+  assert.equal(screenNormCreated(created("N-1", { episodeId: undefined })).ok, false);
+});
+
+test("g2-audit A1: absent episodeId refuses under an episode binding; single-successor enforced", () => {
+  const noEp = created("N-1") as Record<string, unknown>;
+  delete noEp.episodeId;
+  const r = foldNorms([noEp], { episodeId: "ep-1" });
+  assert.equal(r.ok, false);
+  if (!r.ok) assert.equal(r.failure.code, "episode-mismatch");
+  const twoSucc = foldNorms([
+    created("N-1"), transition("N-1"),
+    created("N-2", { supersedes: "N-1" }), created("N-3", { supersedes: "N-1" }),
+  ]);
+  assert.equal(twoSucc.ok, false);
+  if (!twoSucc.ok) assert.equal(twoSucc.failure.code, "supersedes-mismatch");
+});
+
+test("g2-audit A1: supersession requires the ratified successor whose creation edge points back", () => {
+  const base = [
+    created("N-1"), transition("N-1"), created("N-2", { supersedes: "N-1" }),
+  ];
+  const draftedSucc = foldNorms([...base,
+    transition("N-1", { from: "ratified", to: "superseded", expectedRevision: 2, dispositionBy: "orchestrator", authority: null, sha256: null, anchorTextRef: null, supersedes: "N-2" })]);
+  assert.equal(draftedSucc.ok, false);
+  if (!draftedSucc.ok) assert.match(draftedSucc.failure.detail, /not ratified/);
+  const wrongSucc = foldNorms([...base, created("N-3"),
+    transition("N-1", { from: "ratified", to: "superseded", expectedRevision: 2, dispositionBy: "orchestrator", authority: null, sha256: null, anchorTextRef: null, supersedes: "N-3" })]);
+  assert.equal(wrongSucc.ok, false);
+});
+
+test("g2-audit A1: malformed/forked pins refuse; provider throw converts to gate-error", () => {
+  const cited = { doc: "docs/11", anchor: "§14.11" };
+  assert.deepEqual(resolveAgainstPins(cited, [{ ...PIN, sha256: "" }]), { pass: false, code: "norm-unpinned" });
+  assert.deepEqual(resolveAgainstPins(cited, [{ ...PIN, revision: 0 }]), { pass: false, code: "norm-unpinned" });
+  assert.deepEqual(
+    resolveAgainstPins(cited, [PIN, { ...PIN, sha256: sha("evil") }]),
+    { pass: false, code: "norm-ambiguous" },
+  );
+  const gate = makePinGate(() => { throw new Error("provider boom"); });
+  assert.deepEqual(gate(finding()), { pass: false, code: "gate-error" });
 });

@@ -60,10 +60,33 @@ function isPlainRecordInput(v: unknown): v is Record<string, unknown> {
   }
 }
 
-const NORM_ID_RE = /^[^\s]{1,128}$/;
+const NORM_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 function isNormId(v: unknown): v is string {
   return typeof v === "string" && v !== "" && NORM_ID_RE.test(v);
+}
+
+const ENVELOPE_SCHEMA_VALUE = "tre-supervisor/1";
+const CREATED_KEYS = new Set(["schema", "id", "ts", "episodeId", "kind", "normId", "doc", "anchor", "supersedes"]);
+const TRANSITION_KEYS = new Set(["schema", "id", "ts", "episodeId", "kind", "normId", "from", "to", "expectedRevision", "dispositionBy", "authority", "sha256", "anchorTextRef", "supersedes"]);
+
+function envelopeFails(v: Record<string, unknown>, allowedKeys: ReadonlySet<string>): string[] {
+  const fails: string[] = [];
+  let keys: string[];
+  try { keys = Object.keys(v); } catch { return ["keys-unreadable"]; }
+  for (const k of keys) if (!allowedKeys.has(k)) fails.push(`unknown-field:${k}`);
+  if (ownData(v, "schema") !== ENVELOPE_SCHEMA_VALUE) fails.push("schema");
+  const id = ownData(v, "id");
+  if (typeof id !== "string" || !/^[0-7][0123456789ABCDEFGHJKMNPQRSTVWXYZ]{25}$/.test(id)) fails.push("id");
+  const ts = ownData(v, "ts");
+  if (typeof ts !== "number" || !Number.isFinite(ts) || ts < 0) fails.push("ts");
+  const ep = ownData(v, "episodeId");
+  if (typeof ep !== "string" || ep === "") fails.push("episodeId");
+  return fails;
+}
+
+function nonBlankString(v: unknown): v is string {
+  return typeof v === "string" && v.trim() !== "";
 }
 
 /** Screen one candidate norm-created record. Returns the typed record or
@@ -73,13 +96,14 @@ function isNormId(v: unknown): v is string {
 export function screenNormCreated(v: unknown): { ok: true; rec: NormCreatedRecord } | { ok: false; fails: string[] } {
   const fails: string[] = [];
   if (!isPlainRecordInput(v)) return { ok: false, fails: ["record-shape"] };
+  fails.push(...envelopeFails(v, CREATED_KEYS));
   if (ownData(v, "kind") !== "norm-created") fails.push("kind");
   const normId = ownData(v, "normId");
   if (!isNormId(normId)) fails.push("normId");
   const doc = ownData(v, "doc");
-  if (typeof doc !== "string" || doc === "") fails.push("doc");
+  if (!nonBlankString(doc)) fails.push("doc");
   const anchor = ownData(v, "anchor");
-  if (typeof anchor !== "string" || anchor === "") fails.push("anchor");
+  if (!nonBlankString(anchor)) fails.push("anchor");
   const supersedes = ownData(v, "supersedes");
   if (!(supersedes === null || isNormId(supersedes))) fails.push("supersedes");
   if (fails.length > 0) return { ok: false, fails };
@@ -93,6 +117,7 @@ export function screenNormCreated(v: unknown): { ok: true; rec: NormCreatedRecor
 export function screenNormTransition(v: unknown): { ok: true; rec: NormTransitionRecord } | { ok: false; fails: string[] } {
   const fails: string[] = [];
   if (!isPlainRecordInput(v)) return { ok: false, fails: ["record-shape"] };
+  fails.push(...envelopeFails(v, TRANSITION_KEYS));
   if (ownData(v, "kind") !== "norm-transition") fails.push("kind");
   const normId = ownData(v, "normId");
   if (!isNormId(normId)) fails.push("normId");
@@ -217,8 +242,8 @@ export function foldNorms(
     const kind = ownData(raw, "kind");
     if (opts.episodeId !== undefined) {
       const ep = ownData(raw, "episodeId");
-      if (ep !== undefined && ep !== opts.episodeId) {
-        return fail(i, "episode-mismatch", `record episode ${String(ep)} != ${opts.episodeId}`);
+      if (ep !== opts.episodeId) {
+        return fail(i, "episode-mismatch", `record episode ${String(ep)} != ${opts.episodeId} (absent refuses too)`);
       }
     }
     if (kind === "norm-created") {
@@ -229,6 +254,13 @@ export function foldNorms(
       if (rec.supersedes !== null) {
         if (!norms.has(rec.supersedes)) {
           return fail(i, "supersedes-unknown", `supersedes names unknown norm ${rec.supersedes}`);
+        }
+        // Single-parent: at most one successor per predecessor (§14.11.2
+        // chain validated single-parent at every append).
+        for (const e of supersedesEdges.values()) {
+          if (e === rec.supersedes) {
+            return fail(i, "supersedes-mismatch", `norm ${rec.supersedes} already has a successor`);
+          }
         }
         // Cycle check: adding normId -> supersedes must not create a loop.
         if (reachesNorm(rec.supersedes, rec.normId, supersedesEdges)) {
@@ -278,11 +310,16 @@ export function foldNorms(
         if (rec.supersedes === null) return fail(i, "supersedes-required", "superseded requires supersedes non-null");
         // The transition names the SUCCESSOR causing this supersession
         // (§14.11.2 successor lifecycle: the paired transition on the
-        // predecessor). It must name a known, distinct norm. When this
-        // norm was itself created as a successor, creation edge and
-        // transition edge are different directions and both stand.
-        if (rec.supersedes === rec.normId || !norms.has(rec.supersedes)) {
-          return fail(i, "supersedes-mismatch", `supersedes ${rec.supersedes} does not name a known distinct successor`);
+        // predecessor, appended at the successor's ratification commit).
+        // It must name the unique successor whose CREATION edge points
+        // at this norm, and that successor must itself be ratified —
+        // the predecessor stays current until then.
+        const succ = norms.get(rec.supersedes);
+        if (succ === undefined || succ.supersedes !== rec.normId) {
+          return fail(i, "supersedes-mismatch", `supersedes ${rec.supersedes} is not the successor of ${rec.normId}`);
+        }
+        if (succ.state !== "ratified") {
+          return fail(i, "supersedes-mismatch", `successor ${rec.supersedes} is ${succ.state}, not ratified (predecessor stays current)`);
         }
       }
       cur.state = rec.to;
@@ -476,6 +513,18 @@ export type PinGateResult =
  * supervisor writes over any worker-supplied digest (O-G2-5).
  * Pure-code findings (affectedNorm null) pass unstamped.
  */
+function isWellFormedPin(p: unknown): p is NormPin {
+  if (p === null || typeof p !== "object") return false;
+  const q = p as Record<string, unknown>;
+  return (
+    isNormId(q.normId) &&
+    typeof q.revision === "number" && Number.isSafeInteger(q.revision) && q.revision >= 1 &&
+    typeof q.sha256 === "string" && isSha256Hex(q.sha256) &&
+    nonBlankString(q.doc) && nonBlankString(q.anchor) &&
+    isNormState(q.pinnedState)
+  );
+}
+
 export function resolveAgainstPins(
   affectedNorm: { doc: string; anchor: string } | null,
   pins: readonly NormPin[] | null | undefined,
@@ -484,13 +533,23 @@ export function resolveAgainstPins(
   if (pins === null || pins === undefined || pins.length === 0) {
     return { pass: false, code: "norm-unpinned" };
   }
-  const matches = pins.filter((p) => p.doc === affectedNorm.doc && p.anchor === affectedNorm.anchor);
+  // Malformed pins never match (a provider breach cannot stamp).
+  const matches = pins.filter((p) => isWellFormedPin(p) && p.doc === affectedNorm.doc && p.anchor === affectedNorm.anchor);
   if (matches.length === 0) return { pass: false, code: "norm-unpinned" };
   const live = matches.filter((p) => p.pinnedState !== "superseded");
   if (live.length === 0) return { pass: false, code: "norm-unpinned" };
-  const normIds = [...new Set(live.map((p) => p.normId))];
-  if (normIds.length > 1) return { pass: false, code: "norm-ambiguous" };
-  const pin = live[0] as NormPin;
+  // Forked pins for one normId (divergent digest/revision/state) are
+  // ambiguous — identity is never guessed between two stamps.
+  const byId = new Map<string, NormPin>();
+  for (const p of live) {
+    const prev = byId.get(p.normId);
+    if (prev !== undefined && (prev.sha256 !== p.sha256 || prev.revision !== p.revision || prev.pinnedState !== p.pinnedState)) {
+      return { pass: false, code: "norm-ambiguous" };
+    }
+    byId.set(p.normId, p);
+  }
+  if (byId.size > 1) return { pass: false, code: "norm-ambiguous" };
+  const pin = [...byId.values()][0] as NormPin;
   if (pin.pinnedState !== "ratified") return { pass: false, code: "norm-not-ratified" };
   return { pass: true, stamped: { normId: pin.normId, sha256: pin.sha256 } };
 }
@@ -513,7 +572,16 @@ export function makePinGate(
 ): (record: AuditFinding) => { pass: true; finding: AuditFinding } | { pass: false; code: string } {
   return (record) => {
     if (record.route !== "code-fix") return { pass: true, finding: record };
-    const res = resolveAgainstPins(record.affectedNorm, pinsFor(record));
+    let pinSet: readonly NormPin[] | null;
+    try {
+      pinSet = pinsFor(record);
+    } catch {
+      // Provider fault: fail closed with intake's gate-error code
+      // (gateOrJournal would convert a throw identically; converting
+      // here keeps makePinGate total for direct callers too).
+      return { pass: false, code: "gate-error" };
+    }
+    const res = resolveAgainstPins(record.affectedNorm, pinSet);
     if (!res.pass) return { pass: false, code: res.code };
     if (res.stamped === null) return { pass: true, finding: record };
     return {
