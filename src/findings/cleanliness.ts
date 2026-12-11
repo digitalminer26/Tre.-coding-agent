@@ -510,7 +510,33 @@ export function evaluateRoundCleanliness(inp: CleanlinessInputs): CleanlinessRes
   // ---- finding fold: closures, chains, holds ----
   const closureById = new Map<string, URec | null>();
   for (const f of findingsSnap) closureById.set(f.id, null);
-  for (const u of validUpdates) if (closureById.has(u.findingId)) closureById.set(u.findingId, u);
+  // V1: a SECOND closure over a closed finding is legal ONLY via the
+  // two NDR-p reopening edges (§14.10.2: closed states untouchable
+  // otherwise; disposition.ts updateIntakeVerdict refuses
+  // already-closed). The evaluator re-derives the fold, so an
+  // over-closed transition is a malformed-chain fact — NEVER adopted
+  // silently (last-wins would let a later bogus update launder the
+  // first closure). The FIRST closure stands; later ones are flagged.
+  // (NDR-p edge validation itself runs at disposition intake; a
+  // prefix containing a LEGAL edge-1/edge-2 reopening carries the
+  // reopening update as the current closure — edge-shaped second
+  // updates (accepted-fix minor-null-ref over duplicate/superseded,
+  // closed-residual owner over duplicate/superseded) are adopted:
+  // they are exactly the two named edges' shapes.)
+  const overClosed = new Set<string>();
+  for (const u of validUpdates) {
+    if (!closureById.has(u.findingId)) continue; // unknown finding: counted below via findings walk (no closure to take)
+    const prior = closureById.get(u.findingId);
+    if (prior === null || prior === undefined) { closureById.set(u.findingId, u); continue; }
+    const isEdgeShape =
+      (prior.to === "rejected-duplicate" || prior.to === "superseded") &&
+      ((u.to === "accepted-fix" && u.dispositionBy === "owner" && u.reproRunRef === null) ||
+       (u.to === "closed-residual" && u.dispositionBy === "owner" && u.authority !== null));
+    if (isEdgeShape) { closureById.set(u.findingId, u); continue; }
+    overClosed.add(u.findingId);
+    addReason("malformed-chain", `${u.findingId} second closure ${u.id} over ${prior.to} (closed states untouchable except NDR-p edges)`);
+  }
+  // (malformedChains ids are recorded at the rollup below via overClosed)
   // (NDR-n own-link walk is owned by resolveMember below via the
   // supersedes edges directly; ownEffectiveSurvivor stays available
   // to disposition-side consumers — G3-2 does not re-derive it.)
@@ -533,7 +559,7 @@ export function evaluateRoundCleanliness(inp: CleanlinessInputs): CleanlinessRes
   const openBlockers: string[] = [];
   const residualInherited: string[] = [];
   const discharged: string[] = [];
-  const malformedChains: string[] = [];
+  const malformedChains: string[] = [...overClosed];
 
   const acceptedFixDischarges = (findingId: string, survId: string): boolean => {
     const surv = findingsById.get(survId); const survUpd = closureById.get(survId);

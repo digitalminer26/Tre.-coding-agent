@@ -239,6 +239,28 @@ test("g32-needs-owner: projection rows (escapes, faults, seam absent = unresolve
   assert.ok(ok.needsOwnerReasons.includes("spend-quarantine-current-cycle"));
 });
 
+test("g32-v1: second closure over closed finding is malformed (closed states untouchable except NDR-p edges)", () => {
+  const f = finding({ id: "F1", severity: "major" });
+  const surv = finding({ id: "F2", severity: "major" });
+  const green = runRec({ id: "R1", findingId: "F1", result: "green", executedArtifactDigest: FIXED });
+  const r = evaluateRoundCleanliness(base({
+    findings: [f, surv],
+    updates: [
+      upd({ id: "U1", findingId: "F1", to: "rejected-duplicate", supersedes: "F2" }),
+      upd({ id: "U2", findingId: "F1", to: "accepted-fix", reproRunRef: "R1" }),
+    ],
+    reproRuns: [green],
+  }));
+  assert.equal(r.clean, false);
+  assert.ok(r.malformedChains.includes("F1"), "later accepted-fix over duplicate closure is not silently adopted");
+  // cycle + self-survivor are malformed, never clean
+  const cyc = evaluateRoundCleanliness(base({
+    findings: [finding({ id: "F1" }), finding({ id: "F2" })],
+    updates: [upd({ id: "U1", findingId: "F1", to: "rejected-duplicate", supersedes: "F2" }), upd({ id: "U2", findingId: "F2", to: "rejected-duplicate", supersedes: "F1" })],
+  }));
+  assert.equal(cyc.clean, false); assert.ok(cyc.malformedChains.length >= 1);
+});
+
 test("g32-hostile: getter carriers / revoked proxies fail closed unclean, never throw", () => {
   const hostile = { ...base() } as unknown as Record<string, unknown>;
   const bad = { ...POLICY } as unknown as Record<string, unknown>;
