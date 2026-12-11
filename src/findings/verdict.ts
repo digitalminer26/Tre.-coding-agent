@@ -198,7 +198,7 @@ export function inputsDigestOf(pairsIn: readonly (readonly [string, string])[]):
     if (p === null || p.length !== 2) return null;
     const [id, disp] = p as [unknown, unknown];
     if (typeof id !== "string" || id === "" || typeof disp !== "string" || disp === "") return null;
-    const key = `${id} ${disp}`;
+    const key = `${id}\u0000${disp}`;
     if (seen.has(key)) return null;
     seen.add(key);
     canon.push([id, disp]);
@@ -280,19 +280,22 @@ export function verifySeam(
   for (const r0 of prefixArr) {
     const o = snapObj(r0);
     if (o === null || typeof o.id !== "string" || typeof o.kind !== "string") { fails.push("prefix record unreadable"); continue; }
+    if (byId.has(o.id)) fails.push(`prefix duplicate id ${o.id} (shadowing refused)`);
     byId.set(o.id, {
       id: o.id, kind: o.kind,
       cycle: typeof o.cycle === "number" && Number.isSafeInteger(o.cycle) ? o.cycle : null,
       episodeId: typeof o.episodeId === "string" ? o.episodeId : null,
     });
   }
-  const resolve = (id: unknown, label: string, needCycle: boolean): boolean => {
+  const resolve = (id: unknown, label: string, needCycle: boolean, expectKind?: string): boolean => {
     const s = str(id);
     if (s === null) { fails.push(`${label} ref malformed`); return false; }
     const rec = byId.get(s);
     if (rec === undefined) { fails.push(`${label} ${s} not in prefix`); return false; }
     if (rec.episodeId !== episodeId) { fails.push(`${label} ${s} episode ${String(rec.episodeId)} != ${episodeId}`); return false; }
     if (needCycle && rec.cycle !== cycle) { fails.push(`${label} ${s} cycle ${String(rec.cycle)} != ${cycle}`); return false; }
+    // W1-A: a ref resolving to the WRONG KIND does not support the claim.
+    if (expectKind !== undefined && rec.kind !== expectKind) { fails.push(`${label} ${s} kind ${rec.kind} != ${expectKind}`); return false; }
     return true;
   };
   const resolveList = (v: unknown, label: string): void => {
@@ -300,9 +303,9 @@ export function verifySeam(
     if (arr === null) { fails.push(`${label} refs unreadable`); return; }
     for (const id of arr) resolve(id, label, false);
   };
-  resolve(seam.admitRecordId, "admit", true);
-  resolve(seam.closedRecordId, "closed", true);
-  resolve(seam.partitionRecordId, "partition", true);
+  resolve(seam.admitRecordId, "admit", true, "cycle-admit");
+  resolve(seam.closedRecordId, "closed", true, "closed");
+  resolve(seam.partitionRecordId, "partition", true, "partition");
   const adm = snapObj(seam.admission);
   let admitted = false;
   if (adm === null || (adm.decision !== "admitted" && adm.decision !== "denied")) {
@@ -317,8 +320,28 @@ export function verifySeam(
     const refs = snapArr(o.evidenceRefs);
     if (refs === null) { fails.push(`${label} evidenceRefs unreadable`); return true; }
     for (const id of refs) resolve(id, `${label}-evidence`, false);
-    if (expectState === "resolved" || expectState === "none") return o.state === expectState ? false : true;
-    return o.state !== expectState;
+    // W1-C: a RESOLVED/"none" claim with NO evidence is vacuous —
+    // "resolved" must be supported by at least one resolving ref.
+    // (An UNRESOLVED claim needs no refs: unknown is the safe state.)
+    // claiming-known = the claim asserts resolved (the OPPOSITE of
+    // the unknown-state expectState "unresolved") — spend/elapsed
+    // resolution is a POSITIVE fact needing evidence refs.
+    // Quarantine "none" is the ABSENCE of a standing record — the
+    // default, provable by absence, needing no refs (W1 fixture
+    // adjudication: honest seams carry quarantine none + []).
+    const claimingKnown = expectState === "unresolved" && o.state !== expectState;
+    if (claimingKnown && refs.length === 0) {
+      fails.push(`${label} claims ${String(o.state)} with no evidence (vacuous)`);
+      return true;
+    }
+    // W1-D: report the CLAIMED state faithfully — "unresolved" =>
+    // unknown=true; "resolved" => false; "standing" => true;
+    // "none" => false. A state outside {expectState, its opposite}
+    // is malformed.
+    if (o.state === expectState) return expectState === "unresolved" || expectState === "standing";
+    if (o.state === (expectState === "unresolved" ? "resolved" : expectState === "standing" ? "none" : "unresolved")) return !(expectState === "unresolved" || expectState === "standing");
+    fails.push(`${label} state ${o.state} outside closed set`);
+    return true;
   };
   const unknownSpend = probe("unknownSpend", "unresolved");
   const unknownElapsed = probe("unknownElapsed", "unresolved");
@@ -466,7 +489,7 @@ export function buildBoundary(inpIn: BoundaryBuildInputs): BoundaryBuildResult {
       for (const w0 of fso.warnings as unknown[]) {
         const w = snapObj(w0);
         if (w === null || typeof w.warning !== "string" || typeof w.streamKey !== "string" || !Array.isArray(w.markerIdentities)) { fails.push("foldSummary warning malformed"); break; }
-        const key = `${w.warning} ${w.streamKey}`;
+        const key = `${w.warning}\u0000${w.streamKey}`;
         if (seen.has(key)) { fails.push("foldSummary duplicate (warning,streamKey)"); break; }
         seen.add(key);
         if (key < prevKey) { fails.push("foldSummary warnings unsorted"); break; }

@@ -197,6 +197,31 @@ function buildOver(over: Record<string, unknown> = {}) {
   };
 }
 
+test("g33-w1: seam forgery — wrong-kind refs, duplicate prefix ids, vacuous resolved claims refuse; honest-unresolved reports unknown", () => {
+  const P = [
+    { id: "admit1", kind: "cycle-admit", cycle: 5, episodeId: "ep" },
+    { id: "closed1", kind: "closed", cycle: 5, episodeId: "ep" },
+    { id: "part1", kind: "partition", cycle: 5, episodeId: "ep" },
+    { id: "ev1", kind: "repro-run", cycle: 5, episodeId: "ep" },
+  ];
+  const S: SeamRefs = {
+    admitRecordId: "admit1", closedRecordId: "closed1", partitionRecordId: "part1",
+    admission: { decision: "admitted", reasons: ["ev1"] },
+    unknownSpend: { state: "resolved", evidenceRefs: ["ev1"] },
+    unknownElapsed: { state: "resolved", evidenceRefs: ["ev1"] },
+    quarantine: { state: "none", evidenceRefs: ["ev1"] },
+    bootIdAtClose: "b", monoMsAtClose: 1, bootIdAtBoundary: "b", monoMsAtBoundary: 2,
+  };
+  assert.equal(verifySeam(S, P, "ep", 5).ok, true);
+  assert.equal(verifySeam({ ...S, admitRecordId: "part1" }, P, "ep", 5).ok, false, "wrong-kind admit ref refuses");
+  assert.equal(verifySeam(S, [...P, { id: "part1", kind: "partition", cycle: 3, episodeId: "ep" }], "ep", 5).ok, false, "duplicate prefix id refuses");
+  assert.equal(verifySeam({ ...S, unknownSpend: { state: "resolved", evidenceRefs: [] } }, P, "ep", 5).ok, false, "vacuous resolved refuses");
+  const unres = verifySeam({ ...S, unknownSpend: { state: "unresolved", evidenceRefs: [] } }, P, "ep", 5);
+  assert.equal(unres.ok, true);
+  if (unres.ok) assert.equal(unres.unknownSpend, true, "honest unresolved reports unknown=true");
+  assert.equal(verifySeam({ ...S, unknownSpend: { state: "maybe", evidenceRefs: [] } as never }, P, "ep", 5).ok, false, "out-of-set state refuses");
+});
+
 test("g33-build: honest build emits boundary+verdict (converged at streak 2); tail computed under one boot", () => {
   const r = buildBoundary(buildOver() as never);
   assert.equal(r.status, "built", JSON.stringify(r.status === "refused" ? r.fails : ""));
