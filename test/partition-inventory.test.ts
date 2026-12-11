@@ -733,6 +733,31 @@ test("ZJ-3: untyped inner parameter shadows an outer S5LogLike receiver (F3)", (
   assert.equal(eff.check([{ path: "x.ts", source: `import type { S5LogLike } from "./snapshot.js"; function f(log: S5LogLike){ function g(){ log.appendUnit(1); } }` }]).length, 0, "lawful nested closure stays lawful");
 });
 
+/* ============================ cycle-26 confirmatory pins (ZK-1..) ============================ */
+
+test("ZK-1: sibling-local declaration does not revoke an outer regex (F1)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.equal(eff.check([{ path: "x.ts", source: `const r = /x/;\nfunction sibling(){ const r = adapter; }\nfunction f(){ r.exec('x') }` }]).length, 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `let r = /x/; function f(){ r = adapter; } function g(){r.exec('x')}` }]).length > 0, "sibling write still revokes");
+});
+
+test("ZK-2: assembled-literal var key trips (F2)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `const k = 'sp' + 'awn'; adapter[k]()` }]).length > 0);
+});
+
+test("ZK-3: bare execFileSync and computed Worker trip (F3)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `execFileSync('x')` }]).length > 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `new (adapter['Worker'])()` }]).length > 0);
+});
+
+test("ZK-4: assembled/variable appendUnit keys trip without seam authority (F4)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `adapter['append'+'Unit'](x)` }]).length > 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `const k = 'appendUnit'; adapter[k](x)` }]).length > 0);
+});
+
 test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
   const intakeSrc = { path: "findings/intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
   const testSources = readdirSync(path.join(process.cwd(), "test")).filter((f) => f.endsWith(".test.ts")).map((f) => ({ path: f, source: readFileSync(path.join(process.cwd(), "test", f), "utf8") }));

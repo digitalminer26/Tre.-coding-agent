@@ -3058,3 +3058,12 @@ bracketed call/apply continuations trip the spawn arm; untyped
 parameters in signature heads shadow inherited seam receivers
 (call arguments never do). Pins ZJ-1..ZJ-3. Inventory+retention
 145/145; selfcheck PASS. **NEXT:** confirmatory cycle A2.
+
+## Step-9 audit cycle 26 (confirmatory A2) — ZK fixes (F1–F4)
+
+Fresh terra read on `ffd14c3`: sibling-local declarations excluded
+from reassignment revocation; assembled-literal var bindings
+resolve for computed keys; bare execFileSync and computed Worker
+construction trip; assembled/variable appendUnit keys require seam
+authority. Pins ZK-1..ZK-4. Inventory+retention 149/149; selfcheck
+PASS. **NEXT:** confirmatory cycle A3.

@@ -1,3 +1,17 @@
+## 2026-12-10 — step-9 confirmatory cycle A2 on ffd14c3: FINDINGS (F1–F4) fixed
+
+Fresh terra read: 4 MAJORs, all reproduced locally.
+- F1: sibling-local `const r = adapter` revoked an outer regex —
+  sibling-local declarations excluded from the whole-file scan.
+- F2: assembled var bindings (`const k = 'sp' + 'awn'`) bypassed
+  var-key detection — bindings now resolve assembled literal RHS.
+- F3: bare `execFileSync(...)` and computed Worker construction
+  (`new (adapter['Worker'])()`) bypassed — both arms added.
+- F4: assembled/variable appendUnit keys bypassed seam authority —
+  resolved keys now trip without a seam-bound receiver.
+Pins ZK-1..ZK-4; inventory+retention 149/149; selfcheck PASS.
+**NEXT:** confirmatory cycle A3.
+
 ## 2026-12-10 — step-9 confirmatory cycle A1 on e5b47c1: FINDINGS (F1–F3) fixed
 
 Fresh terra read (new budget): 3 MAJORs, all reproduced locally.

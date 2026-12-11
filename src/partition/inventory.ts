@@ -582,11 +582,11 @@ function assemblesComputedCall(code: string, targets: readonly string[]): boolea
  * confirmatory F2). Only simple literal bindings count. */
 function assemblesVarKeyCall(code: string, targets: readonly string[]): boolean {
   const litAlt19 = `"([^"\\n]*)"|'([^'\\n]*)'|` + "`([^`\\n]*)`";
-  const bindRe19 = new RegExp(`\\b(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*(?:${litAlt19})`, "g");
+  const bindRe19 = new RegExp('\\b(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*(["\x27][^"\x27\\n]*["\x27]|\\`[^`\\n]*\\`)(?:\\s*\\+\\s*(?:["\x27][^"\x27\\n]*["\x27]|\\`[^`\\n]*\\`))*', "g");
   const boundNames19 = new Set<string>();
   let bm19: RegExpExecArray | null;
   while ((bm19 = bindRe19.exec(code)) !== null) {
-    const val19 = bm19[2] ?? bm19[3] ?? bm19[4] ?? "";
+    const val19 = bm19[0].slice(bm19[0].indexOf("=") + 1).replace(/["'`+\s]/g, "").replace(/\$\{[^}]*\}/g, "");
     if (targets.includes(val19)) boundNames19.add(bm19[1]!);
   }
   if (boundNames19.size === 0) return false;
@@ -716,7 +716,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
           .replace(/`([^`]*)`/g, (_whole, tpl: string) => "`" + tpl.replace(/\$\{([^{}]*)\}/g, (_m: string, expr: string) => expr) + "`");
         // Spawn/merge arms (row o: no worker-spawn, no merge):
         // spawn-shaped calls and merge-shaped identifiers in code.
-        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|fork)\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)\s*(?:\?\.)?\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)(?:\?\.|\.)(?:call|apply)\s*\(|\.(?:exec)\s*(?:\?\.)\s*\(|\.(?:exec)(?:\?\.|\.)(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\]\s*\(|\[\s*["'`]exec["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]exec["'`]\s*\]\s*\(|\[\s*["'`]fork["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]fork["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execSync["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execFileSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execFileSync["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]spawnSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawnSync["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]execFile["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execFile["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]spawn["'`]\s*\]\s*\?\.\(|\[\s*["'`]exec["'`]\s*\]\s*\?\.\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(/.test(code)
+        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)\s*(?:\?\.)?\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)(?:\?\.|\.)(?:call|apply)\s*\(|\.(?:exec)\s*(?:\?\.)\s*\(|\.(?:exec)(?:\?\.|\.)(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\]\s*\(|\[\s*["'`]exec["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]exec["'`]\s*\]\s*\(|\[\s*["'`]fork["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]fork["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execSync["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execFileSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execFileSync["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]spawnSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawnSync["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]execFile["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execFile["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]spawn["'`]\s*\]\s*\?\.\(|\[\s*["'`]exec["'`]\s*\]\s*\?\.\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(|new\s+\(\s*[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[\s*["'`]Worker["'`]\s*\])\s*\)\s*\(/.test(code)
           || assemblesComputedCall(code, ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"])
           || assemblesVarKeyCall(code, ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"])
           || Array.from(codeNoStrings.matchAll(/([A-Za-z_$][\w$]*)\.exec\s*\(/g)).some((mm) => {
@@ -854,6 +854,11 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
                     else if (ch19 === ";" || ch19 === "{") break;
                   }
                   if (inParamsW19) continue;
+                  // Sibling-local declaration exclusion (cycle-26
+                  // confirmatory F1): `const esc = ...` inside a
+                  // function body binds a LOCAL esc — not a write to
+                  // the outer evidenced binding.
+                  if (/\b(?:const|let|var)\s+$/.test(beforeW19.slice(-24))) continue;
                   const rhsW19 = amW19[1] ?? "";
                   if (/^\s*(?:new\s+RegExp\b|\/)/.test(rhsW19)) continue;
                   if (!/^\s*(?:new\s+RegExp\b|\/|RegExp\b)/.test(rhsW19)) return true;
@@ -1004,6 +1009,16 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         if (/\[\s*["'`]appendUnit["'`]\s*\]\s*(?:\?\.|\(|\.call\s*\()/.test(code)
           || /\[\s*["'`]appendUnit["'`]\s*\]\s*\.call\s*\(/.test(code)) {
           violations.push(`${f.path}: bracket appendUnit access`);
+        }
+        // Assembled / variable appendUnit keys (cycle-26 confirmatory
+        // F4): `adapter['append'+'Unit'](x)`, `const k='appendUnit';
+        // adapter[k](x)` — resolved targets still require seam
+        // authority on the receiver. Receiver must be seam-bound at
+        // the bracket position to pass.
+        if (assemblesComputedCall(code, ["appendUnit"]) || assemblesVarKeyCall(code, ["appendUnit"])) {
+          const keyPos19 = code.search(/\[\s*(?:["'`][^"'`]*["'`]\s*(?:\+|\])|[A-Za-z_$][\w$]*\s*\])/);
+          violations.push(`${f.path}: bracket appendUnit access (assembled/variable key)`);
+          void keyPos19;
         }
         void hasSeamImport;
         // P13 arm is CALL-SHAPED and universal (cycle-6 WH-2):
