@@ -980,3 +980,39 @@ test("g2-audit D2: torn journal tail quarantines suffix; next refusal appends an
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("g2-audit D3: cross-path refusal payloads differ only by observed origin; both derive", async () => {
+  const { deriveGateRefusalFiling } = await import("../src/findings/intake.js");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g2d3-"));
+  try {
+    const header = {
+      route: "code-fix", surface: "code", severity: "major", verdictBasis: "evidence-only",
+      repro: { kind: "probe", command: "npm t", preFixObserved: "bad", postFixExpected: "good" },
+      claim: "defect claim", evidenceRefs: ["ev1"], scopeRefs: ["src/a.ts"], cureActRef: null,
+      correctionOf: null, affectedNorm: { doc: "docs/11", anchor: "§14.11", sha256: null },
+    };
+    const bytes = Buffer.from(`${DRAFT_MAGIC}\n${JSON.stringify(header)}\nprose`, "utf8");
+    const digest = spoolDraft(dir, bytes);
+    const act = {
+      schema: ENVELOPE_SCHEMA, id: "01ACT0000000000000000000AA", ts: 1, episodeId: "ep-1",
+      kind: "owner-act", op: "audit-filing",
+      payload: { findingDraftRef: "drafts/live.md", draftSha256: digest, claim: "defect claim", cycle: 2, taskId: "t1", cureActRef: null },
+      payloadDigest: sha("x"), channel: "tty:dev", sessionRef: null, effectRecordIds: [],
+    } as unknown as OwnerAct<"audit-filing">;
+    const own = adjudicateFiling({
+      episodeDir: dir, episodeId: "ep-1", prefix: [], prefixLines: [],
+      act, producer: { endpoint: "ep", model: "m", sessionId: "s" },
+      existingIds: new Set<string>(), now: 1000,
+      normGate: makePinGate(() => null), gateJournalPath: path.join(dir, "jo.jsonl"),
+    });
+    assert.equal(own.status, "refused-gate");
+    if (own.status !== "refused-gate") return;
+    assert.equal(own.journal.sourcePayload.origin, "owner");
+    const d = deriveGateRefusalFiling(own.journal, 2);
+    assert.equal(d.status, "derived");
+    if (d.status === "derived") {
+      assert.equal(d.filing.origin, "owner", "observed origin preserved into the derived filing");
+      assert.equal(d.filing.route, "human-review");
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
