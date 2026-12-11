@@ -248,6 +248,33 @@ export interface NormTransitionPayload {
   supersedes: string | null;
 }
 
+/* ================= §14.11.2 group-plan wire shape ==================== */
+
+/** Atomic-group framing carried by grouped lines (§14.11.2 v8-v9: the
+ * ONE normative identifier is `group.groupId`; a legacy top-level
+ * `atomicGroupId` field outside `group{}` is malformed framing).
+ * memberCount ∈ [2, 64]; memberIndex ∈ [0, memberCount). */
+export interface GroupFraming {
+  groupId: string;
+  memberIndex: number;
+  memberCount: number;
+}
+
+/** `group-plan` record (§14.11.2 v11-v15): appended BEFORE the group
+ * write, consumption-bound to the authorizing owner act. memberLines[]
+ * hold each member's EXACT canonical line bytes verbatim (decoded
+ * strings incl. the terminating newline); memberLineSha256[] are the
+ * integrity digests over the decoded UTF-8 bytes. Serialized under
+ * tre-canonical-json/1 like every record; plan ≤ 1 MiB. */
+export interface GroupPlanRecord extends Envelope {
+  kind: "group-plan";
+  groupId: string;
+  plannedAtTs: number;
+  memberLines: string[];
+  memberLineSha256: string[];
+  ownerActRef: string;
+}
+
 /** producer trio (v5: names whichever session produced the finding;
  * nullable for owner audits performed outside tre.). */
 export interface Producer {
@@ -2196,6 +2223,8 @@ export function derivedFindingIdFor(refusalId: string): string {
  * --- G2 additions (increment 1; §14.11.2):
  *   norm-created                      §14.11.2 creation record (docs/11:6364)
  *   norm-transition                   §14.11.2 transition record (docs/11:6383)
+ *   group-plan                        §14.11.2 draft-plan record (docs/11:6486;
+ *                                     inventory §14.12.4b docs/11:8706)
  */
 export const RECORD_KIND_CLOSED_SET = Object.freeze([
   "audit-finding",
@@ -2221,6 +2250,7 @@ export const RECORD_KIND_CLOSED_SET = Object.freeze([
   "audit-filing-deferral-refusal",
   "norm-created",
   "norm-transition",
+  "group-plan",
 ] as const);
 export type RecordKind = (typeof RECORD_KIND_CLOSED_SET)[number];
 
@@ -2250,6 +2280,7 @@ export interface KindTable {
   "audit-filing-deferral-refusal": AuditFilingDeferralRefusal;
   "norm-created": NormCreatedRecord;
   "norm-transition": NormTransitionRecord;
+  "group-plan": GroupPlanRecord;
 }
 
 /** Any IN-SCOPE finding record (discriminated union over the kind

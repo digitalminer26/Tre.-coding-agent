@@ -34,6 +34,7 @@ import {
   type NormCreatedRecord,
   type NormState,
   type NormTransitionRecord,
+  type GroupPlanRecord,
 } from "./records.js";
 
 /* ============================ record screens ============================ */
@@ -940,5 +941,152 @@ export function joinPinsWithFold(
     });
   }
   return out;
+}
+
+/* ============================ group-plan (§14.11.2) ============================ */
+
+export const GROUP_PLAN_MAX_BYTES = 1024 * 1024;
+export const GROUP_MAX_MEMBERS = 64;
+
+function canonicalLineOf(record: Record<string, unknown>): string {
+  return canonicalValue(record) + "\n";
+}
+
+/**
+ * Build a successor-ratification group plan (§14.11.2): the paired
+ * transitions (successor ratified + predecessor superseded) as ONE
+ * atomic group. Member ids + groupId are assigned at PLAN time and
+ * frozen into the member line bytes (ts taken once); the plan record
+ * carries the exact member bytes + digests. Oversize plans refuse
+ * `group-plan-oversize` BEFORE anything is durable (members never
+ * truncated). The caller appends: plan (fsync), then group lines
+ * (fsync), then ack — publication protocol §14.11.2.
+ */
+export function buildSuccessorGroupPlan(args: {
+  envelope: { id: string; ts: number; episodeId: string };
+  plannedAtTs: number;
+  ownerActRef: string;
+  groupId: string;
+  successorTransition: NormTransitionRecord;
+  predecessorTransition: NormTransitionRecord;
+}): { ok: true; plan: GroupPlanRecord; memberLines: string[] } | { ok: false; code: "group-plan-oversize" | "group-shape"; detail: string } {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(args.groupId)) {
+    return { ok: false, code: "group-shape", detail: `groupId ${JSON.stringify(args.groupId)} is not a safe id` };
+  }
+  const members: NormTransitionRecord[] = [args.successorTransition, args.predecessorTransition];
+  const framed = members.map((m, i) => ({
+    ...m,
+    group: { groupId: args.groupId, memberIndex: i, memberCount: 2 },
+  }));
+  const memberLines = framed.map((m) => canonicalLineOf(m as unknown as Record<string, unknown>));
+  const memberLineSha256 = memberLines.map((l) => createHash("sha256").update(l, "utf8").digest("hex"));
+  const plan: GroupPlanRecord = {
+    schema: "tre-supervisor/1",
+    id: args.envelope.id,
+    ts: args.envelope.ts,
+    episodeId: args.envelope.episodeId,
+    kind: "group-plan",
+    groupId: args.groupId,
+    plannedAtTs: args.plannedAtTs,
+    memberLines,
+    memberLineSha256,
+    ownerActRef: args.ownerActRef,
+  };
+  const planBytes = Buffer.byteLength(canonicalLineOf(plan as unknown as Record<string, unknown>), "utf8");
+  if (planBytes > GROUP_PLAN_MAX_BYTES) {
+    return { ok: false, code: "group-plan-oversize", detail: `serialized plan ${planBytes} bytes exceeds ${GROUP_PLAN_MAX_BYTES}` };
+  }
+  return { ok: true, plan, memberLines };
+}
+
+export type GroupPlanVerify =
+  | { ok: true }
+  | { ok: false; code: "group-plan-mismatch"; recomputedDigest: string | null; reportedDigest: string | null; detail: string };
+
+/**
+ * Verify a stored group-plan record (§14.11.2 v13-v15): per-member
+ * digest comparison over DECODED bytes + canonical round-trip
+ * (canonical-encode(decoded member) must reproduce the stored
+ * escaped form — the noncanonical-encoding third mode, digests
+ * equal). Any failure is group-plan-mismatch: re-emit FORBIDDEN.
+ */
+export function verifyGroupPlan(plan: GroupPlanRecord): GroupPlanVerify {
+  const fail = (recomputedDigest: string | null, reportedDigest: string | null, detail: string): GroupPlanVerify =>
+    ({ ok: false, code: "group-plan-mismatch", recomputedDigest, reportedDigest, detail });
+  if (!Array.isArray(plan.memberLines) || !Array.isArray(plan.memberLineSha256) ||
+      plan.memberLines.length !== plan.memberLineSha256.length) {
+    return fail(null, null, "memberLines/memberLineSha256 length mismatch");
+  }
+  if (plan.memberLines.length < 2 || plan.memberLines.length > GROUP_MAX_MEMBERS) {
+    return fail(null, null, `memberCount ${plan.memberLines.length} outside [2,64]`);
+  }
+  for (let i = 0; i < plan.memberLines.length; i++) {
+    const line = plan.memberLines[i] as string;
+    const reported = plan.memberLineSha256[i] as string;
+    if (typeof line !== "string" || !line.endsWith("\n")) {
+      return fail(null, reported, `member ${i} lacks terminating newline`);
+    }
+    const recomputed = createHash("sha256").update(line, "utf8").digest("hex");
+    if (recomputed !== reported) {
+      return fail(recomputed, reported, `member ${i} digest mismatch`);
+    }
+    // Canonical round-trip: the STORED spelling must be the canonical
+    // serialization of the decoded member value. The plan record was
+    // serialized under tre-canonical-json/1, so canonicalValue(member
+    // value) + "\n" must equal the stored member line text. A stored
+    // spelling that decodes to the same bytes but is not canonical is
+    // the v15 third mode (digests equal, re-emit forbidden).
+    let decoded: unknown;
+    try { decoded = JSON.parse(line.slice(0, -1)); } catch {
+      return fail(recomputed, reported, `member ${i} does not parse`);
+    }
+    let canonical: string;
+    try {
+      canonical = canonicalValue(decoded) + "\n";
+    } catch {
+      return fail(recomputed, reported, `member ${i} is outside the canonical domain`);
+    }
+    if (canonical !== line) {
+      return fail(recomputed, reported, `member ${i} stored spelling is noncanonical (round-trip inequality)`);
+    }
+  }
+  return { ok: true };
+}
+
+export type GroupRecovery =
+  | { status: "done" }
+  | { status: "re-emit"; bytes: Buffer }
+  | { status: "needs-owner"; reason: string; mismatch?: GroupPlanVerify & { ok: false } };
+
+/**
+ * Recovery decision for a planned group (§14.11.2): given the plan and
+ * the lines currently standing at the log tail for its groupId:
+ *  - identical bytes already present (complete run) => done (dedup);
+ *  - absent (plan with no following group) => re-emit plan bytes;
+ *  - present but divergent => needs-owner (terminal, never retried);
+ *  - plan fails verification => needs-owner group-plan-mismatch.
+ * `tailLines` are the raw line texts (with terminator semantics of
+ * the log: terminated lines carry no trailing "\n" in storage form;
+ * re-emission always writes memberLines verbatim incl. terminator).
+ */
+export function recoverPlannedGroup(
+  plan: GroupPlanRecord,
+  tailLines: readonly string[],
+): GroupRecovery {
+  const v = verifyGroupPlan(plan);
+  if (!v.ok) return { status: "needs-owner", reason: `group-plan-mismatch: ${v.detail}`, mismatch: v };
+  const want = plan.memberLines.map((l) => l.endsWith("\n") ? l.slice(0, -1) : l);
+  const present = tailLines.filter((l) => {
+    try {
+      const r: unknown = JSON.parse(l);
+      return r !== null && typeof r === "object" && (r as { group?: { groupId?: unknown } }).group?.groupId === plan.groupId;
+    } catch { return false; }
+  });
+  if (present.length === 0) {
+    return { status: "re-emit", bytes: Buffer.from(plan.memberLines.join(""), "utf8") };
+  }
+  const identical = present.length === want.length && present.every((l, i) => l === want[i]);
+  if (identical) return { status: "done" };
+  return { status: "needs-owner", reason: `group ${plan.groupId} stands with divergent bytes (${present.length}/${want.length} members present)` };
 }
 

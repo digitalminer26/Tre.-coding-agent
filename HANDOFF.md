@@ -1,3 +1,24 @@
+## 2026-12-10 — G2 increment 4: atomic groups + group-plan (§14.11.2)
+
+- `group-plan` wire kind registered (closed set 23 -> 24) with the
+  GroupFraming shape (group.groupId is the ONE identifier).
+- S5 transport: shared framing predicate (`classifyGroups`:
+  complete runs, incomplete-tail, malformed mid-log), replay
+  withholding of incomplete tail groups, tail fence truncation under
+  the writer lock before append (complete groups never truncated),
+  incoming-batch framing validation pre-mutation, dedicated
+  S5LogGroupFramingError (fail-closed needs-owner class).
+- Norms: `buildSuccessorGroupPlan` (paired successor transitions,
+  frozen member bytes+digests, 1 MiB group-plan-oversize refusal),
+  `verifyGroupPlan` (digest mode + noncanonical-encoding mode),
+  `recoverPlannedGroup` (done / re-emit plan bytes / needs-owner).
+- v15 byte-level conformance vector pinned (hex + sha256 +
+  canonical containing form via partition canonicalValue).
+Deferred (later increments): supervisor publication door actually
+appending plans in production, snapshot GC reservation window,
+fault-record minting for group-plan-mismatch, P13 blocker, host
+prompt wiring, production NormGate caller.
+
 ## 2026-12-10 — G2 increment-3 audits D1-D4 (4 cycles, fresh areas)
 
 D1 (tamper/bindings): payload was unbound — tampered claim derived a

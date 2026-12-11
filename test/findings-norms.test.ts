@@ -8,7 +8,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -1015,4 +1015,132 @@ test("g2-audit D3: cross-path refusal payloads differ only by observed origin; b
       assert.equal(d.filing.route, "human-review");
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+/* ---- increment 4: atomic groups + group-plan (§14.11.2) ---- */
+
+test("g2-groups: framing predicate — complete run, incomplete tail, malformed mid-log", async () => {
+  const { classifyGroups } = await import("../src/findings/s5log.js");
+  const g = (i: number, n = 2, id = "grp-1") => JSON.stringify({ kind: "x", id: "r" + i, group: { groupId: id, memberIndex: i, memberCount: n } });
+  const plain = JSON.stringify({ kind: "x", id: "plain" });
+  // complete middle run
+  let c = classifyGroups([plain, g(0), g(1), plain]);
+  assert.deepEqual(c.runs.map((r) => r.groupId), ["grp-1"]);
+  assert.equal(c.tail, null); assert.equal(c.malformed, null);
+  // incomplete tail: member 0 alone
+  c = classifyGroups([plain, g(0)]);
+  assert.equal(c.tail?.status, "incomplete-tail");
+  // incomplete MID-log refused malformed
+  c = classifyGroups([g(0), plain]);
+  assert.equal(c.malformed?.status, "malformed");
+  // count disagreement
+  c = classifyGroups([g(0, 2), g(1, 3)]);
+  assert.equal(c.malformed?.status, "malformed");
+  // index gap
+  c = classifyGroups([g(0), g(2, 3)]);
+  assert.equal(c.malformed?.status, "malformed");
+  // memberCount 1 = malformed framing (use no group)
+  c = classifyGroups([g(0, 1)]);
+  assert.equal(c.malformed?.status, "malformed");
+  // memberCount 65 refused
+  c = classifyGroups([JSON.stringify({ kind: "x", id: "r0", group: { groupId: "g", memberIndex: 0, memberCount: 65 } })]);
+  assert.equal(c.malformed?.status, "malformed");
+  // run starting at index 1 refused
+  c = classifyGroups([g(1)]);
+  assert.equal(c.malformed?.status, "malformed");
+  // malformed group field shape
+  c = classifyGroups([JSON.stringify({ kind: "x", id: "r0", group: { groupId: 42 } })]);
+  assert.equal(c.malformed?.status, "malformed");
+  // two distinct groups back to back
+  c = classifyGroups([g(0, 2, "a"), g(1, 2, "a"), g(0, 2, "b"), g(1, 2, "b")]);
+  assert.equal(c.runs.length, 2);
+  assert.equal(c.malformed, null);
+});
+
+test("g2-groups: S5 replay withholds incomplete tail group; writer fences it before append", async () => {
+  const { S5Log } = await import("../src/findings/s5log.js");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g2grp-"));
+  try {
+    const logPath = path.join(dir, "ep.jsonl");
+    const g = (i: number) => ({ kind: "norm-transition", id: "01" + String(i).padStart(24, "0"), ts: 1, episodeId: "ep-1", group: { groupId: "grp-1", memberIndex: i, memberCount: 2 } });
+    // Hand-write: plain record + member0 only (torn group at EOF).
+    const plain = JSON.stringify({ kind: "x", id: "plain-1" });
+    const m0 = JSON.stringify(g(0));
+    writeFileSync(logPath, plain + "\n" + m0 + "\n");
+    const log = new S5Log({ path: logPath });
+    const r = log.replay();
+    assert.deepEqual(r.records.map((x: { id: string }) => x.id), ["plain-1"], "incomplete group withheld from replay");
+    // Writer fence: appending truncates the torn group first.
+    log.append({ kind: "x", id: "after-1" } as never);
+    const after = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l).id);
+    assert.deepEqual(after, ["plain-1", "after-1"], "torn group truncated by fence before append");
+    // Complete group replays fully.
+    writeFileSync(logPath, plain + "\n" + m0 + "\n" + JSON.stringify(g(1)) + "\n");
+    const log2 = new S5Log({ path: logPath });
+    assert.equal(log2.replay().records.length, 3);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("g2-groups: mid-log half-group refuses fail-closed; incoming partial group refused pre-mutation", async () => {
+  const { S5Log, S5LogGroupFramingError } = await import("../src/findings/s5log.js");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g2grp2-"));
+  try {
+    const logPath = path.join(dir, "ep.jsonl");
+    const g = (i: number) => ({ kind: "x", id: "01" + String(i).padStart(24, "0"), group: { groupId: "grp-1", memberIndex: i, memberCount: 2 } });
+    writeFileSync(logPath, JSON.stringify(g(0)) + "\n" + JSON.stringify({ kind: "x", id: "plain-1" }) + "\n");
+    const log = new S5Log({ path: logPath });
+    assert.throws(() => log.replay(), S5LogGroupFramingError);
+    assert.throws(() => log.append({ kind: "x", id: "n1" } as never), S5LogGroupFramingError);
+    // Incoming partial group refused before mutation.
+    const log2Path = path.join(dir, "ep2.jsonl");
+    const log2 = new S5Log({ path: log2Path });
+    assert.throws(() => log2.appendUnit(() => [g(0) as never]), S5LogGroupFramingError);
+    // The refusal happens pre-mutation: no group bytes were appended
+    // (the log file may exist empty from establishment — contents are
+    // the assertion, not existence).
+    const standing = existsSync(log2Path) ? readFileSync(log2Path, "utf8") : "";
+    assert.equal(standing.trim(), "", "nothing appended on framing refusal");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("g2-plan: builder + verify + recovery (done/re-emit/needs-owner) and v15 conformance vector", async () => {
+  const { buildSuccessorGroupPlan, verifyGroupPlan, recoverPlannedGroup } = await import("../src/findings/norms.js");
+  const { canonicalValue } = await import("../src/partition/canon.js");
+  // v15 byte-level conformance vector (docs/11 §14.11.2): member bytes
+  // are the canonical line for value text x"y\z<TAB>é + newline.
+  const memberLine = "{\"a\":\"x\\\"y\\\\z\\té\"}\n";
+  assert.equal(Buffer.from(memberLine, "utf8").length, 20);
+  assert.equal(
+    createHash("sha256").update(memberLine, "utf8").digest("hex"),
+    "b66d049310fb10a3f9de2681aa964a1a1bcc898e59efc92bd845ee24465667e0",
+  );
+  assert.equal(canonicalValue(memberLine), JSON.stringify(memberLine));
+  // Builder: successor pair plan.
+  const succT = { ...transition("N-2") } as unknown as Parameters<typeof buildSuccessorGroupPlan>[0]["successorTransition"];
+  const predT = {
+    ...transition("N-1", { from: "ratified", to: "superseded", expectedRevision: 2, dispositionBy: "orchestrator", authority: null, sha256: null, anchorTextRef: null, supersedes: "N-2" }),
+  } as unknown as Parameters<typeof buildSuccessorGroupPlan>[0]["predecessorTransition"];
+  const built = buildSuccessorGroupPlan({
+    envelope: { id: mintUlid(), ts: 500, episodeId: "ep-1" },
+    plannedAtTs: 500, ownerActRef: "01ACT0000000000000000000AA", groupId: "grp-1",
+    successorTransition: succT, predecessorTransition: predT,
+  });
+  assert.equal(built.ok, true);
+  if (!built.ok) return;
+  assert.deepEqual(verifyGroupPlan(built.plan), { ok: true });
+  assert.equal(built.plan.memberLines.length, 2);
+  // Recovery: absent -> re-emit; present identical -> done; divergent -> needs-owner.
+  assert.equal(recoverPlannedGroup(built.plan, []).status, "re-emit");
+  const stripped = built.memberLines.map((l) => l.slice(0, -1));
+  assert.equal(recoverPlannedGroup(built.plan, stripped).status, "done");
+  const divergent = [...stripped];
+  divergent[1] = divergent[1]!.replace("ratified", "rejected");
+  assert.equal(recoverPlannedGroup(built.plan, divergent).status, "needs-owner");
+  // Tampered digest -> verify mismatch (digest mode).
+  const tampered = { ...built.plan, memberLineSha256: [...built.plan.memberLineSha256] };
+  tampered.memberLineSha256[0] = sha("evil");
+  const tv = verifyGroupPlan(tampered);
+  assert.equal(tv.ok, false);
+  if (!tv.ok) { assert.equal(tv.code, "group-plan-mismatch"); assert.equal(tv.reportedDigest, sha("evil")); }
+  assert.equal(recoverPlannedGroup(tampered, []).status, "needs-owner");
 });

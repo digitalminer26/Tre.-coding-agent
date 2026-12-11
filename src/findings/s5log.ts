@@ -1455,6 +1455,135 @@ function assertClaimHeld(held: HeldLock): void {
 
 export type TailKind = "none" | "complete" | "partial";
 
+/* ============================ atomic groups (§14.11.2) ============================ */
+
+/** Group framing carried by grouped lines (§14.11.2 v8-v9): the ONE
+ * normative identifier is `group.groupId`; memberCount ∈ [2, 64]. */
+export interface GroupFraming {
+  readonly groupId: string;
+  readonly memberIndex: number;
+  readonly memberCount: number;
+}
+
+/** Parse the group framing of one line's text, or null when ungrouped
+ * or malformed (malformed framing is classified by the predicate —
+ * a line that LOOKS grouped but is malformed refuses fail-closed,
+ * never silently treated as ungrouped). */
+export function parseGroupFraming(line: string): GroupFraming | null {
+  let rec: unknown;
+  try { rec = JSON.parse(line); } catch { return null; }
+  if (rec === null || typeof rec !== "object" || Array.isArray(rec)) return null;
+  const g = (rec as Record<string, unknown>)["group"];
+  if (g === undefined) return null;
+  if (g === null || typeof g !== "object" || Array.isArray(g)) return null;
+  const gg = g as Record<string, unknown>;
+  const groupId = gg["groupId"];
+  const memberIndex = gg["memberIndex"];
+  const memberCount = gg["memberCount"];
+  if (typeof groupId !== "string" || groupId === "") return null;
+  if (typeof memberIndex !== "number" || !Number.isSafeInteger(memberIndex)) return null;
+  if (typeof memberCount !== "number" || !Number.isSafeInteger(memberCount)) return null;
+  return { groupId, memberIndex, memberCount };
+}
+
+export type GroupRunVerdict =
+  | { status: "complete"; groupId: string; startLine: number; endLine: number }
+  | { status: "incomplete-tail"; groupId: string; startLine: number; present: number[]; missing: number[] }
+  | { status: "malformed"; line: number; detail: string };
+
+/**
+ * The shared framing predicate (§14.11.2): scan terminated lines in
+ * order; grouped lines must form contiguous runs 0..N-1 with equal
+ * memberCount. Returns the FIRST problem (mid-log malformed) or an
+ * incomplete-tail verdict for a trailing partial run. Line numbers
+ * are 0-based indexes into `lines`.
+ */
+export function classifyGroups(lines: readonly string[]): { runs: { groupId: string; startLine: number; endLine: number }[]; tail: GroupRunVerdict | null; malformed: GroupRunVerdict | null } {
+  const runs: { groupId: string; startLine: number; endLine: number }[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const f = parseGroupFraming(lines[i] as string);
+    if (f === null && hasGroupField(lines[i] as string)) {
+      return { runs, tail: null, malformed: { status: "malformed", line: i, detail: "group field present but framing malformed" } };
+    }
+    if (f === null) { i++; continue; }
+    if (f.memberCount < 2 || f.memberCount > 64) {
+      return { runs, tail: null, malformed: { status: "malformed", line: i, detail: `memberCount ${f.memberCount} outside [2,64]` } };
+    }
+    if (f.memberIndex !== 0) {
+      const atTail = i === lines.length - 1 || true;
+      void atTail;
+      return { runs, tail: null, malformed: { status: "malformed", line: i, detail: `group ${f.groupId} starts at memberIndex ${f.memberIndex}` } };
+    }
+    const present: number[] = [];
+    let j = i;
+    let count = f.memberCount;
+    while (j < lines.length) {
+      const fj = parseGroupFraming(lines[j] as string);
+      if (fj === null || fj.groupId !== f.groupId) break;
+      if (fj.memberCount !== count) {
+        return { runs, tail: null, malformed: { status: "malformed", line: j, detail: `group ${f.groupId} memberCount disagrees (${fj.memberCount} != ${count})` } };
+      }
+      if (fj.memberIndex !== present.length) {
+        return { runs, tail: null, malformed: { status: "malformed", line: j, detail: `group ${f.groupId} memberIndex ${fj.memberIndex} breaks contiguity` } };
+      }
+      present.push(fj.memberIndex);
+      j++;
+    }
+    if (present.length === count) {
+      runs.push({ groupId: f.groupId, startLine: i, endLine: j - 1 });
+      i = j;
+      continue;
+    }
+    // Incomplete run: trailing (no lines after the run) => tail verdict;
+    // followed by other lines => malformed mid-log.
+    if (j >= lines.length) {
+      const missing: number[] = [];
+      for (let k = present.length; k < count; k++) missing.push(k);
+      return { runs, tail: { status: "incomplete-tail", groupId: f.groupId, startLine: i, present, missing }, malformed: null };
+    }
+    return { runs, tail: null, malformed: { status: "malformed", line: i, detail: `group ${f.groupId} incomplete mid-log (${present.length}/${count})` } };
+  }
+  return { runs, tail: null, malformed: null };
+}
+
+function hasGroupField(line: string): boolean {
+  try {
+    const rec: unknown = JSON.parse(line);
+    return rec !== null && typeof rec === "object" && !Array.isArray(rec) && Object.hasOwn(rec as object, "group");
+  } catch { return false; }
+}
+
+/** Malformed group framing found in the durable log (mid-log half-group,
+ * count disagreement, malformed framing fields). Fail-closed
+ * needs-owner class — distinct from V-g4 corrupt-line so callers can
+ * tell framing corruption from content corruption. */
+export class S5LogGroupFramingError extends Error {
+  readonly code = "group-framing" as const;
+  constructor(
+    readonly logPath: string,
+    readonly line: number, // 1-based
+    readonly detail: string,
+  ) {
+    super(`S5 log ${logPath} line ${line}: malformed atomic-group framing — ${detail} (fail closed, needs-owner)`);
+    this.name = "S5LogGroupFramingError";
+  }
+}
+
+/** Incoming-batch group validation (writer side): every grouped record
+ * in the batch must belong to a complete contiguous run. Returns the
+ * refusal detail or null when the batch is framing-clean. */
+export function validateIncomingGroups(lines: readonly string[]): string | null {
+  const c = classifyGroups(lines);
+  if (c.malformed !== null && c.malformed.status === "malformed") {
+    return `line ${c.malformed.line + 1}: ${c.malformed.detail}`;
+  }
+  if (c.tail !== null && c.tail.status === "incomplete-tail") {
+    return `incomplete group ${c.tail.groupId} at batch tail (present ${c.tail.present.length}, missing ${c.tail.missing.join(",")})`;
+  }
+  return null;
+}
+
 interface FileState {
   /** Terminated lines (no empty-line filtering: empty lines are
    *  corrupt and reported; validated before any mutation). */
@@ -1476,6 +1605,11 @@ interface FileState {
    *  appendUnit refuses the pass (V-g4 class, S5LogCorruptionError,
    *  repair untouched); replay() reports it in corruptLines. */
   readonly tailCorrupt: boolean;
+  /** Byte offset where a trailing INCOMPLETE atomic group starts
+   * (§14.11.2 tail fence), or null. When set, the group lines are
+   * withheld from every prefix and the writer truncates there before
+   * appending — never-visible torn bytes are not history. */
+  readonly tornGroupStartByte: number | null;
   /** Set when the complete region itself is not valid UTF-8. */
   readonly invalidUtf8: boolean;
   /** (st_dev, st_ino) of the descriptor THIS read ran on (cycle-7
@@ -1496,6 +1630,12 @@ interface FileState {
   readonly contentDigest: string | null;
 }
 
+function sumLineBytes(lines: readonly string[], count: number): number {
+  let n = 0;
+  for (let i = 0; i < count; i++) n += Buffer.byteLength(lines[i] as string, "utf8") + 1;
+  return n;
+}
+
 function readState(logPath: string, maxCompleteBytes: number, maxRecordBytes: number, ingress: PartitionIngress): FileState {
   const empty: FileState = {
     lines: [],
@@ -1504,6 +1644,7 @@ function readState(logPath: string, maxCompleteBytes: number, maxRecordBytes: nu
     tailText: null,
     tailBytes: 0,
     tailCorrupt: false,
+    tornGroupStartByte: null,
     invalidUtf8: false,
     identity: null,
     contentDigest: null,
@@ -1585,7 +1726,12 @@ function readState(logPath: string, maxCompleteBytes: number, maxRecordBytes: nu
         `complete tail record is ${tail.length} bytes, exceeding the aggregate bound ${maxCompleteBytes} — pass REFUSED (docs/22 bounded intake)`,
       );
     }
-    return { lines: [], completeBytes: 0, tailKind: k0, tailText: t0, tailBytes: tail.length, tailCorrupt: c0, invalidUtf8: false, identity, contentDigest };
+    if (k0 === "complete" && t0 !== null && hasGroupField(t0)) {
+      // A lone grouped tail line can never be a complete group
+      // (memberCount >= 2): withhold it and fence at byte 0.
+      return { lines: [], completeBytes: 0, tailKind: "none", tailText: null, tailBytes: 0, tailCorrupt: c0, tornGroupStartByte: 0, invalidUtf8: false, identity, contentDigest };
+    }
+    return { lines: [], completeBytes: 0, tailKind: k0, tailText: t0, tailBytes: tail.length, tailCorrupt: c0, tornGroupStartByte: null, invalidUtf8: false, identity, contentDigest };
   }
   const completeText = decodeStrict(Buffer.from(complete));
   if (completeText === null) {
@@ -1644,8 +1790,31 @@ function readState(logPath: string, maxCompleteBytes: number, maxRecordBytes: nu
     }
     lines.push(rawLine);
   }
+  // Atomic-group framing (§14.11.2): classify over the terminated
+  // lines. A malformed run refuses the pass fail-closed; a trailing
+  // incomplete run is withheld (tornGroupStartByte = its first byte)
+  // and fenced by the writer before any append. The V-g2 complete
+  // tail, when present, is the final line for framing purposes.
+  {
+    const framing = classifyGroups(lines);
+    if (framing.malformed !== null && framing.malformed.status === "malformed") {
+      throw new S5LogGroupFramingError(logPath, framing.malformed.line + 1, framing.malformed.detail);
+    }
+    if (framing.tail !== null && framing.tail.status === "incomplete-tail") {
+      let startByte = sumLineBytes(lines, framing.tail.startLine);
+      // Withhold the incomplete run from every prefix.
+      const kept = lines.slice(0, framing.tail.startLine);
+      void startByte;
+      startByte = sumLineBytes(kept, kept.length);
+      return {
+        lines: kept, completeBytes: startByte, tailKind: "none", tailText: null,
+        tailBytes: 0, tailCorrupt: false, tornGroupStartByte: startByte,
+        invalidUtf8: false, identity, contentDigest,
+      };
+    }
+  }
   if (tail.length === 0) {
-    return { lines, completeBytes: lastNl + 1, tailKind: "none", tailText: null, tailBytes: 0, tailCorrupt: false, invalidUtf8: false, identity, contentDigest };
+    return { lines, completeBytes: lastNl + 1, tailKind: "none", tailText: null, tailBytes: 0, tailCorrupt: false, tornGroupStartByte: null, invalidUtf8: false, identity, contentDigest };
   }
   const tailText = decodeStrict(tail);
   // A tail that strictly decodes AND parses as one JSON record (no
@@ -1668,13 +1837,28 @@ function readState(logPath: string, maxCompleteBytes: number, maxRecordBytes: nu
       `complete tail record is ${tail.length} bytes, exceeding the per-record bound — pass REFUSED (docs/22 bounded intake)`,
     );
   }
+  if (kind === "complete" && hasGroupField(tailText as string)) {
+    const withTail = classifyGroups([...lines, tailText as string]);
+    if (withTail.tail !== null && withTail.tail.status === "incomplete-tail") {
+      const kept = lines.slice(0, withTail.tail.startLine);
+      const startByte = sumLineBytes(kept, kept.length);
+      return {
+        lines: kept, completeBytes: startByte, tailKind: "none", tailText: null,
+        tailBytes: 0, tailCorrupt: false, tornGroupStartByte: startByte,
+        invalidUtf8: false, identity, contentDigest,
+      };
+    }
+    if (withTail.malformed !== null && withTail.malformed.status === "malformed") {
+      throw new S5LogGroupFramingError(logPath, withTail.malformed.line + 1, withTail.malformed.detail);
+    }
+  }
   if (kind === "complete" && completeLen + tail.length > maxCompleteBytes) {
     throw new S5LogOverCapError(
       logPath,
       `complete region plus complete tail is ${completeLen + tail.length} bytes, exceeding the aggregate bound ${maxCompleteBytes} — pass REFUSED (docs/22 bounded intake)`,
     );
   }
-  return { lines, completeBytes: lastNl + 1, tailKind: kind, tailText, tailBytes: tail.length, tailCorrupt, invalidUtf8: false, identity, contentDigest };
+  return { lines, completeBytes: lastNl + 1, tailKind: kind, tailText, tailBytes: tail.length, tailCorrupt, tornGroupStartByte: null, invalidUtf8: false, identity, contentDigest };
 }
 
 export interface ReplayResult<T> {
@@ -2079,9 +2263,18 @@ export class S5Log<T extends { id: string }> {
         throw new S5ReplayIntegrityError(rec.id, prev, line);
       }
 
+      // Group framing of the INCOMING batch (§14.11.2 writer contract):
+      // grouped records must form complete contiguous runs in this
+      // batch — a partial group would strand a half-group mid-log.
+      {
+        const bad = validateIncomingGroups(toAppend.map((r) => r.line));
+        if (bad !== null) {
+          throw new S5LogGroupFramingError(this.opts.path, 0, `incoming group framing refused: ${bad}`);
+        }
+      }
       // MUTATION PHASE (post-decision; repaired-then-appended under
       // exclusive ownership; ONE fsync covers repair + appends).
-      if (toAppend.length === 0 && state.tailKind === "none") {
+      if (toAppend.length === 0 && state.tailKind === "none" && state.tornGroupStartByte === null) {
         // Nothing written: no pass fsync owed; prefix already
         // proven above if it was relied upon. The CLAIM must still
         // stand when the decision is handed to the caller: a
@@ -2157,7 +2350,14 @@ export class S5Log<T extends { id: string }> {
         // while we read nothing: fail-stop, nothing written).
         assertSameInode(state.identity ?? this.provenOn, identityOfFd(fd), this.opts.path);
         let size = fstatSync(fd).size;
-        if (state.tailKind === "partial") {
+        if (state.tornGroupStartByte !== null) {
+          // Tail fence (§14.11.2): truncate the incomplete group at
+          // EOF under the writer lock before appending — torn bytes
+          // were never visible as records. Complete groups are never
+          // truncated (this branch runs only for incomplete tails).
+          ftruncateSync(fd, state.tornGroupStartByte);
+          size = state.tornGroupStartByte;
+        } else if (state.tailKind === "partial") {
           // V-g1: truncate the fragment away.
           ftruncateSync(fd, state.completeBytes);
           size = state.completeBytes;
