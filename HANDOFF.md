@@ -1,3 +1,20 @@
+## 2026-12-10 — G2 increment-3 audits D1-D4 (4 cycles, fresh areas)
+
+D1 (tamper/bindings): payload was unbound — tampered claim derived a
+forged filing (MAJOR); fixed with sourcePayloadSha256 self-binding +
+explicit derived cycle (MINOR), pinned.
+D2 (torn-tail/crash): journal recovery with payload entries clean;
+torn-tail pin added.
+D3 (cross-path/races): owner/auditor payload parity (origin-only
+delta), interleaved derive stability — clean, pin added.
+D4 (adversarial remainder): gate-code/gateError newline journaling,
+max-size payloads, full A1-D3 sweep — clean.
+Severity within increment-3 scope: 0 BLOCKER / 0 MAJOR / 0 open
+MINOR. Standing limits unchanged (filing append door + G3 verdict
+condition, group-plan, P13, production wiring).
+**NEXT:** increment 4 scoping — group-plan atomicity (largest
+substrate change; scope carefully) or P13 norm-ratification blocker.
+
 ## 2026-12-10 — G2 increment 3: gate-refusal crash-atomic protocol
 
 §14.11.4 refusal+filing now implemented over the existing gate
