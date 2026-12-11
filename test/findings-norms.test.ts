@@ -1636,3 +1636,39 @@ test("g2-audit W3: host gate lifecycle — fresh dispatch runs, superseded pins 
     assert.deepEqual(gate({ normPins: fresh2 } as never), { pass: true });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("g2-audit W4: successor group publishes over real S5 and dedupes on republish", async () => {
+  const { S5Log } = await import("../src/findings/s5log.js");
+  const { publishSuccessorGroup } = await import("../src/findings/norms.js");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g2w4-"));
+  try {
+    const slog = new S5Log({ path: path.join(dir, "ep.jsonl") });
+    const D2 = sha("v2");
+    slog.appendUnit(() => [created("N-1"), transition("N-1")]);
+    slog.append(created("N-2", { supersedes: "N-1" }));
+    const succ = { ...transition("N-2", { sha256: D2, anchorTextRef: `norms/sha256/${D2}.txt` }) } as never;
+    const pred = {
+      ...transition("N-1", { from: "ratified", to: "superseded", expectedRevision: 2, dispositionBy: "orchestrator", authority: null, sha256: null, anchorTextRef: null, supersedes: "N-2" }),
+    } as never;
+    const log = {
+      append: (r: Record<string, unknown>) => { slog.append(r as never); },
+      appendGroup: (lines: readonly string[]) => { slog.appendUnit(() => lines.map((l) => JSON.parse(l))); },
+      hasRecord: (id: string) => slog.replay().records.some((r) => r.id === id),
+    };
+    const args = {
+      envelope: { id: mintUlid(), ts: 5, episodeId: "ep-1", channel: "tty:x", sessionRef: null }, plannedAtTs: 5,
+      ownerActRef: "01ACT0000000000000000000AA", groupId: "grp-1",
+      successorTransition: succ, predecessorTransition: pred, successorAnchoredText: "v2",
+    };
+    assert.equal(publishSuccessorGroup(log, dir, args).status, "published-group");
+    const folded = foldNorms(slog.replay().records.filter((r) => (r as unknown as { kind: string }).kind.startsWith("norm-")));
+    assert.equal(folded.ok, true);
+    if (folded.ok) {
+      assert.equal(folded.norms.get("N-1")!.state, "superseded");
+      assert.equal(folded.norms.get("N-2")!.state, "ratified");
+    }
+    const before = slog.replay().records.length;
+    assert.equal(publishSuccessorGroup(log, dir, args).status, "published-group");
+    assert.equal(slog.replay().records.length, before, "republish deduped by plan id");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
