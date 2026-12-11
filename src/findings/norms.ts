@@ -1188,6 +1188,17 @@ export function normRatificationCandidate(
   finding: { route?: unknown; affectedNorm?: unknown },
   norms: ReadonlyMap<string, NormStateView>,
 ): NormStateView | null {
+  try {
+    return normRatificationCandidateInner(finding, norms);
+  } catch {
+    return null; // hostile finding carrier: queue nothing, never throw (audit H3)
+  }
+}
+
+function normRatificationCandidateInner(
+  finding: { route?: unknown; affectedNorm?: unknown },
+  norms: ReadonlyMap<string, NormStateView>,
+): NormStateView | null {
   if (finding.route !== "human-review") return null;
   const an = finding.affectedNorm;
   if (an === null || typeof an !== "object") return null;

@@ -1453,3 +1453,15 @@ test("g2-audit H2: evidence bound — 236-char request stores unclipped; longer 
   assert.equal(parseNormRatificationRequest([line])?.normId, "N-" + "x".repeat(100));
   assert.throws(() => encodeNormRatificationRequest(req(120)), /evidence bound/);
 });
+
+test("g2-audit H3: candidate predicate is total over hostile finding carriers", async () => {
+  const { normRatificationCandidate } = await import("../src/findings/norms.js");
+  const folded = foldNorms([created("N-1")]);
+  assert.equal(folded.ok, true);
+  if (!folded.ok) return;
+  const evilDoc = { route: "human-review", affectedNorm: { get doc() { throw new Error("boom"); }, anchor: "§14.11" } };
+  assert.equal(normRatificationCandidate(evilDoc as never, folded.norms), null);
+  const evilRoute = { affectedNorm: { doc: "docs/11", anchor: "§14.11" } } as Record<string, unknown>;
+  Object.defineProperty(evilRoute, "route", { enumerable: true, get() { throw new Error("boom"); } });
+  assert.equal(normRatificationCandidate(evilRoute as never, folded.norms), null);
+});
