@@ -172,6 +172,33 @@ test("g36-a2: framed-without-submissionId refuses typed (never throws mid-cycle)
   } finally { s.cleanup(); }
 });
 
+test("g36-a4: fixture seam kinds stay out of the closed set until G4 registers them (no false conformance)", async () => {
+  const { isRecordKind } = await import("../src/findings/records.js");
+  assert.equal(isRecordKind("cycle-admit"), false, "G4 owns cycle-admit registration — not yet in the closed set");
+  assert.equal(isRecordKind("closed"), false, "G4 owns closed registration — not yet in the closed set");
+  assert.equal(isRecordKind("partition"), true);
+  assert.equal(isRecordKind("cycle-boundary"), true);
+});
+
+test("g36-a5: hostile carriers through the composed cycle refuse typed (getter cycle, getter seam) — never raw throws", () => {
+  const s = setup({ "src/code.ts": "code\n", "docs/11.md": "contract\n" });
+  try {
+    s.log.append({ schema: "tre-supervisor/1", id: "anchor0", ts: 1, episodeId: "ep", kind: "audit-finding", cycle: 0, severity: "minor", verdictBasis: "runtime-observed", route: "code-fix", surface: "code", claim: "c", claimDigest: "sha256:" + "0".repeat(64), findingRef: "f/x.md", scopeRefs: [], affectedNorm: null, repro: { kind: "probe", command: "x", preFixObserved: "y", postFixExpected: "z" }, evidenceRefs: ["s1"], cureActRef: null, correctionOf: null, origin: "auditor", producer: { endpoint: null, model: null, sessionId: null }, ownerActRef: null, originRef: null } as never);
+    const hostileReq = { ...cycleReq(s.root, 1, "src/code.ts", true, { partitionPrefix: s.log.replay().records as never, computedOverRecordId: "anchor0" }) } as unknown as Record<string, unknown>;
+    Object.defineProperty(hostileReq, "cycle", { enumerable: true, get: () => { throw new Error("cycle boom"); } });
+    const r1 = runConvergenceCycle(s.deps, hostileReq as never);
+    assert.equal(r1.status, "refused");
+    const hostileDeps = { ...s.deps, fixtureAdmitClosed: { ...s.deps.fixtureAdmitClosed, appendTerminalsAndClosed: (c: number) => {
+      const out = s.deps.fixtureAdmitClosed.appendTerminalsAndClosed(c);
+      const sm: Record<string, unknown> = { ...(out.seam as Record<string, unknown>) };
+      Object.defineProperty(sm, "admission", { enumerable: true, get: () => { throw new Error("adm boom"); } });
+      return { ...out, seam: sm };
+    } } };
+    const r2 = runConvergenceCycle(hostileDeps, cycleReq(s.root, 1, "src/code.ts", true, { partitionPrefix: s.log.replay().records as never, computedOverRecordId: "anchor0" }));
+    assert.equal(r2.status, "refused");
+  } finally { s.cleanup(); }
+});
+
 test("g36-owner: owner condition + admitted => needs-owner; + denied => budget-exhausted", () => {
   const ownerFinding = {
     schema: "tre-supervisor/1", id: "FH1", ts: 1, episodeId: "ep", kind: "audit-finding", cycle: 0,

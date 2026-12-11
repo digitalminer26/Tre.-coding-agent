@@ -37,7 +37,7 @@ import {
 } from "../findings/policy.js";
 import { evaluateRoundCleanliness } from "../findings/cleanliness.js";
 import { foldStreakStream, type StreakEvent } from "../findings/verdict.js";
-import { runBoundaryTransaction, type BoundaryTxRecord } from "../findings/boundary-transaction.js";
+import { runBoundaryTransaction, BoundaryTxRefusedError, type BoundaryTxRecord } from "../findings/boundary-transaction.js";
 import { mintUlid } from "../findings/ulid.js";
 import type {
   AuditorManifestRecord, AuditorRoundCompletionRecord, AuditorRoundRetryRecord,
@@ -133,10 +133,31 @@ export function ensureDurablePolicy(
  * settle → terminals+closed(fixture) → boundary transaction (G3-5)
  * → verdict. Returns the verdict kind or a typed refusal.
  */
+function snapCarrier(v: unknown): Record<string, unknown> | null {
+  if (v === null || v === undefined || typeof v !== "object") return null;
+  try {
+    const out: Record<string, unknown> = {};
+    for (const k of Reflect.ownKeys(v as object)) {
+      if (typeof k !== "string") return null;
+      const d = Object.getOwnPropertyDescriptor(v as object, k);
+      if (d === undefined) return null;
+      out[k] = "value" in d ? d.value : undefined;
+    }
+    return out;
+  } catch { return null; }
+}
+
 export function runConvergenceCycle(
-  depsIn: ConvergenceCycleDeps, reqIn: ConvergenceCycleRequest,
+  depsInRaw: ConvergenceCycleDeps, reqInRaw: ConvergenceCycleRequest,
 ): ConvergenceCycleResult {
-  const now = depsIn.now ?? (() => Date.now());
+  // A5: carriers snapshotted ONCE (own-data; a throwing getter refuses
+  // typed here, never escapes raw mid-cycle).
+  const depsSnap = snapCarrier(depsInRaw);
+  const reqSnap = snapCarrier(reqInRaw);
+  if (depsSnap === null || reqSnap === null) return { status: "refused", reason: "hostile-carrier:request/deps unreadable" };
+  const depsIn = depsSnap as unknown as ConvergenceCycleDeps;
+  const reqIn = reqSnap as unknown as ConvergenceCycleRequest;
+  const now = typeof depsIn.now === "function" ? depsIn.now : (() => Date.now());
   const log = depsIn.log;
   const fixture = depsIn.fixtureAdmitClosed;
   // (policy) durable before anything consumes it
@@ -277,8 +298,18 @@ export function runConvergenceCycle(
   // terminals+closed produced by the FIXTURE door BEFORE the section
   // (records durable in-prefix for seam verification inside it).
   const preSeam = fixture.appendTerminalsAndClosed(reqIn.cycle);
-  const seamWithPartition = { ...(preSeam.seam as Record<string, unknown>), partitionRecordId: partitionRecord.id };
-  const tx = runBoundaryTransaction(log, {
+  // A5: the door's seam is snapshotted own-data BEFORE any spread —
+  // a throwing getter refuses typed here, never escapes mid-cycle.
+  const seamSnap = snapCarrier(preSeam.seam);
+  if (seamSnap === null) return { status: "refused", reason: "hostile-carrier:seam unreadable" };
+  const seamWithPartition = { ...seamSnap, partitionRecordId: partitionRecord.id };
+  // A5: a transaction REFUSAL (forged seam, divergent counters, bad
+  // boot sample) is a typed cycle refusal here — never a throw into
+  // the host loop. AmbiguousAppendError still propagates (caller
+  // poisons/reopens/replays before any ack — by contract).
+  let tx: ReturnType<typeof runBoundaryTransaction>;
+  try {
+    tx = runBoundaryTransaction(log, {
     episodeId: depsIn.episodeId, cycle: reqIn.cycle, ts: now(),
     queueEntries: [], scanInput: { acts: [] },
     alreadyLoggedReceiptIds: [], quiesceWaitMaxMs: reqIn.quiesceWaitMaxMs ?? 1000,
@@ -306,7 +337,11 @@ export function runConvergenceCycle(
     effectsForAct: () => [],
     bootSample: depsIn.bootSample,
     now,
-  });
+    });
+  } catch (e) {
+    if (e instanceof BoundaryTxRefusedError) return { status: "refused", reason: `boundary-refused:${e.fails.join(";").slice(0, 120)}` };
+    throw e;
+  }
   void seamWithPartition;
   if (tx.status === "blocked") return { status: "refused", reason: `boundary-blocked:class-B:${tx.outstanding.join(",")}` };
   return { status: tx.verdict.verdict, fixture: true, verdictId: tx.verdict.id, boundaryId: tx.boundary.id };
