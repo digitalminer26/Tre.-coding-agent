@@ -6,6 +6,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { PartitionIngress } from "../src/partition/intake.js";
+import { CanonError } from "../src/partition/canon.js";
 
 const enc = (s: string): Uint8Array => new TextEncoder().encode(s);
 
@@ -208,4 +209,16 @@ test("KA-2: mid-stream non-finite clock reading refuses as clock fault (not dead
     "KA-2: read-#2 non-finite attributed to the clock, not producer slowness",
   );
   assert.equal(ing.inFlight, 0);
+});
+
+test("A4-F1: async ingest enforces maxRecordBytes like the sync door (wiring audit A4)", async () => {
+  const ing = new PartitionIngress({ maxRecordBytes: 8 });
+  async function* one() { yield Buffer.from('{"aaaaaaaa":1}'); }
+  await assert.rejects(ing.ingest(one()), (e: unknown) => e instanceof CanonError && e.code === "over-cap");
+  async function* multi() { yield Buffer.from('{"aa'); yield Buffer.from('aaaaaaa":1}'); }
+  const ing2 = new PartitionIngress({ maxRecordBytes: 8 });
+  await assert.rejects(ing2.ingest(multi()), (e: unknown) => e instanceof CanonError && e.code === "over-cap", "cumulative across chunks");
+  const ok = new PartitionIngress({ maxRecordBytes: 64 });
+  async function* small() { yield Buffer.from('{"a":1}'); }
+  assert.equal(await ok.ingest(small()), '{"a":1}');
 });

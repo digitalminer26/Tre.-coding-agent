@@ -459,6 +459,8 @@ export class PartitionIngress {
       let expiryFlag = false;
       let clockFlag = false;
       let clockBadFlag = false;
+      let capFlag = false;
+      let rawSeen = 0;
       const self = this;
       const bounded: AsyncIterable<Uint8Array> = {
         [Symbol.asyncIterator]() {
@@ -500,8 +502,28 @@ export class PartitionIngress {
                 const step = await Promise.race([inner.next(), timeout]);
                 if (timer !== undefined) clearTimeout(timer);
                 if (step.done) finished = true;
+                // Per-record raw cap (A4-F1): count the SCREENED true
+                // extent of each yielded chunk (same intrinsic screen
+                // the inner intake applies) and refuse past this
+                // instance's cap — the async door tightens exactly
+                // like the sync door. Unscreenable chunks pass
+                // through to the inner intake, which refuses them
+                // malformed; they contribute no counted extent.
+                if (!step.done) {
+                  const screened = screenChunk(step.value);
+                  if (screened.ok) {
+                    rawSeen += screened.length;
+                    if (rawSeen > self.#maxRecordBytes) {
+                      finished = true;
+                      try { void Promise.resolve(inner.return?.()).catch(() => {}); } catch { /* best-effort */ }
+                      capFlag = true;
+                      throw new CanonError("over-cap", "partition ingress: record exceeds the raw byte limit");
+                    }
+                  }
+                }
                 return step;
-              } catch {
+              } catch (e) {
+                if (e instanceof CanonError && e.code === "over-cap") throw e;
                 if (timer !== undefined) clearTimeout(timer);
                 finished = true;
                 // SA-9: fire-and-forget cleanup on abort paths.
@@ -556,6 +578,13 @@ export class PartitionIngress {
         }
         if (expiryFlag) {
           throw new TypeError("partition intake: deadline exceeded — refused fail-closed");
+        }
+        if (capFlag) {
+          // Provenance by construction: WE threw the over-cap in the
+          // wrapper (capFlag is set only on that path). Construct a
+          // fresh CanonError here — the caught value is the inner
+          // intake's producer-throw conversion, never ours to rethrow.
+          throw new CanonError("over-cap", "partition ingress: record exceeds the raw byte limit");
         }
         throw e;
       }
