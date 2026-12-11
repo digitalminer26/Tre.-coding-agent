@@ -1678,3 +1678,68 @@ test("g2-audit W5: header regeneration refuses hostile pin carriers with a named
   const evil = [{ get normId() { throw new Error("boom"); }, revision: 1, sha256: DIGEST, doc: "d", anchor: "a", pinnedState: "ratified" }] as never[];
   assert.throws(() => regeneratePromptHeader("body", evil), /pin set is unreadable/);
 });
+
+test("g2-g3-0: receipt lifecycle — capture, dedup, conflict, transport, ledger", async () => {
+  const {
+    captureSubmission, captureSubmissionStream, produceReceipt, buildReceiptLedger,
+    RECEIPT_CAPTURE_CAP_BYTES,
+  } = await import("../src/findings/receipts.js");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g3rcpt-"));
+  try {
+    const framed: import("../src/findings/records.js").SubmissionReceiptRecord[] = [];
+    const receipts: import("../src/findings/records.js").SubmissionReceiptRecord[] = [];
+    const deps = {
+      appendReceipt: (r: import("../src/findings/records.js").SubmissionReceiptRecord) => { receipts.push(r); if (r.submissionId !== null) framed.push(r); },
+      existingFramed: () => framed,
+      takenIds: () => new Set(receipts.map((r) => r.id)),
+    };
+    const line = Buffer.from('{"submission":"hello"}', "utf8");
+    // Framed receipt + blob durable before return.
+    const cap = captureSubmission(line);
+    assert.equal(cap.klass, "framed");
+    const out1 = produceReceipt(deps, dir, { episodeId: "ep-1", assignmentId: "asg-1", submissionId: "sub-1", capture: cap, now: 100 });
+    assert.equal(out1.status, "receipted");
+    if (out1.status === "receipted") {
+      assert.ok(existsSync(path.join(dir, out1.receipt.sourceBytesRef)));
+    }
+    // Identical redelivery dedups (no second receipt).
+    const out2 = produceReceipt(deps, dir, { episodeId: "ep-1", assignmentId: "asg-1", submissionId: "sub-1", capture: captureSubmission(line), now: 101 });
+    assert.equal(out2.status, "receipted");
+    if (out2.status === "receipted") assert.equal(out2.deduped, true);
+    assert.equal(receipts.length, 1);
+    // Conflicting redelivery refuses submission-conflict, original preserved.
+    const conflict = produceReceipt(deps, dir, { episodeId: "ep-1", assignmentId: "asg-1", submissionId: "sub-1", capture: captureSubmission(Buffer.from('{"submission":"OTHER"}')), now: 102 });
+    assert.equal(conflict.status, "submission-conflict");
+    assert.equal(receipts.length, 1, "conflict appends nothing");
+    // Oversize: transport, truncated capture + full digest, no dedup.
+    const big = Buffer.alloc(RECEIPT_CAPTURE_CAP_BYTES + 100, 0x61);
+    const capBig = captureSubmission(big);
+    assert.equal(capBig.klass, "transport-oversize");
+    assert.equal(capBig.captured.length, RECEIPT_CAPTURE_CAP_BYTES);
+    const outBig = produceReceipt(deps, dir, { episodeId: "ep-1", assignmentId: "asg-1", submissionId: null, capture: capBig, now: 103 });
+    assert.equal(outBig.status, "transport-refused");
+    if (outBig.status === "transport-refused") {
+      assert.equal(outBig.receipt.submissionId, null);
+      assert.equal(outBig.receipt.transportError, "oversize");
+      assert.equal(outBig.receipt.fullBytesDigest, sha(big.toString("utf8")));
+    }
+    // Non-UTF8 framed bytes classify transport-nonutf8.
+    const capBad = captureSubmission(Buffer.from([0xff, 0xfe, 0x01]));
+    assert.equal(capBad.klass, "transport-nonutf8");
+    // Stream read error classifies transport-read-error, digest null.
+    async function* badStream() { yield Buffer.from('{"a":'); throw new Error("read boom"); }
+    const capErr = await captureSubmissionStream(badStream());
+    assert.equal(capErr.klass, "transport-read-error");
+    assert.equal(capErr.fullBytesDigest, null);
+    // Ledger: framed receipt unaccounted until a finding cites it.
+    let ledger = buildReceiptLedger(receipts as never[]);
+    assert.ok(ledger.unaccounted.includes(receipts[0]!.id));
+    const withFinding = [
+      ...receipts,
+      { kind: "audit-finding", id: "01FINDING0000000000000000", originRef: { origin: "intake", receiptId: receipts[0]!.id } },
+    ];
+    ledger = buildReceiptLedger(withFinding as never[]);
+    assert.ok(!ledger.unaccounted.includes(receipts[0]!.id), "filed outcome resolves the receipt");
+    assert.equal(ledger.byAssignment.get("asg-1")?.[0]?.filedFindingId, "01FINDING0000000000000000");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

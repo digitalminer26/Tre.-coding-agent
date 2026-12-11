@@ -279,6 +279,27 @@ export interface GroupPlanRecord extends Envelope {
   ownerActRef: string;
 }
 
+/* ================= §14.12.4 submission receipt (G3-0) ==================== */
+
+/** `submission-receipt` record (§14.12.4 rec 1b): supervisor-authored,
+ * appended BEFORE any acknowledgement (log-then-act). Discriminated:
+ *  - framed: source-assigned submissionId present (dedup applies);
+ *  - transport: NO submissionId (never framed), transportError carries
+ *    the refusal on the receipt itself; no dedup, no derived filing.
+ * sourceBytesRef is the content-addressed blob of the EXACT received
+ * bytes (`submissions/<sha256>.json`); capturedBytes/fullBytesDigest
+ * record the bounded capture vs the full-stream digest (read errors
+ * may leave the full digest unavailable — recorded as null). */
+export interface SubmissionReceiptRecord extends Envelope {
+  kind: "submission-receipt";
+  assignmentId: string;
+  submissionId: string | null;
+  sourceBytesRef: string;
+  transportError: "oversize" | "non-utf8" | "read-error" | null;
+  capturedBytes: number;
+  fullBytesDigest: string | null;
+}
+
 /** producer trio (v5: names whichever session produced the finding;
  * nullable for owner audits performed outside tre.). */
 export interface Producer {
@@ -2229,6 +2250,7 @@ export function derivedFindingIdFor(refusalId: string): string {
  *   norm-transition                   §14.11.2 transition record (docs/11:6383)
  *   group-plan                        §14.11.2 draft-plan record (docs/11:6486;
  *                                     inventory §14.12.4b docs/11:8706)
+ *   submission-receipt                §14.12.4 rec 1b (docs/11:8419)
  */
 export const RECORD_KIND_CLOSED_SET = Object.freeze([
   "audit-finding",
@@ -2255,6 +2277,7 @@ export const RECORD_KIND_CLOSED_SET = Object.freeze([
   "norm-created",
   "norm-transition",
   "group-plan",
+  "submission-receipt",
 ] as const);
 export type RecordKind = (typeof RECORD_KIND_CLOSED_SET)[number];
 
@@ -2285,6 +2308,7 @@ export interface KindTable {
   "norm-created": NormCreatedRecord;
   "norm-transition": NormTransitionRecord;
   "group-plan": GroupPlanRecord;
+  "submission-receipt": SubmissionReceiptRecord;
 }
 
 /** Any IN-SCOPE finding record (discriminated union over the kind

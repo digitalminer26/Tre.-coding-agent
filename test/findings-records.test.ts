@@ -470,8 +470,8 @@ test("kind table: 12 in-scope kinds, runtime membership, closed-set helper", () 
   // PROVENANCE block); the count pin moves 12 -> 21.
   // G2 increment 1 (§14.11.2): + norm-created, norm-transition.
   // G2 increment 4: + group-plan.
-  assert.equal(RECORD_KIND_CLOSED_SET.length, 24);
-  for (const g2 of ["norm-created", "norm-transition", "group-plan"]) {
+  assert.equal(RECORD_KIND_CLOSED_SET.length, 25);
+  for (const g2 of ["norm-created", "norm-transition", "group-plan", "submission-receipt"]) {
     assert.equal(isRecordKind(g2), true, `G2 kind ${g2} registered`);
   }
   for (const g5 of [

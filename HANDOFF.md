@@ -1,3 +1,20 @@
+## 2026-12-10 — G2 increment G3-0: supervisor receipt lifecycle
+
+- `submission-receipt` wire kind (closed set 24 -> 25), discriminated
+  framed/transport shapes per §14.12.4 rec 1b.
+- `src/findings/receipts.ts`: bounded capture (256 KiB; oversize keeps
+  truncated capture + full digest), stream capture (read-error =>
+  transport-read-error, digest null), content-addressed blob publish
+  (exclusive link, fsync file+dir; divergent same-digest = corruption
+  refusal), producer with durable-before-ack ordering (blob -> receipt
+  -> return), framed dedup on (assignmentId, submissionId),
+  submission-conflict refusal (original preserved), transport receipts
+  never dedup and resolve on themselves.
+- Frozen-prefix ledger projection (receipts/outcomes by assignment,
+  unaccounted set, duplicate-submission detection) for G3-2.
+Tests: capture classes, dedup, conflict, oversize digest, stream read
+error, ledger joins. Digest preimages owner-approved (plan).
+
 ## 2026-12-10 — G2 production-wiring audits W1-W5 (5 cycles, complete)
 
 W1 (door ordering/idempotence): republish double-append + snapshot-
