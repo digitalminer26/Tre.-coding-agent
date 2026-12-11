@@ -12,7 +12,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -299,4 +299,38 @@ test("g31-kinds: closed set 38, fault kinds closed, disposition+fault registered
   assert.equal(isHistoryFaultKind("invented-kind"), false);
   assert.equal(isHistoryFaultKind(""), false);
   void ENVELOPE_SCHEMA;
+});
+
+test("g31-u1: symlink final (identical bytes) THROWS on publish — never followed; hardlink identical still publishes", () => {
+  const h = harness();
+  try {
+    const { digestHex, bytes } = canonicalPolicyBytes(POLICY);
+    mkdirSync(path.join(h.dir, "policies"), { recursive: true });
+    const tgt = path.join(h.dir, "tgt.json"); writeFileSync(tgt, bytes);
+    symlinkSync(tgt, path.join(h.dir, "policies", `${digestHex}.json`));
+    assert.throws(() => pub(h, 1), /ELOOP|not a regular file|O_NOFOLLOW|symlink/i);
+    assert.equal(h.records.length, 0, "no revision appended for symlinked store entry");
+  } finally { h.cleanup(); }
+  const h2 = harness();
+  try {
+    const { digestHex, bytes } = canonicalPolicyBytes(POLICY);
+    mkdirSync(path.join(h2.dir, "policies"), { recursive: true });
+    const real = path.join(h2.dir, "policies", "real.json"); writeFileSync(real, bytes);
+    linkSync(real, path.join(h2.dir, "policies", `${digestHex}.json`));
+    assert.equal(pub(h2, 1).status, "published", "hardlink to identical regular bytes is a regular file — content verifies");
+  } finally { h2.cleanup(); }
+});
+
+test("g31-u1: resolve refuses symlinked blob as digest-mismatch (integrity), not missing-blob", () => {
+  const h = harness();
+  try {
+    assert.equal(pub(h, 1).status, "published");
+    const { digestHex, bytes } = canonicalPolicyBytes(POLICY);
+    const blobPath = policyBlobPath(h.dir, digestHex);
+    rmSync(blobPath);
+    const tgt = path.join(h.dir, "elsewhere.json"); writeFileSync(tgt, bytes);
+    symlinkSync(tgt, blobPath);
+    const r = resolvePolicyAt(h.dir, h.records);
+    assert.equal(r.status, "digest-mismatch", "symlink blob is integrity fault form, never silently resolved");
+  } finally { h.cleanup(); }
 });

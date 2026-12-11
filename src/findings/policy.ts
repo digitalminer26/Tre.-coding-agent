@@ -17,8 +17,9 @@
  * inode identity alone (normalization is validation/intake only,
  * never a membership test), unavailable evidence refuses.
  */
+import { constants, fstatSync, readSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, unlinkSync, writeSync } from "node:fs";
 import path from "node:path";
 import { canonicalValue, canonicalize, isCanonical, CanonError } from "../partition/canon.js";
 import type { PolicyRevisionRecord, RoundKind } from "./records.js";
@@ -146,12 +147,29 @@ export function policyBlobPath(episodeRoot: string, digestHex: string): string {
 
 // Durable append helpers (mirror receipts.ts spool discipline order).
 let tmpSeq = 0;
+// U1 audit fix (G3-1 U1 / receipts): content-addressed entries are read
+// ONLY as O_NOFOLLOW regular files — a symlink (final or raced) is
+// corruption/integrity-fault territory, never followed (contract
+// snapshot-store rule generalized: non-regular entry is never
+// followed, never overwritten). Hard links to identical bytes remain
+// regular files and are accepted (inode content is what verifies).
+function readRegularNoFollow(p: string): Buffer | null {
+  let fd: number;
+  try { fd = openSync(p, constants.O_RDONLY | constants.O_NOFOLLOW); }
+  catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return null; throw e; }
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile()) throw new Error(`content-addressed entry is not a regular file: ${p}`);
+    const chunks: Buffer[] = []; const buf = Buffer.alloc(64 * 1024);
+    for (;;) { const n = readSync(fd, buf, 0, buf.length, null); if (n <= 0) break; chunks.push(Buffer.from(buf.subarray(0, n))); }
+    return Buffer.concat(chunks);
+  } finally { closeSync(fd); }
+}
 function publishPolicyBlob(episodeRoot: string, digestHex: string, bytes: Buffer): void {
   const dir = path.join(episodeRoot, "policies");
   mkdirSync(dir, { recursive: true });
   const finalPath = policyBlobPath(episodeRoot, digestHex);
-  let existing: Buffer | null = null;
-  try { existing = readFileSync(finalPath); } catch { existing = null; }
+  const existing = readRegularNoFollow(finalPath); // U1: symlink/non-regular THROWS (never followed)
   if (existing !== null) {
     if (!existing.equals(bytes)) {
       throw new Error(`policy blob ${digestHex} exists with divergent bytes — corruption, never overwritten`);
@@ -175,7 +193,8 @@ function publishPolicyBlob(episodeRoot: string, digestHex: string, bytes: Buffer
     linkSync(tmpPath, finalPath);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-    const raced = readFileSync(finalPath);
+    const raced = readRegularNoFollow(finalPath);
+    if (raced === null) throw new Error(`policy blob ${digestHex} vanished mid-publish (concurrent removal)`);
     if (!raced.equals(bytes)) throw new Error(`policy blob ${digestHex} raced with divergent bytes`);
   }
   try { unlinkSync(tmpPath); } catch { /* best-effort */ }
@@ -340,12 +359,10 @@ export function resolvePolicyAt(
   if (chRef !== `policies/${digestHex}.json`) {
     return { status: "digest-mismatch", detail: "policyRef does not name the recorded digest" };
   }
-  let bytes: Buffer;
-  try {
-    bytes = readFileSync(policyBlobPath(episodeRoot, digestHex));
-  } catch {
-    return { status: "missing-blob", detail: `policy blob ${digestHex} unreadable` };
-  }
+  let bytes: Buffer | null;
+  try { bytes = readRegularNoFollow(policyBlobPath(episodeRoot, digestHex)); }
+  catch { return { status: "digest-mismatch", detail: `policy blob ${digestHex} is not a regular file (symlink/non-regular — integrity fault, never followed)` }; }
+  if (bytes === null) return { status: "missing-blob", detail: `policy blob ${digestHex} unreadable` };
   const recomputed = createHash("sha256").update(bytes).digest("hex");
   if (recomputed !== digestHex) {
     return { status: "digest-mismatch", detail: `blob digest ${recomputed} != recorded ${digestHex}` };
