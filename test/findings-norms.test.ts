@@ -1563,3 +1563,39 @@ test("g2-wiring: publication door ordering, prompt header regeneration, fault mi
     void deriveGateRefusalFiling;
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("g2-audit W1: publication idempotence, validate-before-snapshot, corrupt prompt header refuses", async () => {
+  const { publishNormTransition, regeneratePromptHeader } = await import("../src/findings/norms.js");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g2w1-"));
+  try {
+    const folded = foldNorms([created("N-1")]);
+    assert.equal(folded.ok, true);
+    if (!folded.ok) return;
+    const cur = folded.norms.get("N-1")!;
+    const calls: string[] = [];
+    const seen = new Set<string>();
+    const log = {
+      append: (r: Record<string, unknown>) => { calls.push(String(r.kind)); seen.add(String(r.id)); },
+      appendGroup: () => undefined,
+      hasRecord: (id: string) => seen.has(id),
+    };
+    const args = {
+      envelope: { id: mintUlid(), ts: 300, episodeId: "ep-1", channel: "tty:x", sessionRef: null },
+      transitionId: mintUlid(), normId: "N-1", from: "drafted" as const, to: "ratified" as const,
+      expectedRevision: 1, dispositionBy: "owner" as const, authority: "tty:owner",
+      anchoredText: "text v1", supersedes: null, current: cur,
+    };
+    assert.equal(publishNormTransition(log, dir, args).status, "published");
+    assert.equal(publishNormTransition(log, dir, args).status, "published", "re-publication is idempotent");
+    assert.equal(calls.length, 1, "exactly one append across both calls");
+    // CAS refusal leaves NO orphan snapshot.
+    const dir2 = mkdtempSync(path.join(os.tmpdir(), "tre-g2w1b-"));
+    try {
+      const refused = publishNormTransition(log, dir2, { ...args, transitionId: mintUlid(), expectedRevision: 99, anchoredText: "cas text" });
+      assert.equal(refused.status, "refused");
+      assert.equal(existsSync(path.join(dir2, "norms", "sha256", `${sha("cas text")}.txt`)), false);
+    } finally { rmSync(dir2, { recursive: true, force: true }); }
+    // Corrupt header state refuses regeneration.
+    assert.throws(() => regeneratePromptHeader("x <!-- tre-normRevisions:end --> y", []), /corrupt/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

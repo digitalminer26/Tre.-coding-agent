@@ -1419,21 +1419,23 @@ export function publishNormTransition(
   },
 ): NormPublicationResult {
   try {
-    // Snapshot step first for ratifications (verify-before-commit).
+    // Idempotent re-publication (audit W1-F1): same transition id
+    // already durable => done, never a second append attempt.
+    if (log.hasRecord(args.transitionId)) {
+      return { status: "published", transitionId: args.transitionId };
+    }
+    // Validate BEFORE publishing anything (audit W1-F2): compute the
+    // digest from the text, run every builder pre-check, and only
+    // then publish the snapshot — a deterministic CAS refusal leaves
+    // no orphan snapshot behind.
     let sha256: string | null = null;
     let anchorTextRef: string | null = null;
     if (args.to === "ratified") {
       if (args.anchoredText === undefined) {
         return { status: "refused", code: "digest-required", detail: "ratified publication requires anchoredText" };
       }
-      const pub = publishNormSnapshot(episodeRoot, args.anchoredText);
-      if (!pub.ok) return { status: "refused", code: "snapshot-refused", detail: pub.reason };
-      sha256 = pub.sha256;
-      anchorTextRef = pub.anchorTextRef;
-      const check = verifyNormSnapshot(episodeRoot, {
-        ...args.current, state: "ratified", sha256, anchorTextRef,
-      });
-      if (!check.ok) return { status: "refused", code: "snapshot-refused", detail: check.reason };
+      sha256 = createHash("sha256").update(args.anchoredText, "utf8").digest("hex");
+      anchorTextRef = `norms/sha256/${sha256}.txt`;
     }
     const { transition } = buildNormTransitionAct({
       envelope: args.envelope, transitionId: args.transitionId,
@@ -1442,6 +1444,16 @@ export function publishNormTransition(
       authority: args.authority, sha256, anchorTextRef,
       supersedes: args.supersedes, current: args.current,
     });
+    // Snapshot step (now that every deterministic refusal is past):
+    // publish + verify before the commit append (§14.11.3 steps 1-2).
+    if (args.to === "ratified") {
+      const pub = publishNormSnapshot(episodeRoot, args.anchoredText as string);
+      if (!pub.ok) return { status: "refused", code: "snapshot-refused", detail: pub.reason };
+      const check = verifyNormSnapshot(episodeRoot, {
+        ...args.current, state: "ratified", sha256, anchorTextRef,
+      });
+      if (!check.ok) return { status: "refused", code: "snapshot-refused", detail: check.reason };
+    }
     log.append(transition as unknown as Record<string, unknown>);
     return { status: "published", transitionId: args.transitionId };
   } catch (e) {
@@ -1481,6 +1493,9 @@ export function publishSuccessorGroup(
       predecessorTransition: args.predecessorTransition,
     });
     if (!built.ok) return { status: "refused", code: built.code, detail: built.detail };
+    if (log.hasRecord(built.plan.id)) {
+      return { status: "published-group", planId: built.plan.id, groupId: args.groupId };
+    }
     log.append(built.plan as unknown as Record<string, unknown>);
     log.appendGroup(built.memberLines);
     return { status: "published-group", planId: built.plan.id, groupId: args.groupId };
@@ -1502,7 +1517,12 @@ export function regeneratePromptHeader(promptText: string, pins: readonly NormPi
   const block = `${NORM_HEADER_BEGIN}\nnormRevisions:\n${body}\n${NORM_HEADER_END}`;
   const beginIdx = promptText.indexOf(NORM_HEADER_BEGIN);
   const endIdx = promptText.indexOf(NORM_HEADER_END);
-  if (beginIdx >= 0 && endIdx > beginIdx) {
+  const hasBegin = beginIdx >= 0;
+  const hasEnd = endIdx >= 0;
+  if (hasBegin !== hasEnd || (hasBegin && endIdx < beginIdx)) {
+    throw new Error("prompt header state is corrupt (unpaired normRevisions markers) — regeneration refused");
+  }
+  if (hasBegin && hasEnd) {
     return promptText.slice(0, beginIdx) + block + promptText.slice(endIdx + NORM_HEADER_END.length);
   }
   return block + "\n" + promptText;
