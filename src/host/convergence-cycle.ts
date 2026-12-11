@@ -160,6 +160,19 @@ export function runConvergenceCycle(
   const now = typeof depsIn.now === "function" ? depsIn.now : (() => Date.now());
   const log = depsIn.log;
   const fixture = depsIn.fixtureAdmitClosed;
+  // Sweep: door shapes validated at entry (a log/fixture door missing
+  // its methods refuses here, never throws mid-cycle).
+  if (log === null || log === undefined || typeof log !== "object" ||
+      typeof (log as unknown as Record<string, unknown>).append !== "function" ||
+      typeof (log as unknown as Record<string, unknown>).appendUnit !== "function" ||
+      typeof (log as unknown as Record<string, unknown>).replay !== "function") {
+    return { status: "refused", reason: "hostile-carrier:log door malformed" };
+  }
+  if (fixture === null || fixture === undefined || typeof fixture !== "object" ||
+      typeof (fixture as unknown as Record<string, unknown>).appendAdmit !== "function" ||
+      typeof (fixture as unknown as Record<string, unknown>).appendTerminalsAndClosed !== "function") {
+    return { status: "refused", reason: "hostile-carrier:fixture door malformed" };
+  }
   // (policy) durable before anything consumes it
   const prefix0 = log.replay().records as unknown as { kind?: unknown }[];
   const ensured = ensureDurablePolicy(log, depsIn.episodeRoot, depsIn.episodeId, reqIn.desiredPolicy, reqIn.authority, now,
