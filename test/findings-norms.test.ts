@@ -1299,3 +1299,28 @@ test("g2-audit F1: grouped-tail permutations classify correctly (complete/withhe
     ["norm-transition", "norm-transition"],
   );
 });
+
+test("g2-audit F2: screens and verify are total over hostile carriers; group shape is exact", async () => {
+  const { screenNormTransition, verifyGroupPlan } = await import("../src/findings/norms.js");
+  const base = transition("N-1") as Record<string, unknown>;
+  // Throwing group getter: screen refuses (never throws, never absent).
+  const evil = { ...base };
+  Object.defineProperty(evil, "group", { enumerable: true, get() { throw new Error("boom"); } });
+  assert.deepEqual(screenNormTransition(evil), { ok: false, fails: ["group"] });
+  // Hostile group shapes refuse.
+  for (const g of [
+    "grp-1", null, [], { memberIndex: 0, memberCount: 2 },
+    { groupId: "", memberIndex: 0, memberCount: 2 },
+    { groupId: "g\nx", memberIndex: 0, memberCount: 2 },
+    { groupId: "g", memberIndex: 0.5, memberCount: 2 },
+    { groupId: "g", memberIndex: 0, memberCount: 2, evil: true },
+  ]) {
+    assert.equal(screenNormTransition({ ...base, group: g }).ok, false, JSON.stringify(g));
+  }
+  assert.equal(screenNormTransition({ ...base, group: { groupId: "g1", memberIndex: 0, memberCount: 2 } }).ok, true);
+  // verifyGroupPlan total over hostile plan carriers.
+  const evilPlan = { ...transition("N-1") } as Record<string, unknown>;
+  Object.defineProperty(evilPlan, "memberLines", { enumerable: true, get() { throw new Error("boom"); } });
+  const v = verifyGroupPlan(evilPlan as never);
+  assert.equal(v.ok, false);
+});

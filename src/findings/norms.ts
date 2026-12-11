@@ -100,6 +100,14 @@ function nonBlankString(v: unknown): v is string {
  * are the caller's transport concern — the fold additionally requires
  * schema/id/episodeId binding when present on the record. */
 export function screenNormCreated(v: unknown): { ok: true; rec: NormCreatedRecord } | { ok: false; fails: string[] } {
+  try {
+    return screenNormCreatedInner(v);
+  } catch {
+    return { ok: false, fails: ["record-hostile"] };
+  }
+}
+
+function screenNormCreatedInner(v: unknown): { ok: true; rec: NormCreatedRecord } | { ok: false; fails: string[] } {
   const fails: string[] = [];
   if (!isPlainRecordInput(v)) return { ok: false, fails: ["record-shape"] };
   fails.push(...envelopeFails(v, CREATED_KEYS));
@@ -125,6 +133,14 @@ export function screenNormCreated(v: unknown): { ok: true; rec: NormCreatedRecor
 
 /** Screen one candidate norm-transition record. */
 export function screenNormTransition(v: unknown): { ok: true; rec: NormTransitionRecord } | { ok: false; fails: string[] } {
+  try {
+    return screenNormTransitionInner(v);
+  } catch {
+    return { ok: false, fails: ["record-hostile"] };
+  }
+}
+
+function screenNormTransitionInner(v: unknown): { ok: true; rec: NormTransitionRecord } | { ok: false; fails: string[] } {
   const fails: string[] = [];
   if (!isPlainRecordInput(v)) return { ok: false, fails: ["record-shape"] };
   fails.push(...envelopeFails(v, TRANSITION_KEYS));
@@ -154,16 +170,24 @@ export function screenNormTransition(v: unknown): { ok: true; rec: NormTransitio
   if (!(supersedes === null || isNormId(supersedes))) fails.push("supersedes");
   // Optional atomic-group framing (§14.11.2): shape-validated here;
   // completeness/contiguity is the transport predicate's job.
+  // Accessor-backed `group` is hostile by construction: ownData
+  // cannot see through it, so presence-without-value refuses (the
+  // F2 totality pin: screens never throw AND never silently treat
+  // an accessor-backed framing as absent).
+  const groupDesc = (() => { try { return Object.getOwnPropertyDescriptor(v, "group"); } catch { return undefined; } })();
+  if (groupDesc !== undefined && !("value" in groupDesc)) fails.push("group");
   const group = ownData(v, "group");
   if (group !== undefined) {
     if (group === null || typeof group !== "object" || Array.isArray(group)) {
       fails.push("group");
     } else {
       const g = group as Record<string, unknown>;
+      const gKeys = Object.keys(g).sort().join(",");
       const gid = ownData(g, "groupId");
       const mi = ownData(g, "memberIndex");
       const mc = ownData(g, "memberCount");
-      if (typeof gid !== "string" || gid === "" ||
+      if (gKeys !== "groupId,memberCount,memberIndex" ||
+          !isNormId(gid) ||
           typeof mi !== "number" || !Number.isSafeInteger(mi) || mi < 0 ||
           typeof mc !== "number" || !Number.isSafeInteger(mc) || mc < 2 || mc > 64 || mi >= mc) {
         fails.push("group");
@@ -1039,6 +1063,14 @@ export type GroupPlanVerify =
  * equal). Any failure is group-plan-mismatch: re-emit FORBIDDEN.
  */
 export function verifyGroupPlan(plan: GroupPlanRecord): GroupPlanVerify {
+  try {
+    return verifyGroupPlanInner(plan);
+  } catch {
+    return { ok: false, code: "group-plan-mismatch", recomputedDigest: null, reportedDigest: null, detail: "plan carrier is hostile (unreadable)" };
+  }
+}
+
+function verifyGroupPlanInner(plan: GroupPlanRecord): GroupPlanVerify {
   const fail = (recomputedDigest: string | null, reportedDigest: string | null, detail: string): GroupPlanVerify =>
     ({ ok: false, code: "group-plan-mismatch", recomputedDigest, reportedDigest, detail });
   if (!Array.isArray(plan.memberLines) || !Array.isArray(plan.memberLineSha256) ||
