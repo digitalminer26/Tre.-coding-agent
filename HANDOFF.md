@@ -1,3 +1,32 @@
+## 2026-12-10 — step-9 CLOSE-OUT: dependency-policy acceptance (isolation not claimed)
+
+Close-out recorded per owner direction after cycles 1-7. The gate-entry
+minor is discharged: a committed test now spawns the real
+scripts/quality-check.sh against a violating fixture and asserts
+check 12 fails closed (and fails closed when the checker is missing).
+Step 9 closes as DEPENDENCY-POLICY ACCEPTANCE:
+- Structural checker (gate check 12) enforces the Phase-0 contract over
+  the recursive src/partition set: NodeNext resolution, runtime
+  allowlist (node:crypto, node:util), trusted records/ulid modules,
+  named loader/eval forms rejected (static/dynamic/member/bracket/
+  bare-reference/timer-string spellings), ambient declarations and
+  reference directives rejected, fail-closed on missing/empty/
+  unparseable/unresolved/symlinked inputs.
+- Partition no longer imports findings/intake at runtime (ULID extracted).
+- Independent audits (Phase 4) + self-audit cycles 1-7: all confirmed
+  in-contract findings fixed and pinned; cycles 4-5 clean, cycles 6-7
+  closed their findings; final count within contract scope is
+  0 BLOCKER / 0 MAJOR / 1 MINOR.
+REMAINING MINOR (documented, accepted): assembled/reflective loader
+names beyond named forms (Reflect.get, string assembly, global
+aliasing, ctor.constructor) are outside the guarantee.
+EXPLICIT NON-CLAIM: runtime capability isolation is NOT established
+and NOT claimed. Injected adapters (S5LogLike, BundleIfc, RefStoreIfc)
+remain trusted authority; ambient globals beyond named forms and
+artifact integrity are not certified. The GR-o regex walls remain
+heuristic tripwires. Reopen only for a verdict-relevant defect or if
+isolation is later required (separate architectural work).
+
 ## 2026-12-10 — step-9 self-audit cycle 7: ≤2-minor criterion met
 
 Confirmatory cycle 7 with fresh probes. Fixes: scope-aware declared-

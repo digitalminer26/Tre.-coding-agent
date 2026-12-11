@@ -3154,3 +3154,21 @@ fixture, and (2) assembled/reflective loader names (Reflect.get,
 string assembly, global aliasing) remain outside the named-form
 guarantee. No BLOCKER or MAJOR remains open under that contract;
 runtime capability isolation is still not claimed.
+
+## Step-9 close-out (2026-12-10) — dependency-policy acceptance
+
+Step 9 is closed as dependency-policy acceptance. The structural
+checker enforced by quality-gate check 12 implements the Phase-0
+contract over the complete recursive src/partition source set, and
+partition runtime code no longer depends on the effectful findings
+intake module. A committed gate-entry test proves check 12 fails
+closed end-to-end, including when the checker itself is missing.
+Final severity within that contract after seven self-audit cycles
+and three independent implementation audits: 0 BLOCKER, 0 MAJOR,
+1 MINOR (assembled/reflective loader names beyond the named forms,
+an explicitly documented non-guarantee). Runtime capability
+isolation is not claimed: injected adapters remain trusted
+authority, ambient authority beyond the named forms is out of
+scope, and artifact integrity is not certified by source checks.
+Reopen only for a verdict-relevant defect, on the step-6 freeze
+precedent.

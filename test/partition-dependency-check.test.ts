@@ -296,6 +296,48 @@ test("partition-dependency-check: timer-string, member-import, self-global, case
   assert.match(caseSpec.output, /unresolved/);
 });
 
+test("partition-dependency-check: quality gate check 12 fails closed end-to-end (close-out)", () => {
+  // Spawn the REAL gate entry point against a fixture tree: a violating
+  // partition source must make scripts/quality-check.sh exit nonzero,
+  // and removing the checker must fail closed (never skip).
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tre-partition-gate-"));
+  try {
+    const part = path.join(dir, "src/partition");
+    const find = path.join(dir, "src/findings");
+    fs.mkdirSync(part, { recursive: true });
+    fs.mkdirSync(find, { recursive: true });
+    fs.mkdirSync(path.join(dir, "scripts"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "docs"), { recursive: true });
+    fs.writeFileSync(path.join(find, "records.ts"), "export const r = 1;\n");
+    fs.writeFileSync(path.join(find, "ulid.ts"), 'import { randomBytes } from "node:crypto"; export const u = typeof randomBytes;\n');
+    fs.writeFileSync(path.join(part, "a.ts"), 'import { writeFileSync } from "node:fs"; export const x = writeFileSync;\n');
+    for (const f of ["quality-check.sh", "partition-dependency-check.mjs", "check-deps.mjs", "g5-gr-selfcheck.mjs", "g1-ndr-selfcheck.mjs"]) {
+      const src = path.join(root, "scripts", f);
+      if (fs.existsSync(src)) fs.copyFileSync(src, path.join(dir, "scripts", f));
+    }
+    // Minimal docs/11 the contract check may read; if absent the gate
+    // must still reach check 12's failure (aggregate nonzero either way).
+    fs.symlinkSync(path.join(root, "node_modules"), path.join(dir, "node_modules"), "dir");
+    fs.copyFileSync(path.join(root, "package.json"), path.join(dir, "package.json"));
+    if (fs.existsSync(path.join(root, "package-lock.json"))) fs.copyFileSync(path.join(root, "package-lock.json"), path.join(dir, "package-lock.json"));
+    const gateSh = path.join(dir, "scripts/quality-check.sh");
+    const run = () => {
+      const r = spawnSync("sh", [gateSh], { cwd: dir, encoding: "utf8", timeout: 120000 });
+      return { status: r.status, out: `${r.stdout}\n${r.stderr}` };
+    };
+    const violating = run();
+    assert.notEqual(violating.status, 0, `violating fixture must fail the gate:\n${violating.out}`);
+    assert.match(violating.out, /check 12 FAILED/);
+    // Missing checker must fail closed, not skip.
+    fs.rmSync(path.join(dir, "scripts/partition-dependency-check.mjs"));
+    const missing = run();
+    assert.notEqual(missing.status, 0, `missing checker must fail the gate:\n${missing.out}`);
+    assert.match(missing.out, /check 12 FAILED.*MISSING/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("partition-dependency-check: parse failure fails", () => {
   const r = runCheckerInFixture({
     "src/partition/a.ts": 'export const = ;\n',
