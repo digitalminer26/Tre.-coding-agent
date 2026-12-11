@@ -239,6 +239,18 @@ test("g32-needs-owner: projection rows (escapes, faults, seam absent = unresolve
   assert.ok(ok.needsOwnerReasons.includes("spend-quarantine-current-cycle"));
 });
 
+test("g32-v5: partial/hostile seam snapshots to unresolved rows (missing field never silently resolved)", () => {
+  const partial = evaluateRoundCleanliness(base({ seam: { unknownSpend: false } as never }));
+  assert.ok(partial.needsOwnerReasons.includes("unknown-elapsed-current-cycle"), "missing elapsed field is unresolved");
+  assert.equal(partial.needsOwnerReasons.includes("unknown-spend-current-cycle"), false, "explicitly resolved spend stays resolved");
+  const seamH: Record<string, unknown> = { ...SEAM_OK };
+  Object.defineProperty(seamH, "unknownSpend", { enumerable: true, get: () => { throw new Error("boom"); } });
+  const r = evaluateRoundCleanliness(base({ seam: seamH as never }));
+  assert.ok(r.needsOwnerReasons.includes("unknown-spend-current-cycle"), "throwing getter snapshots to unresolved, never throws");
+  const esc = evaluateRoundCleanliness(base({ escapesOpen: "E1" as never }));
+  assert.ok(esc.needsOwnerReasons.includes("scope-escape-unresolved"), "hostile escapes carrier resolves to the row (fail closed)");
+});
+
 test("g32-v4: hostile ledger refuses typed (never throws); live-input mutation cannot change verdict mid-evaluation", () => {
   const hostileLedger = { byAssignment: new Map(), get unaccounted(): string[] { throw new Error("ledger boom"); }, duplicateSubmissionIds: [] };
   const r = evaluateRoundCleanliness(base({ ledger: hostileLedger as never }));

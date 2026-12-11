@@ -800,24 +800,33 @@ export function evaluateRoundCleanliness(inp: CleanlinessInputs): CleanlinessRes
   if (malformedChains.length > 0) addReason("malformed-chain", malformedChains.join(","));
 
   // ---- needs-owner projection (plan table) ----
+  // V5: seam + escape/fault lists are snapshotted ONCE (own-data);
+  // a MISSING seam field is UNRESOLVED (never silently resolved) —
+  // absent evidence is failure of evidence, per condition row.
   const needs: NeedsOwnerCondition[] = [];
-  const seam = inp.seam;
-  const seamUnresolved = (v: boolean | undefined): boolean => v !== true; // absent seam => unresolved, never absent
-  if (seam === undefined || seam.normRatificationOpen) needs.push("norm-ratification-open");
-  if (seam === undefined || seamUnknownSpend(seam)) needs.push("unknown-spend-current-cycle");
-  if (seam === undefined || seamUnknownElapsed(seam)) needs.push("unknown-elapsed-current-cycle");
-  if (seam !== undefined && seam.quarantineStanding) needs.push("spend-quarantine-current-cycle");
+  const seamSnap = inp.seam === undefined ? null : snapObj(inp.seam);
+  const seamField = (k: string): boolean | undefined => {
+    if (seamSnap === null) return undefined;
+    const v = seamSnap[k];
+    return typeof v === "boolean" ? v : undefined;
+  };
+  const seamOpen = (k: string): boolean => seamField(k) !== false; // missing/hostile => open (unresolved)
+  if (seamOpen("normRatificationOpen")) needs.push("norm-ratification-open");
+  if (seamOpen("unknownSpend")) needs.push("unknown-spend-current-cycle");
+  if (seamOpen("unknownElapsed")) needs.push("unknown-elapsed-current-cycle");
+  if (seamOpen("quarantineStanding") && seamField("quarantineStanding") === true) needs.push("spend-quarantine-current-cycle");
   if (humanAwaiting) needs.push("human-review-awaiting");
   if ([...reasons].includes("opinion-open")) needs.push("opinion-blocker-major-awaiting");
   if (held.size > 0 && [...held].some((id) => memberState.get(id) === "open")) needs.push("active-finding-hold");
-  if (seam === undefined || seam.refusalFilingMissing) needs.push("intake-refusal-filing-missing");
-  if ((inp.escapesOpen ?? []).length > 0) needs.push("scope-escape-unresolved");
-  if (seam === undefined || seam.remoteTerminalUnproven) needs.push("remote-terminal-without-disposition");
-  if (seam === undefined || seam.pendingQueueNonempty) needs.push("pending-act-queue-nonempty");
-  if ((inp.faultsOpen ?? []).length > 0) needs.push("history-integrity-fault-open");
+  if (seamOpen("refusalFilingMissing")) needs.push("intake-refusal-filing-missing");
+  const escapesSnap = snapArr(inp.escapesOpen);
+  if (escapesSnap === null || escapesSnap.length > 0) needs.push("scope-escape-unresolved");
+  if (seamOpen("remoteTerminalUnproven")) needs.push("remote-terminal-without-disposition");
+  if (seamOpen("pendingQueueNonempty")) needs.push("pending-act-queue-nonempty");
+  const faultsSnap = snapArr(inp.faultsOpen);
+  if (faultsSnap === null || faultsSnap.length > 0) needs.push("history-integrity-fault-open");
   if (undecidable) needs.push("undecidable-diversity");
   if (residualInherited.length > 0) needs.push("residual-inherited-open");
-  void seamUnresolved;
 
   const clean = reasons.size === 0;
   return {
