@@ -1260,3 +1260,42 @@ test("g2-audit E5: unterminated final member completing a group classifies compl
       "tail-completed group is COMPLETE — both members visible, never withheld");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("g2-audit F1: grouped-tail permutations classify correctly (complete/withheld/refused)", async () => {
+  const { S5Log, S5LogGroupFramingError } = await import("../src/findings/s5log.js");
+  const { buildSuccessorGroupPlan } = await import("../src/findings/norms.js");
+  const succ = { ...transition("N-2") } as never;
+  const pred = {
+    ...transition("N-1", { from: "ratified", to: "superseded", expectedRevision: 2, dispositionBy: "orchestrator", authority: null, sha256: null, anchorTextRef: null, supersedes: "N-2" }),
+  } as never;
+  const built = buildSuccessorGroupPlan({
+    envelope: { id: mintUlid(), ts: 500, episodeId: "ep-1" }, plannedAtTs: 500,
+    ownerActRef: "01ACT0000000000000000000AA", groupId: "grp-1",
+    successorTransition: succ, predecessorTransition: pred,
+  });
+  assert.equal(built.ok, true);
+  if (!built.ok) return;
+  const plain = JSON.stringify({ kind: "x", id: "p0" });
+  const replayOf = (content: string) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g2f1-"));
+    try {
+      const logPath = path.join(dir, "ep.jsonl");
+      writeFileSync(logPath, content);
+      return new S5Log({ path: logPath }).replay().records.map((r) => (r as unknown as { kind: string }).kind);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  };
+  // member1 alone (either termination) refuses framing fail-closed.
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g2f1b-"));
+  try {
+    const logPath = path.join(dir, "ep.jsonl");
+    writeFileSync(logPath, plain + "\n" + built.memberLines[1]);
+    assert.throws(() => new S5Log({ path: logPath }).replay(), S5LogGroupFramingError);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+  // member0 alone unterminated: withheld (only plain visible).
+  assert.deepEqual(replayOf(plain + "\n" + built.memberLines[0]!.slice(0, -1)), ["x"]);
+  // complete group + trailing partial garbage: group visible.
+  assert.deepEqual(
+    replayOf(built.memberLines.join("") + '{"kind":"x","id":"par'),
+    ["norm-transition", "norm-transition"],
+  );
+});
