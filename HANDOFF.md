@@ -1,3 +1,21 @@
+## 2026-12-10 — G2 increment 5: P13 norm-ratification blocker
+
+- Channel: `norm-ratification` additive blocker kind + default
+  decision text (wire-compatible; dedup/identity unchanged).
+- Norms: `normRatificationCandidate` (human-review + drafted locant,
+  unique only), `buildNormRatificationRequest` (drafted-only),
+  `encode/parseNormRatificationRequest` (evidence-line round-trip,
+  240-char bound refused at build, never clipped),
+  `parseNormRatificationAnswer` (TTY-only exact-JSON; prose never
+  parses; CAS voiding: stale-revision / norm-mismatch /
+  blocker-mismatch), `applyNormRatificationAnswer` (ratify/reject ->
+  transition draft; revise -> reissue at current revision; CAS
+  re-checked at apply).
+- End-to-end channel raise/pending/resolve pinned.
+Deferred (unchanged standing limits): supervisor doors actually
+raising/applying in production, host prompt wiring, production
+NormGate caller, fault minting, snapshot GC window.
+
 ## 2026-12-10 — G2 audit G1 (fresh cross-increment classes, clean)
 
 New classes only: grouped plan-in-group append refusal, grouped

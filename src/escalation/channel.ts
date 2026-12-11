@@ -25,6 +25,7 @@ import { createHash } from 'node:crypto';
 export const ESCALATION_SCHEMA = 'tre-escalation/1' as const;
 
 export const BLOCKERS = [
+  'norm-ratification',
   'budget-exhausted',
   'repeated-strategy',
   'approval-boundary',
@@ -42,6 +43,7 @@ export type Decision = (typeof DECISIONS)[number];
 /** docs/19 §2: every blocker carries a default "decision needed" — the
  *  channel never leaves the human without an actionable question. */
 const DEFAULT_DECISION_NEEDED: Record<Blocker, string> = {
+  'norm-ratification': 'ratify, reject, or revise the norm',
   'budget-exhausted': 'raise the budget, rewrite the task, or abort',
   'repeated-strategy': 'approve a new approach, rewrite the task, or abort',
   'approval-boundary': 'grant the approval or deny it',

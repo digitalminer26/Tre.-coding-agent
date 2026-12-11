@@ -1160,3 +1160,195 @@ export function recoverPlannedGroup(
   return { status: "needs-owner", reason: `group ${plan.groupId} stands with divergent bytes (${present.length}/${want.length} members present)` };
 }
 
+/* ============================ P13 norm-ratification blocker (§14.11.4) ============================ */
+
+export const NORM_RATIFICATION_CHOICES = Object.freeze(["ratify", "reject", "revise"] as const);
+export type NormRatificationChoice = (typeof NORM_RATIFICATION_CHOICES)[number];
+
+export interface NormRatificationRequest {
+  readonly blockerId: string;
+  readonly normId: string;
+  readonly expectedRevision: number;
+  readonly options: readonly NormRatificationChoice[];
+}
+
+export interface NormRatificationAnswer {
+  readonly blockerId: string;
+  readonly choice: NormRatificationChoice;
+  readonly normId: string;
+  readonly expectedRevision: number;
+}
+
+/** The drafted norm a human-review finding queues for ratification, or
+ *  null when the finding does not queue one (§14.11.4: human-review
+ *  route + non-null affectedNorm + folded norm state drafted).
+ *  Ambiguous/absent locants queue nothing here (the gate's codes own
+ *  those refusals; this predicate only fires on a unique drafted norm). */
+export function normRatificationCandidate(
+  finding: { route?: unknown; affectedNorm?: unknown },
+  norms: ReadonlyMap<string, NormStateView>,
+): NormStateView | null {
+  if (finding.route !== "human-review") return null;
+  const an = finding.affectedNorm;
+  if (an === null || typeof an !== "object") return null;
+  const doc = (an as { doc?: unknown }).doc;
+  const anchor = (an as { anchor?: unknown }).anchor;
+  if (typeof doc !== "string" || typeof anchor !== "string") return null;
+  const cur = currentNormFor(norms, { doc: nfc(doc), anchor: nfc(anchor) });
+  if (cur.status !== "none") return null; // ratified exists (unique or ambiguous): not a ratification queue
+  // No ratified norm for the locant: queue iff EXACTLY ONE drafted norm
+  // carries the locant (identity never guessed).
+  const drafted = [...norms.values()].filter(
+    (n) => n.state === "drafted" && n.doc === nfc(doc) && n.anchor === nfc(anchor),
+  );
+  if (drafted.length !== 1) return null;
+  return drafted[0] as NormStateView;
+}
+
+/** Build the typed request for a drafted norm (§14.11.4). The blockerId
+ *  is the P13 escalation id the channel mints at raise time; callers
+ *  raise FIRST (channel returns the id) or supply a pre-minted id from
+ *  the supervisor door — this builder is pure over its inputs. */
+export function buildNormRatificationRequest(args: {
+  blockerId: string;
+  norm: NormStateView;
+}): NormRatificationRequest {
+  if (args.norm.state !== "drafted") {
+    throw new Error(`norm-ratification request requires a drafted norm (got ${args.norm.state})`);
+  }
+  return {
+    blockerId: args.blockerId,
+    normId: args.norm.normId,
+    expectedRevision: args.norm.revision,
+    options: NORM_RATIFICATION_CHOICES,
+  };
+}
+
+/** Encode the typed request as the channel evidence line. Bounded by
+ *  construction: normId ≤128 chars + fixed fields stays under the
+ *  channel's 240-char evidence clip; longer ids refuse here (never
+ *  silently clipped into a different request). */
+export function encodeNormRatificationRequest(req: NormRatificationRequest): string {
+  const line = `norm-ratification-request:${JSON.stringify({
+    blockerId: req.blockerId, normId: req.normId,
+    expectedRevision: req.expectedRevision, options: [...req.options],
+  })}`;
+  if (line.length > 240) {
+    throw new Error("norm-ratification request exceeds the channel evidence bound (240 chars)");
+  }
+  return line;
+}
+
+/** Parse the typed request back out of channel evidence lines (the
+ *  first `norm-ratification-request:` line). Exact-key, vocab-checked;
+ *  anything else refuses (null) — evidence is a display surface, the
+ *  request object is reconstructed only from a well-formed line. */
+export function parseNormRatificationRequest(lines: readonly string[]): NormRatificationRequest | null {
+  for (const line of lines) {
+    if (!line.startsWith("norm-ratification-request:")) continue;
+    let parsed: unknown;
+    try { parsed = JSON.parse(line.slice("norm-ratification-request:".length)); } catch { return null; }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const keys = Object.keys(parsed as object).sort().join(",");
+    if (keys !== "blockerId,expectedRevision,normId,options") return null;
+    const q = parsed as Record<string, unknown>;
+    if (typeof q.blockerId !== "string" || q.blockerId === "") return null;
+    if (!isNormId(q.normId)) return null;
+    if (typeof q.expectedRevision !== "number" || !Number.isSafeInteger(q.expectedRevision) || q.expectedRevision < 1) return null;
+    const opts: unknown = q.options;
+    if (!Array.isArray(opts) || opts.length !== 3 ||
+        !NORM_RATIFICATION_CHOICES.every((c, i) => opts[i] === c)) return null;
+    return {
+      blockerId: q.blockerId, normId: q.normId,
+      expectedRevision: q.expectedRevision, options: NORM_RATIFICATION_CHOICES,
+    };
+  }
+  return null;
+}
+
+export type NormRatificationAnswerParse =
+  | { status: "ok"; answer: NormRatificationAnswer }
+  | { status: "voided"; reason: "stale-revision" | "norm-mismatch" | "blocker-mismatch"; answer: NormRatificationAnswer }
+  | { status: "unparseable"; detail: string };
+
+/**
+ * Parse + CAS-validate a TTY-channel answer (§14.11.4): ONLY an exact
+ * JSON object {blockerId, choice, normId, expectedRevision} parses —
+ * prose never parses (no label scraping). CAS: blockerId/normId/
+ * expectedRevision must EQUAL the open request's; a moved revision
+ * voids the answer (blocker re-issued at the new revision by the
+ * caller — never applied stale).
+ */
+export function parseNormRatificationAnswer(
+  text: unknown,
+  open: NormRatificationRequest,
+): NormRatificationAnswerParse {
+  if (typeof text !== "string") return { status: "unparseable", detail: "answer is not text" };
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); } catch { return { status: "unparseable", detail: "answer is not JSON (prose never parses)" }; }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { status: "unparseable", detail: "answer is not an object" };
+  }
+  const keys = Object.keys(parsed as object).sort().join(",");
+  if (keys !== "blockerId,choice,expectedRevision,normId") {
+    return { status: "unparseable", detail: "answer keys are not exactly {blockerId, choice, normId, expectedRevision}" };
+  }
+  const q = parsed as Record<string, unknown>;
+  if (typeof q.blockerId !== "string" || q.blockerId === "" ||
+      typeof q.normId !== "string" || q.normId === "" ||
+      typeof q.expectedRevision !== "number" || !Number.isSafeInteger(q.expectedRevision) || q.expectedRevision < 1 ||
+      !(NORM_RATIFICATION_CHOICES as readonly string[]).includes(q.choice as string)) {
+    return { status: "unparseable", detail: "answer fields are malformed" };
+  }
+  const answer: NormRatificationAnswer = {
+    blockerId: q.blockerId, choice: q.choice as NormRatificationChoice,
+    normId: q.normId, expectedRevision: q.expectedRevision,
+  };
+  if (answer.blockerId !== open.blockerId) return { status: "voided", reason: "blocker-mismatch", answer };
+  if (answer.normId !== open.normId) return { status: "voided", reason: "norm-mismatch", answer };
+  if (answer.expectedRevision !== open.expectedRevision) return { status: "voided", reason: "stale-revision", answer };
+  return { status: "ok", answer };
+}
+
+export type NormRatificationApplication =
+  | { status: "transition"; choice: "ratify" | "reject"; draft: { normId: string; from: NormState; to: NormState; expectedRevision: number } }
+  | { status: "reissue"; request: NormRatificationRequest }
+  | { status: "voided"; reason: string };
+
+/**
+ * Map a CAS-valid answer to its consequence (§14.11.4): ratify/reject
+ * produce the transition DRAFT the supervisor appends via the owner
+ * act (buildNormTransitionAct); revise re-issues the blocker at the
+ * norm's CURRENT revision (never applies stale). Voided answers
+ * (parse-time CAS failures) pass through as voided.
+ */
+export function applyNormRatificationAnswer(
+  parsed: NormRatificationAnswerParse,
+  current: NormStateView,
+): NormRatificationApplication {
+  if (parsed.status === "voided") return { status: "voided", reason: parsed.reason };
+  if (parsed.status === "unparseable") return { status: "voided", reason: parsed.detail };
+  const a = parsed.answer;
+  if (current.normId !== a.normId || current.revision !== a.expectedRevision) {
+    return { status: "voided", reason: "CAS moved between parse and apply" };
+  }
+  if (a.choice === "revise") {
+    return {
+      status: "reissue",
+      request: {
+        blockerId: a.blockerId, normId: a.normId,
+        expectedRevision: current.revision, options: NORM_RATIFICATION_CHOICES,
+      },
+    };
+  }
+  return {
+    status: "transition",
+    choice: a.choice === "ratify" ? "ratify" : "reject",
+    draft: {
+      normId: a.normId, from: current.state,
+      to: a.choice === "ratify" ? "ratified" : "rejected",
+      expectedRevision: a.expectedRevision,
+    },
+  };
+}
+

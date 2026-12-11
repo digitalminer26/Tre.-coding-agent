@@ -1355,3 +1355,73 @@ test("g2-audit G1: grouped plan record refused at append; corrupt line inside gr
     assert.throws(() => new S5Log({ path: p2 }).replay(), S5LogGroupFramingError);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("g2-inc5: norm-ratification blocker — candidate predicate, typed round-trip, CAS matrix, apply", async () => {
+  const {
+    normRatificationCandidate, buildNormRatificationRequest,
+    encodeNormRatificationRequest, parseNormRatificationRequest,
+    parseNormRatificationAnswer, applyNormRatificationAnswer,
+  } = await import("../src/findings/norms.js");
+  const folded = foldNorms([created("N-1")]);
+  assert.equal(folded.ok, true);
+  if (!folded.ok) return;
+  const norms = folded.norms;
+  // Predicate: human-review + drafted locant queues; code-fix does not.
+  assert.equal(normRatificationCandidate({ route: "human-review", affectedNorm: { doc: "docs/11", anchor: "§14.11" } }, norms)?.normId, "N-1");
+  assert.equal(normRatificationCandidate({ route: "code-fix", affectedNorm: { doc: "docs/11", anchor: "§14.11" } }, norms), null);
+  assert.equal(normRatificationCandidate({ route: "human-review", affectedNorm: null }, norms), null);
+  const req = buildNormRatificationRequest({ blockerId: "esc-0123456789abcdef", norm: norms.get("N-1")! });
+  assert.deepEqual(req.options, ["ratify", "reject", "revise"]);
+  const line = encodeNormRatificationRequest(req);
+  assert.ok(line.length <= 240, "evidence line fits the channel clip bound");
+  assert.deepEqual(parseNormRatificationRequest([line]), req);
+  assert.equal(parseNormRatificationRequest(["unrelated evidence"]), null);
+  // CAS matrix.
+  const good = JSON.stringify({ blockerId: req.blockerId, choice: "ratify", normId: "N-1", expectedRevision: 1 });
+  assert.equal(parseNormRatificationAnswer(good, req).status, "ok");
+  const stale = parseNormRatificationAnswer(JSON.stringify({ blockerId: req.blockerId, choice: "ratify", normId: "N-1", expectedRevision: 2 }), req);
+  assert.equal(stale.status, "voided");
+  if (stale.status === "voided") assert.equal(stale.reason, "stale-revision");
+  const wrongNorm = parseNormRatificationAnswer(JSON.stringify({ blockerId: req.blockerId, choice: "ratify", normId: "N-9", expectedRevision: 1 }), req);
+  assert.equal(wrongNorm.status, "voided");
+  const prose = parseNormRatificationAnswer("ratify it please", req);
+  assert.equal(prose.status, "unparseable");
+  const extraKey = parseNormRatificationAnswer(JSON.stringify({ blockerId: req.blockerId, choice: "ratify", normId: "N-1", expectedRevision: 1, note: "hi" }), req);
+  assert.equal(extraKey.status, "unparseable");
+  // Apply: ratify -> transition draft; revise -> reissue.
+  const okParse = parseNormRatificationAnswer(good, req);
+  const applied = applyNormRatificationAnswer(okParse, norms.get("N-1")!);
+  assert.equal(applied.status, "transition");
+  if (applied.status === "transition") assert.equal(applied.draft.to, "ratified");
+  const reviseParse = parseNormRatificationAnswer(JSON.stringify({ blockerId: req.blockerId, choice: "revise", normId: "N-1", expectedRevision: 1 }), req);
+  const reissued = applyNormRatificationAnswer(reviseParse, norms.get("N-1")!);
+  assert.equal(reissued.status, "reissue");
+  // Ratified norm never queues.
+  const folded2 = foldNorms([created("N-1"), transition("N-1")]);
+  assert.equal(folded2.ok, true);
+  if (folded2.ok) {
+    assert.equal(normRatificationCandidate({ route: "human-review", affectedNorm: { doc: "docs/11", anchor: "§14.11" } }, folded2.norms), null);
+  }
+});
+
+test("g2-inc5: channel raises norm-ratification blocker end-to-end (raise -> pending -> resolve)", async () => {
+  const { makeEscalationChannel } = await import("../src/escalation/channel.js");
+  const lines: object[] = [];
+  const channel = makeEscalationChannel({
+    append: async (rec: object) => { lines.push(rec); },
+    read: async () => lines,
+    now: () => 1700000000000,
+  });
+  const raised = await channel.raise({
+    episodeId: "ep-1", taskId: "t1", blocker: "norm-ratification",
+    decisionNeeded: "ratify, reject, or revise the norm",
+    evidence: ['norm-ratification-request:{"blockerId":"esc-x","normId":"N-1","expectedRevision":1,"options":["ratify","reject","revise"]}'],
+  });
+  assert.ok(raised !== null && raised.record.blocker === "norm-ratification");
+  assert.equal(raised.record.decisionNeeded, "ratify, reject, or revise the norm");
+  const pending = await channel.pending();
+  assert.equal(pending.length, 1);
+  const resolved = await channel.resolve(raised.record.escalationId, { decision: "approve", by: "owner-cli" });
+  assert.ok(resolved !== null);
+  assert.equal((await channel.pending()).length, 0);
+});
