@@ -1,3 +1,17 @@
+## 2026-12-10 — G2 increment-4 audit E5: tail-completed group classification fixed
+
+Final confirmatory cycle (fresh remainder classes): divergent-present
+recovery, CRLF member refusal, builder determinism — all correct.
+One MAJOR-class read bug found: a group whose final member lost only
+its terminating newline (crash mid-write) was classified
+incomplete-tail and WITHHELD (and would have been fence-truncated) —
+the terminated-lines-only classification ran before the tail was
+considered. Fixed: framing classifies terminated lines PLUS a
+V-g2-complete tail; the tail-completed group now replays complete
+(pinned). All prior suites re-run clean.
+Final severity across E1-E5 within increment-4 scope: 0 BLOCKER /
+0 MAJOR / 0 open MINOR.
+
 ## 2026-12-10 — G2 increment-4 audits E1-E4 (fresh classes)
 
 E1 (framing/fold interop): grouped transitions refused the fold

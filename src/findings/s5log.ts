@@ -1791,21 +1791,28 @@ function readState(logPath: string, maxCompleteBytes: number, maxRecordBytes: nu
     lines.push(rawLine);
   }
   // Atomic-group framing (§14.11.2): classify over the terminated
-  // lines. A malformed run refuses the pass fail-closed; a trailing
+  // lines PLUS a V-g2-complete tail when one exists — an unterminated
+  // final member completing the run at EOF is a COMPLETE group whose
+  // terminator was lost mid-write (the V-g2 analog; audit E5).
+  // A malformed run refuses the pass fail-closed; a trailing
   // incomplete run is withheld (tornGroupStartByte = its first byte)
-  // and fenced by the writer before any append. The V-g2 complete
-  // tail, when present, is the final line for framing purposes.
+  // and fenced by the writer before any append.
   {
-    const framing = classifyGroups(lines);
+    const preTailText = tail.length === 0 ? null : decodeStrict(tail);
+    const tailIsCompleteLine = preTailText !== null && preTailText.length > 0 &&
+      lineIsValid(preTailText) && !preTailText.endsWith("\n") && !preTailText.endsWith("\r");
+    const framingLines = tailIsCompleteLine ? [...lines, preTailText as string] : lines;
+    const framing = classifyGroups(framingLines);
     if (framing.malformed !== null && framing.malformed.status === "malformed") {
       throw new S5LogGroupFramingError(logPath, framing.malformed.line + 1, framing.malformed.detail);
     }
     if (framing.tail !== null && framing.tail.status === "incomplete-tail") {
-      let startByte = sumLineBytes(lines, framing.tail.startLine);
-      // Withhold the incomplete run from every prefix.
-      const kept = lines.slice(0, framing.tail.startLine);
-      void startByte;
-      startByte = sumLineBytes(kept, kept.length);
+      // Withhold the incomplete run from every prefix. When the run
+      // reaches into the unterminated tail, the fence point is still
+      // the run's first TERMINATED line byte (tail bytes after it are
+      // torn residue the fence truncates past).
+      const kept = lines.slice(0, Math.min(framing.tail.startLine, lines.length));
+      const startByte = sumLineBytes(kept, kept.length);
       return {
         lines: kept, completeBytes: startByte, tailKind: "none", tailText: null,
         tailBytes: 0, tailCorrupt: false, tornGroupStartByte: startByte,

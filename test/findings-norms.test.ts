@@ -1233,3 +1233,30 @@ test("g2-audit E3: recovery requires contiguous present run (interleaved bytes d
   assert.equal(recoverPlannedGroup(built.plan, [stripped[0]!, plain, stripped[1]!]).status, "needs-owner");
   assert.equal(recoverPlannedGroup(built.plan, [stripped[1]!, stripped[0]!]).status, "needs-owner");
 });
+
+test("g2-audit E5: unterminated final member completing a group classifies complete (V-g2 analog)", async () => {
+  const { S5Log } = await import("../src/findings/s5log.js");
+  const { buildSuccessorGroupPlan } = await import("../src/findings/norms.js");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g2e5-"));
+  try {
+    const succ = { ...transition("N-2") } as never;
+    const pred = {
+      ...transition("N-1", { from: "ratified", to: "superseded", expectedRevision: 2, dispositionBy: "orchestrator", authority: null, sha256: null, anchorTextRef: null, supersedes: "N-2" }),
+    } as never;
+    const built = buildSuccessorGroupPlan({
+      envelope: { id: mintUlid(), ts: 500, episodeId: "ep-1" }, plannedAtTs: 500,
+      ownerActRef: "01ACT0000000000000000000AA", groupId: "grp-1",
+      successorTransition: succ, predecessorTransition: pred,
+    });
+    assert.equal(built.ok, true);
+    if (!built.ok) return;
+    const logPath = path.join(dir, "ep.jsonl");
+    const plain = JSON.stringify({ kind: "x", id: "p0" });
+    // member0 terminated, member1 unterminated (crash lost only the final newline).
+    writeFileSync(logPath, plain + "\n" + built.memberLines[0] + built.memberLines[1]!.slice(0, -1));
+    const log = new S5Log({ path: logPath });
+    const recs = log.replay().records;
+    assert.deepEqual(recs.map((r) => (r as unknown as { kind: string }).kind), ["x", "norm-transition", "norm-transition"],
+      "tail-completed group is COMPLETE — both members visible, never withheld");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
