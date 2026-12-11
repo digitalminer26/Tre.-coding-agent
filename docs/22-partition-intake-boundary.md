@@ -3203,3 +3203,16 @@ authority, ambient authority beyond the named forms is out of
 scope, and artifact integrity is not certified by source checks.
 Reopen only for a verdict-relevant defect, on the step-6 freeze
 precedent.
+
+## Bounded-intake wiring audits A1-A5 (2026-12-10)
+
+Five confirmatory audit cycles followed the production wiring. Each
+cycle's confirmed finding was fixed and pinned before the next:
+complete-tail capping (A1), aggregate-includes-tail (A2), default
+record-cap clamping (A3), and async-door cap enforcement (A4); A5
+returned CLEAN with all key suites green. No BLOCKER, MAJOR, or
+open MINOR remains within the wiring contract. The standing
+limitations are unchanged: the whole-file read is inherent to this
+transport, partial tails are repair residue never parsed as
+records, and lines outside the canonical domain stay on their
+original bytes for NDR-r byte fidelity.

@@ -1,3 +1,24 @@
+## 2026-12-10 — bounded-intake wiring audit cycles A1-A5 (5 cycles, complete)
+
+Five audit cycles on the S5 bounded-read wiring (5dd7f96 -> df1bfc7):
+- A1: complete-classified tail records escaped the per-record cap —
+  fixed + pinned (complete tail now capped; partial tails stay residue).
+- A2: aggregate cap excluded complete-tail bytes — fixed + pinned
+  (aggregate now counts complete region + complete tail).
+- A3: unspecified record cap defaulted above a small explicit
+  aggregate and refused misleadingly — fixed (default clamps to
+  aggregate; explicit inconsistent pairs still refuse) + pinned.
+- A4: async ingress ignored maxRecordBytes (sync door only) —
+  fixed (async wrapper counts screened extents, refuses over-cap
+  CanonError by provenance) + pinned.
+- A5: confirmatory re-runs (193/193 key suites, gate green) — CLEAN.
+Severity: 0 BLOCKER / 0 MAJOR / 0 open MINOR within the wiring
+contract. Documented limits unchanged (whole-file read inherent to
+transport; partial tails never parsed as records; canonical-domain
+refusals stay raw for NDR-r byte fidelity).
+**NEXT:** owner judgment — wiring accepted; step-9 standing minor
+(assembled/reflective loader names) remains the only recorded minor.
+
 ## 2026-12-10 — G5 follow-on step 1: bounded intake wired to S5 ledger read path
 
 Owner selected track 1 (follow-on integration). `readState` now
