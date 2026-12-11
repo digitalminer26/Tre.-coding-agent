@@ -1465,3 +1465,41 @@ test("g2-audit H3: candidate predicate is total over hostile finding carriers", 
   Object.defineProperty(evilRoute, "route", { enumerable: true, get() { throw new Error("boom"); } });
   assert.equal(normRatificationCandidate(evilRoute as never, folded.norms), null);
 });
+
+test("g2-audit H4: blocker lifecycle — raise mints the id answers CAS against (two-step binding)", async () => {
+  const { makeEscalationChannel } = await import("../src/escalation/channel.js");
+  const {
+    normRatificationCandidate, buildNormRatificationRequest,
+    encodeNormRatificationRequest, parseNormRatificationAnswer, applyNormRatificationAnswer,
+  } = await import("../src/findings/norms.js");
+  const folded = foldNorms([created("N-1")]);
+  assert.equal(folded.ok, true);
+  if (!folded.ok) return;
+  const cand = normRatificationCandidate(
+    { route: "human-review", affectedNorm: { doc: "docs/11", anchor: "§14.11" } }, folded.norms);
+  assert.ok(cand !== null);
+  const lines: object[] = [];
+  const ch = makeEscalationChannel({
+    append: async (r: object) => { lines.push(r); },
+    read: async () => lines,
+    now: () => 1700000000000,
+  });
+  // Step 1: raise with a placeholder-id request (channel mints the real id).
+  const draft = buildNormRatificationRequest({ blockerId: "esc-pending", norm: cand });
+  const raised = await ch.raise({
+    episodeId: "ep-1", taskId: "t1", blocker: "norm-ratification",
+    evidence: [encodeNormRatificationRequest(draft)],
+  });
+  assert.ok(raised !== null);
+  const escId = raised.record.escalationId;
+  // Step 2: the open request answers CAS against is the REAL id.
+  const realReq = { ...draft, blockerId: escId };
+  const wrongId = parseNormRatificationAnswer(
+    JSON.stringify({ blockerId: "esc-pending", choice: "ratify", normId: "N-1", expectedRevision: 1 }), realReq);
+  assert.equal(wrongId.status, "voided", "placeholder id never CAS-passes");
+  const right = parseNormRatificationAnswer(
+    JSON.stringify({ blockerId: escId, choice: "ratify", normId: "N-1", expectedRevision: 1 }), realReq);
+  assert.equal(right.status, "ok");
+  const applied = applyNormRatificationAnswer(right, folded.norms.get("N-1")!);
+  assert.equal(applied.status, "transition");
+});
