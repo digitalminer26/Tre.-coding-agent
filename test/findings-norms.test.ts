@@ -884,8 +884,8 @@ test("g2-inc3: gate refusal journal carries full payload; derived filing re-deri
     assert.equal(j.sourcePayload.origin, "auditor");
     assert.deepEqual(j.sourcePayload.repro, { kind: "probe", command: "npm t", preFixObserved: "bad", postFixExpected: "good" });
     assert.deepEqual(gateRefusalJournalFails(j), []);
-    const derived1 = deriveGateRefusalFiling(j);
-    const derived2 = deriveGateRefusalFiling(j);
+    const derived1 = deriveGateRefusalFiling(j, 7);
+    const derived2 = deriveGateRefusalFiling(j, 7);
     assert.equal(derived1.status, "derived");
     assert.deepEqual(derived1, derived2, "re-derivation is deterministic (restart-safe)");
     if (derived1.status !== "derived") return;
@@ -899,11 +899,47 @@ test("g2-inc3: gate refusal journal carries full payload; derived filing re-deri
     assert.equal(derived1.filing.verdictBasis, "repro", "basis preserved verbatim, never defaulted");
     // Corrupt payload refuses derivation fail-closed.
     const corrupt = { ...j, sourcePayload: { ...j.sourcePayload, claim: 42 as never } };
-    const bad = deriveGateRefusalFiling(corrupt as never);
+    const bad = deriveGateRefusalFiling(corrupt as never, 7);
     assert.equal(bad.status, "needs-owner");
     // Journal file on disk carries the payload too (durable bytes).
     const onDisk = readFileSync(path.join(dir, "j.jsonl"), "utf8");
     assert.match(onDisk, /derivedFindingId/);
     assert.match(onDisk, /sourcePayload/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("g2-audit D1: payload tamper breaks the self-binding and refuses derivation", async () => {
+  const { deriveGateRefusalFiling, gateRefusalJournalFails } = await import("../src/findings/intake.js");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g2d1-"));
+  try {
+    const candidate = {
+      schema: ENVELOPE_SCHEMA, ts: 1000, episodeId: "ep-1", taskId: "t1", kind: "audit-finding", cycle: 2,
+      origin: "auditor", producer: { endpoint: "e", model: "m", sessionId: "s" }, ownerActRef: null,
+      originRef: { origin: "intake", receiptId: "r1" }, correctionOf: null, route: "code-fix", surface: "code",
+      severity: "major", verdictBasis: "repro",
+      repro: { kind: "probe", command: "npm t", preFixObserved: "bad", postFixExpected: "good" },
+      claim: "defect claim", scopeRefs: ["src/a.ts"], evidenceRefs: ["ev1"], cureActRef: null,
+      affectedNorm: { doc: "docs/11", anchor: "§14.11", sha256: null },
+    } as never;
+    const res = admitAuditorFinding(dir, {
+      episodeId: "ep-1", taskId: "t1", receiptId: "r1", candidate, now: 1000,
+    } as never, {
+      takenIds: new Set<string>(), artifactBytes: Buffer.from("prose"),
+      normGate: makePinGate(() => null), journalPath: path.join(dir, "j.jsonl"),
+    });
+    assert.equal(res.status, "refused-gate");
+    if (res.status !== "refused-gate") return;
+    const j = res.journal;
+    assert.deepEqual(gateRefusalJournalFails(j), []);
+    const tampered = { ...j, sourcePayload: { ...j.sourcePayload, claim: "FORGED" } };
+    assert.ok(gateRefusalJournalFails(tampered).includes("sourcePayloadSha256-binding"));
+    assert.equal(deriveGateRefusalFiling(tampered, 7).status, "needs-owner");
+    // Cycle is caller-stamped, validated:
+    assert.equal(deriveGateRefusalFiling(j, 7).status, "derived");
+    if (deriveGateRefusalFiling(j, 7).status === "derived") {
+      const d = deriveGateRefusalFiling(j, 7);
+      if (d.status === "derived") assert.equal(d.filing.cycle, 7);
+    }
+    assert.equal(deriveGateRefusalFiling(j, -1).status, "needs-owner");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -1145,6 +1145,10 @@ export interface NormGateRefusalJournalEntry {
   /** truncateToUlid(sha256(id || "#filing")) — the ONE identity
    * formula (schema:6729); the derived filing's deterministic id. */
   derivedFindingId: string;
+  /** sha256 over canonStable(sourcePayload) — the payload self-binding
+   * (audit D1-F1; group-plan precedent): derivation verifies it, so a
+   * tampered payload derives needs-owner, never a forged filing. */
+  sourcePayloadSha256: string;
   /** the pinned intake schema version the payload validates against
    * (replay re-validates against the PINNED version, never current;
    * unknown-newer => fail closed). */
@@ -1629,26 +1633,28 @@ function gateOrJournal(
   // record. A newline-inclusive digest would pin nothing.
   const lineSha256 = createHash("sha256").update(line, "utf8").digest("hex");
   const journalId = mintFindingId(taken);
+  const sourcePayload: DeferredFilingPayload = {
+    findingRef: finding.findingRef,
+    claim: finding.claim,
+    severity: finding.severity,
+    route: finding.route,
+    surface: finding.surface,
+    scopeRefs: [...finding.scopeRefs],
+    affectedNorm: finding.affectedNorm === null ? null : { ...finding.affectedNorm },
+    evidenceRefs: [...finding.evidenceRefs],
+    verdictBasis: finding.verdictBasis,
+    repro: { ...finding.repro },
+    origin: finding.origin,
+  };
   const journal: NormGateRefusalJournalEntry = {
     kind: "norm-gate-refusal",
     id: journalId,
     ts: meta.ts,
     episodeId: meta.episodeId,
     taskId: meta.taskId,
-    sourcePayload: {
-      findingRef: finding.findingRef,
-      claim: finding.claim,
-      severity: finding.severity,
-      route: finding.route,
-      surface: finding.surface,
-      scopeRefs: [...finding.scopeRefs],
-      affectedNorm: finding.affectedNorm === null ? null : { ...finding.affectedNorm },
-      evidenceRefs: [...finding.evidenceRefs],
-      verdictBasis: finding.verdictBasis,
-      repro: { ...finding.repro },
-      origin: finding.origin,
-    },
+    sourcePayload,
     derivedFindingId: derivedFindingIdFor(journalId),
+    sourcePayloadSha256: createHash("sha256").update(canonStable(sourcePayload), "utf8").digest("hex"),
     intakeSchemaVersion: "tre-finding/1",
     refusalCode: gateResult.code,
     lineSha256,
@@ -3159,6 +3165,10 @@ export function gateRefusalJournalFails(
   const fails: string[] = [];
   if (!knowsIntakeSchemaVersion(j.intakeSchemaVersion)) fails.push("intakeSchemaVersion-unknown");
   if (j.derivedFindingId !== derivedFindingIdFor(j.id)) fails.push("derivedFindingId-formula");
+  if (typeof j.sourcePayloadSha256 !== "string" ||
+      j.sourcePayloadSha256 !== createHash("sha256").update(canonStable(j.sourcePayload as unknown), "utf8").digest("hex")) {
+    fails.push("sourcePayloadSha256-binding");
+  }
   if (!jsonWireSafeTop(j.sourcePayload)) {
     fails.push("sourcePayload-wire-safe");
     return fails;
@@ -3204,7 +3214,11 @@ export function gateRefusalJournalFails(
  */
 export function deriveGateRefusalFiling(
   j: NormGateRefusalJournalEntry,
+  cycle: number,
 ): { status: "derived"; filing: Omit<AuditFinding, "id"> & { id: string } } | { status: "needs-owner"; fails: string[] } {
+  if (typeof cycle !== "number" || !Number.isSafeInteger(cycle) || cycle < 0) {
+    return { status: "needs-owner", fails: ["cycle-invalid"] };
+  }
   const fails = gateRefusalJournalFails(j);
   if (fails.length > 0) return { status: "needs-owner", fails };
   const p = j.sourcePayload;
@@ -3215,7 +3229,7 @@ export function deriveGateRefusalFiling(
     episodeId: j.episodeId,
     taskId: j.taskId,
     kind: "audit-finding",
-    cycle: 0, // placeholder cycle: the supervisor filing door stamps the live cycle at append (append-if-absent door owns cycle assignment)
+    cycle, // live cycle stamped by the supervisor filing door (append-if-absent owns assignment)
     origin: p.origin ?? "auditor",
     producer: { endpoint: null, model: null, sessionId: null },
     ownerActRef: null,
