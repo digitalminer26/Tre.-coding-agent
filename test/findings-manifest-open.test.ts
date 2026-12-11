@@ -10,7 +10,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
-  chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync,
+  chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync,
   rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -209,6 +209,35 @@ test("g34-recovery: missing pre-acceptance abandonable; post-acceptance integrit
     assert.equal(rec.manifestRecordId, "M1");
     assert.equal(rec.detectedAt, 7);
   } finally { ws.cleanup(); }
+});
+
+test("g34-x1: namespace swap landing mid-protocol (via ACL probe hook) refuses at commit re-walk; throwing lock release never masks outcome", () => {
+  const ws = workspace({ "src/code.ts": "code\n", "docs/11.md": "contract\n" });
+  try {
+    let swapped = false;
+    const evilProbe: AclProbe = {
+      principalsWithModifyAuthority: (p) => {
+        if (!swapped && p.endsWith("11.md")) {
+          swapped = true;
+          renameSync(path.join(ws.root, "docs"), path.join(ws.root, "docs-old"));
+          mkdirSync(path.join(ws.root, "docs"));
+          linkSync(path.join(ws.root, "src/code.ts"), path.join(ws.root, "docs/11.md"));
+        }
+        return [];
+      },
+    };
+    const { deps: d, appended } = deps(ws, { aclProbe: evilProbe });
+    const r = openManifest(req(ws), d);
+    assert.equal(r.status, "refused");
+    assert.equal(appended.length, 0, "swapped namespace never reaches the append");
+  } finally { ws.cleanup(); }
+  const ws2 = workspace({ "src/code.ts": "code\n", "docs/11.md": "contract\n" });
+  try {
+    const { deps: d, appended } = deps(ws2, { lock: { acquire: () => ({ release: () => { throw new Error("release boom"); } }) } });
+    const r = openManifest(req(ws2), d);
+    assert.equal(r.status, "opened", "throwing release never masks the opened outcome");
+    assert.equal(appended.length, 1);
+  } finally { ws2.cleanup(); }
 });
 
 test("g34-open: append-door failure PROPAGATES (never swallowed); lock failure refuses before any resolution", () => {

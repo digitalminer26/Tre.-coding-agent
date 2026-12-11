@@ -416,15 +416,12 @@ export function openManifest(reqIn: ManifestOpenRequest, depsIn: ManifestOpenDep
       }
     }
     const targetDigest = `sha256:${target.digestHex}`;
-    // (3) descriptor re-walk revalidation (name bindings)
+    // (3) descriptor re-walk revalidation is at the COMMIT boundary
+    // (X1 fix: immediately pre-append below, after authority proofs)
     const rewalk = (rel: string, expect: HeldFile): boolean => {
       const got = rewalkIdentityFalls(rootAbs, rel);
       return got !== null && got.dev === expect.dev && got.ino === expect.ino;
     };
-    if (!rewalk(targetNorm, target)) return refuse("ambiguous", "target name binding changed (re-walk divergence)");
-    for (const { rel, held: h } of listedHeld) {
-      if (!rewalk(rel, h)) return refuse("ambiguous", `listed entry ${rel} name binding changed (re-walk divergence)`);
-    }
     // (4) authority proof + dedicated-euid attestation (separate conjunct)
     const euid = deps.currentEuid!();
     if (deps.attestedDedicatedEuid === null || deps.attestedDedicatedEuid !== euid) {
@@ -437,6 +434,13 @@ export function openManifest(reqIn: ManifestOpenRequest, depsIn: ManifestOpenDep
     for (const rel of listedNorm) {
       const c = proveChain(rootAbs, rel, euid, deps.aclProbe, true);
       if (!c.ok) return refuse("ambiguous", `listed ${rel} chain authority failed: ${c.detail}`);
+    }
+    // (4b) COMMIT-BOUNDARY re-walk: name bindings revalidated NOW,
+    // after every proof, immediately before snapshot+append — a swap
+    // landing anywhere earlier in the protocol is caught here.
+    if (!rewalk(targetNorm, target)) return refuse("ambiguous", "target name binding changed (re-walk divergence at commit)");
+    for (const { rel, held: h } of listedHeld) {
+      if (!rewalk(rel, h)) return refuse("ambiguous", `listed entry ${rel} name binding changed (re-walk divergence at commit)`);
     }
     // (5) snapshot store (verify-or-publish; delivery-exclusive bytes)
     let snap: { bytes: Buffer; reused: boolean };
