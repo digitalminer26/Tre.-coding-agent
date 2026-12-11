@@ -1,3 +1,11 @@
+## 2026-12-10 — G2 audit G1 (fresh cross-increment classes, clean)
+
+New classes only: grouped plan-in-group append refusal, grouped
+ratification fold+freshness+join chain, provider extra-key stripping,
+corrupt-line-inside-group classification. All correct; pins added.
+Cumulative G2 audit severity remains 0 BLOCKER / 0 MAJOR / 0 open
+MINOR across increments 1-4 audit arcs.
+
 ## 2026-12-10 — G2 increment-4 audits F1-F3 (freshness-first, complete)
 
 F1 (grouped-tail permutations + identity collisions): clean, pinned.

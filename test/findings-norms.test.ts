@@ -1324,3 +1324,34 @@ test("g2-audit F2: screens and verify are total over hostile carriers; group sha
   const v = verifyGroupPlan(evilPlan as never);
   assert.equal(v.ok, false);
 });
+
+test("g2-audit G1: grouped plan record refused at append; corrupt line inside group refuses framing", async () => {
+  const { S5Log, S5LogGroupFramingError } = await import("../src/findings/s5log.js");
+  const { buildSuccessorGroupPlan } = await import("../src/findings/norms.js");
+  const succ = { ...transition("N-2") } as never;
+  const pred = {
+    ...transition("N-1", { from: "ratified", to: "superseded", expectedRevision: 2, dispositionBy: "orchestrator", authority: null, sha256: null, anchorTextRef: null, supersedes: "N-2" }),
+  } as never;
+  const built = buildSuccessorGroupPlan({
+    envelope: { id: mintUlid(), ts: 500, episodeId: "ep-1" }, plannedAtTs: 500,
+    ownerActRef: "01ACT0000000000000000000AA", groupId: "grp-1",
+    successorTransition: succ, predecessorTransition: pred,
+  });
+  assert.equal(built.ok, true);
+  if (!built.ok) return;
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g2g1-"));
+  try {
+    const log = new S5Log({ path: path.join(dir, "ep.jsonl") });
+    const groupedPlan = { ...built.plan, group: { groupId: "grp-1", memberIndex: 0, memberCount: 2 } };
+    const members = built.memberLines.map((l) => JSON.parse(l));
+    assert.throws(
+      () => log.appendUnit(() => [groupedPlan as never, ...members] as never),
+      S5LogGroupFramingError,
+      "a plan inside its own group breaks contiguity — refused at write",
+    );
+    // Corrupt line inside a standing group refuses at read.
+    const p2 = path.join(dir, "ep2.jsonl");
+    writeFileSync(p2, built.memberLines[0] + "NOT JSON\n" + built.memberLines[1]!);
+    assert.throws(() => new S5Log({ path: p2 }).replay(), S5LogGroupFramingError);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
