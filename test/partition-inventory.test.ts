@@ -713,6 +713,26 @@ test("ZI-2: sibling write to a shared evidenced binding revokes it (F2)", () => 
   assert.equal(eff.check([{ path: "x.ts", source: `let r = /x/; r = /y/; r.exec('x')` }]).length, 0, "regex reassignment still lawful");
 });
 
+/* ============================ cycle-25 confirmatory pins (ZJ-1..) ============================ */
+
+test("ZJ-1: sibling default parameter does not revoke an outer regex (F1)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.equal(eff.check([{ path: "x.ts", source: `const r = /x/; function sibling(r = adapter) {} function ok(){ r.exec("x"); }` }]).length, 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `let r = /x/; function f(){ r = adapter; } function g(){r.exec('x')}` }]).length > 0, "sibling write still revokes");
+});
+
+test("ZJ-2: const-key computed call and assembled bracket call trip (F2)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `function f(adapter:any){ const k = "spawn"; adapter[k]("x"); }` }]).length > 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `function f(adapter:any){ adapter["sp"+"awn"]?.["call"](null); }` }]).length > 0);
+});
+
+test("ZJ-3: untyped inner parameter shadows an outer S5LogLike receiver (F3)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `import type { S5LogLike } from "./snapshot.js"; function f(log: S5LogLike){ function g(log){ log.appendUnit(1); } }` }]).length > 0);
+  assert.equal(eff.check([{ path: "x.ts", source: `import type { S5LogLike } from "./snapshot.js"; function f(log: S5LogLike){ function g(){ log.appendUnit(1); } }` }]).length, 0, "lawful nested closure stays lawful");
+});
+
 test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
   const intakeSrc = { path: "findings/intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
   const testSources = readdirSync(path.join(process.cwd(), "test")).filter((f) => f.endsWith(".test.ts")).map((f) => ({ path: f, source: readFileSync(path.join(process.cwd(), "test", f), "utf8") }));

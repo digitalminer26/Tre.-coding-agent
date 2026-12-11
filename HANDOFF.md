@@ -1,3 +1,23 @@
+## 2026-12-10 — step-9 confirmatory cycle A1 on e5b47c1: FINDINGS (F1–F3) fixed
+
+Fresh terra read (new budget): 3 MAJORs, all reproduced locally.
+- F1: sibling default parameter (`function sibling(r = adapter)`)
+  revoked an outer regex — the whole-file assignment scan now
+  skips parameter-head matches (unmatched '(' on the line).
+- F2: const-key computed calls (`const k = "spawn"; adapter[k](...)`)
+  and assembled keys followed by bracketed `.call` bypassed the
+  wall — var-key detector added; assembled continuation accepts
+  bracketed call/apply (optional or plain) and extends past the
+  ["call"] literal. NOTE: `bindRe19` initially lacked /g and hung
+  the probe loop for hours — fixed.
+- F3: untyped inner parameters did not shadow an outer S5LogLike
+  receiver — param-head shadow collection added, restricted to
+  signature heads (call arguments never shadow) and untyped params
+  (typed arms own the rest); shadow recorded unconditionally on
+  the inner span so the outward walk stops there.
+Pins ZJ-1..ZJ-3; inventory+retention 145/145; selfcheck + quality
+PASS. **NEXT:** confirmatory cycle A2.
+
 ## 2026-12-10 — step-9 confirmatory cycle 5 on 4456c8a: FINDINGS (F1–F2) fixed; 5-cycle budget spent
 
 Fresh terra read: 2 MAJORs, both reproduced locally.

@@ -446,6 +446,39 @@ function computeSeamSpans(codeNoStrings: string): { start: number; end: number; 
   for (const sp of [...spans, fileSpan]) {
     const slice = ownTextOf(sp);
     for (const m of slice.matchAll(/(?:^|[\n{(,;])\s*(?:readonly\s+|private\s+|public\s+)?([A-Za-z_$][\w$]*)\s*:\s*(?!S5LogLike\b)([A-Za-z_$][\w$<>\[\], ]*)|\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*:\s*(?!S5LogLike\b)([A-Za-z_$][\w$<>\[\], ]*)/g)) {
+      // Untyped/defaulted parameters also bind (and shadow): `function g(log)` / `function g(log = x)` in a nested span. The typed arm above misses them (cycle-25 confirmatory F3); collect param-head names whose following char is ',' or ')' or '='.
+    }
+    for (const m of slice.matchAll(/[(,]\s*([A-Za-z_$][\w$]*)\s*(?::([^,)=}]*))?(?:=|[,)])/g)) {
+      const pn19 = m[1]!;
+      const type19 = (m[2] ?? "").trim();
+      if (pn19 === "S5LogLike" || type19 !== "") continue;
+      // Signature-head test (cycle-26): the enclosing paren group must
+      // be a parameter list — its matching ')' is followed by '{' or
+      // '=>' (returns/throws annotations aside). Call arguments are
+      // not bindings and must never shadow.
+      let sig19 = false;
+      {
+        let d19 = 0;
+        for (let qi19 = m.index; qi19 < slice.length; qi19++) {
+          const qc19 = slice[qi19]!;
+          if (qc19 === "(") d19++;
+          else if (qc19 === ")") { d19--; if (d19 === 0) { const rest19 = slice.slice(qi19 + 1, qi19 + 24); sig19 = /^\s*(?::[^{;=]*)?(?:\{|=>)/.test(rest19); break; } }
+          else if (qc19 === ";" || qc19 === "{") break;
+        }
+        // first-param matches start at '(' itself; scan from there too
+        if (!sig19 && slice[m.index] === "(") {
+          let e19 = 0;
+          for (let qi19 = m.index; qi19 < slice.length; qi19++) {
+            const qc19 = slice[qi19]!;
+            if (qc19 === "(") e19++;
+            else if (qc19 === ")") { e19--; if (e19 === 0) { const rest19 = slice.slice(qi19 + 1, qi19 + 24); sig19 = /^\s*(?::[^{;=]*)?(?:\{|=>)/.test(rest19); break; } }
+            else if (qc19 === ";" || qc19 === "{") break;
+          }
+        }
+      }
+      if (sig19) { sp.shadowed?.add(pn19); sp.names.delete(pn19); }
+    }
+    for (const m of slice.matchAll(/(?:^|[\n{(,;])\s*(?:readonly\s+|private\s+|public\s+)?([A-Za-z_$][\w$]*)\s*:\s*(?!S5LogLike\b)([A-Za-z_$][\w$<>\[\], ]*)|\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*:\s*(?!S5LogLike\b)([A-Za-z_$][\w$<>\[\], ]*)/g)) {
       const shadowName = m[1] ?? m[3];
       if (shadowName) { sp.shadowed?.add(shadowName); sp.names.delete(shadowName); }
     }
@@ -526,13 +559,41 @@ function assemblesComputedCall(code: string, targets: readonly string[]): boolea
         // Invocation may follow arbitrary whitespace/newlines after
         // the closing bracket (cycle-20 confirmatory F3): scan the
         // full continuation, bounded only by the next literal.
-        const tailEnd = lits[j + 1] !== undefined ? lits[j + 1]!.index : code.length;
+        // Extend past a following ["call"]/["apply"] literal: the
+        // continuation scanner must see the invocation that follows
+        // it, not stop at its opening quote (cycle-26 F2b).
+        let tailEnd = lits[j + 1] !== undefined ? lits[j + 1]!.index : code.length;
+        if (lits[j + 1] !== undefined && (lits[j + 1]!.value === "call" || lits[j + 1]!.value === "apply")) {
+          tailEnd = lits[j + 2] !== undefined ? lits[j + 2]!.index : code.length;
+        }
         const after = code.slice(lits[j]!.end, tailEnd);
-        if (/^\s*\]\s*(?:\(\s*|\?\.\s*\(|\??\.\s*(?:call|apply)\s*\()/.test(after)) return true;
+        if (/^\s*\]\s*(?:\(\s*|\?\.\s*\(|\??\.\s*(?:call|apply)\s*\(|\??\.?\s*\[\s*["'`]call["'`]\s*\]\s*\(|\??\.?\s*\[\s*["'`]apply["'`]\s*\]\s*\()/.test(after)) return true;
       }
       if (!targets.some((t) => t.startsWith(joined))) break;
       if (lits[j + 1] !== undefined && !/^\s*(\+|\$\{)/.test(code.slice(lits[j]!.end, lits[j + 1]!.index))) break;
     }
+  }
+  return false;
+}
+
+/** True when a computed bracket key is a bare identifier bound (in
+ * this file) to a walled effect name by a const/local string
+ * initializer (`const k = "spawn"; adapter[k](...)`, cycle-25
+ * confirmatory F2). Only simple literal bindings count. */
+function assemblesVarKeyCall(code: string, targets: readonly string[]): boolean {
+  const litAlt19 = `"([^"\\n]*)"|'([^'\\n]*)'|` + "`([^`\\n]*)`";
+  const bindRe19 = new RegExp(`\\b(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*(?:${litAlt19})`, "g");
+  const boundNames19 = new Set<string>();
+  let bm19: RegExpExecArray | null;
+  while ((bm19 = bindRe19.exec(code)) !== null) {
+    const val19 = bm19[2] ?? bm19[3] ?? bm19[4] ?? "";
+    if (targets.includes(val19)) boundNames19.add(bm19[1]!);
+  }
+  if (boundNames19.size === 0) return false;
+  for (const name19 of boundNames19) {
+    const esc19 = name19.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const callRe19 = new RegExp('\\[\\s*' + esc19 + '\\s*\\]\\s*(?:\\(\\s*|\\?\\.\\s*\\(|\\.?\\s*\\[\\s*["`]call["`]\\s*\\]\\s*\\(|\\.\\s*(?:call|apply)\\s*\\()');
+    if (callRe19.test(code)) return true;
   }
   return false;
 }
@@ -657,6 +718,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
         // spawn-shaped calls and merge-shaped identifiers in code.
         if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|fork)\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)\s*(?:\?\.)?\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)(?:\?\.|\.)(?:call|apply)\s*\(|\.(?:exec)\s*(?:\?\.)\s*\(|\.(?:exec)(?:\?\.|\.)(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\]\s*\(|\[\s*["'`]exec["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]exec["'`]\s*\]\s*\(|\[\s*["'`]fork["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]fork["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execSync["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execFileSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execFileSync["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]spawnSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawnSync["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]execFile["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execFile["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]spawn["'`]\s*\]\s*\?\.\(|\[\s*["'`]exec["'`]\s*\]\s*\?\.\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(/.test(code)
           || assemblesComputedCall(code, ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"])
+          || assemblesVarKeyCall(code, ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"])
           || Array.from(codeNoStrings.matchAll(/([A-Za-z_$][\w$]*)\.exec\s*\(/g)).some((mm) => {
             const recv = mm[1]!;
             const esc = recv.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -775,6 +837,23 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
               {
                 let amW19: RegExpExecArray | null;
                 while ((amW19 = assignResWhole19.exec(assignWindow19)) !== null) {
+                  // Parameter-head exclusion (cycle-25 confirmatory F1):
+                  // `function sibling(r = adapter)` binds a LOCAL r —
+                  // its default is not a write to the outer binding.
+                  // Textual test: scanning back on this line from the
+                  // match, an unmatched '(' (no ')' or ';' first) means
+                  // the match sits inside a parameter list.
+                  const beforeW19 = assignWindow19.slice(Math.max(0, amW19.index - 200), amW19.index);
+                  const lineStartW19 = beforeW19.lastIndexOf("\n") + 1;
+                  const segW19 = beforeW19.slice(lineStartW19);
+                  let depthW19 = 0; let inParamsW19 = false;
+                  for (let ci19 = segW19.length - 1; ci19 >= 0; ci19--) {
+                    const ch19 = segW19[ci19]!;
+                    if (ch19 === ")") depthW19++;
+                    else if (ch19 === "(") { if (depthW19 === 0) { inParamsW19 = true; break; } depthW19--; }
+                    else if (ch19 === ";" || ch19 === "{") break;
+                  }
+                  if (inParamsW19) continue;
                   const rhsW19 = amW19[1] ?? "";
                   if (/^\s*(?:new\s+RegExp\b|\/)/.test(rhsW19)) continue;
                   if (!/^\s*(?:new\s+RegExp\b|\/|RegExp\b)/.test(rhsW19)) return true;

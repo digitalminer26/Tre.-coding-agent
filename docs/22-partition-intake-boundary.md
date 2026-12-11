@@ -3048,3 +3048,13 @@ shared binding revoke). Pins ZI-1/ZI-2. Inventory+retention
 142/142; selfcheck PASS. The 5-cycle budget is spent with every
 round's findings fixed locally but no CLEAN verdict landed;
 close-out requires one fresh read on this HEAD.
+
+## Step-9 audit cycle 25 (confirmatory A1) — ZJ fixes (F1–F3)
+
+Fresh terra read on `e5b47c1`: parameter defaults no longer revoke
+outer RegExp evidence (param-head exclusion in the assignment
+scan); const-key computed invocations and assembled keys with
+bracketed call/apply continuations trip the spawn arm; untyped
+parameters in signature heads shadow inherited seam receivers
+(call arguments never do). Pins ZJ-1..ZJ-3. Inventory+retention
+145/145; selfcheck PASS. **NEXT:** confirmatory cycle A2.
