@@ -300,6 +300,228 @@ export interface SubmissionReceiptRecord extends Envelope {
   fullBytesDigest: string | null;
 }
 
+/* ================= §14.12 G3 boundary kinds (increment G3-1) ==================== */
+
+/** Round kind (§14.12.1 tiers): null = code round (floor 2),
+ * "prose-contract" = contract-text round (tier 3). ABSENCE of the
+ * field on a manifest is the separate LEGACY state (barrier). */
+export type RoundKind = "prose-contract" | null;
+
+/** `auditor-manifest` record (§14.12.4 rec 1): supervisor-minted
+ * assignmentIds (never model strings), closed marking the complete
+ * set committed. targetDigest binds the exact audited bytes;
+ * roundKind is DERIVED at open (G3-4 protocol) — replay never
+ * re-derives. Legacy manifests omit roundKind entirely. */
+export interface AuditorManifestRecord extends Envelope {
+  kind: "auditor-manifest";
+  cycle: number;
+  targetDigest: string;
+  targetPath: string;
+  roundKind?: RoundKind;
+  assignments: { assignmentId: string; model: string; endpoint: string; sessionIdRef: string }[];
+  closed: boolean;
+}
+
+/** `auditor-round-completion` (§14.12.4 rec 2): one terminal completion
+ * per (assignmentId, attempt); state is the ONLY predicate field. */
+export interface AuditorRoundCompletionRecord extends Envelope {
+  kind: "auditor-round-completion";
+  cycle: number;
+  manifestId: string;
+  assignmentId: string;
+  attempt: number;
+  state: "completed" | "incomplete";
+  targetDigest: string;
+  submissionAccounting: { receiptIds: string[]; filed: string[]; refused: string[] };
+}
+
+/** `auditor-round-retry` (§14.12.4 rec 3): explicit, inside the same
+ * cycle, one per assignment ever — valid only after attempt 1 reached
+ * a terminal incomplete. */
+export interface AuditorRoundRetryRecord extends Envelope {
+  kind: "auditor-round-retry";
+  cycle: number;
+  manifestId: string;
+  assignmentId: string;
+}
+
+/** `cycle-boundary` (§14.12.4): the commit point. Carries the claimed
+ * cache counters (recovery recomputes by recurrence), admission
+ * evidence, partition binding, boot/monotonic samples, finalization
+ * tail (measured under one boot identity or null = unknown). */
+export interface CycleBoundaryRecord extends Envelope {
+  kind: "cycle-boundary";
+  cycle: number;
+  policyRevision: number;
+  policyDigest: string;
+  streakAfter: number;
+  confirmingUsed: number;
+  admissionEvidenceIds: string[];
+  partitionSnapshotId: string;
+  bootIdAtBoundary: string;
+  bootIdAtClosed: string;
+  monoMsAtBoundary: number;
+  finalizationTailMs: number | null;
+  foldSummary?: { foldSummaryVersion: number; warnings: { warning: string; streamKey: string; markerIdentities: string[] }[] };
+}
+
+/** `convergence-verdict` (§14.12.4): derived projection over the
+ * boundary prefix — NEVER an input to recovery decisions (S3 rule);
+ * the boundary line itself is the freeze. */
+export interface ConvergenceVerdictRecord extends Envelope {
+  kind: "convergence-verdict";
+  cycle: number;
+  boundaryId: string;
+  streakAfter: number;
+  confirmingUsed: number;
+  verdict: "continue" | "converged" | "needs-owner" | "budget-exhausted";
+  implementerFamily: string;
+  roundFamilies: string[];
+  completionRecordIds: string[];
+  openBlockers: string[];
+  partitionDigest: string;
+  inputsDigest: string;
+}
+
+/** `fence-engaged` (§14.12.4b): durable proof the fence engaged for a
+ * cycle — crash between engage and boundary re-derives the fence. */
+export interface FenceEngagedRecord extends Envelope {
+  kind: "fence-engaged";
+  cycle: number;
+  engagedTs: number;
+}
+
+/** `policy-revision` (§14.12.3/§14.12.4): owner-authorized policy
+ * publication. digest = sha256 over the canonical policy bytes
+ * (content-addressed policyRef, published exclusive-create BEFORE
+ * this append). Revisions strictly increase. */
+export interface PolicyRevisionRecord extends Envelope {
+  kind: "policy-revision";
+  revision: number;
+  digest: string;
+  policyRef: string;
+  canonicalizer: string;
+  authority: string;
+}
+
+/** `round-abandoned` (§14.12.4 rec 1): supervisor-only transition,
+ * once per manifestId, legal ONLY while delivery was never accepted.
+ * Makes the manifest TERMINATED-BAD (barrier) for every consumer. */
+export interface RoundAbandonedRecord extends Envelope {
+  kind: "round-abandoned";
+  manifestRecordId: string;
+  targetDigest: string;
+  reason: "snapshot-missing-at-recovery";
+  detectedAt: number;
+}
+
+/** `finalization-wait-anchor` (§14.12.2 step 5): durable stall-timer
+ * origin — appended at first B observation, reused across restarts;
+ * stall records cite it. Wall-clock domain (separate from the
+ * monotonic tail evidence). */
+export interface FinalizationWaitAnchorRecord extends Envelope {
+  kind: "finalization-wait-anchor";
+  conditionId: string;
+  conditionKind: string;
+  anchorTs: number;
+  bootId: string;
+}
+
+/** `channel-open` (§14.12.4b inventory): TTY channel establishment —
+ * minted once per channel; queue entries cite it by record id. */
+export interface ChannelOpenRecord extends Envelope {
+  kind: "channel-open";
+  channelId: string;
+  channelKind: "tty-cli";
+  device: string;
+}
+
+/** `quiesce-stall` (§14.12.2): the durable B->O conversion record —
+ * appended when a drain condition stalls past quiesceWaitMaxMs,
+ * citing its finalization-wait-anchor. */
+export interface QuiesceStallRecord extends Envelope {
+  kind: "quiesce-stall";
+  stalledCondition: string;
+  classBefore: "B";
+  classAfter: "O";
+  waitedMs: number;
+  refConditionRecordIds: string[];
+}
+
+/** `history-integrity-fault` (§14.12.3): one record per fault instance
+ * (identity tuple per faultKind). Producer: the detecting supervisor
+ * path; dedup by identity tuple.
+ *
+ * faultKind is the CLOSED §14.12.3 enum (contract v38) — every member
+ * carries its pinned identity tuple + per-kind field requirements in
+ * docs/11 §14.12.3: counter-divergence=(faultKind,boundaryId);
+ * fenceless-boundary=(faultKind,boundaryId); disproven-authority /
+ * duplicate-fence / policy-digest-mismatch / clock-domain /
+ * group-plan-mismatch / channel-id-collision / spend-class-relayer /
+ * queue-payload-divergence / ambiguous-log-match / fold-summary-
+ * unsupported-version / duplicate-identical-row / append-conflict /
+ * queue-receipt-divergence / unreleased-headroom=(faultKind[,boundaryId],
+ * affectedRecordId) per kind. Digests + evidenceRefs are NEVER
+ * identity members; evidenceRefs cardinality >=1 REQUIRED; identity
+ * dedup is by tuple regardless of detector. The TYPE keeps
+ * `faultKind: HistoryFaultKind` so an out-of-enum kind is
+ * unrepresentable in-process (wire validation is the caller's gate
+ * through isHistoryFaultKind). */
+export const HISTORY_FAULT_KIND_CLOSED_SET = Object.freeze([
+  "counter-divergence",
+  "fenceless-boundary",
+  "disproven-authority",
+  "duplicate-fence",
+  "duplicate-identical-row",
+  "queue-payload-divergence",
+  "ambiguous-log-match",
+  "append-conflict",
+  "policy-digest-mismatch",
+  "group-plan-mismatch",
+  "clock-domain",
+  "channel-id-collision",
+  "unreleased-headroom",
+  "queue-receipt-divergence",
+  "fold-summary-unsupported-version",
+  "spend-class-relayer",
+] as const);
+export type HistoryFaultKind = (typeof HISTORY_FAULT_KIND_CLOSED_SET)[number];
+
+export function isHistoryFaultKind(v: unknown): v is HistoryFaultKind {
+  return typeof v === "string" && (HISTORY_FAULT_KIND_CLOSED_SET as readonly string[]).includes(v);
+}
+
+export interface HistoryIntegrityFaultRecord extends Envelope {
+  kind: "history-integrity-fault";
+  faultKind: HistoryFaultKind;
+  affectedRecordId: string | null;
+  boundaryId: string | null;
+  recomputedDigest: string | null;
+  reportedDigest: string | null;
+  evidenceRefs: string[];
+  detectionAnchorId: string;
+}
+
+/** `history-integrity-disposition` (§14.12.3 EXIT + §14.12.4b inventory;
+ * owner-act op of the same name in OWNER_ACT_OPS_CLOSED_SET): the
+ * record kind is the DURABLE disposition event — one per fault
+ * record, produced via the §14.10.3 owner-act protocol (the act is
+ * the durable authority anchor; this record is the fault-scoped
+ * exit fact replay folds). decision is CLOSED; retire-duplicate-
+ * channel REQUIRES voidedQueueIds non-null and explanationDigest
+ * null, every other decision REQUIRES voidedQueueIds null, and
+ * external-explanation REQUIRES a non-empty explanationDigest.
+ * The episode flag clears only when NO undispositioned fault
+ * remains; a disposition never rewrites the faulted record. */
+export interface HistoryIntegrityDispositionRecord extends Envelope {
+  kind: "history-integrity-disposition";
+  faultId: string;
+  decision: "accept-recomputed" | "external-explanation" | "retire-duplicate-channel";
+  explanationDigest: string | null;
+  voidedQueueIds: string[] | null;
+  ownerActRef: string;
+}
+
 /** producer trio (v5: names whichever session produced the finding;
  * nullable for owner audits performed outside tre.). */
 export interface Producer {
@@ -2212,9 +2434,11 @@ export function derivedFindingIdFor(refusalId: string): string {
  * MINOR-3 envelope/record-kind scope note): this table is scoped to
  * **G1's OWN wire kinds plus the named wire dependencies** — it is
  * NOT a claim about the global S5 log inventory: other documented
- * supervisor records (e.g. the §14.12.2 `quiesce-stall` needs-owner
- * record) are valid S5 kinds owned by other sections/steps, and
+ * supervisor records (e.g. the §14.13 usage-fold kinds) are valid S5
+ * kinds owned by other sections/steps, and
  * `isRecordKind`/`KIND_TABLE` must NEVER be used to reject them.
+ * (G3-1 scope move: the §14.12.2 `quiesce-stall` record and the other
+ * §14.12.4/§14.12.4b boundary kinds ENTERED this table with G3-1.)
  * Within scope an unknown `kind` makes the finding-record line
  * invalid (§14.10.1 unknown-value rule). The map type is the
  * PROVENANCE (F02 fold cycle-3; refs corrected cycles 4–5 — each ref
@@ -2251,6 +2475,57 @@ export function derivedFindingIdFor(refusalId: string): string {
  *   group-plan                        §14.11.2 draft-plan record (docs/11:6486;
  *                                     inventory §14.12.4b docs/11:8706)
  *   submission-receipt                §14.12.4 rec 1b (docs/11:8419)
+ * --- G3 additions (increment G3-1; §14.12.4/§14.12.4b inventory):
+ *   auditor-manifest                  §14.12.4 rec 1 (docs/11:8404)
+ *   auditor-round-completion/-retry   §14.12.4 rec 2-3
+ *   cycle-boundary/-verdict           §14.12.4 boundary records
+ *   fence-engaged                     §14.12.4b inventory
+ *   policy-revision                   §14.12.3 durable policy records
+ *   round-abandoned                   §14.12.4 rec 1 abandonment clause
+ *   finalization-wait-anchor          §14.12.2 step 5 stall timer origin
+ *   channel-open                      §14.12.4b inventory (TTY producer)
+ *   quiesce-stall                     §14.12.2 B->O conversion record
+ *   history-integrity-fault           §14.12.3 unified fault records
+ *   history-integrity-disposition     §14.12.3 EXIT / §14.12.4b inventory
+ */
+/**
+ * RECORD OWNERSHIP (G3-1; producer / append door / uniqueness key /
+ * replay transition / consumer / clearing route per kind):
+ * - auditor-manifest: supervisor intake lane door; uniqueness = record
+ *   id (assignmentIds minted inside); replay: closed-set evidence for
+ *   G3-2; consumer G3-2/G3-3; clearing n/a (round facts).
+ * - auditor-round-completion: supervisor intake lane; uniqueness =
+ *   (manifestId, assignmentId, attempt) terminal; replay: G3-2 step 1.
+ * - auditor-round-retry: supervisor intake lane; uniqueness =
+ *   (manifestId, assignmentId) once ever; replay: G3-2 step 1.
+ * - cycle-boundary: supervisor finalization path (G3-5 transaction);
+ *   uniqueness = record id, one per cycle (second = malformed);
+ *   replay: G3-3 recurrence cache; consumer G3-3/G3-5 recovery.
+ * - convergence-verdict: supervisor finalization path; derived
+ *   projection only (NEVER recovery input, S3); replay re-derives.
+ * - fence-engaged: supervisor finalization path; uniqueness =
+ *   (cycle) once without intervening boundary (second =
+ *   duplicate-fence fault); replay: fence derivation on recovery.
+ * - policy-revision: owner-authorized publication door
+ *   (findings/policy.ts publishPolicyRevision); uniqueness =
+ *   strictly increasing revision per episode; replay: effective-at-
+ *   position selection; consumer G3-2/G3-3 via resolvePolicyAt.
+ * - round-abandoned: supervisor recovery path; uniqueness =
+ *   manifestRecordId once; replay: TERMINATED-BAD barrier.
+ * - finalization-wait-anchor: supervisor finalization path; uniqueness
+ *   = conditionId once per condition; replay reuses anchor across
+ *   restarts; clearing = stall citing it or drain.
+ * - channel-open: TTY establishment path (G3-5 delivers the mint);
+ *   uniqueness = channelId (second reuse = channel-id-collision fault).
+ * - quiesce-stall: supervisor finalization retry path; uniqueness =
+ *   (stalledCondition, anchor) conversion fact; replay: O-derivation.
+ * - history-integrity-fault: supervisor detection paths; uniqueness =
+ *   per-kind identity tuple (§14.12.3); clearing route =
+ *   history-integrity-disposition per kind; consumer: G3-2 needs-owner.
+ * - history-integrity-disposition: owner via TTY CLI owner-act
+ *   protocol; uniqueness = faultId once (undispositioned only);
+ *   replay: fault closure fold; consumer G3-2/G3-3.
+ * Receipts (submission-receipt) ownership is owned by receipts.ts (G3-0).
  */
 export const RECORD_KIND_CLOSED_SET = Object.freeze([
   "audit-finding",
@@ -2278,6 +2553,19 @@ export const RECORD_KIND_CLOSED_SET = Object.freeze([
   "norm-transition",
   "group-plan",
   "submission-receipt",
+  "auditor-manifest",
+  "auditor-round-completion",
+  "auditor-round-retry",
+  "cycle-boundary",
+  "convergence-verdict",
+  "fence-engaged",
+  "policy-revision",
+  "round-abandoned",
+  "finalization-wait-anchor",
+  "channel-open",
+  "quiesce-stall",
+  "history-integrity-fault",
+  "history-integrity-disposition",
 ] as const);
 export type RecordKind = (typeof RECORD_KIND_CLOSED_SET)[number];
 
@@ -2309,6 +2597,19 @@ export interface KindTable {
   "norm-transition": NormTransitionRecord;
   "group-plan": GroupPlanRecord;
   "submission-receipt": SubmissionReceiptRecord;
+  "auditor-manifest": AuditorManifestRecord;
+  "auditor-round-completion": AuditorRoundCompletionRecord;
+  "auditor-round-retry": AuditorRoundRetryRecord;
+  "cycle-boundary": CycleBoundaryRecord;
+  "convergence-verdict": ConvergenceVerdictRecord;
+  "fence-engaged": FenceEngagedRecord;
+  "policy-revision": PolicyRevisionRecord;
+  "round-abandoned": RoundAbandonedRecord;
+  "finalization-wait-anchor": FinalizationWaitAnchorRecord;
+  "channel-open": ChannelOpenRecord;
+  "quiesce-stall": QuiesceStallRecord;
+  "history-integrity-fault": HistoryIntegrityFaultRecord;
+  "history-integrity-disposition": HistoryIntegrityDispositionRecord;
 }
 
 /** Any IN-SCOPE finding record (discriminated union over the kind

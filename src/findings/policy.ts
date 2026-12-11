@@ -1,0 +1,450 @@
+/**
+ * G3-1 — durable convergence policy store (§14.12.3) + round-kind
+ * derivation (§14.12.4 rec 1).
+ *
+ * Policy is OWNER authority stored durably: the full canonical policy
+ * document is published exclusive-create BEFORE its `policy-revision`
+ * record appends (write-temp -> fsync(temp) -> link-exclusive ->
+ * fsync(dir) -> append revision -> fsync(log) via the injected append
+ * door). Graph policy is DESIRED input to an authorized publication —
+ * never replay authority: evaluators resolve the revision effective
+ * at a log position and verify the stored bytes' digest.
+ *
+ * Round-kind derivation is a pure function over INJECTED identity +
+ * content evidence (the fs protocol that produces that evidence with
+ * held descriptors is G3-4): alias test FIRST (byte-copy of a listed
+ * contract at a non-matching inode refuses the open), membership by
+ * inode identity alone (normalization is validation/intake only,
+ * never a membership test), unavailable evidence refuses.
+ */
+import { createHash } from "node:crypto";
+import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
+import path from "node:path";
+import { canonicalValue, canonicalize, isCanonical, CanonError } from "../partition/canon.js";
+import type { PolicyRevisionRecord, RoundKind } from "./records.js";
+
+export const POLICY_CANONICALIZER = "tre-canonical-json/1" as const;
+
+/** Desired-state convergence policy (the episode graph's
+ *  `policy.convergence` shape; the durable document published
+ *  through the store — desired input only, never replay authority). */
+export interface ConvergencePolicy {
+  readonly cleanRoundsRequired: number;
+  readonly cleanRoundsRequiredProseContract: number;
+  readonly minDistinctAuditorFamilies: number;
+  readonly families: Readonly<Record<string, string>>;
+  readonly contractTextPaths: readonly string[];
+  readonly opinionBlockers: "owner-only";
+}
+
+function ownData(o: object, k: string): unknown {
+  const d = Object.getOwnPropertyDescriptor(o, k);
+  if (d === undefined || !("value" in d)) return undefined;
+  return d.value;
+}
+
+export function validateConvergencePolicy(p: unknown): { ok: true; policy: ConvergencePolicy } | { ok: false; fails: string[] } {
+  const fails: string[] = [];
+  // isArray on a revoked proxy THROWS — guard before any carrier probe.
+  try { if (p === null || typeof p !== "object" || Array.isArray(p)) return { ok: false, fails: ["policy-shape"] }; }
+  catch { return { ok: false, fails: ["policy-shape"] }; }
+  const src = p as Record<string, unknown>;
+  // Hostile-carrier discipline (mirrors records.ts validateOriginRefShape /
+  // norms.ts ownData): read ONLY enumerable DATA descriptors — getters
+  // refuse (never invoked), revoked proxies fail closed via try, and
+  // non-string own keys / inherited smuggles cannot become policy by
+  // prototype. Materialize a plain snapshot first; validate the snapshot.
+  let q: Record<string, unknown>;
+  try {
+    const keys = Reflect.ownKeys(src);
+    if (keys.some((k) => typeof k !== "string")) return { ok: false, fails: ["policy-shape"] };
+    q = {};
+    for (const k of keys as string[]) {
+      const d = Object.getOwnPropertyDescriptor(src, k);
+      if (d === undefined || !d.enumerable || !("value" in d)) return { ok: false, fails: ["policy-shape"] };
+      q[k] = d.value;
+    }
+  } catch { return { ok: false, fails: ["policy-shape"] }; }
+  // families snapshot similarly (getters refuse)
+  try {
+    const famRaw = ownData(q, "families");
+    if (famRaw !== null && typeof famRaw === "object" && !Array.isArray(famRaw)) {
+      const fk = Reflect.ownKeys(famRaw as object);
+      if (fk.some((k) => typeof k !== "string")) return { ok: false, fails: ["policy-shape"] };
+      const famSnap: Record<string, unknown> = {};
+      for (const k of fk as string[]) {
+        const d = Object.getOwnPropertyDescriptor(famRaw as object, k);
+        if (d === undefined || !d.enumerable || !("value" in d)) return { ok: false, fails: ["policy-shape"] };
+        famSnap[k] = d.value;
+      }
+      q.families = famSnap;
+    }
+  } catch { return { ok: false, fails: ["policy-shape"] }; }
+  const posInt = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 1;
+  if (!posInt(q.cleanRoundsRequired)) fails.push("cleanRoundsRequired");
+  if (!posInt(q.cleanRoundsRequiredProseContract)) fails.push("cleanRoundsRequiredProseContract");
+  if (!posInt(q.minDistinctAuditorFamilies)) fails.push("minDistinctAuditorFamilies");
+  if (typeof q.cleanRoundsRequiredProseContract === "number" && typeof q.cleanRoundsRequired === "number" &&
+      q.cleanRoundsRequiredProseContract < q.cleanRoundsRequired) {
+    fails.push("cleanRoundsRequiredProseContract<cleanRoundsRequired");
+  }
+  const fam = q.families;
+  if (fam === null || typeof fam !== "object" || Array.isArray(fam)) {
+    fails.push("families");
+  } else {
+    for (const [k, v] of Object.entries(fam as Record<string, unknown>)) {
+      if (k === "" || typeof v !== "string" || v === "") fails.push(`families.${k}`);
+    }
+  }
+  const paths = q.contractTextPaths;
+  if (!Array.isArray(paths) || paths.length === 0 || paths.some((x) => typeof x !== "string" || normalizeContractPath(x) === null)) {
+    fails.push("contractTextPaths");
+  }
+  if (q.opinionBlockers !== "owner-only") fails.push("opinionBlockers");
+  if (fails.length > 0) return { ok: false, fails };
+  return {
+    ok: true,
+    policy: {
+      cleanRoundsRequired: q.cleanRoundsRequired as number,
+      cleanRoundsRequiredProseContract: q.cleanRoundsRequiredProseContract as number,
+      minDistinctAuditorFamilies: q.minDistinctAuditorFamilies as number,
+      families: { ...(fam as Record<string, string>) },
+      contractTextPaths: [...(paths as string[])],
+      opinionBlockers: "owner-only",
+    },
+  };
+}
+
+/** Canonical path normalization (§14.12.4 rec 1): repo-relative,
+ *  forward-slash, no leading ./, no trailing /, no .. segment, NFC.
+ *  Returns null when the path fails normalization (refuse the open —
+ *  normalization is validation/intake only, never membership). */
+export function normalizeContractPath(p: unknown): string | null {
+  if (typeof p !== "string" || p === "") return null;
+  if (p.includes("\\")) return null;
+  const nfc = p.normalize("NFC");
+  if (nfc.startsWith("./") || nfc.startsWith("/") || nfc.endsWith("/")) return null;
+  const segs = nfc.split("/");
+  if (segs.some((s) => s === ".." || s === "." || s === "")) return null;
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(nfc)) return null;
+  return nfc;
+}
+
+/** Canonical policy bytes (tre-canonical-json/1) + digest. The digest
+ *  on the revision record is sha256 over these exact bytes. */
+export function canonicalPolicyBytes(policy: ConvergencePolicy): { bytes: Buffer; digestHex: string } {
+  const text = canonicalValue(policy as unknown as Record<string, unknown>);
+  const bytes = Buffer.from(text, "utf8");
+  return { bytes, digestHex: createHash("sha256").update(bytes).digest("hex") };
+}
+
+export function policyBlobPath(episodeRoot: string, digestHex: string): string {
+  if (!/^[0-9a-f]{64}$/.test(digestHex)) throw new Error(`policy blob digest is not 64-char lowercase hex: ${digestHex}`);
+  return path.join(episodeRoot, "policies", `${digestHex}.json`);
+}
+
+// Durable append helpers (mirror receipts.ts spool discipline order).
+let tmpSeq = 0;
+function publishPolicyBlob(episodeRoot: string, digestHex: string, bytes: Buffer): void {
+  const dir = path.join(episodeRoot, "policies");
+  mkdirSync(dir, { recursive: true });
+  const finalPath = policyBlobPath(episodeRoot, digestHex);
+  let existing: Buffer | null = null;
+  try { existing = readFileSync(finalPath); } catch { existing = null; }
+  if (existing !== null) {
+    if (!existing.equals(bytes)) {
+      throw new Error(`policy blob ${digestHex} exists with divergent bytes — corruption, never overwritten`);
+    }
+    return; // idempotent reuse (identical content already durable)
+  }
+  const tmpPath = path.join(dir, `.tmp-${process.pid}-${++tmpSeq}-${digestHex.slice(0, 12)}`);
+  const fd = openSync(tmpPath, "wx");
+  try {
+    let off = 0;
+    while (off < bytes.length) {
+      const n = writeSync(fd, bytes, off, bytes.length - off);
+      if (n <= 0) throw new Error("policy blob write made zero progress");
+      off += n;
+    }
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  try {
+    linkSync(tmpPath, finalPath);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    const raced = readFileSync(finalPath);
+    if (!raced.equals(bytes)) throw new Error(`policy blob ${digestHex} raced with divergent bytes`);
+  }
+  try { unlinkSync(tmpPath); } catch { /* best-effort */ }
+  const dfd = openSync(dir, "r");
+  try { fsyncSync(dfd); } finally { closeSync(dfd); }
+}
+
+export interface PolicyRevisionInput {
+  readonly id: string;
+  readonly ts: number;
+  readonly episodeId: string;
+  readonly authority: string;
+}
+
+export type PolicyPublishResult =
+  | { status: "published"; record: PolicyRevisionRecord }
+  | { status: "refused"; code: "duplicate-revision" | "regressed-revision" | "invalid-policy" | "canonicalizer-mismatch"; detail: string };
+
+/**
+ * Publish a policy revision (§14.12.3): validate -> canonical bytes ->
+ * blob durable (exclusive-create) -> revision record append. Revisions
+ * are strictly increasing per episode — duplicate/regressed refuse
+ * BEFORE writing anything. The append door is injected (S5Log.append);
+ * if it throws, the blob is an orphan (GC-eligible only when no
+ * revision/boundary references it — retention rule in resolve).
+ */
+export function publishPolicyRevision(
+  deps: {
+    appendRevision(rec: PolicyRevisionRecord): void;
+    existingRevisions(): readonly PolicyRevisionRecord[];
+  },
+  episodeRoot: string,
+  policy: ConvergencePolicy,
+  input: PolicyRevisionInput & { revision: number },
+): PolicyPublishResult {
+  const checked = validateConvergencePolicy(policy);
+  if (!checked.ok) return { status: "refused", code: "invalid-policy", detail: checked.fails.join(",") };
+  if (!Number.isSafeInteger(input.revision) || input.revision < 1) {
+    return { status: "refused", code: "invalid-policy", detail: "revision must be a positive integer" };
+  }
+  if (typeof input.authority !== "string" || !input.authority.startsWith("tty:") ||
+      input.authority.slice(4).trim() === "" ||
+      input.authority.includes("\n") || input.authority.includes("\r")) {
+    return { status: "refused", code: "invalid-policy", detail: "authority must be tty:<non-blank> single-line (§14.12.3 `authority:\"tty:…\"`, §14.10.3 R6)" };
+  }
+  if (typeof input.id !== "string" || input.id.trim() === "" ||
+      typeof input.episodeId !== "string" || input.episodeId.trim() === "" ||
+      !Number.isSafeInteger(input.ts) || input.ts < 0) {
+    return { status: "refused", code: "invalid-policy", detail: "envelope id/episodeId must be non-blank strings, ts a non-negative safe integer" };
+  }
+  for (const prior of deps.existingRevisions()) {
+    if (prior.revision === input.revision) {
+      return { status: "refused", code: "duplicate-revision", detail: `revision ${input.revision} already stands` };
+    }
+    if (prior.revision > input.revision) {
+      return { status: "refused", code: "regressed-revision", detail: `revision ${input.revision} <= standing ${prior.revision}` };
+    }
+  }
+  let bytes: Buffer; let digestHex: string;
+  try { ({ bytes, digestHex } = canonicalPolicyBytes(checked.policy)); } catch (e) {
+    if (e instanceof CanonError) return { status: "refused", code: "invalid-policy", detail: `canonicalization refused: ${e.code}` };
+    throw e;
+  }
+  publishPolicyBlob(episodeRoot, digestHex, bytes);
+  const record: PolicyRevisionRecord = {
+    schema: "tre-supervisor/1",
+    id: input.id,
+    ts: input.ts,
+    episodeId: input.episodeId,
+    kind: "policy-revision",
+    revision: input.revision,
+    digest: `sha256:${digestHex}`,
+    policyRef: `policies/${digestHex}.json`,
+    canonicalizer: POLICY_CANONICALIZER,
+    authority: input.authority,
+  };
+  // Append failure PROPAGATES (never swallowed / never best-effort): a
+  // thrown door leaves the blob an orphan (GC-eligible only when no
+  // revision/boundary names its sha, §14.12.3) and the caller sees the
+  // failure — a "published" result with no durable record is impossible.
+  deps.appendRevision(record);
+  return { status: "published", record };
+}
+
+export type PolicyResolution =
+  | { status: "resolved"; revision: number; policy: ConvergencePolicy }
+  | { status: "missing-revision"; detail: string }
+  | { status: "missing-blob"; detail: string }
+  | { status: "digest-mismatch"; detail: string }
+  | { status: "canonicalizer-mismatch"; detail: string }
+  | { status: "none" };
+
+/**
+ * Resolve the policy effective at a log position (§14.12.3 selection):
+ * the LAST policy-revision record at-or-before the position whose
+ * digest verifies against the stored blob. Missing revision/blob,
+ * digest mismatch, and canonicalizer mismatch are distinct fail-closed
+ * outcomes (history-fault forms), never defaults.
+ */
+/**
+ * Resolve a boundary's cited policy (revision + digest echo) inside a
+ * prefix (§14.12.3: boundary policyDigest must resolve in prefix;
+ * digest echo verified against the revision record it names).
+ * Missing revision => missing-revision form; digest mismatch =>
+ * digest-mismatch. Both are history-fault forms, never defaults.
+ */
+export function resolveBoundaryPolicy(
+  episodeRoot: string,
+  revisions: readonly PolicyRevisionRecord[],
+  cited: { revision: number; digest: string },
+  opts: { atIndex?: number } = {},
+): PolicyResolution {
+  const byRev = resolvePolicyAt(episodeRoot, revisions, { atIndex: opts.atIndex, revision: cited.revision });
+  if (byRev.status !== "resolved") return byRev;
+  const scoped = revisions.slice(0, opts.atIndex === undefined ? revisions.length : Math.max(0, Math.min(opts.atIndex, revisions.length)));
+  const rec = scoped.find((r) => r.revision === cited.revision);
+  if (rec === undefined) return { status: "missing-revision", detail: `no policy-revision ${cited.revision} in prefix` };
+  const citedHex = cited.digest.startsWith("sha256:") ? cited.digest.slice(7) : cited.digest;
+  const recHex = rec.digest.startsWith("sha256:") ? rec.digest.slice(7) : rec.digest;
+  if (!/^[0-9a-f]{64}$/.test(citedHex) || citedHex !== recHex) {
+    return { status: "digest-mismatch", detail: "boundary policyDigest does not echo the revision record it cites" };
+  }
+  return byRev;
+}
+
+export function resolvePolicyAt(
+  episodeRoot: string,
+  revisions: readonly PolicyRevisionRecord[],
+  opts: { atIndex?: number; revision?: number } = {},
+): PolicyResolution {
+  const upto = opts.atIndex === undefined ? revisions.length : Math.max(0, Math.min(opts.atIndex, revisions.length));
+  const scoped = revisions.slice(0, upto);
+  let chosen: PolicyRevisionRecord | undefined;
+  if (opts.revision !== undefined) {
+    chosen = scoped.find((r) => r.revision === opts.revision);
+    if (chosen === undefined) {
+      return { status: "missing-revision", detail: `no policy-revision ${opts.revision} in prefix` };
+    }
+  } else {
+    chosen = scoped[scoped.length - 1];
+    if (chosen === undefined) return { status: "none" };
+  }
+  // Hostile-record discipline: fields are read as OWN DATA only
+  // (getters refuse, revoked proxies fail closed) — a crafted revision
+  // object cannot smuggle values through accessors or prototypes.
+  const readF = (k: string): unknown => {
+    try { const d = Object.getOwnPropertyDescriptor(chosen as object, k); return d !== undefined && "value" in d ? d.value : undefined; }
+    catch { return undefined; }
+  };
+  const chCanon = readF("canonicalizer"); const chDigest = readF("digest"); const chRef = readF("policyRef"); const chRev = readF("revision");
+  if (typeof chCanon !== "string" || typeof chDigest !== "string" || typeof chRef !== "string" ||
+      typeof chRev !== "number" || !Number.isSafeInteger(chRev)) {
+    return { status: "digest-mismatch", detail: "revision record fields malformed (non-data/hostile)" };
+  }
+  if (chCanon !== POLICY_CANONICALIZER) {
+    return { status: "canonicalizer-mismatch", detail: `canonicalizer ${JSON.stringify(chCanon)} != ${POLICY_CANONICALIZER}` };
+  }
+  const digestHex = chDigest.startsWith("sha256:") ? chDigest.slice("sha256:".length) : chDigest;
+  if (!/^[0-9a-f]{64}$/.test(digestHex)) {
+    return { status: "digest-mismatch", detail: "record digest is not sha256 hex" };
+  }
+  if (chRef !== `policies/${digestHex}.json`) {
+    return { status: "digest-mismatch", detail: "policyRef does not name the recorded digest" };
+  }
+  let bytes: Buffer;
+  try {
+    bytes = readFileSync(policyBlobPath(episodeRoot, digestHex));
+  } catch {
+    return { status: "missing-blob", detail: `policy blob ${digestHex} unreadable` };
+  }
+  const recomputed = createHash("sha256").update(bytes).digest("hex");
+  if (recomputed !== digestHex) {
+    return { status: "digest-mismatch", detail: `blob digest ${recomputed} != recorded ${digestHex}` };
+  }
+  const text = bytes.toString("utf8");
+  // Stored bytes are authoritative; a non-canonical blob (whitespace
+  // variants collapse at intake, so store holds canonical bytes) is
+  // refused into history handling, never re-canonicalized (§14.12.3 v8).
+  if (!isCanonical(text)) {
+    return { status: "digest-mismatch", detail: "blob bytes are not canonical (tre-canonical-json/1 fixed point)" };
+  }
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); } catch {
+    return { status: "digest-mismatch", detail: "blob is not JSON after digest match (corrupt store)" };
+  }
+  const checked = validateConvergencePolicy(parsed);
+  if (!checked.ok) {
+    return { status: "digest-mismatch", detail: `blob policy invalid: ${checked.fails.join(",")}` };
+  }
+  return { status: "resolved", revision: chRev, policy: checked.policy };
+}
+
+/* ============================ round-kind derivation ============================ */
+
+export interface PathIdentityEvidence {
+  /** (dev, ino) pair as a comparable string, or null when unavailable. */
+  readonly identity: string | null;
+  /** sha256 hex of the file's exact bytes, or null when unavailable. */
+  readonly contentDigest: string | null;
+}
+
+export type RoundKindDerivation =
+  | { status: "derived"; roundKind: RoundKind }
+  | { status: "refused"; reason: "alias-suspected" | "identity-unavailable" | "normalization-refused" | "policy-missing"; detail: string };
+
+/**
+ * Derive a manifest's roundKind (§14.12.4 rec 1, pure over injected
+ * evidence — the fs protocol producing evidence is G3-4).
+ * Order is normative: normalization validation FIRST (refuses), then
+ * the alias test (byte-copy at non-matching inode REFUSES — never
+ * kinded null), then inode-identity membership alone decides.
+ * Unavailable evidence refuses; missing policy refuses (never a null
+ * default).
+ */
+export function deriveRoundKind(
+  targetPath: string,
+  contractTextPaths: readonly string[] | null | undefined,
+  evidenceOf: (normalizedPath: string) => PathIdentityEvidence,
+): RoundKindDerivation {
+  if (contractTextPaths === null || contractTextPaths === undefined || contractTextPaths.length === 0) {
+    return { status: "refused", reason: "policy-missing", detail: "contractTextPaths missing/empty — missing policy is never a null default" };
+  }
+  const target = normalizeContractPath(targetPath);
+  if (target === null) {
+    return { status: "refused", reason: "normalization-refused", detail: `targetPath fails normalization: ${JSON.stringify(targetPath)}` };
+  }
+  const listed: string[] = [];
+  for (const p of contractTextPaths) {
+    const n = normalizeContractPath(p);
+    if (n === null) {
+      return { status: "refused", reason: "normalization-refused", detail: `contractTextPaths entry fails normalization: ${JSON.stringify(p)}` };
+    }
+    listed.push(n);
+  }
+  const targetEv = evidenceOf(target) as PathIdentityEvidence | null | undefined;
+  if (targetEv === null || targetEv === undefined || typeof targetEv !== "object" ||
+      !(targetEv.identity === null || (typeof targetEv.identity === "string" && targetEv.identity !== "")) ||
+      !(targetEv.contentDigest === null || (typeof targetEv.contentDigest === "string" && /^[0-9a-f]{64}$/.test(targetEv.contentDigest)))) {
+    return { status: "refused", reason: "identity-unavailable", detail: "target evidence malformed (identity/digest shape)" };
+  }
+  if (targetEv.identity === null || targetEv.contentDigest === null) {
+    return { status: "refused", reason: "identity-unavailable", detail: "target identity/content evidence unavailable" };
+  }
+  const listedEvidence: { path: string; ev: PathIdentityEvidence }[] = [];
+  for (const p of listed) {
+    const ev = evidenceOf(p) as PathIdentityEvidence | null | undefined;
+    if (ev === null || ev === undefined || typeof ev !== "object" ||
+        !(ev.identity === null || (typeof ev.identity === "string" && ev.identity !== "")) ||
+        !(ev.contentDigest === null || (typeof ev.contentDigest === "string" && /^[0-9a-f]{64}$/.test(ev.contentDigest)))) {
+      return { status: "refused", reason: "identity-unavailable", detail: `listed entry evidence malformed: ${p}` };
+    }
+    if (ev.identity === null || ev.contentDigest === null) {
+      return { status: "refused", reason: "identity-unavailable", detail: `listed entry evidence unavailable: ${p}` };
+    }
+    listedEvidence.push({ path: p, ev });
+  }
+  // Alias test FIRST: byte-identical to a listed contract while the
+  // identity matches NO listed entry => suspected alias, REFUSE.
+  const identityMatches = listedEvidence.some((e) => e.ev.identity === targetEv.identity);
+  if (!identityMatches) {
+    const alias = listedEvidence.find((e) => e.ev.contentDigest === targetEv.contentDigest);
+    if (alias !== undefined) {
+      return { status: "refused", reason: "alias-suspected", detail: `target bytes equal listed contract ${alias.path} at a different inode` };
+    }
+  }
+  return { status: "derived", roundKind: identityMatches ? "prose-contract" : null };
+}
+
+/** Required streak for a round kind under a resolved policy. */
+export function requiredStreak(policy: ConvergencePolicy, kind: RoundKind): number {
+  return kind === "prose-contract" ? policy.cleanRoundsRequiredProseContract : policy.cleanRoundsRequired;
+}
