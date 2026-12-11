@@ -8,7 +8,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -941,5 +941,42 @@ test("g2-audit D1: payload tamper breaks the self-binding and refuses derivation
       if (d.status === "derived") assert.equal(d.filing.cycle, 7);
     }
     assert.equal(deriveGateRefusalFiling(j, -1).status, "needs-owner");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("g2-audit D2: torn journal tail quarantines suffix; next refusal appends and derives", async () => {
+  const { deriveGateRefusalFiling } = await import("../src/findings/intake.js");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g2d2-"));
+  try {
+    const candidate = {
+      schema: ENVELOPE_SCHEMA, ts: 1000, episodeId: "ep-1", taskId: "t1", kind: "audit-finding", cycle: 2,
+      origin: "auditor", producer: { endpoint: "e", model: "m", sessionId: "s" }, ownerActRef: null,
+      originRef: { origin: "intake", receiptId: "r1" }, correctionOf: null, route: "code-fix", surface: "code",
+      severity: "major", verdictBasis: "repro",
+      repro: { kind: "probe", command: "npm t", preFixObserved: "bad", postFixExpected: "good" },
+      claim: "defect claim", scopeRefs: ["src/a.ts"], evidenceRefs: ["ev1"], cureActRef: null,
+      affectedNorm: { doc: "docs/11", anchor: "§14.11", sha256: null },
+    } as never;
+    const refuse = () => admitAuditorFinding(dir, {
+      episodeId: "ep-1", taskId: "t1", receiptId: "r1", candidate, now: 1000,
+    } as never, {
+      takenIds: new Set<string>(), artifactBytes: Buffer.from("prose"),
+      normGate: makePinGate(() => null), journalPath: path.join(dir, "j.jsonl"),
+    });
+    assert.equal(refuse().status, "refused-gate");
+    assert.equal(refuse().status, "refused-gate");
+    const jp = path.join(dir, "j.jsonl");
+    const lines = readFileSync(jp, "utf8").split("\n").filter(Boolean);
+    assert.equal(lines.length, 2);
+    // Crash mid-append of a third entry: torn suffix after line 1.
+    writeFileSync(jp, lines[0] + "\n" + lines[1]!.slice(0, 80));
+    const third = refuse();
+    assert.equal(third.status, "refused-gate");
+    const kinds = readFileSync(jp, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l).kind);
+    assert.deepEqual(kinds, ["norm-gate-refusal", "norm-gate-refusal"]);
+    assert.ok(readdirSync(dir).some((f) => f.includes(".torn.")), "torn suffix quarantined");
+    if (third.status === "refused-gate") {
+      assert.equal(deriveGateRefusalFiling(third.journal, 3).status, "derived");
+    }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
