@@ -65,6 +65,7 @@ import {
   foldNorms, assertPinFreshness, promptDigestOf, type NormPinWire,
 } from "../findings/norms.js";
 import { S5Log } from "../findings/s5log.js";
+import { runConvergenceCycle, type ConvergenceCycleDeps, type ConvergenceCycleRequest } from "./convergence-cycle.js";
 import { readFileSync } from "node:fs";
 import { FileSteeringQueue } from "../steer/file-queue.js";
 import { runSchedulerEpisode, type SchedulerDeps, type SchedulerResult } from "../supervisor/schedule.js";
@@ -150,6 +151,18 @@ export interface HostEpisodeOptions {
   /** Norms S5 log path for the freshness fold. Default:
    *  <epPath>/findings.jsonl (the episode S5 log). */
   normsLogPath?: string;
+  /** G3-6 (skeleton, additive opt-in): when PRESENT, after the
+   *  compose loop the host runs ONE convergence cycle (admit
+   *  FIXTURE -> partition -> manifest-open -> receipts -> boundary
+   *  protocol -> verdict) over the episode S5 log. ABSENT = no
+   *  convergence-cycle behavior (pre-G3-6 host behavior, unchanged).
+   *  The admit/closed doors are fixture producers until G4 lands —
+   *  see convergence-cycle.ts header. */
+  convergenceCycle?: {
+    readonly deps: Omit<ConvergenceCycleDeps, "log" | "episodeRoot" | "episodeId">;
+    readonly request: Omit<ConvergenceCycleRequest, "cycle">;
+    readonly cycle: number;
+  };
 }
 
 export interface HostEpisodeResult {
@@ -3833,6 +3846,21 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
 
   try {
     const result = await runSupervisorEpisode(cfg, ports);
+    // G3-6 skeleton (opt-in): one convergence cycle under the lease,
+    // after fix work. A refusal/failure is DISCLOSED on the host log
+    // and never rewrites the loop result (the cycle is additive).
+    if (opts.convergenceCycle !== undefined) {
+      try {
+        const findingsLog = new S5Log<never>({ path: opts.normsLogPath ?? join(epPath, "findings.jsonl") });
+        const cc = runConvergenceCycle(
+          { ...opts.convergenceCycle.deps, log: findingsLog as never, episodeRoot: epPath, episodeId: graph.episodeId },
+          { ...opts.convergenceCycle.request, cycle: opts.convergenceCycle.cycle },
+        );
+        log(`convergence-cycle:${cc.status === "refused" ? `refused:${cc.reason}` : `${cc.status} fixture=${cc.fixture}`}`);
+      } catch (e) {
+        log(`convergence-cycle:threw:${e instanceof Error ? e.message.slice(0, 120) : String(e)}`);
+      }
+    }
     return {
       result,
       episodePath: epPath,

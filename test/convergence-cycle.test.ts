@@ -1,0 +1,144 @@
+/**
+ * G3-6 (skeleton) — production wiring acceptance (§14.12.4b order).
+ * Fixture-labeled at the G4 seam (admit/closed are fixture doors
+ * until G4 lands — plan anti-goal). Trajectories:
+ *  - code tier: continue -> converged at 2nd clean round
+ *  - prose tier (3-cycle branch): continue, continue, converged
+ *  - owner condition: needs-owner iff admitted else budget-exhausted
+ *  - delivered bytes == snapshot bytes by digest
+ * Policy comes from durable revisions only (bootstrap publish).
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { S5Log } from "../src/findings/s5log.js";
+import { runConvergenceCycle, type ConvergenceCycleDeps, type ConvergenceCycleRequest } from "../src/host/convergence-cycle.js";
+import type { AuditorRoundCompletionRecord } from "../src/findings/records.js";
+import type { ConvergencePolicy } from "../src/findings/policy.js";
+import { mintUlid } from "../src/findings/ulid.js";
+
+const sha = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
+const EUID = 501;
+const POLICY: ConvergencePolicy = {
+  cleanRoundsRequired: 2, cleanRoundsRequiredProseContract: 3, minDistinctAuditorFamilies: 2,
+  families: { impl: "fam-impl", "m-openai": "openai", "m-anth": "anthropic" },
+  contractTextPaths: ["docs/11.md"], opinionBlockers: "owner-only",
+};
+
+function setup(files: Record<string, string>) {
+  const root = mkdtempSync(path.join(os.tmpdir(), "tre-g36-"));
+  for (const [rel, c] of Object.entries(files)) {
+    const p = path.join(root, rel);
+    mkdirSync(path.dirname(p), { recursive: true });
+    writeFileSync(p, c); chmodSync(p, 0o600);
+  }
+  const segs = root.split(path.sep).filter(Boolean); let cur: string = path.sep;
+  for (const s of segs) { cur = path.join(cur, s); try { chmodSync(cur, 0o750); } catch { /* sys */ } }
+  const logPath = path.join(root, "findings.jsonl");
+  const log = new S5Log({ path: logPath });
+  const seamState = { admitted: true };
+  const seam = (cycle: number) => ({
+    admitRecordId: `fixture-admit-${cycle}`, closedRecordId: `fixture-closed-${cycle}`, partitionRecordId: "",
+    admission: { decision: seamState.admitted ? "admitted" : "denied", reasons: [] },
+    unknownSpend: { state: "resolved", evidenceRefs: [`fixture-admit-${cycle}`] },
+    unknownElapsed: { state: "resolved", evidenceRefs: [`fixture-admit-${cycle}`] },
+    quarantine: { state: "none", evidenceRefs: [] },
+    bootIdAtClose: "boot-A", monoMsAtClose: 100, bootIdAtBoundary: "boot-A", monoMsAtBoundary: 250,
+  });
+  const appendedFixture: string[] = [];
+  const deps: ConvergenceCycleDeps = {
+    log: log as never, episodeRoot: root, episodeId: "ep",
+    manifestOpen: {
+      lock: { acquire: () => ({ release: () => {} }) },
+      aclProbe: { principalsWithModifyAuthority: () => [] },
+      attestedDedicatedEuid: EUID, currentEuid: () => EUID,
+    },
+    fixtureAdmitClosed: {
+      appendAdmit: (cycle) => { appendedFixture.push(`admit:${cycle}`); return { admitRecordId: `fixture-admit-${cycle}` }; },
+      appendTerminalsAndClosed: (cycle) => {
+        appendedFixture.push(`closed:${cycle}`);
+        // fixture records are appended as plain S5 rows via the log
+        log.append({ schema: "tre-supervisor/1", id: `fixture-admit-${cycle}`, ts: 1, episodeId: "ep", kind: "cycle-admit", cycle } as never);
+        log.append({ schema: "tre-supervisor/1", id: `fixture-closed-${cycle}`, ts: 1, episodeId: "ep", kind: "closed", cycle } as never);
+        return { closedRecordId: `fixture-closed-${cycle}`, seam: { ...seam(cycle), partitionRecordId: "" } };
+      },
+    },
+    bootSample: () => ({ bootId: "boot-A", monoMs: 250 }),
+    now: () => 10000,
+  };
+  return { root, log, deps, appendedFixture, seamState, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+}
+function cycleReq(root: string, cycle: number, targetPath: string, clean: boolean, over: Partial<ConvergenceCycleRequest> = {}): ConvergenceCycleRequest {
+  const targetDigest = "sha256:" + sha(targetPath === "docs/11.md" ? "contract\n" : "code\n");
+  const comp = (aid: string): AuditorRoundCompletionRecord => ({
+    schema: "tre-supervisor/1", id: mintUlid(), ts: 5, episodeId: "ep", kind: "auditor-round-completion",
+    cycle, manifestId: "M", assignmentId: aid, attempt: 1,
+    state: clean ? "completed" : "incomplete", targetDigest,
+    submissionAccounting: { receiptIds: [], filed: [], refused: [] },
+  } as AuditorRoundCompletionRecord);
+  return {
+    cycle, taskId: "t1", baseCommit: "abc", targetPath,
+    desiredPolicy: POLICY, authority: "tty:x",
+    assignments: [
+      { assignmentId: "A1", model: "m-openai", endpoint: "e", sessionIdRef: "s1" },
+      { assignmentId: "A2", model: "m-anth", endpoint: "e", sessionIdRef: "s2" },
+    ],
+    implementerModel: "impl", implementerFamily: "fam-impl",
+    auditorSubmissions: [],
+    completions: [comp("A1"), comp("A2")],
+    partitionPrefix: [],
+    computedOverRecordId: "",
+    admitted: true,
+    ...over,
+  };
+}
+
+test("g36-code: continue -> converged at 2nd clean code round (durable policy bootstrap; delivered==snapshot)", () => {
+  const s = setup({ "src/code.ts": "code\n", "docs/11.md": "contract\n" });
+  try {
+    // partition prefix anchor: seed a record the partition computes over
+    s.log.append({ schema: "tre-supervisor/1", id: "anchor0", ts: 1, episodeId: "ep", kind: "audit-finding", cycle: 0, severity: "minor", verdictBasis: "runtime-observed", route: "code-fix", surface: "code", claim: "c", claimDigest: "sha256:" + "0".repeat(64), findingRef: "f/x.md", scopeRefs: [], affectedNorm: null, repro: { kind: "probe", command: "x", preFixObserved: "y", postFixExpected: "z" }, evidenceRefs: ["s1"], cureActRef: null, correctionOf: null, origin: "auditor", producer: { endpoint: null, model: null, sessionId: null }, ownerActRef: null, originRef: null } as never);
+    const prefix = s.log.replay().records as never;
+    const r1 = runConvergenceCycle(s.deps, cycleReq(s.root, 1, "src/code.ts", true, { partitionPrefix: prefix as never, computedOverRecordId: "anchor0" }));
+    assert.equal(r1.status === "refused" ? r1.reason : r1.status, "continue", JSON.stringify(r1));
+    const r2 = runConvergenceCycle(s.deps, cycleReq(s.root, 2, "src/code.ts", true, { partitionPrefix: s.log.replay().records as never, computedOverRecordId: "anchor0" }));
+    assert.equal(r2.status === "refused" ? r2.reason : r2.status, "converged", JSON.stringify(r2));
+    // policy is durable: only ONE policy-revision stands, and resolve reads it
+    const pols = s.log.replay().records.filter((r) => (r as unknown as { kind?: string }).kind === "policy-revision");
+    assert.equal(pols.length, 1, "bootstrap published exactly once");
+    assert.equal(s.appendedFixture.filter((x) => x.startsWith("admit")).length, 2, "fixture admit door exercised (G4 seam labeled)");
+  } finally { s.cleanup(); }
+});
+
+test("g36-prose: 3-cycle branch continue,continue,converged", () => {
+  const s = setup({ "docs/11.md": "contract\n", "src/code.ts": "code\n" });
+  try {
+    s.log.append({ schema: "tre-supervisor/1", id: "anchor0", ts: 1, episodeId: "ep", kind: "audit-finding", cycle: 0, severity: "minor", verdictBasis: "runtime-observed", route: "code-fix", surface: "code", claim: "c", claimDigest: "sha256:" + "0".repeat(64), findingRef: "f/x.md", scopeRefs: [], affectedNorm: null, repro: { kind: "probe", command: "x", preFixObserved: "y", postFixExpected: "z" }, evidenceRefs: ["s1"], cureActRef: null, correctionOf: null, origin: "auditor", producer: { endpoint: null, model: null, sessionId: null }, ownerActRef: null, originRef: null } as never);
+    const statuses: string[] = [];
+    for (let cycle = 1; cycle <= 3; cycle++) {
+      const r = runConvergenceCycle(s.deps, cycleReq(s.root, cycle, "docs/11.md", true, { partitionPrefix: s.log.replay().records as never, computedOverRecordId: "anchor0" }));
+      statuses.push(r.status === "refused" ? `refused:${r.reason}` : r.status);
+    }
+    assert.deepEqual(statuses, ["continue", "continue", "converged"]);
+  } finally { s.cleanup(); }
+});
+
+test("g36-owner: owner condition + admitted => needs-owner; + denied => budget-exhausted", () => {
+  const ownerFinding = {
+    schema: "tre-supervisor/1", id: "FH1", ts: 1, episodeId: "ep", kind: "audit-finding", cycle: 0,
+    severity: "minor", verdictBasis: "runtime-observed", route: "human-review",
+    repro: { kind: "none", command: "", preFixObserved: "", postFixExpected: "" }, correctionOf: null, origin: "auditor", surface: "code", claim: "c", claimDigest: "sha256:" + "0".repeat(64), findingRef: "f/x.md", scopeRefs: [], affectedNorm: null, evidenceRefs: ["s1"], cureActRef: null, producer: { endpoint: null, model: null, sessionId: null }, ownerActRef: null, originRef: null,
+  };
+  for (const [admitted, expect] of [[true, "needs-owner"], [false, "budget-exhausted"]] as const) {
+    const s = setup({ "src/code.ts": "code\n", "docs/11.md": "contract\n" });
+    try {
+      s.seamState.admitted = admitted;
+      s.log.append(ownerFinding as never);
+      const r = runConvergenceCycle(s.deps, cycleReq(s.root, 1, "src/code.ts", true, { partitionPrefix: s.log.replay().records as never, computedOverRecordId: "FH1", admitted }));
+      assert.equal(r.status === "refused" ? `refused:${r.reason}` : r.status, expect, `admitted=${admitted}`);
+    } finally { s.cleanup(); }
+  }
+});
