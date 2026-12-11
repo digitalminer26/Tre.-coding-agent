@@ -1,3 +1,20 @@
+## 2026-12-10 — G2 increment-1 audit cycles A1-A3 (3 cycles, complete)
+
+Three audit cycles on increment 1 (0fa0e7d -> 0fdc3da):
+- A1: envelope/closed-key screens, absent-episode refusal,
+  single-successor, ratified-successor supersession rule, pin shape
+  validation, provider-throw conversion — fixed + pinned (d24de18).
+- A2: pin resolution total over hostile carriers (non-array pin sets,
+  getter pins, proxy finding records) — fixed + pinned (0fdc3da).
+- A3: confirmatory re-runs of A1/A2 suites + gate — CLEAN.
+Severity: 0 BLOCKER / 0 MAJOR / 0 open MINOR within increment-1
+scope. Standing limits: pin provider trust until dispatch-record
+freezing lands; snapshot-store symlink/deployment policy with the
+supervisor writer; group-plan, refusal protocol, P13 blocker, and
+production caller wiring remain later increments.
+**NEXT:** increment 2 scoping — dispatch pins + freshness gate, or
+refusal/filing protocol first (owner call).
+
 ## 2026-12-10 — G2 increment 1: norm fold + snapshot verification + pin-first gate
 
 Owner selected scope A+B (full G2 program, sequenced increments).
