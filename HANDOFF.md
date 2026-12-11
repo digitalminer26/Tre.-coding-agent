@@ -1,3 +1,23 @@
+## 2026-12-10 — G2 audit cycles B1-B3 (3 cycles, complete)
+
+Fresh-class cycles after A4 (which found what A3's re-runs missed):
+- B1 (S5 round-trip/races/parity): S5 append->replay->fold round-trip
+  and canonical digest parity clean; single-line authority/channel
+  discipline missing — fixed + pinned (312c256).
+- B2 (unicode/admission parity): NFC locant normalization missing
+  (NFD creation vs NFC pin refused) and blank builder channel —
+  fixed + pinned (913e477).
+- B3: confirmatory — full e2e lifecycle through real doors
+  (S5 append -> fold -> publish -> verify -> pin -> stamped auditor
+  admission), snapshot tamper detection, all prior suites re-run,
+  245/245 key suites, gate green. CLEAN.
+Severity across A1-A4+B1-B3: every confirmed finding fixed and
+pinned; final count within increment-1 scope 0 BLOCKER / 0 MAJOR /
+0 open MINOR. Standing limits unchanged (pin-provider trust pending
+dispatch freezing; group-plan/refusal/P13/production wiring later).
+**NEXT:** increment 2 scoping — dispatch pins + freshness gate, or
+refusal/filing protocol first (owner call).
+
 ## 2026-12-10 — G2 audit cycle A4 (confirmatory, findings fixed)
 
 Fresh cross-surface probes on increment 1 (ad0b2e3):
