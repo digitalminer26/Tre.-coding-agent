@@ -86,6 +86,10 @@ function envelopeFails(v: Record<string, unknown>, allowedKeys: ReadonlySet<stri
   return fails;
 }
 
+function nfc(v: string): string {
+  return v.normalize("NFC");
+}
+
 function nonBlankString(v: unknown): v is string {
   return typeof v === "string" && v.trim() !== "";
 }
@@ -105,6 +109,10 @@ export function screenNormCreated(v: unknown): { ok: true; rec: NormCreatedRecor
   if (!nonBlankString(doc)) fails.push("doc");
   const anchor = ownData(v, "anchor");
   if (!nonBlankString(anchor)) fails.push("anchor");
+  // Locants are NFC-normalized at the screen (canonical domain,
+  // §14.12.3): the fold view and pin matching compare normalized
+  // forms, so an NFD creation and an NFC pin resolve identically
+  // (audit B2-F1). Wire bytes keep their original spelling.
   const supersedes = ownData(v, "supersedes");
   if (!(supersedes === null || isNormId(supersedes))) fails.push("supersedes");
   if (fails.length > 0) return { ok: false, fails };
@@ -272,7 +280,7 @@ export function foldNorms(
         }
       }
       norms.set(rec.normId, {
-        doc: rec.doc, anchor: rec.anchor, state: "drafted", revision: 1,
+        doc: nfc(rec.doc), anchor: nfc(rec.anchor), state: "drafted", revision: 1,
         sha256: null, anchorTextRef: null, authority: null, ratifiedAt: null,
         supersedes: rec.supersedes,
       });
@@ -357,8 +365,10 @@ export function currentNormFor(
   norms: ReadonlyMap<string, NormStateView>,
   locant: { doc: string; anchor: string },
 ): { status: "unique"; norm: NormStateView } | { status: "none" } | { status: "ambiguous"; normIds: string[] } {
+  const wantDoc = nfc(locant.doc);
+  const wantAnchor = nfc(locant.anchor);
   const matches = [...norms.values()].filter(
-    (n) => n.state === "ratified" && n.doc === locant.doc && n.anchor === locant.anchor,
+    (n) => n.state === "ratified" && n.doc === wantDoc && n.anchor === wantAnchor,
   );
   if (matches.length === 0) return { status: "none" };
   if (matches.length === 1) return { status: "unique", norm: matches[0] as NormStateView };
@@ -546,7 +556,9 @@ export function resolveAgainstPins(
     return { pass: false, code: "norm-unpinned" };
   }
   // Malformed pins never match (a provider breach cannot stamp).
-  const matches = pins.filter((p) => isWellFormedPin(p) && p.doc === affectedNorm.doc && p.anchor === affectedNorm.anchor);
+  const wantDoc = nfc(affectedNorm.doc);
+  const wantAnchor = nfc(affectedNorm.anchor);
+  const matches = pins.filter((p) => isWellFormedPin(p) && nfc(p.doc) === wantDoc && nfc(p.anchor) === wantAnchor);
   if (matches.length === 0) return { pass: false, code: "norm-unpinned" };
   const live = matches.filter((p) => p.pinnedState !== "superseded");
   if (live.length === 0) return { pass: false, code: "norm-unpinned" };
@@ -715,8 +727,8 @@ export function buildNormTransitionAct(args: {
   if (args.authority !== null && (args.authority.trim() === "" || args.authority.includes("\n") || args.authority.includes("\r"))) {
     throw new Error("norm-transition act: authority must be a non-blank single-line string");
   }
-  if (envelope.channel.includes("\n") || envelope.channel.includes("\r")) {
-    throw new Error("norm-transition act: channel must be single-line");
+  if (envelope.channel.trim() === "" || envelope.channel.includes("\n") || envelope.channel.includes("\r")) {
+    throw new Error("norm-transition act: channel must be a non-blank single-line string");
   }
   if (args.to === "ratified" && (args.sha256 === null || !isSha256Hex(args.sha256))) {
     throw new Error("norm-transition act: ratified requires a sha256 digest (O-G2-1)");

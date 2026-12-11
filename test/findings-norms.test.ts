@@ -528,3 +528,29 @@ test("g2-audit B1: newline authority refused at screen and builder; S5 round-tri
     dispositionBy: "owner", authority: "tty:x", sha256: DIGEST, anchorTextRef: REF, supersedes: null, current: cur,
   }), /single-line/);
 });
+
+test("g2-audit B2: locants NFC-normalize (NFD creation resolves against NFC pin)", () => {
+  const nfd = "cafe\u0301";
+  const nfcForm = "caf\u00e9";
+  const r = foldNorms([created("N-1", { doc: nfd })]);
+  assert.equal(r.ok, true);
+  if (!r.ok) return;
+  assert.equal(r.norms.get("N-1")!.doc, nfcForm, "fold view carries the NFC locant");
+  assert.deepEqual(
+    resolveAgainstPins({ doc: nfcForm, anchor: "§14.11" }, [{ ...PIN, doc: nfd }]),
+    { pass: true, stamped: { normId: "N-1", sha256: DIGEST } },
+  );
+});
+
+test("g2-audit B2: builder refuses blank channel", async () => {
+  const { buildNormTransitionAct } = await import("../src/findings/norms.js");
+  const folded = foldNorms([created("N-1")]);
+  assert.equal(folded.ok, true);
+  if (!folded.ok) return;
+  assert.throws(() => buildNormTransitionAct({
+    envelope: { id: mintUlid(), ts: 3, episodeId: "ep-1", channel: "", sessionRef: null },
+    transitionId: mintUlid(), normId: "N-1", from: "drafted", to: "ratified", expectedRevision: 1,
+    dispositionBy: "owner", authority: "tty:x", sha256: DIGEST, anchorTextRef: REF, supersedes: null,
+    current: folded.norms.get("N-1")!,
+  }), /channel/);
+});
