@@ -170,6 +170,43 @@ test("partition-dependency-check: relative edge through symlinked ancestor fails
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("partition-dependency-check: bare loader identifier references fail (cycle C1)", () => {
+  for (const src of [
+    'declare const require: any; export function f() { return require; }\n',
+    'declare const eval: any; export function f() { return eval; }\n',
+    'export function f() { return Function; }\n',
+    'declare const require: any; const r = require; export const x = r;\n',
+  ]) {
+    const r = runCheckerInFixture({ "src/partition/a.ts": src });
+    assert.notEqual(r.status, 0, src);
+    assert.match(r.output, /bare .* reference is rejected/);
+  }
+});
+
+test("partition-dependency-check: computed getBuiltinModule access fails (cycle C1)", () => {
+  const r = runCheckerInFixture({
+    "src/partition/a.ts": 'declare const process: any;\nexport function f(n: string) { return process["getBuiltinModule"](n); }\n',
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.output, /getBuiltinModule/);
+});
+
+test("partition-dependency-check: type-position Function does not false-fire (cycle C1)", () => {
+  const r = runCheckerInFixture({
+    "src/partition/a.ts": 'export function f(cls: Function) { return typeof cls; }\n',
+  });
+  assert.equal(r.status, 0, r.output);
+});
+
+test("partition-dependency-check: uppercase .TS extension fails closed (cycle C1)", () => {
+  const r = runCheckerInFixture({
+    "src/partition/a.ts": 'export const ok = 1;\n',
+    "src/partition/B.TS": 'export const x = 1;\n',
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.output, /unsupported executable extension/);
+});
+
 test("partition-dependency-check: parse failure fails", () => {
   const r = runCheckerInFixture({
     "src/partition/a.ts": 'export const = ;\n',

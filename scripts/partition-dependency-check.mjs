@@ -37,7 +37,7 @@ function discover(root) {
       if (e.isDirectory()) walk(p);
       else if (e.isFile()) {
         if (e.name.endsWith('.ts')) out.push(p);
-        else if (unsupportedExt.has(path.extname(e.name))) fail(`${p}: unsupported executable extension in controlled tree`);
+        else if (unsupportedExt.has(path.extname(e.name).toLowerCase()) || /\.(?:ts|tsx)$/i.test(e.name) && !e.name.endsWith('.ts')) fail(`${p}: unsupported executable extension in controlled tree`);
       }
     }
   };
@@ -154,6 +154,41 @@ function checkSyntaxForms(sf, fileRel, currentFileForSyntax = null) {
           fail(`${at}: import-type query ${JSON.stringify(spec)} is not approved`);
         }
       }
+    }
+    // Bare value references to the named loader/eval identifiers are
+    // rejected too (they can be returned/aliased and invoked later).
+    // Type positions (e.g. `cls: Function`), declaration names, and
+    // property names are not value references and are not flagged.
+    if (ts.isIdentifier(node) && (node.text === 'require' || node.text === 'eval' || node.text === 'Function')) {
+      const parent = node.parent;
+      const isTypePosition = !!parent && (
+        ts.isTypeReferenceNode(parent) || ts.isTypeQueryNode(parent) || ts.isExpressionWithTypeArguments(parent) && false ||
+        ts.isQualifiedName(parent) ||
+        (ts.isPropertyDefinition?.(parent) && parent.name === node) ||
+        false);
+      const isDeclName = !!parent && (
+        (ts.isFunctionDeclaration(parent) || ts.isClassDeclaration(parent) || ts.isVariableDeclaration(parent) ||
+         ts.isParameter(parent) || ts.isMethodDeclaration(parent) || ts.isPropertyDeclaration(parent) ||
+         ts.isEnumDeclaration(parent) || ts.isInterfaceDeclaration(parent) || ts.isTypeAliasDeclaration(parent) ||
+         ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent) || ts.isBindingElement(parent)) && parent.name === node);
+      const isPropertyName = !!parent && (
+        (ts.isPropertyAccessExpression(parent) && parent.name === node) ||
+        (ts.isPropertyAssignment(parent) && parent.name === node) ||
+        (ts.isMethodDeclaration(parent) && parent.name === node) ||
+        (ts.isGetAccessorDeclaration(parent) && parent.name === node) ||
+        (ts.isSetAccessorDeclaration(parent) && parent.name === node));
+      // Calls/new already reported above; avoid double-reporting the callee.
+      const isCallee = !!parent && ((ts.isCallExpression(parent) && parent.expression === node) || (ts.isNewExpression(parent) && parent.expression === node));
+      if (!isTypePosition && !isDeclName && !isPropertyName && !isCallee) {
+        // Ancestor in type position: walk up through QualifiedName/TypeReference/TypeQuery
+        let anc = parent; let inType = false;
+        while (anc && (ts.isQualifiedName(anc) || ts.isTypeReferenceNode(anc) || ts.isTypeQueryNode(anc) || ts.isArrayTypeNode(anc) || ts.isUnionTypeNode(anc) || ts.isIntersectionTypeNode(anc) || ts.isParenthesizedTypeNode(anc) || ts.isTupleTypeNode(anc) || ts.isFunctionTypeNode(anc) || ts.isLiteralTypeNode(anc))) { inType = true; anc = anc.parent; }
+        if (!inType) fail(`${at}: bare ${node.text} reference is rejected`);
+      }
+    }
+    // Computed literal access to the named loader: process["getBuiltinModule"]
+    if (ts.isElementAccessExpression(node) && ts.isStringLiteral(node.argumentExpression) && node.argumentExpression.text === 'getBuiltinModule') {
+      fail(`${at}: getBuiltinModule computed access is rejected`);
     }
     ts.forEachChild(node, visit);
   };
