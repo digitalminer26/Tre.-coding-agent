@@ -716,7 +716,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
           .replace(/`([^`]*)`/g, (_whole, tpl: string) => "`" + tpl.replace(/\$\{([^{}]*)\}/g, (_m: string, expr: string) => expr) + "`");
         // Spawn/merge arms (row o: no worker-spawn, no merge):
         // spawn-shaped calls and merge-shaped identifiers in code.
-        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)\s*(?:\?\.)?\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)(?:\?\.|\.)(?:call|apply)\s*\(|\.(?:exec)\s*(?:\?\.)\s*\(|\.(?:exec)(?:\?\.|\.)(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\]\s*\(|\[\s*["'`]exec["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]exec["'`]\s*\]\s*\(|\[\s*["'`]fork["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]fork["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execSync["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execFileSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execFileSync["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]spawnSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawnSync["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]execFile["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execFile["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]spawn["'`]\s*\]\s*\?\.\(|\[\s*["'`]exec["'`]\s*\]\s*\?\.\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(|new\s+\(\s*[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[\s*["'`]Worker["'`]\s*\])\s*\)\s*\(/.test(code)
+        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)\s*(?:\?\.)?\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)(?:\?\.|\.)(?:call|apply)\s*\(|\.(?:exec)\s*(?:\?\.)\s*\(|\.(?:exec)(?:\?\.|\.)(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\]\s*\(|\[\s*["'`]exec["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]exec["'`]\s*\]\s*\(|\[\s*["'`]fork["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]fork["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execSync["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execFileSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execFileSync["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]spawnSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawnSync["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]execFile["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execFile["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]spawn["'`]\s*\]\s*\?\.\(|\[\s*["'`]exec["'`]\s*\]\s*\?\.\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(|new\s+\(\s*[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[\s*["'`]Worker["'`]\s*\])\s*\)\s*\(|new\s+[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\[\s*["'`]Worker["'`]\s*\]\s*\(/.test(code)
           || assemblesComputedCall(code, ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"])
           || assemblesVarKeyCall(code, ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"])
           || Array.from(codeNoStrings.matchAll(/([A-Za-z_$][\w$]*)\.exec\s*\(/g)).some((mm) => {
@@ -767,7 +767,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
               .filter((sp19) => callPos >= sp19.start && callPos <= sp19.end)
               .sort((a19, b19) => (a19.end - a19.start) - (b19.end - b19.start));
             const shadowRes19 = [
-              new RegExp(`[(,{]\\s*${esc}\\b(?!\\s*:\\s*RegExp\\b)\\s*(?::[^,)=}]*)?(?:=|[,})])`),
+              new RegExp(`\\{\\s*${esc}\\b[^}]*[,}]|[(,]\\s*${esc}\\b(?!\\s*:\\s*RegExp\\b)\\s*(?::[^,)=}]*|=[^,)]*)(?:=|[,)])`),
               new RegExp(`\\b${esc}\\s*:\\s*(?!RegExp\\b)[A-Za-z_$][\\w$<>\\[\\], ]*`),
               new RegExp(`\\b(?:const|let|var)\\s+${esc}\\s*[:=](?![^;\\n]*(?:\\bRegExp\\b|/))`),
               new RegExp(`[(,]\\s*${esc}\\s*=(?![^;\\n]*(?:\\bRegExp\\b|/))`),
@@ -811,7 +811,34 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
             const shadowIn19 = (sp19: { start: number; end: number }): boolean => {
               const text19 = spanTextOwn19(sp19);
               const head19 = text19.slice(0, Math.min(text19.length, callPos - sp19.start + 1));
-              return shadowRes19.some((re) => re.test(head19));
+              const paramText19 = text19;
+              if (shadowRes19.some((re) => re.test(head19))) return true;
+              // Untyped parameter shadow (cycle-27 confirmatory F1
+              // refinement): `function bad(esc)` binds esc — the
+              // enclosing paren group must be a signature head
+              // (matching ')' followed by '{' or '=>'), so ordinary
+              // call arguments like `consume(r)` never shadow.
+              const bareParam19 = new RegExp(`[(,]\\s*${esc}\\b\\s*(?:,|\\)|=)`, "g");
+              bareParam19.lastIndex = 0;
+              let bm19: RegExpExecArray | null;
+              while ((bm19 = bareParam19.exec(paramText19)) !== null) {
+                if (bareParam19.lastIndex <= bm19.index) bareParam19.lastIndex = bm19.index + 1;
+                let d19 = 0;
+                for (let qi19 = bm19.index; qi19 < paramText19.length; qi19++) {
+                  const qc19 = paramText19[qi19]!;
+                  if (qc19 === "(") d19++;
+                  else if (qc19 === ")") {
+                    d19--;
+                    if (d19 === 0) {
+                      const rest19 = paramText19.slice(qi19 + 1, qi19 + 24);
+                      const sigHit19 = /^\s*(?::[^{;=]*)?(?:\{|=>)/.test(rest19);
+                      if (sigHit19) return true;
+                      break;
+                    }
+                  } else if (qc19 === ";" || qc19 === "{") break;
+                }
+              }
+              return false;
             };
             let resolved19 = false;
             for (const sp19 of containing19) {

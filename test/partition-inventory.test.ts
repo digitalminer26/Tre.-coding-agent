@@ -758,6 +758,19 @@ test("ZK-4: assembled/variable appendUnit keys trip without seam authority (F4)"
   assert.ok(eff.check([{ path: "x.ts", source: `const k = 'appendUnit'; adapter[k](x)` }]).length > 0);
 });
 
+/* ============================ cycle-27 confirmatory pins (ZL-1..) ============================ */
+
+test("ZL-1: ordinary call argument does not shadow an outer regex (F1)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.equal(eff.check([{ path: "x.ts", source: `const r = /x/; function f() { consume(r); return r.exec("x"); }` }]).length, 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `const r = /x/;\nfunction bad(r: string) { r.exec('a'); }` }]).length > 0, "typed shadow still revokes");
+});
+
+test("ZL-2: direct computed Worker construction trips (F2)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `new adapter["Worker"]("x")` }]).length > 0);
+});
+
 test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
   const intakeSrc = { path: "findings/intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
   const testSources = readdirSync(path.join(process.cwd(), "test")).filter((f) => f.endsWith(".test.ts")).map((f) => ({ path: f, source: readFileSync(path.join(process.cwd(), "test", f), "utf8") }));

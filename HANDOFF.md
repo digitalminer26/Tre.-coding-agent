@@ -1,3 +1,17 @@
+## 2026-12-10 — step-9 confirmatory cycle A3 on 58a6206: FINDINGS (F1–F2) fixed
+
+Fresh terra read: 2 MAJORs, both reproduced locally.
+- F1: ordinary call arguments (`consume(r)`) shadowed an outer
+  regex — shadow detection restricted to binding positions:
+  destructured params, typed/defaulted params, and untyped params
+  in signature heads (paren group followed by '{' or '=>').
+  NOTE: an inline regex literal in the signature test parsed as
+  division in dist; extracting to a const fixed it.
+- F2: direct computed Worker construction
+  (`new adapter["Worker"]("x")`) bypassed — arm added.
+Pins ZL-1/ZL-2; inventory+retention 151/151; selfcheck PASS.
+**NEXT:** confirmatory cycle A4.
+
 ## 2026-12-10 — step-9 confirmatory cycle A2 on ffd14c3: FINDINGS (F1–F4) fixed
 
 Fresh terra read: 4 MAJORs, all reproduced locally.

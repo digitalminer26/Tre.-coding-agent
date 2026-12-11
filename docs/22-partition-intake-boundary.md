@@ -3067,3 +3067,11 @@ resolve for computed keys; bare execFileSync and computed Worker
 construction trip; assembled/variable appendUnit keys require seam
 authority. Pins ZK-1..ZK-4. Inventory+retention 149/149; selfcheck
 PASS. **NEXT:** confirmatory cycle A3.
+
+## Step-9 audit cycle 27 (confirmatory A3) — ZL fixes (F1–F2)
+
+Fresh terra read on `58a6206`: RegExp shadow detection restricted
+to binding positions (call arguments never shadow; untyped params
+shadow only in signature heads); direct computed Worker
+construction trips. Pins ZL-1/ZL-2. Inventory+retention 151/151;
+selfcheck PASS. **NEXT:** confirmatory cycle A4.
