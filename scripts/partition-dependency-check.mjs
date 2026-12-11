@@ -155,11 +155,30 @@ function checkSyntaxForms(sf, fileRel, currentFileForSyntax = null) {
         }
       }
     }
+    // Member-form named loaders: `x.require()`, `x.createRequire()`,
+    // `x["require"]()`, and bracket extraction of the eval globals
+    // from globalThis/global are the named forms spelled via members.
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      if (ts.isPropertyAccessExpression(callee) && (callee.name.text === 'require' || callee.name.text === 'createRequire')) {
+        fail(`${at}: member ${callee.name.text}() loader call is rejected`);
+      }
+      if (ts.isElementAccessExpression(callee) && ts.isStringLiteral(callee.argumentExpression) && (callee.argumentExpression.text === 'require' || callee.argumentExpression.text === 'createRequire')) {
+        fail(`${at}: member ${callee.argumentExpression.text}() loader call is rejected`);
+      }
+    }
+    if (ts.isElementAccessExpression(node) && ts.isStringLiteral(node.argumentExpression)) {
+      const base = node.expression.getText(sf).replace(/\s*as\s+[^\s()]+/g, '').replace(/[()]/g, '').trim();
+      const lit = node.argumentExpression.text;
+      if ((base === 'globalThis' || base === 'global') && (lit === 'Function' || lit === 'eval' || lit === 'require' || lit === 'createRequire')) {
+        fail(`${at}: global ${lit} computed access is rejected`);
+      }
+    }
     // Bare value references to the named loader/eval identifiers are
     // rejected too (they can be returned/aliased and invoked later).
     // Type positions (e.g. `cls: Function`), declaration names, and
     // property names are not value references and are not flagged.
-    if (ts.isIdentifier(node) && (node.text === 'require' || node.text === 'eval' || node.text === 'Function')) {
+    if (ts.isIdentifier(node) && (node.text === 'require' || node.text === 'eval' || node.text === 'Function' || node.text === 'createRequire')) {
       const parent = node.parent;
       const isTypePosition = !!parent && (
         ts.isTypeReferenceNode(parent) || ts.isTypeQueryNode(parent) || ts.isExpressionWithTypeArguments(parent) && false ||

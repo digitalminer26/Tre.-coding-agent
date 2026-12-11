@@ -207,6 +207,25 @@ test("partition-dependency-check: uppercase .TS extension fails closed (cycle C1
   assert.match(r.output, /unsupported executable extension/);
 });
 
+test("partition-dependency-check: member-form loader calls fail (cycle C2)", () => {
+  for (const src of [
+    'declare const global: any; export function f() { return global.require("fs"); }\n',
+    'declare const o: any; export function f() { return o["createRequire"]("x"); }\n',
+    'export function f() { return createRequire; }\n',
+    'declare function createRequire(x: any): any; export function f(c: string) { return new (globalThis as any)["Function"](c)(); }\n',
+  ]) {
+    const r = runCheckerInFixture({ "src/partition/a.ts": src });
+    assert.notEqual(r.status, 0, src);
+  }
+});
+
+test("partition-dependency-check: ordinary member data access is not a loader call (cycle C2)", () => {
+  const r = runCheckerInFixture({
+    "src/partition/a.ts": 'export const o = { Function: 1, eval: 2, require: 3 }; export const x = o.Function + o.eval + o.require;\n',
+  });
+  assert.equal(r.status, 0, r.output);
+});
+
 test("partition-dependency-check: parse failure fails", () => {
   const r = runCheckerInFixture({
     "src/partition/a.ts": 'export const = ;\n',
