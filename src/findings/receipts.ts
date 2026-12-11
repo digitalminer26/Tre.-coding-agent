@@ -196,7 +196,16 @@ export function produceReceipt(
   },
 ): ReceiptOutcome {
   const { capture } = args;
-  const isTransport = capture.klass !== "framed";
+  // Re-derive transport classification from verifiable facts (audit
+  // S3): a lying "framed" label on over-cap bytes or a null full
+  // digest cannot receipt as framed — size/null-digest win.
+  const declaredTransport = capture.klass !== "framed";
+  const oversizeLie = capture.captured.length > RECEIPT_CAPTURE_CAP_BYTES;
+  const nullDigestLie = capture.fullBytesDigest === null;
+  const isTransport = declaredTransport || oversizeLie || (nullDigestLie && !declaredTransport);
+  const effectiveKlass = isTransport
+    ? (oversizeLie ? "transport-oversize" : declaredTransport ? capture.klass : "transport-read-error")
+    : "framed";
   // Framed dedup/conflict check BEFORE any write.
   if (!isTransport) {
     if (args.submissionId === null || args.submissionId.trim() === "") {
@@ -230,8 +239,8 @@ export function produceReceipt(
     submissionId: isTransport ? null : args.submissionId,
     sourceBytesRef: `submissions/${blobDigest}.json`,
     transportError: isTransport
-      ? capture.klass === "transport-oversize" ? "oversize"
-        : capture.klass === "transport-nonutf8" ? "non-utf8" : "read-error"
+      ? effectiveKlass === "transport-oversize" ? "oversize"
+        : effectiveKlass === "transport-nonutf8" ? "non-utf8" : "read-error"
       : null,
     capturedBytes: capture.captured.length,
     fullBytesDigest: capture.fullBytesDigest,
@@ -282,7 +291,9 @@ export function buildReceiptLedger(
   const byAssignment = new Map<string, ReceiptLedgerEntry[]>();
   const entries = new Map<string, { entry: ReceiptLedgerEntry; outcome: string | null }>();
   const subSeen = new Map<string, number>();
-  for (const r of records) {
+  for (const r0 of records) {
+    let r: typeof r0;
+    try { r = r0; if (r === null || typeof r !== "object") continue; void r.kind; } catch { continue; }
     if (r.kind === "submission-receipt" && typeof r.id === "string") {
       const assignmentId = typeof r.assignmentId === "string" ? r.assignmentId : "";
       const submissionId = typeof r.submissionId === "string" ? r.submissionId : null;
@@ -305,7 +316,9 @@ export function buildReceiptLedger(
       byAssignment.set(assignmentId, list);
     }
   }
-  for (const r of records) {
+  for (const r0 of records) {
+    let r: typeof r0;
+    try { r = r0; if (r === null || typeof r !== "object") continue; void r.kind; void r.originRef; void r.receiptId; } catch { continue; }
     const oref = r.originRef as { origin?: unknown; receiptId?: unknown } | null | undefined;
     const receiptId = typeof oref?.receiptId === "string" ? oref.receiptId
       : typeof r.receiptId === "string" ? r.receiptId : null;

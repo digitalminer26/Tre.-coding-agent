@@ -1793,3 +1793,30 @@ test("g2-audit S2: divergent pre-seeded blob refuses receipt (corruption, never 
     assert.equal(receipts.length, 0, "no receipt appended on blob corruption");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("g2-audit S3: lying framed klass re-derives transport; ledger total over hostile records", async () => {
+  const { produceReceipt, buildReceiptLedger } = await import("../src/findings/receipts.js");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g2s3-"));
+  try {
+    const receipts: import("../src/findings/records.js").SubmissionReceiptRecord[] = [];
+    const deps = {
+      appendReceipt: (r: import("../src/findings/records.js").SubmissionReceiptRecord) => { receipts.push(r); },
+      existingFramed: () => receipts.filter((r) => r.submissionId !== null),
+      takenIds: () => new Set(receipts.map((r) => r.id)),
+    };
+    const lying = {
+      captured: Buffer.alloc(300000, 0x62), receivedBytes: 300000, fullBytesDigest: null, klass: "framed" as const,
+    };
+    const out = produceReceipt(deps, dir, { episodeId: "ep-1", assignmentId: "a1", submissionId: "s-liar", capture: lying, now: 1 });
+    assert.equal(out.status, "transport-refused", "over-cap bytes can never receipt as framed");
+    if (out.status === "transport-refused") {
+      assert.equal(out.receipt.transportError, "oversize");
+      assert.equal(out.receipt.submissionId, null);
+    }
+    // Ledger totality: hostile records skipped, never throw.
+    const evil = {} as Record<string, unknown>;
+    Object.defineProperty(evil, "kind", { enumerable: true, get() { throw new Error("boom"); } });
+    const led = buildReceiptLedger([evil as never, null as never, 42 as never]);
+    assert.deepEqual(led.unaccounted, []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
