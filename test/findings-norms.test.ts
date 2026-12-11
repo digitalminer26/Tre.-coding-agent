@@ -774,3 +774,84 @@ test("g2-audit C2: malformed gate verdicts refuse prompt-drift typed, never raw 
     );
   } finally { runner.close(true); }
 });
+
+test("g2-audit C3: e2e pin lifecycle — dispatch, supersede, in-flight admit, stale refuse, regenerate", async () => {
+  const { S5Log } = await import("../src/findings/s5log.js");
+  const { publishNormSnapshot, verifyNormSnapshot } = await import("../src/findings/norms.js");
+  const root = mkdtempSync(path.join(os.tmpdir(), "tre-g2c3-"));
+  try {
+    const graph: EpisodeGraph = {
+      schema: GRAPH_SCHEMA_ID, episodeId: "ep-c3", goal: "g",
+      tasks: [{ id: "t1", persona: "i", promptRef: "p", dependsOn: [] }],
+    };
+    await createEpisodeLayout(root, "ep-c3", graph);
+    const dir = episodeDir(root, "ep-c3");
+    const session = path.join(dir, "sessions", "t1.jsonl");
+    writeFileSync(session, "");
+    let seq = 0;
+    const nid = () => "01" + String(++seq).padStart(24, "0");
+    const slog = new S5Log({ path: path.join(dir, "ep.jsonl") });
+    const D2 = sha("text v2");
+    slog.appendUnit(() => [
+      { ...created("N-1"), id: nid() },
+      { ...transition("N-1"), id: nid() },
+    ]);
+    publishNormSnapshot(dir, "text v1");
+    const foldOf = () => foldNorms(slog.replay().records.filter((r) => (r as unknown as { kind: string }).kind.startsWith("norm-")));
+    const runner = await AttemptRunner.open({
+      root, episodeId: "ep-c3",
+      spawner: { kind: "test-sleep", spawn: () => ({ command: "/bin/sleep", args: ["30"] }) },
+      pinFreshnessGate: (task) => {
+        const f = foldOf();
+        if (!f.ok) return { pass: false, code: "prompt-drift" };
+        const v = assertPinFreshness(task.normPins ?? [], f.norms);
+        return v.pass ? { pass: true } : { pass: false, code: v.code };
+      },
+    });
+    try {
+      const PIN1 = { normId: "N-1", revision: 2, sha256: DIGEST, doc: "docs/11", anchor: "§14.11", pinnedState: "ratified" as const };
+      const h = await runner.run({ episodeId: "ep-c3", taskId: "t1", session, normPins: [PIN1], promptDigest: DIGEST });
+      await runner.stop(h);
+      slog.appendUnit(() => [
+        { ...created("N-2", { supersedes: "N-1" }), id: nid() },
+        { ...transition("N-2", { sha256: D2, anchorTextRef: `norms/sha256/${D2}.txt` }), id: nid() },
+        { ...transition("N-1", { from: "ratified", to: "superseded", expectedRevision: 2, dispositionBy: "orchestrator", authority: null, sha256: null, anchorTextRef: null, supersedes: "N-2" }), id: nid() },
+      ]);
+      publishNormSnapshot(dir, "text v2");
+      // In-flight admission via provider pins from attempt records.
+      const wirePins = latestAttemptPins(await runner.records(), "t1", "ep-c3");
+      assert.deepEqual(wirePins, [PIN1]);
+      const folded2 = foldOf();
+      assert.equal(folded2.ok, true);
+      if (!folded2.ok) return;
+      const joined = joinPinsWithFold(wirePins!, folded2.norms);
+      const adm = admitAuditorFinding(dir, {
+        episodeId: "ep-1", taskId: "t1", receiptId: "r1", now: 1000,
+        candidate: {
+          schema: ENVELOPE_SCHEMA, ts: 1000, episodeId: "ep-1", taskId: "t1", kind: "audit-finding", cycle: 1,
+          origin: "auditor", producer: { endpoint: "e", model: "m", sessionId: "s" }, ownerActRef: null,
+          originRef: { origin: "intake", receiptId: "r1" }, correctionOf: null, route: "code-fix", surface: "code",
+          severity: "major", verdictBasis: "repro", claim: "defect", scopeRefs: ["src/a.ts"],
+          repro: { kind: "probe", command: "npm t", preFixObserved: "bad", postFixExpected: "good" },
+          evidenceRefs: ["ev1"], cureActRef: null, affectedNorm: { doc: "docs/11", anchor: "§14.11", sha256: null },
+        } as never,
+      }, {
+        takenIds: new Set<string>(), artifactBytes: Buffer.from("prose"),
+        normGate: makePinGate(() => joined), journalPath: path.join(dir, "j.jsonl"),
+      });
+      assert.equal(adm.status, "admitted");
+      if (adm.status === "admitted") assert.equal(adm.finding.affectedNorm?.sha256, DIGEST, "in-flight stamp survives supersession");
+      // Stale dispatch refuses; regenerated runs.
+      await assert.rejects(
+        runner.run({ episodeId: "ep-c3", taskId: "t1", session, normPins: [PIN1] }),
+        (e: unknown) => e instanceof Error && (e as { code?: string }).code === "prompt-drift",
+      );
+      const PIN2 = { normId: "N-2", revision: 2, sha256: D2, doc: "docs/11", anchor: "§14.11", pinnedState: "ratified" as const };
+      const h2 = await runner.run({ episodeId: "ep-c3", taskId: "t1", session, normPins: [PIN2] });
+      await runner.stop(h2);
+      const f3 = foldOf();
+      assert.equal(f3.ok, true);
+      if (f3.ok) assert.deepEqual(verifyNormSnapshot(dir, f3.norms.get("N-2")!), { ok: true });
+    } finally { runner.close(true); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
