@@ -1213,3 +1213,23 @@ test("g2-audit E2: groupId reuse refuses fail-closed at read; re-emit bytes are 
     if (rec.status === "re-emit") assert.equal(rec.bytes.toString("utf8"), built.memberLines.join(""));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("g2-audit E3: recovery requires contiguous present run (interleaved bytes diverge)", async () => {
+  const { buildSuccessorGroupPlan, recoverPlannedGroup } = await import("../src/findings/norms.js");
+  const succ = { ...transition("N-2") } as never;
+  const pred = {
+    ...transition("N-1", { from: "ratified", to: "superseded", expectedRevision: 2, dispositionBy: "orchestrator", authority: null, sha256: null, anchorTextRef: null, supersedes: "N-2" }),
+  } as never;
+  const built = buildSuccessorGroupPlan({
+    envelope: { id: mintUlid(), ts: 500, episodeId: "ep-1" }, plannedAtTs: 500,
+    ownerActRef: "01ACT0000000000000000000AA", groupId: "grp-1",
+    successorTransition: succ, predecessorTransition: pred,
+  });
+  assert.equal(built.ok, true);
+  if (!built.ok) return;
+  const stripped = built.memberLines.map((l) => l.slice(0, -1));
+  const plain = JSON.stringify({ kind: "x", id: "p1" });
+  assert.equal(recoverPlannedGroup(built.plan, [plain, ...stripped]).status, "done");
+  assert.equal(recoverPlannedGroup(built.plan, [stripped[0]!, plain, stripped[1]!]).status, "needs-owner");
+  assert.equal(recoverPlannedGroup(built.plan, [stripped[1]!, stripped[0]!]).status, "needs-owner");
+});

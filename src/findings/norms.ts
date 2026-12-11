@@ -1104,12 +1104,22 @@ export function recoverPlannedGroup(
   const v = verifyGroupPlan(plan);
   if (!v.ok) return { status: "needs-owner", reason: `group-plan-mismatch: ${v.detail}`, mismatch: v };
   const want = plan.memberLines.map((l) => l.endsWith("\n") ? l.slice(0, -1) : l);
-  const present = tailLines.filter((l) => {
+  const isMember = (l: string): boolean => {
     try {
       const r: unknown = JSON.parse(l);
       return r !== null && typeof r === "object" && (r as { group?: { groupId?: unknown } }).group?.groupId === plan.groupId;
     } catch { return false; }
-  });
+  };
+  // Contiguity (§14.11.2 shared predicate): the present run must be
+  // consecutive lines — an interleaved foreign line breaks the run
+  // and the bytes are divergent, never "done" (audit E3).
+  const firstIdx = tailLines.findIndex(isMember);
+  const present: string[] = [];
+  if (firstIdx >= 0) {
+    for (let i = firstIdx; i < tailLines.length && isMember(tailLines[i] as string); i++) {
+      present.push(tailLines[i] as string);
+    }
+  }
   if (present.length === 0) {
     return { status: "re-emit", bytes: Buffer.from(plan.memberLines.join(""), "utf8") };
   }
