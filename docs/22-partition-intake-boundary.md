@@ -31,7 +31,8 @@ does NOT do: bound the initial whole-file `readFileSync` allocation
 (inherent to this transport — a streaming transport would inherit
 the same refusal points). A complete-classified unterminated tail
 (V-g2) IS a record downstream, so the per-record cap applies to it
-(wiring audit A1-F1); partial tails remain repair residue under
+(wiring audit A1-F1) and its bytes count toward the aggregate cap
+(wiring audit A2); partial tails remain repair residue under
 the existing classification, never parsed as records. PTA-1's importer tripwire
 (`test/partition-boundary.test.ts`) covers the new
 findings→partition edge: `src/findings/` remains an accountable

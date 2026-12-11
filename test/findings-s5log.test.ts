@@ -1981,3 +1981,15 @@ test("bounded read: oversize PARTIAL tail stays repair residue, not over-cap (wi
   assert.deepEqual(r.records.map((x) => x.id), ["a"], "partial tail excluded from prefix, pass proceeds");
   assert.ok(r.tornTailBytes > 128);
 });
+
+test("bounded read: aggregate includes the complete tail (wiring audit A2)", async () => {
+  const p = await freshLogPath("bounded-agg-tail");
+  const { appendFileSync } = await import("node:fs");
+  appendFileSync(p, JSON.stringify({ id: "a", pad: "x".repeat(3400) }) + "\n");
+  appendFileSync(p, JSON.stringify({ id: "tail", pad: "t".repeat(950) })); // V-g2 complete tail, no newline
+  const log = new S5Log<Rec>({ path: p, maxCompleteBytes: 4096, maxRecordBytes: 1024 });
+  let threw: unknown = undefined;
+  try { log.replay(); } catch (e) { threw = e; }
+  assert.ok(threw instanceof S5LogOverCapError, `expected S5LogOverCapError, got ${String(threw)}`);
+  assert.match((threw as Error).message, /aggregate|per-record bound/);
+});

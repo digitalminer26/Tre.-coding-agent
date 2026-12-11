@@ -1579,6 +1579,12 @@ function readState(logPath: string, maxCompleteBytes: number, maxRecordBytes: nu
         `complete tail record is ${tail.length} bytes, exceeding the per-record bound — pass REFUSED (docs/22 bounded intake)`,
       );
     }
+    if (k0 === "complete" && tail.length > maxCompleteBytes) {
+      throw new S5LogOverCapError(
+        logPath,
+        `complete tail record is ${tail.length} bytes, exceeding the aggregate bound ${maxCompleteBytes} — pass REFUSED (docs/22 bounded intake)`,
+      );
+    }
     return { lines: [], completeBytes: 0, tailKind: k0, tailText: t0, tailBytes: tail.length, tailCorrupt: c0, invalidUtf8: false, identity, contentDigest };
   }
   const completeText = decodeStrict(Buffer.from(complete));
@@ -1660,6 +1666,12 @@ function readState(logPath: string, maxCompleteBytes: number, maxRecordBytes: nu
     throw new S5LogOverCapError(
       logPath,
       `complete tail record is ${tail.length} bytes, exceeding the per-record bound — pass REFUSED (docs/22 bounded intake)`,
+    );
+  }
+  if (kind === "complete" && completeLen + tail.length > maxCompleteBytes) {
+    throw new S5LogOverCapError(
+      logPath,
+      `complete region plus complete tail is ${completeLen + tail.length} bytes, exceeding the aggregate bound ${maxCompleteBytes} — pass REFUSED (docs/22 bounded intake)`,
     );
   }
   return { lines, completeBytes: lastNl + 1, tailKind: kind, tailText, tailBytes: tail.length, tailCorrupt, invalidUtf8: false, identity, contentDigest };
