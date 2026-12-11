@@ -1820,3 +1820,39 @@ test("g2-audit S3: lying framed klass re-derives transport; ledger total over ho
     assert.deepEqual(led.unaccounted, []);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("g2-audit S4: producer receipt binds through auditor admission into the ledger", async () => {
+  const { produceReceipt, captureSubmission, buildReceiptLedger } = await import("../src/findings/receipts.js");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g2s4-"));
+  try {
+    const receipts: import("../src/findings/records.js").SubmissionReceiptRecord[] = [];
+    const deps = {
+      appendReceipt: (r: import("../src/findings/records.js").SubmissionReceiptRecord) => { receipts.push(r); },
+      existingFramed: () => receipts.filter((r) => r.submissionId !== null),
+      takenIds: () => new Set(receipts.map((r) => r.id)),
+    };
+    const out = produceReceipt(deps, dir, {
+      episodeId: "ep-1", assignmentId: "asg-1", submissionId: "sub-1",
+      capture: captureSubmission(Buffer.from('{"submission":"hello"}', "utf8")), now: 1000,
+    });
+    assert.equal(out.status, "receipted");
+    if (out.status !== "receipted") return;
+    const candidate = {
+      schema: ENVELOPE_SCHEMA, ts: 1000, episodeId: "ep-1", taskId: "t1", kind: "audit-finding", cycle: 2,
+      origin: "auditor", producer: { endpoint: "e", model: "m", sessionId: "s" }, ownerActRef: null,
+      originRef: { origin: "intake", receiptId: out.receipt.id }, correctionOf: null, route: "code-fix", surface: "code",
+      severity: "major", verdictBasis: "repro",
+      repro: { kind: "probe", command: "npm t", preFixObserved: "bad", postFixExpected: "good" },
+      claim: "defect", scopeRefs: ["src/a.ts"], evidenceRefs: ["ev1"], cureActRef: null, affectedNorm: null,
+    } as never;
+    const adm = admitAuditorFinding(dir, { episodeId: "ep-1", taskId: "t1", receiptId: out.receipt.id, candidate, now: 1000 } as never, {
+      takenIds: new Set<string>(), artifactBytes: Buffer.from("prose"),
+      normGate: makePinGate(() => null), journalPath: path.join(dir, "j.jsonl"),
+    });
+    assert.equal(adm.status, "admitted");
+    if (adm.status !== "admitted") return;
+    const led = buildReceiptLedger([...receipts, adm.finding]);
+    assert.deepEqual(led.unaccounted, [], "receipt resolves via the filed finding");
+    assert.equal(led.byAssignment.get("asg-1")?.[0]?.filedFindingId, adm.finding.id);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
