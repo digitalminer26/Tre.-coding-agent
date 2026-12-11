@@ -1,3 +1,20 @@
+## 2026-12-10 — G2 production-wiring audits W1-W5 (5 cycles, complete)
+
+W1 (door ordering/idempotence): republish double-append + snapshot-
+before-validate + corrupt header state — fixed + pinned.
+W2 (crash windows/host edges): duplicate-pin headers — fixed + pinned.
+W3 (real-door lifecycle): clean + pinned.
+W4 (successor group over real S5): clean + pinned.
+W5 (remainder): hostile pin carriers in header regeneration —
+named-error totality, pinned; sweep 422/422 clean.
+Severity within production-wiring scope: 0 BLOCKER / 0 MAJOR / 0 open
+MINOR. G2 machinery is now connectable end-to-end (publication,
+dispatch gate, refusal protocol, groups, P13 blocker, prompt
+headers); remaining wiring is supervisor composition choices
+(host ingestion pipeline, prompt-file rewriting, GC window, fault
+append door) and G3/G4.
+**NEXT:** G3 scoping — convergence verdict + boundary protocol.
+
 ## 2026-12-10 — G2 production-wiring increment: supervisor doors + host gate
 
 - `publishNormTransition` (snapshot-first ordering, verify-before-

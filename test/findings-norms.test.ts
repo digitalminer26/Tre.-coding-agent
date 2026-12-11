@@ -1672,3 +1672,9 @@ test("g2-audit W4: successor group publishes over real S5 and dedupes on republi
     assert.equal(slog.replay().records.length, before, "republish deduped by plan id");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("g2-audit W5: header regeneration refuses hostile pin carriers with a named error", async () => {
+  const { regeneratePromptHeader } = await import("../src/findings/norms.js");
+  const evil = [{ get normId() { throw new Error("boom"); }, revision: 1, sha256: DIGEST, doc: "d", anchor: "a", pinnedState: "ratified" }] as never[];
+  assert.throws(() => regeneratePromptHeader("body", evil), /pin set is unreadable/);
+});

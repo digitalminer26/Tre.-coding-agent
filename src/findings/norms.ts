@@ -1512,6 +1512,18 @@ export function publishSuccessorGroup(
 const NORM_HEADER_BEGIN = "<!-- tre-normRevisions:begin -->";
 const NORM_HEADER_END = "<!-- tre-normRevisions:end -->";
 export function regeneratePromptHeader(promptText: string, pins: readonly NormPinWire[]): string {
+  // Totality (audit W5): hostile pin carriers refuse with a named
+  // error, never a raw getter escape.
+  try {
+    for (const pin of pins) {
+      if (typeof pin.normId !== "string" || pin.normId === "" || typeof pin.revision !== "number") {
+        throw new Error("pin set is malformed (normId/revision unreadable)");
+      }
+    }
+  } catch (e) {
+    if (e instanceof Error && e.message.startsWith("pin set is malformed")) throw e;
+    throw new Error("pin set is unreadable (hostile pin carrier)");
+  }
   const seenIds = new Set<string>();
   for (const pin of pins) {
     if (seenIds.has(pin.normId)) {
