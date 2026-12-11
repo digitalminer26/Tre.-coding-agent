@@ -1512,6 +1512,13 @@ export function publishSuccessorGroup(
 const NORM_HEADER_BEGIN = "<!-- tre-normRevisions:begin -->";
 const NORM_HEADER_END = "<!-- tre-normRevisions:end -->";
 export function regeneratePromptHeader(promptText: string, pins: readonly NormPinWire[]): string {
+  const seenIds = new Set<string>();
+  for (const pin of pins) {
+    if (seenIds.has(pin.normId)) {
+      throw new Error(`duplicate normId in pin set (${pin.normId}) — header regeneration refused`);
+    }
+    seenIds.add(pin.normId);
+  }
   const sorted = [...pins].sort((a, b) => (a.normId < b.normId ? -1 : a.normId > b.normId ? 1 : 0));
   const body = sorted.map((p) => `  ${p.normId}: ${p.revision}`).join("\n");
   const block = `${NORM_HEADER_BEGIN}\nnormRevisions:\n${body}\n${NORM_HEADER_END}`;

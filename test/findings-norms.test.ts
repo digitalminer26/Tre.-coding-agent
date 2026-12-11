@@ -1599,3 +1599,12 @@ test("g2-audit W1: publication idempotence, validate-before-snapshot, corrupt pr
     assert.throws(() => regeneratePromptHeader("x <!-- tre-normRevisions:end --> y", []), /corrupt/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("g2-audit W2: duplicate normId pins refuse header regeneration", async () => {
+  const { regeneratePromptHeader } = await import("../src/findings/norms.js");
+  const dup = [
+    { normId: "N-1", revision: 2, sha256: DIGEST, doc: "d", anchor: "a", pinnedState: "ratified" as const },
+    { normId: "N-1", revision: 3, sha256: DIGEST, doc: "d", anchor: "a", pinnedState: "ratified" as const },
+  ];
+  assert.throws(() => regeneratePromptHeader("body", dup), /duplicate normId/);
+});
