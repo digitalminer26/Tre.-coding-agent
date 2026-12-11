@@ -167,11 +167,28 @@ function checkSyntaxForms(sf, fileRel, currentFileForSyntax = null) {
         fail(`${at}: member ${callee.argumentExpression.text}() loader call is rejected`);
       }
     }
-    if (ts.isElementAccessExpression(node) && ts.isStringLiteral(node.argumentExpression)) {
-      const base = node.expression.getText(sf).replace(/\s*as\s+[^\s()]+/g, '').replace(/[()]/g, '').trim();
-      const lit = node.argumentExpression.text;
+    // Dot-form global loader access: (globalThis as any)?.Function etc.
+    // (base normalized through parens/as-casts; optional-chain `?.`
+    // member names still read .name.)
+    if (ts.isPropertyAccessExpression(node)) {
+      const base = node.expression.getText(sf).replace(/\s*as\s+[^\s()]+/g, '').replace(/[()]/g, '').replace(/\?\.\s*$/, '').trim();
+      const lit = node.name.text;
       if ((base === 'globalThis' || base === 'global') && (lit === 'Function' || lit === 'eval' || lit === 'require' || lit === 'createRequire')) {
-        fail(`${at}: global ${lit} computed access is rejected`);
+        fail(`${at}: global ${lit} property access is rejected`);
+      }
+    }
+    if (ts.isElementAccessExpression(node)) {
+      const arg = node.argumentExpression;
+      const lit = ts.isStringLiteral(arg) ? arg.text
+        : (ts.isNoSubstitutionTemplateLiteral(arg) ? arg.text : null);
+      if (lit !== null) {
+        const base = node.expression.getText(sf).replace(/\s*as\s+[^\s()]+/g, '').replace(/[()]/g, '').trim();
+        if ((base === 'globalThis' || base === 'global') && (lit === 'Function' || lit === 'eval' || lit === 'require' || lit === 'createRequire')) {
+          fail(`${at}: global ${lit} computed access is rejected`);
+        }
+        if (lit === 'getBuiltinModule') {
+          fail(`${at}: getBuiltinModule computed access is rejected`);
+        }
       }
     }
     // Bare value references to the named loader/eval identifiers are
@@ -204,10 +221,6 @@ function checkSyntaxForms(sf, fileRel, currentFileForSyntax = null) {
         while (anc && (ts.isQualifiedName(anc) || ts.isTypeReferenceNode(anc) || ts.isTypeQueryNode(anc) || ts.isArrayTypeNode(anc) || ts.isUnionTypeNode(anc) || ts.isIntersectionTypeNode(anc) || ts.isParenthesizedTypeNode(anc) || ts.isTupleTypeNode(anc) || ts.isFunctionTypeNode(anc) || ts.isLiteralTypeNode(anc))) { inType = true; anc = anc.parent; }
         if (!inType) fail(`${at}: bare ${node.text} reference is rejected`);
       }
-    }
-    // Computed literal access to the named loader: process["getBuiltinModule"]
-    if (ts.isElementAccessExpression(node) && ts.isStringLiteral(node.argumentExpression) && node.argumentExpression.text === 'getBuiltinModule') {
-      fail(`${at}: getBuiltinModule computed access is rejected`);
     }
     // Ambient module declarations and triple-slash reference
     // directives name modules outside the import-edge inventory;

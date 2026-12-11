@@ -3130,3 +3130,13 @@ reflective access beyond the named forms (globalThis.*, Reflect,
 concatenated computed names, ctor.constructor) is not covered, and
 injected adapters remain trusted authority. Runtime capability
 isolation is not claimed by the dependency-policy gate.
+
+## Step-9 self-audit cycle 6 (2026-12-10)
+
+A fresh confirmatory cycle probed new spelling classes (sequence
+expressions, IIFEs, ternary callees, optional chains, template-
+literal computed names, BOM/CRLF sources, normalization tricks).
+Dot-form and template-literal global loader access were found to
+pass and are now rejected and pinned. Assembled or reflective
+loader names remain outside the named-form guarantee, as documented.
+No BLOCKER or MAJOR was found within the dependency-policy contract.

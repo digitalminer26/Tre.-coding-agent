@@ -1,3 +1,17 @@
+## 2026-12-10 — step-9 self-audit cycle 6 (fresh confirmatory)
+
+Fresh probe classes against the dependency checker: sequence/IIFE/
+ternary callees, template/concat dynamic imports, BOM/CRLF, ./../
+normalization, trusted import-type queries — all handled correctly.
+Two named-form gaps found and fixed: dot-form global loader access
+((globalThis)?.Function) and template-literal computed names
+(globalThis[`Function`]) passed; both now rejected + pinned (C6).
+Assembled/reflective names (String.fromCharCode-built keys,
+Reflect.get) remain the documented out-of-guarantee class.
+All cycle 1-5 suites re-run: only documented-residual passes remain.
+Severity: no new BLOCKER/MAJOR within dependency-policy scope;
+residuals remain MINOR/documented. Runtime isolation still not claimed.
+
 ## 2026-12-10 — step-9 self-audit cycles 1–5 (muse-ember-1.1 only)
 
 Five self-audit cycles on the hardened tree (530499a -> 6e9077a):

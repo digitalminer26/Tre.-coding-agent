@@ -240,6 +240,19 @@ test("partition-dependency-check: ambient declarations and reference directives 
   assert.match(ref.output, /reference directive/);
 });
 
+test("partition-dependency-check: dot-form and template-literal global loader access fail (cycle C6)", () => {
+  for (const src of [
+    'export function f(c: string) { return (globalThis as any).Function(c)(); }\n',
+    'export function f(c: string) { return (globalThis as any)?.Function?.(c); }\n',
+    'export function f(c: string) { return (globalThis as any)[`Function`](c); }\n',
+    'export function f(c: string) { return (globalThis as any)[`eval`](c); }\n',
+  ]) {
+    const r = runCheckerInFixture({ "src/partition/a.ts": src });
+    assert.notEqual(r.status, 0, src);
+    assert.match(r.output, /global .* (property|computed) access is rejected/);
+  }
+});
+
 test("partition-dependency-check: parse failure fails", () => {
   const r = runCheckerInFixture({
     "src/partition/a.ts": 'export const = ;\n',
