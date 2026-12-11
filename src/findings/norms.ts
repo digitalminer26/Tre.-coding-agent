@@ -785,6 +785,13 @@ export interface NormPinWire {
   readonly normId: string;
   readonly revision: number;
   readonly sha256: string;
+  /** Frozen locant + snapshot state (§14.11.4): bound at spawn so
+   *  intake resolution never re-derives identity from head state —
+   *  an in-flight pin stays ratified-in-snapshot even after the norm
+   *  is superseded (audit C2, the v5 one-intake-policy). */
+  readonly doc: string;
+  readonly anchor: string;
+  readonly pinnedState: NormState;
 }
 
 function isWellFormedPinWire(p: unknown): p is NormPinWire {
@@ -795,7 +802,9 @@ function isWellFormedPinWire(p: unknown): p is NormPinWire {
     const revision = ownData(q, "revision");
     if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1) return false;
     const sha256 = ownData(q, "sha256");
-    return typeof sha256 === "string" && isSha256Hex(sha256);
+    if (typeof sha256 !== "string" || !isSha256Hex(sha256)) return false;
+    if (!nonBlankString(ownData(q, "doc")) || !nonBlankString(ownData(q, "anchor"))) return false;
+    return isNormState(ownData(q, "pinnedState"));
   } catch {
     return false;
   }
@@ -892,12 +901,17 @@ export function latestAttemptPins(
     }
     if (t !== taskId) continue;
     if (episodeId !== undefined && e !== episodeId) continue;
-    const pins = (r as { normPins?: unknown }).normPins;
+    let pins: unknown;
+    try {
+      pins = (r as { normPins?: unknown }).normPins;
+    } catch {
+      return null; // hostile carrier: fail closed (audit C2)
+    }
     if (!Array.isArray(pins)) return null;
     const out: NormPinWire[] = [];
     for (const pin of pins) {
       if (!isWellFormedPinWire(pin)) return null; // corrupt binding: fail closed, never partial
-      out.push({ normId: pin.normId, revision: pin.revision, sha256: pin.sha256 });
+      out.push({ normId: pin.normId, revision: pin.revision, sha256: pin.sha256, doc: pin.doc, anchor: pin.anchor, pinnedState: pin.pinnedState });
     }
     return out;
   }
@@ -915,11 +929,14 @@ export function joinPinsWithFold(
 ): NormPin[] {
   const out: NormPin[] = [];
   for (const pin of pins) {
+    if (!isWellFormedPinWire(pin)) continue;
     const cur = norms.get(pin.normId);
-    if (cur === undefined) continue;
+    if (cur !== undefined && (nfc(pin.doc) !== cur.doc || nfc(pin.anchor) !== cur.anchor)) {
+      continue; // locant contradiction vs authoritative fold: drop, never stamp
+    }
     out.push({
       normId: pin.normId, revision: pin.revision, sha256: pin.sha256,
-      doc: cur.doc, anchor: cur.anchor, pinnedState: cur.state,
+      doc: pin.doc, anchor: pin.anchor, pinnedState: pin.pinnedState,
     });
   }
   return out;

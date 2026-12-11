@@ -590,7 +590,7 @@ async function runnerFixture(gate?: (task: AttemptTask) => { pass: true } | { pa
   });
   return { root, dir, session, runner };
 }
-const PINWIRE = { normId: "N-1", revision: 2, sha256: DIGEST };
+const PINWIRE = { normId: "N-1", revision: 2, sha256: DIGEST, doc: "docs/11", anchor: "§14.11", pinnedState: "ratified" as const };
 
 test("g2-pins: runner binds frozen pins+promptDigest into intent and resolve records", async () => {
   const { dir, runner } = await runnerFixture(() => ({ pass: true }));
@@ -646,14 +646,14 @@ test("g2-freshness: validatePinFreshness matrix + assertPinFreshness prompt-drif
   if (!folded.ok) return;
   const norms = folded.norms;
   assert.deepEqual(validatePinFreshness([PINWIRE], norms), [{ status: "fresh", pin: PINWIRE }]);
-  const moved = validatePinFreshness([{ normId: "N-1", revision: 1, sha256: DIGEST }], norms);
+  const moved = validatePinFreshness([{ normId: "N-1", revision: 1, sha256: DIGEST, doc: "docs/11", anchor: "§14.11", pinnedState: "ratified" as const }], norms);
   assert.equal(moved[0]!.status, "stale-norm");
-  const unknown = validatePinFreshness([{ normId: "N-9", revision: 1, sha256: DIGEST }], norms);
+  const unknown = validatePinFreshness([{ normId: "N-9", revision: 1, sha256: DIGEST, doc: "docs/11", anchor: "§14.11", pinnedState: "ratified" as const }], norms);
   assert.equal(unknown[0]!.status, "stale-norm");
-  const malformed = validatePinFreshness([{ normId: "N-1", revision: 0, sha256: DIGEST } as never], norms);
+  const malformed = validatePinFreshness([{ normId: "N-1", revision: 0, sha256: DIGEST, doc: "docs/11", anchor: "§14.11", pinnedState: "ratified" } as never], norms);
   assert.equal(malformed[0]!.status, "malformed-pin");
   assert.deepEqual(assertPinFreshness([PINWIRE], norms), { pass: true });
-  const refused = assertPinFreshness([{ normId: "N-1", revision: 1, sha256: DIGEST }], norms);
+  const refused = assertPinFreshness([{ normId: "N-1", revision: 1, sha256: DIGEST, doc: "docs/11", anchor: "§14.11", pinnedState: "ratified" as const }], norms);
   assert.equal(refused.pass, false);
   if (!refused.pass) assert.equal(refused.code, "prompt-drift");
   // Superseded norm: pin goes stale.
@@ -671,7 +671,7 @@ test("g2-freshness: validatePinFreshness matrix + assertPinFreshness prompt-drif
 
 test("g2-pins: latestAttemptPins + joinPinsWithFold feed the intake gate from attempt records", () => {
   const records = [
-    { kind: "attempt", taskId: "t1", episodeId: "ep-1", normPins: [{ normId: "N-9", revision: 1, sha256: DIGEST }] },
+    { kind: "attempt", taskId: "t1", episodeId: "ep-1", normPins: [{ normId: "N-9", revision: 1, sha256: DIGEST, doc: "docs/11", anchor: "§14.11", pinnedState: "ratified" as const }] },
     { kind: "attempt", taskId: "t2", episodeId: "ep-1", normPins: [PINWIRE] },
     { kind: "attempt", taskId: "t1", episodeId: "ep-1", normPins: [PINWIRE] },
     { kind: "decision-intent", taskId: "t1", episodeId: "ep-1" },
@@ -686,7 +686,15 @@ test("g2-pins: latestAttemptPins + joinPinsWithFold feed the intake gate from at
   assert.equal(joined.length, 1);
   assert.equal(joined[0]!.doc, "docs/11");
   assert.equal(joined[0]!.pinnedState, "ratified");
-  assert.deepEqual(joinPinsWithFold([{ normId: "N-9", revision: 1, sha256: DIGEST }], folded.norms), []);
+  // Unknown-to-fold pins JOIN as self-describing frozen pins (the
+  // in-flight snapshot is the authority at intake); locant-contradicting
+  // pins drop. A pin for an unknown norm still joins — freshness at
+  // dispatch is where unknown norms refuse (validatePinFreshness).
+  const unknownJoined = joinPinsWithFold([{ normId: "N-9", revision: 1, sha256: DIGEST, doc: "docs/11", anchor: "§14.11", pinnedState: "ratified" as const }], folded.norms);
+  assert.equal(unknownJoined.length, 1);
+  assert.equal(unknownJoined[0]!.normId, "N-9");
+  const contra = joinPinsWithFold([{ normId: "N-1", revision: 2, sha256: DIGEST, doc: "docs/EVIL", anchor: "§14.11", pinnedState: "ratified" as const }], folded.norms);
+  assert.deepEqual(contra, [], "locant-contradicting pins drop, never stamp");
 });
 
 test("g2-audit C1: resume inherits frozen pins; differing pins refuse; gate mutation cannot rebind", async () => {
@@ -712,7 +720,7 @@ test("g2-audit C1: resume inherits frozen pins; differing pins refuse; gate muta
       await runner.stop(h);
       const before = (await runner.records()).filter((r) => r.kind === "attempt").length;
       await assert.rejects(
-        runner.resume({ episodeId: "ep-pins", taskId: "t1", session, normPins: [{ normId: "N-2", revision: 1, sha256: sha("two") }] }, h.attemptId),
+        runner.resume({ episodeId: "ep-pins", taskId: "t1", session, normPins: [{ normId: "N-2", revision: 1, sha256: sha("two"), doc: "docs/11", anchor: "§14.11", pinnedState: "ratified" as const }] }, h.attemptId),
         /frozen pin set/,
       );
       const after = (await runner.records()).filter((r) => r.kind === "attempt").length;
@@ -733,4 +741,36 @@ test("g2-audit C1: resume inherits frozen pins; differing pins refuse; gate muta
     } finally { runner.close(true); }
     void sleepSpawner;
   }
+});
+
+test("g2-audit C2: in-flight pin survives supersession at intake (v5 one-policy), stale at dispatch", () => {
+  const supSeq = [
+    created("N-1"), transition("N-1"),
+    created("N-2", { supersedes: "N-1" }), transition("N-2"),
+    transition("N-1", { from: "ratified", to: "superseded", expectedRevision: 2, dispositionBy: "orchestrator", authority: null, sha256: null, anchorTextRef: null, supersedes: "N-2" }),
+  ];
+  const folded = foldNorms(supSeq);
+  assert.equal(folded.ok, true);
+  if (!folded.ok) return;
+  // Freshness (dispatch): the frozen N-1 pin is stale-norm now.
+  assert.equal(assertPinFreshness([PINWIRE], folded.norms).pass, false);
+  // Intake (in-flight): the frozen pin joins with its SNAPSHOT state
+  // (ratified) intact and resolves/stamps — head supersession does
+  // not retro-refuse the in-flight auditor's finding (§14.11.4 v5).
+  const joined = joinPinsWithFold([PINWIRE], folded.norms);
+  assert.equal(joined[0]!.pinnedState, "ratified");
+  assert.deepEqual(
+    resolveAgainstPins({ doc: "docs/11", anchor: "§14.11" }, joined),
+    { pass: true, stamped: { normId: "N-1", sha256: DIGEST } },
+  );
+});
+
+test("g2-audit C2: malformed gate verdicts refuse prompt-drift typed, never raw TypeError", async () => {
+  const { session, runner } = await runnerFixture((() => null) as never);
+  try {
+    await assert.rejects(
+      runner.run({ episodeId: "ep-pins", taskId: "t1", session, normPins: [PINWIRE] }),
+      (e: unknown) => e instanceof Error && (e as { code?: string }).code === "prompt-drift" && /malformed verdict/.test(e.message),
+    );
+  } finally { runner.close(true); }
 });

@@ -186,8 +186,11 @@ function assertTask(t: AttemptTask, runnerEpisodeId: string): void {
       const q = pin as unknown as Record<string, unknown>;
       if (q === null || typeof q !== "object" || typeof q.normId !== "string" || q.normId === "" ||
           typeof q.revision !== "number" || !Number.isSafeInteger(q.revision) || q.revision < 1 ||
-          typeof q.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(q.sha256)) {
-        throw new RunnerError("bad-input", "task.normPins entries must be {normId, revision>=1, sha256-hex}");
+          typeof q.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(q.sha256) ||
+          typeof q.doc !== "string" || q.doc.trim() === "" ||
+          typeof q.anchor !== "string" || q.anchor.trim() === "" ||
+          (q.pinnedState !== "drafted" && q.pinnedState !== "ratified" && q.pinnedState !== "rejected" && q.pinnedState !== "superseded")) {
+        throw new RunnerError("bad-input", "task.normPins entries must be {normId, revision>=1, sha256-hex, doc, anchor, pinnedState}");
       }
     }
     if (t.promptDigest !== undefined && (typeof t.promptDigest !== "string" || !/^[0-9a-f]{64}$/.test(t.promptDigest))) {
@@ -950,11 +953,11 @@ export class AttemptRunner {
       const frozenDigest = latestTuple.promptDigest;
       if (frozenPins !== undefined) {
         if (t.normPins === undefined) {
-          t.normPins = frozenPins.map((p) => ({ normId: p.normId, revision: p.revision, sha256: p.sha256 }));
+          t.normPins = frozenPins.map((p) => ({ normId: p.normId, revision: p.revision, sha256: p.sha256, doc: p.doc, anchor: p.anchor, pinnedState: p.pinnedState as NormPinWire["pinnedState"] }));
           if (t.promptDigest === undefined) t.promptDigest = frozenDigest;
         } else {
           const same = t.normPins.length === frozenPins.length &&
-            t.normPins.every((p, i) => p.normId === frozenPins[i]!.normId && p.revision === frozenPins[i]!.revision && p.sha256 === frozenPins[i]!.sha256);
+            t.normPins.every((p, i) => p.normId === frozenPins[i]!.normId && p.revision === frozenPins[i]!.revision && p.sha256 === frozenPins[i]!.sha256 && p.doc === frozenPins[i]!.doc && p.anchor === frozenPins[i]!.anchor && p.pinnedState === frozenPins[i]!.pinnedState);
           if (!same) {
             throw new RunnerError("bad-input", `resume of ${attemptId} supplies normPins that differ from the attempt's frozen pin set — pins are frozen at spawn (§14.11.4); start a fresh run() to regenerate`, { attemptId });
           }
@@ -2050,7 +2053,7 @@ export class AttemptRunner {
     // (and the caller, after dispatch) must never be able to mutate
     // what binds (audit C1-F2). The intent binds this snapshot.
     const frozenPins = task.normPins !== undefined
-      ? task.normPins.map((p) => ({ normId: p.normId, revision: p.revision, sha256: p.sha256 }))
+      ? task.normPins.map((p) => ({ normId: p.normId, revision: p.revision, sha256: p.sha256, doc: p.doc, anchor: p.anchor, pinnedState: p.pinnedState }))
       : undefined;
     if (frozenPins !== undefined) {
       if (this.pinFreshnessGate === undefined) {
@@ -2058,8 +2061,17 @@ export class AttemptRunner {
       }
       let verdict: { pass: true } | { pass: false; code: string };
       try {
-        verdict = this.pinFreshnessGate(task);
+        const raw: unknown = this.pinFreshnessGate(task);
+        // Gate-result validation (audit C2): a malformed verdict is a
+        // gate contract breach — refuse prompt-drift, never a raw
+        // TypeError past the runner boundary.
+        if (raw === null || typeof raw !== "object" || typeof (raw as { pass?: unknown }).pass !== "boolean" ||
+            ((raw as { pass: boolean }).pass === false && typeof (raw as { code?: unknown }).code !== "string")) {
+          throw new RunnerError("prompt-drift", "pin freshness gate returned a malformed verdict — dispatch refused fail-closed (§14.11.4)");
+        }
+        verdict = raw as { pass: true } | { pass: false; code: string };
       } catch (e) {
+        if (e instanceof RunnerError) throw e;
         throw new RunnerError("prompt-drift", `pin freshness gate threw — dispatch refused fail-closed: ${msg(e)}`, { cause: msg(e) });
       }
       if (!verdict.pass) {

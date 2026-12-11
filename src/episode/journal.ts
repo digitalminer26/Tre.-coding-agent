@@ -511,7 +511,7 @@ export interface AttemptRecord extends RecordEnvelope {
   /** G2 dispatch pins (§14.11.4): frozen at spawn on the intent,
    *  copied to resolves like spawnGen. Additive optional — absent on
    *  pre-G2 records (intake then refuses norm-unpinned fail-closed). */
-  normPins?: { normId: string; revision: number; sha256: string }[];
+  normPins?: { normId: string; revision: number; sha256: string; doc: string; anchor: string; pinnedState: string }[];
   /** sha256 of the delivered prompt bytes the pins were generated
    *  for (binds pin set + prompt + taskRevision, §14.11.4). */
   promptDigest?: string;
@@ -617,7 +617,7 @@ const RECORD_SCHEMAS: Record<SupervisorRecordKind, Shape> = {
     detached: bool, // A (audit): spawn mode stamped on the "ok" resolve (see AttemptRecord)
     spawnEvidence: bool, // A (audit): failed-resolve from the spawn machinery itself (see AttemptRecord)
     confirmation: bool, // A (audit): resolve written by confirmStopped — never spawn evidence (see AttemptRecord)
-    normPins: { type: "array", items: obj({ normId: id, revision, sha256: id }, ["normId", "revision", "sha256"]) }, // G2 §14.11.4 frozen pins (additive)
+    normPins: { type: "array", items: obj({ normId: id, revision, sha256: id, doc: id, anchor: str, pinnedState: str }, ["normId", "revision", "sha256", "doc", "anchor", "pinnedState"]) }, // G2 §14.11.4 frozen pins (additive)
     promptDigest: id, // G2 §14.11.4 delivered-prompt digest (additive)
   }, ["attemptId", "sessionPath"]),
   "seq-high-water": recordShape({ kind: choice("seq-high-water"), seq: count, // ≥0: seq 0 is a real allocation
