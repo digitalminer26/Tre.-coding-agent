@@ -1547,6 +1547,32 @@ export function __journalFenceProbe(journalPath: string): { heartbeat: () => voi
   return { heartbeat: () => journalHeartbeat(token), release: () => releaseJournalLock(token) };
 }
 
+/**
+ * Stamp discipline (G2 §14.11.4 O-G2-5): the gate may stamp ONLY
+ * affectedNorm.sha256 (pin digest overwriting any worker digest);
+ * doc/anchor must equal the input's, and EVERY other wire field must
+ * be deep-equal to the input. `normId` is stamped by the pin
+ * resolution, not carried on the finding wire shape in increment 1 —
+ * the stamp surface is exactly {sha256}. Any other delta is a gate
+ * contract breach (audit A4-F2: a route-flipping gate must never be
+ * admitted stamped).
+ */
+function assertGateStampDiscipline(input: AuditFinding, stamped: AuditFinding): void {
+  const strip = (f: AuditFinding): unknown => {
+    const c = { ...(f as unknown as Record<string, unknown>) };
+    const an = c["affectedNorm"] as { doc: unknown; anchor: unknown } | null;
+    c["affectedNorm"] = an === null ? null : { doc: an.doc, anchor: an.anchor };
+    return c;
+  };
+  if (JSON.stringify(strip(input)) !== JSON.stringify(strip(stamped))) {
+    throw new Error("norm gate mutated fields beyond affectedNorm.sha256 — gate contract breach (stamp discipline, §14.11.4)");
+  }
+  const ia = input.affectedNorm; const sa = stamped.affectedNorm;
+  if ((ia === null) !== (sa === null)) {
+    throw new Error("norm gate changed affectedNorm nullity — gate contract breach");
+  }
+}
+
 /** Run the gate over a candidate record and journal a refusal
  * (shared by BOTH admission paths — owner-filing and auditor —
  * MAJOR-7: the gate sits on every applicable code-fix admission).
@@ -2128,6 +2154,7 @@ export function adjudicateFiling(input: FilingAdjudicationInput): FilingAdjudica
     if (gated.finding.id !== finding.id || gated.finding.kind !== finding.kind) {
       throw new Error("norm gate returned a finding with a different identity — gate contract breach");
     }
+    assertGateStampDiscipline(finding, gated.finding);
     return { status: "applied", finding: gated.finding, artifactPath };
   }
   return { status: "applied", finding, artifactPath };
@@ -2463,6 +2490,7 @@ export function admitAuditorFinding(
       if (gated.finding.id !== finding.id || gated.finding.kind !== finding.kind) {
         throw new Error("norm gate returned a finding with a different identity — gate contract breach");
       }
+      assertGateStampDiscipline(finding, gated.finding);
       return { status: "admitted", finding: gated.finding, artifactPath };
     }
     const journal = gated.journal;

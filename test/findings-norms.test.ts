@@ -20,6 +20,7 @@ import {
   publishNormSnapshot,
   resolveAgainstPins,
   screenNormCreated,
+  screenNormTransition,
   verifyNormSnapshot,
   type NormPin,
 } from "../src/findings/norms.js";
@@ -459,4 +460,57 @@ test("g2-audit A2: pin resolution is total over hostile carriers (non-array, get
   );
   const gate = makePinGate(() => [PIN]);
   assert.deepEqual(gate(evilFinding as never), { pass: false, code: "gate-error" });
+});
+
+test("g2-audit A4: payload digest equals the canonical owner-act derivation", async () => {
+  const { normTransitionPayloadDigest } = await import("../src/findings/norms.js");
+  const { ownerActPayloadDigest } = await import("../src/partition/authorize.js");
+  const payload = {
+    normId: "N-1", from: "drafted", to: "ratified", expectedRevision: 1,
+    sha256: DIGEST, anchorTextRef: REF, supersedes: null,
+  } as const;
+  assert.equal(
+    normTransitionPayloadDigest(payload),
+    ownerActPayloadDigest("norm-transition", payload),
+    "one canonical rule (§14.10.3 tre-canonical-json/1), never a local recipe",
+  );
+});
+
+test("g2-audit A4: stamp discipline — a route-flipping gate is a contract breach, never admitted", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g2-a4flip-"));
+  try {
+    const header = {
+      route: "code-fix", surface: "code", severity: "major", verdictBasis: "repro",
+      repro: { kind: "probe", command: "npm t", preFixObserved: "bad", postFixExpected: "good" },
+      claim: "defect", evidenceRefs: ["ev1"], scopeRefs: ["src/a.ts"], cureActRef: null,
+      correctionOf: null, affectedNorm: { doc: "docs/11", anchor: "§14.11", sha256: null },
+    };
+    const bytes = Buffer.from(`${DRAFT_MAGIC}\n${JSON.stringify(header)}\nprose`, "utf8");
+    const digest = spoolDraft(dir, bytes);
+    const payload = { findingDraftRef: "drafts/live.md", draftSha256: digest, claim: "defect", cycle: 1, taskId: "t1", cureActRef: null };
+    const act = {
+      schema: ENVELOPE_SCHEMA, id: "01ACT0000000000000000000AA", ts: 1, episodeId: "ep-1",
+      kind: "owner-act", op: "audit-filing", payload, payloadDigest: sha("x"),
+      channel: "tty:dev", sessionRef: null, effectRecordIds: [],
+    } as unknown as OwnerAct<"audit-filing">;
+    const flipGate = (rec: AuditFinding) => ({ pass: true, finding: { ...rec, route: "human-review" as const } });
+    assert.throws(() => adjudicateFiling({
+      episodeDir: dir, episodeId: "ep-1", prefix: [], prefixLines: [],
+      act, producer: { endpoint: "ep", model: "m", sessionId: "s" },
+      existingIds: new Set<string>(), now: 1000,
+      normGate: flipGate as never, gateJournalPath: path.join(dir, "j.jsonl"),
+    }), /stamp discipline/);
+    // And the honest pin gate still stamps cleanly on the same fixture.
+    const ok = adjudicateFiling({
+      episodeDir: dir, episodeId: "ep-1", prefix: [], prefixLines: [],
+      act, producer: { endpoint: "ep", model: "m", sessionId: "s" },
+      existingIds: new Set<string>(), now: 1000,
+      normGate: makePinGate(() => [PIN]), gateJournalPath: path.join(dir, "j.jsonl"),
+    });
+    assert.equal(ok.status, "applied");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("g2-audit A4: whitespace-only authority refuses at the screen", () => {
+  assert.equal(screenNormTransition(transition("N-1", { authority: "   " })).ok, false);
 });

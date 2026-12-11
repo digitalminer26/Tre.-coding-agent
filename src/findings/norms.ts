@@ -26,6 +26,7 @@ import { createHash } from "node:crypto";
 import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs";
 import path from "node:path";
 import { mintUlid } from "./ulid.js";
+import { canonicalValue } from "../partition/canon.js";
 import {
   isNormState,
   isSha256Hex,
@@ -132,7 +133,7 @@ export function screenNormTransition(v: unknown): { ok: true; rec: NormTransitio
   const dispositionBy = ownData(v, "dispositionBy");
   if (dispositionBy !== "owner" && dispositionBy !== "orchestrator") fails.push("dispositionBy");
   const authority = ownData(v, "authority");
-  if (!(authority === null || (typeof authority === "string" && authority !== ""))) fails.push("authority");
+  if (!(authority === null || nonBlankString(authority))) fails.push("authority");
   const sha256 = ownData(v, "sha256");
   if (!(sha256 === null || (typeof sha256 === "string" && isSha256Hex(sha256)))) fails.push("sha256");
   const anchorTextRef = ownData(v, "anchorTextRef");
@@ -644,12 +645,18 @@ export function normTransitionPayloadDigest(payload: {
   normId: string; from: NormState; to: NormState; expectedRevision: number;
   sha256: string | null; anchorTextRef: string | null; supersedes: string | null;
 }): string {
-  const canonical = JSON.stringify({
-    normId: payload.normId, from: payload.from, to: payload.to,
-    expectedRevision: payload.expectedRevision, sha256: payload.sha256,
-    anchorTextRef: payload.anchorTextRef, supersedes: payload.supersedes,
-  });
-  return createHash("sha256").update(`${OWNER_ACT_DIGEST_PREFIX}\nnorm-transition\n${canonical}`, "utf8").digest("hex");
+  // The ONE canonical rule (§14.10.3): sha256 over
+  // "tre-owner-act/1\n" + op + "\n" + canonicalValue(payload) under
+  // tre-canonical-json/1 — the same derivation partition/authorize
+  // ownerActPayloadDigest performs for every other op. A local
+  // JSON.stringify recipe diverges (audit A4-F1: NFC/key-order/
+  // numeric-domain differences forge a mismatch against any
+  // canonical re-derivation), so this imports the island
+  // canonicalizer directly (findings already imports partition
+  // modules — intake.ts -> partition/scope.js precedent).
+  return createHash("sha256")
+    .update(`${OWNER_ACT_DIGEST_PREFIX}\nnorm-transition\n${canonicalValue(payload)}`, "utf8")
+    .digest("hex");
 }
 
 export interface NormTransitionActEnvelope {
