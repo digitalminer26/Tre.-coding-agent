@@ -322,6 +322,8 @@ export function evaluateRoundCleanliness(inp: CleanlinessInputs): CleanlinessRes
   if (inSnap === null) {
     return failClosed("hostile-inputs");
   }
+  const updatesSnapRaw: unknown[] = (() => { try { return Array.isArray(inp.updates) ? [...inp.updates] : []; } catch { return []; } })();
+  const findingsArrSnap = (() => { try { return Array.isArray(inp.findings) ? [...inp.findings] : []; } catch { return []; } })();
   const findingsSnap = snapshotFindings(inp.findings);
   const updatesSnap = snapshotUpdates(inp.updates);
   const completionsSnap = snapArr(inp.completions);
@@ -349,12 +351,15 @@ export function evaluateRoundCleanliness(inp: CleanlinessInputs): CleanlinessRes
   void inSnap;
 
   // ---- typed-record lookups for disposition predicates ----
+  // V4: typed lookups built from the SAME snapshot pass (snapArr
+  // results + snapObj validation) — inp.* collections are never
+  // iterated a second time live.
   const findingsById = new Map<string, AuditFinding>();
-  for (const f of inp.findings) { const o = snapObj(f); if (o !== null && typeof o.id === "string") findingsById.set(o.id, f); }
+  for (const f0 of findingsArrSnap) { const o = snapObj(f0); if (o !== null && typeof o.id === "string") findingsById.set(o.id, f0 as unknown as AuditFinding); }
   const runsById = new Map<string, ReproRun>();
-  for (const r of inp.reproRuns) { const o = snapObj(r); if (o !== null && typeof o.id === "string") runsById.set(o.id, r); }
+  for (const r0 of runsSnap) { const o = snapObj(r0); if (o !== null && typeof o.id === "string") runsById.set(o.id, r0 as unknown as ReproRun); }
   const actsById = new Map<string, OwnerAct>();
-  for (const a of inp.ownerActs) { const o = snapObj(a); if (o !== null && typeof o.id === "string") actsById.set(o.id, a); }
+  for (const a0 of actsSnap) { const o = snapObj(a0); if (o !== null && typeof o.id === "string") actsById.set(o.id, a0 as unknown as OwnerAct); }
   // Updates must be shape-valid to count as closures (isUpdateShapeValid);
   // a shape-invalid update is a malformed-chain fact, never a closure.
   const findingSev = new Map(findingsSnap.map((f) => [f.id, f.severity]));
@@ -373,6 +378,15 @@ export function evaluateRoundCleanliness(inp: CleanlinessInputs): CleanlinessRes
     if (shapeOk) validUpdates.push(u);
     else addReason("malformed-chain", `update ${u.id} shape-invalid`);
   }
+  // V4: ONE typed update lookup built from the snapshot-validated
+  // originals — chain resolution never re-reads inp.updates live
+  // (mutation mid-evaluation / O(n^2) find-per-hop).
+  const updatesById = new Map<string, AuditFindingUpdate>();
+  for (const u0 of updatesSnapRaw) {
+    const o = snapObj(u0);
+    if (o !== null && typeof o.id === "string") updatesById.set(o.id, u0 as unknown as AuditFindingUpdate);
+  }
+  const updFullOf = (id: string): AuditFindingUpdate | undefined => updatesById.get(id);
   const view = buildView(findingsSnap, validUpdates, runsById, actsById, findingsById, manifestSnap !== null && typeof manifestSnap.targetDigest === "string" ? manifestSnap.targetDigest : null, inp.artifactTie);
 
   // ---- Rule 1: completeness ----
@@ -465,7 +479,18 @@ export function evaluateRoundCleanliness(inp: CleanlinessInputs): CleanlinessRes
       addReason("restart-reconciled", `${aid} reconciled incomplete at restart (no retry)`);
     }
   }
-  const ledger = inp.ledger;
+  // V4: ledger is a caller object — snapshot its three fields once
+  // in a try; a hostile ledger (throwing getter) fails closed
+  // (null ledger => every receipt unaccounted, duplicate check on).
+  const ledger: ReceiptLedger | null = (() => {
+    try {
+      const L = inp.ledger as unknown as ReceiptLedger | null | undefined;
+      if (L === null || L === undefined || typeof L !== "object") return null;
+      const byA = L.byAssignment; const unacc = L.unaccounted; const dups = L.duplicateSubmissionIds;
+      if (!(byA instanceof Map) || !Array.isArray(unacc) || !Array.isArray(dups)) return null;
+      return { byAssignment: byA, unaccounted: unacc, duplicateSubmissionIds: dups };
+    } catch { return null; }
+  })();
   const unaccountedSet = new Set<string>(ledger?.unaccounted ?? []);
   for (const a of manifestAssignments) {
     const st = asgState.get(a.assignmentId);
@@ -487,7 +512,8 @@ export function evaluateRoundCleanliness(inp: CleanlinessInputs): CleanlinessRes
       if (e.transportError !== null) continue; // resolved on receipt itself
       if (unaccountedSet.has(e.receiptId)) { addReason("receipts-unaccounted", `receipt ${e.receiptId} unaccounted`); break; }
     }
-    if ((ledger?.duplicateSubmissionIds?.length ?? 0) > 0) addReason("receipts-unaccounted", "duplicate submission ids in ledger");
+    if (ledger === null) addReason("receipts-unaccounted", "receipt ledger unavailable (hostile/absent) — accounting cannot close");
+    else if (ledger.duplicateSubmissionIds.length > 0) addReason("receipts-unaccounted", "duplicate submission ids in ledger");
   }
   const manifestSet = new Set(manifestAssignments.map((a) => a.assignmentId));
   // V3: accounting closure is over the WHOLE frozen prefix ledger —
@@ -580,7 +606,7 @@ export function evaluateRoundCleanliness(inp: CleanlinessInputs): CleanlinessRes
     const surv = findingsById.get(survId); const survUpd = closureById.get(survId);
     if (surv === undefined || survUpd === null || survUpd === undefined || survUpd.to !== "accepted-fix") return false;
     const survSnap = findingsSnap.find((f) => f.id === survId)!;
-    const updFull = inp.updates.find((u) => snapObj(u)?.id === survUpd.id);
+    const updFull = updFullOf(survUpd.id);
     if (updFull === undefined) return false;
     try {
       const res = acceptedFixOk(view, surv, updFull, undefined);
@@ -603,7 +629,7 @@ export function evaluateRoundCleanliness(inp: CleanlinessInputs): CleanlinessRes
       return "open";
     }
     if (upd.to === "accepted-fix") {
-      const full = findingsById.get(f.id); const updFull = inp.updates.find((u) => snapObj(u)?.id === upd.id);
+      const full = findingsById.get(f.id); const updFull = updFullOf(upd.id);
       let ok = false;
       if (full !== undefined && updFull !== undefined) {
         try { ok = acceptedFixOk(view, full, updFull, undefined).ok === true; } catch { ok = false; }
@@ -665,7 +691,7 @@ export function evaluateRoundCleanliness(inp: CleanlinessInputs): CleanlinessRes
       // survivor discharged: member discharge depends on HOW it discharged.
       const survUpd2 = closureById.get(survId) ?? null;
       if (survUpd2?.to === "accepted-fix") {
-        const fullSurv = findingsById.get(survId); const updFullSurv = inp.updates.find((u) => snapObj(u)?.id === survUpd2.id);
+        const fullSurv = findingsById.get(survId); const updFullSurv = updFullOf(survUpd2.id);
         let exc = false; let green = false;
         if (fullSurv !== undefined && updFullSurv !== undefined) {
           try { const r = acceptedFixOk(view, fullSurv, updFullSurv, undefined); exc = r.ok === true && r.exception === true; green = r.ok === true && r.exception === false; } catch { /* both false */ }

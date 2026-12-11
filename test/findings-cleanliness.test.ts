@@ -239,6 +239,22 @@ test("g32-needs-owner: projection rows (escapes, faults, seam absent = unresolve
   assert.ok(ok.needsOwnerReasons.includes("spend-quarantine-current-cycle"));
 });
 
+test("g32-v4: hostile ledger refuses typed (never throws); live-input mutation cannot change verdict mid-evaluation", () => {
+  const hostileLedger = { byAssignment: new Map(), get unaccounted(): string[] { throw new Error("ledger boom"); }, duplicateSubmissionIds: [] };
+  const r = evaluateRoundCleanliness(base({ ledger: hostileLedger as never }));
+  assert.equal(r.clean, false);
+  assert.ok(r.reasons.includes("receipts-unaccounted"));
+  // mutation during evaluation: an update getter that pushes a finding
+  // must not introduce it into the verdict (single-pass snapshot).
+  const f1 = finding({ id: "F1", severity: "minor" });
+  const arr: AuditFinding[] = [f1];
+  const u = upd({ id: "U1", findingId: "F1", to: "accepted-fix", reproRunRef: "R1" }) as unknown as Record<string, unknown>;
+  Object.defineProperty(u, "reproRunRef", { enumerable: true, get: () => { arr.push(finding({ id: "F2", severity: "blocker" })); return "R1"; } });
+  const green = runRec({ id: "R1", findingId: "F1", result: "green", executedArtifactDigest: FIXED });
+  const r2 = evaluateRoundCleanliness(base({ findings: arr, updates: [u as never], reproRuns: [green] }));
+  assert.equal(r2.openBlockers.includes("F2"), false, "pushed-mid-evaluation finding never enters the verdict");
+});
+
 test("g32-v3: foreign-assignment unaccounted receipt breaks accounting closure; attempt-3 and retry-less attempt-2 refuse", () => {
   const ledger = buildReceiptLedger([
     { kind: "submission-receipt", id: "rcX", assignmentId: "FOREIGN", submissionId: "sx", transportError: null },
