@@ -1441,3 +1441,15 @@ test("g2-audit H1: duplicate-key answers refused; permuted keys parse; apply-tim
   const moved = { ...folded.norms.get("N-1")!, revision: 2 };
   assert.equal(applyNormRatificationAnswer(ok, moved).status, "voided");
 });
+
+test("g2-audit H2: evidence bound — 236-char request stores unclipped; longer refuses at encode", async () => {
+  const { encodeNormRatificationRequest, parseNormRatificationRequest } = await import("../src/findings/norms.js");
+  const req = (n: number) => ({
+    blockerId: "esc-0123456789abcdef", normId: "N-" + "x".repeat(n),
+    expectedRevision: 1, options: ["ratify", "reject", "revise"] as const,
+  });
+  const line = encodeNormRatificationRequest(req(100));
+  assert.equal(line.length, 236);
+  assert.equal(parseNormRatificationRequest([line])?.normId, "N-" + "x".repeat(100));
+  assert.throws(() => encodeNormRatificationRequest(req(120)), /evidence bound/);
+});
