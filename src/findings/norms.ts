@@ -23,7 +23,7 @@
  * dispatch pin FREEZING are later increments (see .tre/delegation/g2/plan.md).
  */
 import { createHash } from "node:crypto";
-import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs";
 import path from "node:path";
 import { mintUlid } from "./ulid.js";
 import { canonicalValue } from "../partition/canon.js";
@@ -457,6 +457,18 @@ export function publishNormSnapshot(
   const bytes = Buffer.from(anchoredText, "utf8");
   const digest = createHash("sha256").update(bytes).digest("hex");
   const dir = path.join(episodeRoot, "norms", "sha256");
+  // F3 store-dir guard: norms/ and sha256/ must be real directories
+  // (a symlink in either escapes the episode root) — probe BEFORE any
+  // read/write through the store path.
+  for (const sub of ["norms", path.join("norms", "sha256")]) {
+    const sp = path.join(episodeRoot, sub);
+    try {
+      const st = lstatSync(sp);
+      if (st.isSymbolicLink() || !st.isDirectory()) return { ok: false as const, reason: "snapshot-store-symlink-or-nondirectory" };
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") return { ok: false as const, reason: `snapshot store probe failed (${(e as NodeJS.ErrnoException).code ?? "error"})` };
+    }
+  }
   const snapPath = path.join(dir, `${digest}.txt`);
   const ref = `norms/sha256/${digest}.txt`;
   let existing: Buffer | null = null;

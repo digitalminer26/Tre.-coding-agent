@@ -430,3 +430,63 @@ test("g31-u7: episode binding (publish door + resolve) and 1MiB blob cap", () =>
     assert.equal(resolvePolicyAt(h.dir, [bigRec]).status, "digest-mismatch", "over-cap blob refused");
   } finally { h.cleanup(); }
 });
+
+test("g31-f3: store-dir symlink refuses on publish+resolve; hostile revisions array refuses typed", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g31f3-"));
+  const ext = mkdtempSync(path.join(os.tmpdir(), "tre-g31f3ext-"));
+  try {
+    symlinkSync(ext, path.join(dir, "policies"));
+    const recs: PolicyRevisionRecord[] = [];
+    const deps = { appendRevision: (r: PolicyRevisionRecord) => { recs.push(r); }, existingRevisions: () => recs.slice() };
+    assert.throws(() => publishPolicyRevision(deps, dir, POLICY, { id: mintUlid(), ts: 1, episodeId: "ep-1", authority: "tty:x", revision: 1 }), /symlink|integrity/);
+    assert.equal(existsSync(path.join(ext, `${canonicalPolicyBytes(POLICY).digestHex}.json`)), false, "blob never escapes through symlinked store dir");
+    assert.equal(recs.length, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); rmSync(ext, { recursive: true, force: true }); }
+  const h = harness();
+  try {
+    assert.equal(pub(h, 1).status, "published");
+    const hostile: unknown[] = [h.records[0]];
+    Object.defineProperty(hostile, "0", { enumerable: true, get: () => h.records[0] });
+    const r = resolvePolicyAt(h.dir, hostile as never);
+    assert.notEqual(r.status, "resolved", "accessor element refuses typed (never raw throw)");
+    assert.equal(resolvePolicyAt(h.dir, h.records).status, "resolved", "healthy array still resolves");
+  } finally { h.cleanup(); }
+});
+
+test("g31-f2: carrier snapshot — changing getters cannot split validation from use", () => {
+  const h = harness();
+  try {
+    let revReads = 0;
+    const input: Record<string, unknown> = {};
+    Object.defineProperty(input, "id", { value: mintUlid(), enumerable: true });
+    Object.defineProperty(input, "ts", { value: 1, enumerable: true });
+    Object.defineProperty(input, "episodeId", { value: "ep-1", enumerable: true });
+    Object.defineProperty(input, "authority", { value: "tty:x", enumerable: true });
+    Object.defineProperty(input, "revision", { enumerable: true, get: () => { revReads++; return revReads === 1 ? 1 : 99; } });
+    const r = publishPolicyRevision(h.deps, h.dir, POLICY, input as never);
+    // snapshot reads the accessor as non-data (undefined) -> invalid-policy refusal, getter never invoked by our read
+    assert.equal(r.status, "refused");
+    assert.equal(h.records.length, 0);
+    // healthy plain input still publishes
+    assert.equal(pub(h, 1).status, "published");
+    // opts getter: atIndex accessor -> snapshot undefined -> latest (never a widened stale read); plain opts still prefix-scoped
+    const opts: Record<string, unknown> = {};
+    let oReads = 0;
+    Object.defineProperty(opts, "atIndex", { enumerable: true, get: () => { oReads++; return oReads === 1 ? 0 : 1; } });
+    const res = resolvePolicyAt(h.dir, h.records, opts as never);
+    assert.equal(res.status, "resolved", "accessor opts snapshots to undefined (unbounded latest) — never throws");
+    assert.equal(resolvePolicyAt(h.dir, h.records, { atIndex: 0 }).status, "none");
+  } finally { h.cleanup(); }
+});
+
+test("g31-f1: each distinct path read once (time-varying evidence cannot mix observations)", () => {
+  let calls = 0;
+  const ev = (p: string): PathIdentityEvidence => {
+    calls++;
+    if (p === "docs/c.md") return calls === 1 ? EV("i1", D_CONTRACT) : EV("i1", D_CODE);
+    return EV("iT", D_CODE);
+  };
+  const r = deriveRoundKind("docs/c.md", ["docs/c.md", "docs/c.md"], ev);
+  assert.equal(calls, 1, "target+listed same path dedups to a single read");
+  assert.deepEqual(r, { status: "derived", roundKind: "prose-contract" });
+});

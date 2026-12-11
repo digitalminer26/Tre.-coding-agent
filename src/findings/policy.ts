@@ -17,7 +17,7 @@
  * inode identity alone (normalization is validation/intake only,
  * never a membership test), unavailable evidence refuses.
  */
-import { constants, fstatSync, readSync } from "node:fs";
+import { constants, fstatSync, lstatSync, readSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, unlinkSync, writeSync } from "node:fs";
 import path from "node:path";
@@ -189,9 +189,28 @@ function readRegularNoFollow(p: string, maxBytes: number = POLICY_BLOB_MAX_BYTES
     return Buffer.concat(chunks);
   } finally { closeSync(fd); }
 }
-function publishPolicyBlob(episodeRoot: string, digestHex: string, bytes: Buffer): void {
-  const dir = path.join(episodeRoot, "policies");
+/** F3 store-dir guard: the content-addressed subdirectory must be a
+ *  REAL directory owned by this store — a symlink there (or a
+ *  symlinked episode root component we can see) escapes the episode
+ *  root on both write and resolve. Refuses when the subdir exists as
+ *  a symlink or non-directory; creates it otherwise. */
+function ensureStoreDir(episodeRoot: string, sub: string): string {
+  const dir = path.join(episodeRoot, sub);
+  let st: ReturnType<typeof lstatSync> | null = null;
+  try { st = lstatSync(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+  if (st !== null) {
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`store subdirectory ${sub} is ${st.isSymbolicLink() ? "a symlink" : "not a directory"} — integrity fault, never followed`);
+    }
+    return dir;
+  }
   mkdirSync(dir, { recursive: true });
+  const st2 = lstatSync(dir);
+  if (st2.isSymbolicLink() || !st2.isDirectory()) throw new Error(`store subdirectory ${sub} raced to a non-directory — integrity fault`);
+  return dir;
+}
+function publishPolicyBlob(episodeRoot: string, digestHex: string, bytes: Buffer): void {
+  const dir = ensureStoreDir(episodeRoot, "policies");
   const finalPath = policyBlobPath(episodeRoot, digestHex);
   const existing = readRegularNoFollow(finalPath); // U1: symlink/non-regular THROWS (never followed)
   if (existing !== null) {
@@ -226,6 +245,20 @@ function publishPolicyBlob(episodeRoot: string, digestHex: string, bytes: Buffer
   try { fsyncSync(dfd); } finally { closeSync(dfd); }
 }
 
+/** F2 snapshot: read named OWN-DATA fields of a caller carrier ONCE
+ *  into a plain object. Accessors/revoked proxies yield undefined
+ *  (validation then fails closed) — validation and use can never
+ *  observe different values of one field. */
+function snapshotFields(carrier: unknown, fields: readonly string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (carrier === null || carrier === undefined || typeof carrier !== "object") return out;
+  for (const f of fields) {
+    try { const d = Object.getOwnPropertyDescriptor(carrier as object, f); out[f] = d !== undefined && "value" in d ? d.value : undefined; }
+    catch { out[f] = undefined; }
+  }
+  return out;
+}
+
 export interface PolicyRevisionInput {
   readonly id: string;
   readonly ts: number;
@@ -254,19 +287,21 @@ export function publishPolicyRevision(
   policy: ConvergencePolicy,
   input: PolicyRevisionInput & { revision: number },
 ): PolicyPublishResult {
+  const snap = snapshotFields(input, ["id", "ts", "episodeId", "authority", "revision"]);
+  const inp = snap as unknown as PolicyRevisionInput & { revision: number };
   const checked = validateConvergencePolicy(policy);
   if (!checked.ok) return { status: "refused", code: "invalid-policy", detail: checked.fails.join(",") };
-  if (!Number.isSafeInteger(input.revision) || input.revision < 1) {
+  if (!Number.isSafeInteger(inp.revision) || inp.revision < 1) {
     return { status: "refused", code: "invalid-policy", detail: "revision must be a positive integer" };
   }
-  if (typeof input.authority !== "string" || !input.authority.startsWith("tty:") ||
-      input.authority.slice(4).trim() === "" ||
-      input.authority.includes("\n") || input.authority.includes("\r")) {
+  if (typeof inp.authority !== "string" || !inp.authority.startsWith("tty:") ||
+      inp.authority.slice(4).trim() === "" ||
+      inp.authority.includes("\n") || inp.authority.includes("\r")) {
     return { status: "refused", code: "invalid-policy", detail: "authority must be tty:<non-blank> single-line (§14.12.3 `authority:\"tty:…\"`, §14.10.3 R6)" };
   }
-  if (typeof input.id !== "string" || input.id.trim() === "" ||
-      typeof input.episodeId !== "string" || input.episodeId.trim() === "" ||
-      !Number.isSafeInteger(input.ts) || input.ts < 0) {
+  if (typeof inp.id !== "string" || inp.id.trim() === "" ||
+      typeof inp.episodeId !== "string" || inp.episodeId.trim() === "" ||
+      !Number.isSafeInteger(inp.ts) || inp.ts < 0) {
     return { status: "refused", code: "invalid-policy", detail: "envelope id/episodeId must be non-blank strings, ts a non-negative safe integer" };
   }
   // U6: the standing-revision door is read ONCE into an own-data
@@ -299,16 +334,16 @@ export function publishPolicyRevision(
   // revision from another episode in the door snapshot means the
   // door/log pairing is wrong; refuse (never publish into a mixed log).
   for (const ep of priorEpisodes) {
-    if (ep !== input.episodeId) {
-      return { status: "refused", code: "door-fault", detail: `standing revision episode ${JSON.stringify(ep)} != publish episode ${JSON.stringify(input.episodeId)} — mixed-episode door refused` };
+    if (ep !== inp.episodeId) {
+      return { status: "refused", code: "door-fault", detail: `standing revision episode ${JSON.stringify(ep)} != publish episode ${JSON.stringify(inp.episodeId)} — mixed-episode door refused` };
     }
   }
   for (const priorRev of priorRevs) {
-    if (priorRev === input.revision) {
-      return { status: "refused", code: "duplicate-revision", detail: `revision ${input.revision} already stands` };
+    if (priorRev === inp.revision) {
+      return { status: "refused", code: "duplicate-revision", detail: `revision ${inp.revision} already stands` };
     }
-    if (priorRev > input.revision) {
-      return { status: "refused", code: "regressed-revision", detail: `revision ${input.revision} <= standing ${priorRev}` };
+    if (priorRev > inp.revision) {
+      return { status: "refused", code: "regressed-revision", detail: `revision ${inp.revision} <= standing ${priorRev}` };
     }
   }
   let bytes: Buffer; let digestHex: string;
@@ -319,15 +354,15 @@ export function publishPolicyRevision(
   publishPolicyBlob(episodeRoot, digestHex, bytes);
   const record: PolicyRevisionRecord = {
     schema: "tre-supervisor/1",
-    id: input.id,
-    ts: input.ts,
-    episodeId: input.episodeId,
+    id: inp.id,
+    ts: inp.ts,
+    episodeId: inp.episodeId,
     kind: "policy-revision",
-    revision: input.revision,
+    revision: inp.revision,
     digest: `sha256:${digestHex}`,
     policyRef: `policies/${digestHex}.json`,
     canonicalizer: POLICY_CANONICALIZER,
-    authority: input.authority,
+    authority: inp.authority,
   };
   // Append failure PROPAGATES (never swallowed / never best-effort): a
   // thrown door leaves the blob an orphan (GC-eligible only when no
@@ -365,15 +400,20 @@ export function resolveBoundaryPolicy(
   cited: { revision: number; digest: string },
   opts: { atIndex?: number; episodeId?: string } = {},
 ): PolicyResolution {
-  const byRev = resolvePolicyAt(episodeRoot, revisions, { atIndex: opts.atIndex, revision: cited.revision, episodeId: opts.episodeId });
+  const citedSnap = snapshotFields(cited, ["revision", "digest"]);
+  const optsSnap = snapshotFields(opts, ["atIndex", "episodeId"]);
+  const oAt = optsSnap.atIndex as number | undefined; const oEp = optsSnap.episodeId as string | undefined;
+  const cRev = citedSnap.revision as number; const cDig = citedSnap.digest as string;
+  const byRev = resolvePolicyAt(episodeRoot, revisions, { atIndex: oAt, revision: cRev, episodeId: oEp });
   if (byRev.status !== "resolved") return byRev;
-  if (opts.atIndex !== undefined && (!Number.isSafeInteger(opts.atIndex) || opts.atIndex < 0)) {
-    return { status: "digest-mismatch", detail: `atIndex must be a non-negative safe integer, got ${String(opts.atIndex)}` };
+  if (oAt !== undefined && (!Number.isSafeInteger(oAt) || oAt < 0)) {
+    return { status: "digest-mismatch", detail: `atIndex must be a non-negative safe integer, got ${String(oAt)}` };
   }
-  const scoped = revisions.slice(0, opts.atIndex === undefined ? revisions.length : Math.min(opts.atIndex, revisions.length));
-  const rec = scoped.find((r) => r.revision === cited.revision);
-  if (rec === undefined) return { status: "missing-revision", detail: `no policy-revision ${cited.revision} in prefix` };
-  const citedHex = cited.digest.startsWith("sha256:") ? cited.digest.slice(7) : cited.digest;
+  const scoped = revisions.slice(0, oAt === undefined ? revisions.length : Math.min(oAt, revisions.length));
+  const rec = scoped.find((r) => r.revision === cRev);
+  if (rec === undefined) return { status: "missing-revision", detail: `no policy-revision ${cRev} in prefix` };
+  if (typeof cDig !== "string") return { status: "digest-mismatch", detail: "cited digest malformed (non-data/hostile)" };
+  const citedHex = cDig.startsWith("sha256:") ? cDig.slice(7) : cDig;
   const recHex = rec.digest.startsWith("sha256:") ? rec.digest.slice(7) : rec.digest;
   if (!/^[0-9a-f]{64}$/.test(citedHex) || citedHex !== recHex) {
     return { status: "digest-mismatch", detail: "boundary policyDigest does not echo the revision record it cites" };
@@ -389,21 +429,36 @@ export function resolvePolicyAt(
   // U7 episode binding: when the caller names the episode (the store
   // is per-episode), every scoped revision must carry it — a
   // mixed-episode prefix is malformed history, never resolved across
-  // episodes. Absent opts.episodeId preserves the legacy unbound read
+  // episodes. Absent oEp2 preserves the legacy unbound read
   // (callers that hold a single-episode log list); new callers bind.
-  if (opts.episodeId !== undefined && (typeof opts.episodeId !== "string" || opts.episodeId === "")) {
+  const oSnap = snapshotFields(opts, ["atIndex", "revision", "episodeId"]);
+  const oAt2 = oSnap.atIndex as number | undefined; const oRev = oSnap.revision as number | undefined; const oEp2 = oSnap.episodeId as string | undefined;
+  if (oEp2 !== undefined && (typeof oEp2 !== "string" || oEp2 === "")) {
     return { status: "digest-mismatch", detail: "episodeId binding must be a non-empty string when given" };
   }
   // U2: a non-integer/NaN/negative atIndex is a caller bug — fail
   // closed explicitly instead of slice-coercing to a wrong prefix.
-  if (opts.atIndex !== undefined && (!Number.isSafeInteger(opts.atIndex) || opts.atIndex < 0)) {
-    return { status: "digest-mismatch", detail: `atIndex must be a non-negative safe integer, got ${String(opts.atIndex)}` };
+  if (oAt2 !== undefined && (!Number.isSafeInteger(oAt2) || oAt2 < 0)) {
+    return { status: "digest-mismatch", detail: `atIndex must be a non-negative safe integer, got ${String(oAt2)}` };
   }
-  if (opts.revision !== undefined && (!Number.isSafeInteger(opts.revision) || opts.revision < 1)) {
-    return { status: "missing-revision", detail: `revision must be a positive safe integer, got ${String(opts.revision)}` };
+  if (oRev !== undefined && (!Number.isSafeInteger(oRev) || oRev < 1)) {
+    return { status: "missing-revision", detail: `revision must be a positive safe integer, got ${String(oRev)}` };
   }
-  const upto = opts.atIndex === undefined ? revisions.length : Math.min(opts.atIndex, revisions.length);
-  const scoped = revisions.slice(0, upto);
+  // F3: snapshot the caller's array ONCE (own-data indices in a try)
+  // — a mutated/hostile container cannot shrink/grow the prefix
+  // mid-resolution or throw raw. Non-array/hostile => malformed.
+  let revSnap: unknown[];
+  try {
+    if (!Array.isArray(revisions)) return { status: "digest-mismatch", detail: "revisions is not an array" };
+    revSnap = [];
+    for (let i = 0; i < revisions.length; i++) {
+      const d = Object.getOwnPropertyDescriptor(revisions, String(i));
+      if (d === undefined || !("value" in d)) return { status: "digest-mismatch", detail: `revisions[${i}] is not own-data (hostile container)` };
+      revSnap.push(d.value);
+    }
+  } catch { return { status: "digest-mismatch", detail: "revisions container unreadable (hostile)" }; }
+  const upto = oAt2 === undefined ? revSnap.length : Math.min(oAt2, revSnap.length);
+  const scoped = revSnap.slice(0, upto) as PolicyRevisionRecord[];
   // U2 CONTRACT (§14.12.3: "revision numbers are strictly increasing
   // per episode (a duplicate or regressed revision => malformed,
   // refused)"): a prefix violating monotonicity is malformed history
@@ -416,12 +471,12 @@ export function resolvePolicyAt(
       let rev: unknown;
       try { const d = Object.getOwnPropertyDescriptor(r as object, "revision"); rev = d !== undefined && "value" in d ? d.value : undefined; }
       catch { rev = undefined; }
-      if (opts.episodeId !== undefined) {
+      if (oEp2 !== undefined) {
         let ep: unknown;
         try { const d = Object.getOwnPropertyDescriptor(r as object, "episodeId"); ep = d !== undefined && "value" in d ? d.value : undefined; }
         catch { ep = undefined; }
-        if (ep !== opts.episodeId) {
-          return { status: "digest-mismatch", detail: `scoped revision episode ${String(ep)} != bound episode ${opts.episodeId} — mixed-episode prefix refused` };
+        if (ep !== oEp2) {
+          return { status: "digest-mismatch", detail: `scoped revision episode ${String(ep)} != bound episode ${oEp2} — mixed-episode prefix refused` };
         }
       }
       if (typeof rev !== "number" || !Number.isSafeInteger(rev) || rev < 1 || rev <= prev) {
@@ -431,10 +486,10 @@ export function resolvePolicyAt(
     }
   }
   let chosen: PolicyRevisionRecord | undefined;
-  if (opts.revision !== undefined) {
-    chosen = scoped.find((r) => r.revision === opts.revision);
+  if (oRev !== undefined) {
+    chosen = scoped.find((r) => r.revision === oRev);
     if (chosen === undefined) {
-      return { status: "missing-revision", detail: `no policy-revision ${opts.revision} in prefix` };
+      return { status: "missing-revision", detail: `no policy-revision ${oRev} in prefix` };
     }
   } else {
     chosen = scoped[scoped.length - 1];
@@ -463,7 +518,7 @@ export function resolvePolicyAt(
     return { status: "digest-mismatch", detail: "policyRef does not name the recorded digest" };
   }
   let bytes: Buffer | null;
-  try { bytes = readRegularNoFollow(policyBlobPath(episodeRoot, digestHex)); }
+  try { ensureStoreDir(episodeRoot, "policies"); bytes = readRegularNoFollow(policyBlobPath(episodeRoot, digestHex)); }
   catch { return { status: "digest-mismatch", detail: `policy blob ${digestHex} is not a regular file (symlink/non-regular — integrity fault, never followed)` }; }
   if (bytes === null) return { status: "missing-blob", detail: `policy blob ${digestHex} unreadable` };
   const recomputed = createHash("sha256").update(bytes).digest("hex");
@@ -547,7 +602,17 @@ export function deriveRoundKind(
   const evidenceShapeOk = (ev: PathIdentityEvidence): boolean =>
     (ev.identity === null || (typeof ev.identity === "string" && ev.identity !== "" && !/[\u0000-\u001f\u007f]/.test(ev.identity) && ev.identity.trim() === ev.identity)) &&
     (ev.contentDigest === null || (typeof ev.contentDigest === "string" && /^[0-9a-f]{64}$/.test(ev.contentDigest)));
-  const targetEv = readEvidence(target);
+  // F1 snapshot discipline: each DISTINCT normalized path is read
+  // EXACTLY ONCE (target included when it is also listed) — a
+  // time-varying evidenceOf cannot mix two observations of one path
+  // into one verdict. Repeated listed entries dedup to one read.
+  const evCache = new Map<string, PathIdentityEvidence | null>();
+  const readOnce = (path: string): PathIdentityEvidence | null => {
+    let ev = evCache.get(path);
+    if (ev === undefined) { ev = readEvidence(path); evCache.set(path, ev); }
+    return ev;
+  };
+  const targetEv = readOnce(target);
   if (targetEv === null || !evidenceShapeOk(targetEv)) {
     return { status: "refused", reason: "identity-unavailable", detail: "target evidence malformed (identity/digest shape)" };
   }
@@ -556,7 +621,7 @@ export function deriveRoundKind(
   }
   const listedEvidence: { path: string; ev: PathIdentityEvidence }[] = [];
   for (const p of listed) {
-    const ev = readEvidence(p);
+    const ev = readOnce(p);
     if (ev === null || !evidenceShapeOk(ev)) {
       return { status: "refused", reason: "identity-unavailable", detail: `listed entry evidence malformed: ${p}` };
     }

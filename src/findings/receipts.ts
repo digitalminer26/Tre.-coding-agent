@@ -22,7 +22,7 @@
  * refusal citing it) is recorded by those doors, and the ledger
  * projection here joins receipts to outcomes by originRef.
  */
-import { constants, fstatSync, readSync } from "node:fs";
+import { constants, fstatSync, lstatSync, readSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, unlinkSync, writeSync } from "node:fs";
 import path from "node:path";
@@ -148,9 +148,22 @@ function readRegularNoFollow(p: string): Buffer | null {
     return Buffer.concat(chunks);
   } finally { closeSync(fd); }
 }
-function publishBlob(episodeDir: string, digestHex: string, bytes: Buffer): void {
-  const dir = path.join(episodeDir, "submissions");
+// F3 store-dir guard (mirrors policy.ts ensureStoreDir).
+function ensureStoreDir(episodeDir: string, sub: string): string {
+  const dir = path.join(episodeDir, sub);
+  let st: ReturnType<typeof lstatSync> | null = null;
+  try { st = lstatSync(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+  if (st !== null) {
+    if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`store subdirectory ${sub} is ${st.isSymbolicLink() ? "a symlink" : "not a directory"} — integrity fault, never followed`);
+    return dir;
+  }
   mkdirSync(dir, { recursive: true });
+  const st2 = lstatSync(dir);
+  if (st2.isSymbolicLink() || !st2.isDirectory()) throw new Error(`store subdirectory ${sub} raced to a non-directory — integrity fault`);
+  return dir;
+}
+function publishBlob(episodeDir: string, digestHex: string, bytes: Buffer): void {
+  const dir = ensureStoreDir(episodeDir, "submissions");
   const finalPath = submissionBlobPath(episodeDir, digestHex);
   const existing = readRegularNoFollow(finalPath); // U1: symlink/non-regular THROWS (never followed)
   if (existing !== null) {
