@@ -774,3 +774,154 @@ export function buildNormTransitionAct(args: {
   return { act, transition };
 }
 
+/* ============================ pin freshness (dispatch gate) ============================ */
+
+/** Wire pin as frozen on the durable attempt record (§14.11.4): the
+ *  increment-1 NormPin minus the provider-side snapshot fields —
+ *  doc/anchor/pinnedState are re-derived from the norm fold at
+ *  provider time (the record binds identity+revision+digest; the
+ *  locant/state join against the fold is the provider's job). */
+export interface NormPinWire {
+  readonly normId: string;
+  readonly revision: number;
+  readonly sha256: string;
+}
+
+function isWellFormedPinWire(p: unknown): p is NormPinWire {
+  if (p === null || typeof p !== "object") return false;
+  try {
+    const q = p as Record<string, unknown>;
+    if (!isNormId(ownData(q, "normId"))) return false;
+    const revision = ownData(q, "revision");
+    if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1) return false;
+    const sha256 = ownData(q, "sha256");
+    return typeof sha256 === "string" && isSha256Hex(sha256);
+  } catch {
+    return false;
+  }
+}
+
+export type PinFreshnessVerdict =
+  | { status: "fresh"; pin: NormPinWire }
+  | { status: "stale-norm"; pin: NormPinWire; reason: string }
+  | { status: "malformed-pin"; detail: string };
+
+/**
+ * Per-pin freshness against the CURRENT derived norm state (§14.11.4
+ * dispatch-time gate, O-G2-6): fresh iff the pin's norm exists, is
+ * ratified, and revision+sha256 equal the current ratified view.
+ * Superseded/rejected pins, moved revision/digest (re-ratified
+ * successor), and unknown norms are stale-norm. Malformed pins are
+ * classified, never matched.
+ */
+export function validatePinFreshness(
+  pins: readonly NormPinWire[],
+  norms: ReadonlyMap<string, NormStateView>,
+): PinFreshnessVerdict[] {
+  const out: PinFreshnessVerdict[] = [];
+  for (const pin of pins) {
+    if (!isWellFormedPinWire(pin)) {
+      out.push({ status: "malformed-pin", detail: "pin fails wire shape (normId/revision/sha256)" });
+      continue;
+    }
+    const cur = norms.get(pin.normId);
+    if (cur === undefined) {
+      out.push({ status: "stale-norm", pin, reason: "unknown-norm" });
+      continue;
+    }
+    if (cur.state !== "ratified") {
+      out.push({ status: "stale-norm", pin, reason: `norm is ${cur.state}, not ratified` });
+      continue;
+    }
+    if (cur.revision !== pin.revision || cur.sha256 !== pin.sha256) {
+      out.push({ status: "stale-norm", pin, reason: "revision/digest moved since pin generation (re-ratified or superseded text)" });
+      continue;
+    }
+    out.push({ status: "fresh", pin });
+  }
+  return out;
+}
+
+/**
+ * The dispatch freshness gate (§14.11.4 v4 complete gate): validates
+ * EVERY pin at EVERY dispatch. Any stale/malformed pin refuses the
+ * dispatch `prompt-drift` until pins+prompt regenerate atomically.
+ * Pure (fold in, verdict out) — the caller supplies the current
+ * folded state under the same serialization as norm transitions.
+ */
+export function assertPinFreshness(
+  pins: readonly NormPinWire[],
+  norms: ReadonlyMap<string, NormStateView>,
+): { pass: true } | { pass: false; code: "prompt-drift"; verdicts: PinFreshnessVerdict[] } {
+  const verdicts = validatePinFreshness(pins, norms);
+  if (verdicts.every((v) => v.status === "fresh")) return { pass: true };
+  return { pass: false, code: "prompt-drift", verdicts };
+}
+
+/** Structural view of an attempt record for pin sourcing (no episode
+ * journal import — findings stays episode-free; the runner/host join
+ * happens at their seam). */
+export interface AttemptPinsView {
+  readonly kind: string;
+  readonly taskId?: unknown;
+  readonly episodeId?: unknown;
+  readonly normPins?: unknown;
+}
+
+/**
+ * Latest attempt record's frozen pin set for one task (the intake
+ * provider source, §14.11.4: "checked against the pin set recorded in
+ * its dispatch/attempt record"). Latest = last in log order for the
+ * (episodeId, taskId) tuple; pinless or absent => null (the gate then
+ * refuses norm-unpinned fail-closed for cited norms).
+ */
+export function latestAttemptPins(
+  records: readonly AttemptPinsView[],
+  taskId: string,
+  episodeId?: string,
+): readonly NormPinWire[] | null {
+  for (let i = records.length - 1; i >= 0; i--) {
+    const r = records[i] as AttemptPinsView;
+    if (r.kind !== "attempt") continue;
+    let t: unknown; let e: unknown;
+    try {
+      t = (r as { taskId?: unknown }).taskId;
+      e = (r as { episodeId?: unknown }).episodeId;
+    } catch {
+      continue;
+    }
+    if (t !== taskId) continue;
+    if (episodeId !== undefined && e !== episodeId) continue;
+    const pins = (r as { normPins?: unknown }).normPins;
+    if (!Array.isArray(pins)) return null;
+    const out: NormPinWire[] = [];
+    for (const pin of pins) {
+      if (!isWellFormedPinWire(pin)) return null; // corrupt binding: fail closed, never partial
+      out.push({ normId: pin.normId, revision: pin.revision, sha256: pin.sha256 });
+    }
+    return out;
+  }
+  return null;
+}
+
+/** Join frozen wire pins with the norm fold into the increment-1
+ *  NormPin set (locant + pinned state from the fold's creation-time
+ *  view). A pin naming a norm absent from the fold joins as DROPPED
+ *  (excluded) — intake then refuses norm-unpinned, never resolving
+ *  against head locants. */
+export function joinPinsWithFold(
+  pins: readonly NormPinWire[],
+  norms: ReadonlyMap<string, NormStateView>,
+): NormPin[] {
+  const out: NormPin[] = [];
+  for (const pin of pins) {
+    const cur = norms.get(pin.normId);
+    if (cur === undefined) continue;
+    out.push({
+      normId: pin.normId, revision: pin.revision, sha256: pin.sha256,
+      doc: cur.doc, anchor: cur.anchor, pinnedState: cur.state,
+    });
+  }
+  return out;
+}
+

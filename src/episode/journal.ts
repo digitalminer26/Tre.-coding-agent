@@ -508,6 +508,13 @@ export interface AttemptRecord extends RecordEnvelope {
    *  a late confirmation of an old tuple would re-supersede the newer
    *  live tuple. */
   confirmation?: boolean;
+  /** G2 dispatch pins (§14.11.4): frozen at spawn on the intent,
+   *  copied to resolves like spawnGen. Additive optional — absent on
+   *  pre-G2 records (intake then refuses norm-unpinned fail-closed). */
+  normPins?: { normId: string; revision: number; sha256: string }[];
+  /** sha256 of the delivered prompt bytes the pins were generated
+   *  for (binds pin set + prompt + taskRevision, §14.11.4). */
+  promptDigest?: string;
 }
 
 /** p12c5 cycle-1 audit F3: durable seq HIGH-WATER record — the allocator's
@@ -610,6 +617,8 @@ const RECORD_SCHEMAS: Record<SupervisorRecordKind, Shape> = {
     detached: bool, // A (audit): spawn mode stamped on the "ok" resolve (see AttemptRecord)
     spawnEvidence: bool, // A (audit): failed-resolve from the spawn machinery itself (see AttemptRecord)
     confirmation: bool, // A (audit): resolve written by confirmStopped — never spawn evidence (see AttemptRecord)
+    normPins: { type: "array", items: obj({ normId: id, revision, sha256: id }, ["normId", "revision", "sha256"]) }, // G2 §14.11.4 frozen pins (additive)
+    promptDigest: id, // G2 §14.11.4 delivered-prompt digest (additive)
   }, ["attemptId", "sessionPath"]),
   "seq-high-water": recordShape({ kind: choice("seq-high-water"), seq: count, // ≥0: seq 0 is a real allocation
   }, ["seq"]),

@@ -28,6 +28,9 @@ import { DRAFT_MAGIC, admitAuditorFinding, adjudicateFiling, spoolDraft } from "
 import { mintUlid } from "../src/findings/ulid.js";
 import type { AuditFinding, OwnerAct } from "../src/findings/records.js";
 import { ENVELOPE_SCHEMA } from "../src/findings/records.js";
+import { AttemptRunner, type AttemptTask } from "../src/runner/attempt.js";
+import { createEpisodeLayout, episodeDir, GRAPH_SCHEMA_ID, type EpisodeGraph } from "../src/episode/journal.js";
+import { validatePinFreshness, assertPinFreshness, latestAttemptPins, joinPinsWithFold } from "../src/findings/norms.js";
 
 const sha = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
 const DIGEST = sha("anchored norm text v1");
@@ -566,4 +569,122 @@ test("g2-audit B4: builder refuses self-supersession at mint time", async () => 
     dispositionBy: "orchestrator", authority: null, sha256: null, anchorTextRef: null, supersedes: "N-1",
     current: folded.norms.get("N-1")!,
   }), /supersede itself/);
+});
+
+/* ---- increment 2: dispatch pin freezing + freshness gate ---- */
+
+async function runnerFixture(gate?: (task: AttemptTask) => { pass: true } | { pass: false; code: string }) {
+  const root = mkdtempSync(path.join(os.tmpdir(), "tre-g2pins-"));
+  const graph: EpisodeGraph = {
+    schema: GRAPH_SCHEMA_ID, episodeId: "ep-pins", goal: "pins",
+    tasks: [{ id: "t1", persona: "implementer", promptRef: "prompts/t1.md", dependsOn: [] }],
+  };
+  await createEpisodeLayout(root, "ep-pins", graph);
+  const dir = episodeDir(root, "ep-pins");
+  const session = path.join(dir, "sessions", "t1.jsonl");
+  writeFileSync(session, "");
+  const runner = await AttemptRunner.open({
+    root, episodeId: "ep-pins",
+    spawner: { kind: "test-sleep", spawn: () => ({ command: "/bin/sleep", args: ["30"] }) },
+    ...(gate !== undefined ? { pinFreshnessGate: gate } : {}),
+  });
+  return { root, dir, session, runner };
+}
+const PINWIRE = { normId: "N-1", revision: 2, sha256: DIGEST };
+
+test("g2-pins: runner binds frozen pins+promptDigest into intent and resolve records", async () => {
+  const { dir, runner } = await runnerFixture(() => ({ pass: true }));
+  try {
+    const handle = await runner.run({
+      episodeId: "ep-pins", taskId: "t1", session: path.join(dir, "sessions", "t1.jsonl"),
+      normPins: [PINWIRE], promptDigest: DIGEST,
+    });
+    const recs = (await runner.records()).filter((r) => r.kind === "attempt");
+    assert.ok(recs.length >= 2, "intent + ok resolve");
+    for (const r of recs) {
+      const a = r as unknown as { normPins?: unknown; promptDigest?: unknown };
+      assert.deepEqual(a.normPins, [PINWIRE], "pins copied intent -> resolve (spawnGen discipline)");
+      assert.equal(a.promptDigest, DIGEST);
+    }
+    await runner.stop(handle);
+  } finally { runner.close(true); }
+});
+
+test("g2-pins: stale pin refuses prompt-drift BEFORE any intent appends", async () => {
+  const { dir, runner } = await runnerFixture(() => ({ pass: false, code: "prompt-drift" }));
+  try {
+    await assert.rejects(
+      runner.run({
+        episodeId: "ep-pins", taskId: "t1", session: path.join(dir, "sessions", "t1.jsonl"),
+        normPins: [PINWIRE], promptDigest: DIGEST,
+      }),
+      (e: unknown) => e instanceof Error && (e as { code?: string }).code === "prompt-drift",
+    );
+    const recs = (await runner.records()).filter((r) => r.kind === "attempt");
+    assert.equal(recs.length, 0, "no intent record on freshness refusal");
+  } finally { runner.close(true); }
+});
+
+test("g2-pins: pins without a freshness gate refuse at dispatch (unverified pins never bind)", async () => {
+  const { dir, runner } = await runnerFixture(undefined);
+  try {
+    await assert.rejects(
+      runner.run({
+        episodeId: "ep-pins", taskId: "t1", session: path.join(dir, "sessions", "t1.jsonl"),
+        normPins: [PINWIRE],
+      }),
+      /no pinFreshnessGate/,
+    );
+    const recs = (await runner.records()).filter((r) => r.kind === "attempt");
+    assert.equal(recs.length, 0);
+  } finally { runner.close(true); }
+});
+
+test("g2-freshness: validatePinFreshness matrix + assertPinFreshness prompt-drift", () => {
+  const folded = foldNorms([created("N-1"), transition("N-1")]);
+  assert.equal(folded.ok, true);
+  if (!folded.ok) return;
+  const norms = folded.norms;
+  assert.deepEqual(validatePinFreshness([PINWIRE], norms), [{ status: "fresh", pin: PINWIRE }]);
+  const moved = validatePinFreshness([{ normId: "N-1", revision: 1, sha256: DIGEST }], norms);
+  assert.equal(moved[0]!.status, "stale-norm");
+  const unknown = validatePinFreshness([{ normId: "N-9", revision: 1, sha256: DIGEST }], norms);
+  assert.equal(unknown[0]!.status, "stale-norm");
+  const malformed = validatePinFreshness([{ normId: "N-1", revision: 0, sha256: DIGEST } as never], norms);
+  assert.equal(malformed[0]!.status, "malformed-pin");
+  assert.deepEqual(assertPinFreshness([PINWIRE], norms), { pass: true });
+  const refused = assertPinFreshness([{ normId: "N-1", revision: 1, sha256: DIGEST }], norms);
+  assert.equal(refused.pass, false);
+  if (!refused.pass) assert.equal(refused.code, "prompt-drift");
+  // Superseded norm: pin goes stale.
+  const supSeq = [
+    created("N-1"), transition("N-1"),
+    created("N-2", { supersedes: "N-1" }), transition("N-2"),
+    transition("N-1", { from: "ratified", to: "superseded", expectedRevision: 2, dispositionBy: "orchestrator", authority: null, sha256: null, anchorTextRef: null, supersedes: "N-2" }),
+  ];
+  const supFold = foldNorms(supSeq);
+  assert.equal(supFold.ok, true);
+  if (!supFold.ok) return;
+  const stale = validatePinFreshness([PINWIRE], supFold.norms);
+  assert.equal(stale[0]!.status, "stale-norm");
+});
+
+test("g2-pins: latestAttemptPins + joinPinsWithFold feed the intake gate from attempt records", () => {
+  const records = [
+    { kind: "attempt", taskId: "t1", episodeId: "ep-1", normPins: [{ normId: "N-9", revision: 1, sha256: DIGEST }] },
+    { kind: "attempt", taskId: "t2", episodeId: "ep-1", normPins: [PINWIRE] },
+    { kind: "attempt", taskId: "t1", episodeId: "ep-1", normPins: [PINWIRE] },
+    { kind: "decision-intent", taskId: "t1", episodeId: "ep-1" },
+  ];
+  assert.deepEqual(latestAttemptPins(records, "t1", "ep-1"), [PINWIRE]);
+  assert.equal(latestAttemptPins(records, "t9", "ep-1"), null);
+  assert.equal(latestAttemptPins(records, "t1", "ep-other"), null);
+  const folded = foldNorms([created("N-1"), transition("N-1")]);
+  assert.equal(folded.ok, true);
+  if (!folded.ok) return;
+  const joined = joinPinsWithFold([PINWIRE], folded.norms);
+  assert.equal(joined.length, 1);
+  assert.equal(joined[0]!.doc, "docs/11");
+  assert.equal(joined[0]!.pinnedState, "ratified");
+  assert.deepEqual(joinPinsWithFold([{ normId: "N-9", revision: 1, sha256: DIGEST }], folded.norms), []);
 });

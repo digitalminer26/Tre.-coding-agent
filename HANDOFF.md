@@ -1,3 +1,26 @@
+## 2026-12-10 — G2 increment 2: dispatch pins + freshness gate
+
+Owner selected order: dispatch pins + freshness gate first.
+- `AttemptRecord` gains additive `normPins` + `promptDigest`
+  (journal schema shape pinned); intent carries them, resolves copy
+  them (spawnGen discipline).
+- `AttemptRunner` freshness gate: consulted inside the spawn
+  critical section BEFORE the intent append whenever a task carries
+  pins; refusal is RunnerError `prompt-drift` with NO intent
+  appended; pins without a gate refuse bad-input (unverified pins
+  never bind). New error code prompt-drift.
+- `src/findings/norms.ts`: `validatePinFreshness` (fresh /
+  stale-norm / malformed-pin per pin against the current fold),
+  `assertPinFreshness` (whole-set prompt-drift refusal),
+  `latestAttemptPins` (intake provider source over attempt records),
+  `joinPinsWithFold` (wire pins -> gate pins via the fold).
+- Tests: runner binding/refusal/no-intent pins, freshness matrix
+  (fresh/moved/unknown/malformed/superseded), provider joins.
+Deferred (later increments): host prompt generation/regeneration
+wiring (pins enter via AttemptTask when the caller supplies them),
+refusal+derived-filing protocol, group-plan atomicity, P13 blocker,
+production NormGate caller in supervise.ts.
+
 ## 2026-12-10 — G2 final audit B4: builder self-supersession fixed; clean close
 
 One final confirmatory cycle (fresh classes only): builder<->fold

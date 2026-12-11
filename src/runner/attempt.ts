@@ -81,6 +81,7 @@ import {
   type EpisodeState,
   type SupervisorRecord,
 } from "../episode/journal.js";
+import type { NormPinWire } from "../findings/norms.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -94,6 +95,7 @@ export type RunnerErrorCode =
   | "already-running"          // this supervisor already has a live child for that exact attempt
   | "not-running"              // stop(): no live child was started here for that session
   | "spawn-failed"             // child could not be spawned (the intent record is resolved "failed")
+  | "prompt-drift"             // G2 §14.11.4: frozen norm pins stale at dispatch — refused BEFORE intent append
   | "journal-failed";          // journal operation failed (divergence guard — the journal is authority; reopen before retry)
 
 export class RunnerError extends Error {
@@ -159,6 +161,13 @@ export interface AttemptTask {
   taskRevision?: number;
   model?: string;
   worktreePath?: string;
+  /** G2 (§14.11.4): pin set frozen for the delivered prompt. When
+   *  present, the runner's freshness gate decides the dispatch and
+   *  the intent record binds pins+promptDigest durably. */
+  normPins?: NormPinWire[];
+  /** sha256 hex of the delivered prompt bytes the pins were
+   *  generated for (required-malformed-checked when pins present). */
+  promptDigest?: string;
 }
 
 function assertTask(t: AttemptTask, runnerEpisodeId: string): void {
@@ -170,6 +179,21 @@ function assertTask(t: AttemptTask, runnerEpisodeId: string): void {
   if (t.attemptId !== undefined && !ATTEMPT_ID.test(t.attemptId)) throw new RunnerError("bad-input", `attemptId must match "<taskId>-a<N>" (got ${JSON.stringify(t.attemptId)})`);
   // schema parity: AttemptRecord.taskRevision is integer >= 1
   if (t.taskRevision !== undefined && (!Number.isInteger(t.taskRevision) || t.taskRevision < 1)) throw new RunnerError("bad-input", "taskRevision must be an integer >= 1");
+  // G2 pins: shape-checked here (wire form); freshness is the gate's job.
+  if (t.normPins !== undefined) {
+    if (!Array.isArray(t.normPins)) throw new RunnerError("bad-input", "task.normPins must be an array when present");
+    for (const pin of t.normPins) {
+      const q = pin as unknown as Record<string, unknown>;
+      if (q === null || typeof q !== "object" || typeof q.normId !== "string" || q.normId === "" ||
+          typeof q.revision !== "number" || !Number.isSafeInteger(q.revision) || q.revision < 1 ||
+          typeof q.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(q.sha256)) {
+        throw new RunnerError("bad-input", "task.normPins entries must be {normId, revision>=1, sha256-hex}");
+      }
+    }
+    if (t.promptDigest !== undefined && (typeof t.promptDigest !== "string" || !/^[0-9a-f]{64}$/.test(t.promptDigest))) {
+      throw new RunnerError("bad-input", "task.promptDigest must be sha256 hex when present");
+    }
+  }
 }
 
 /** Canonicalize a path to the exact string the fence keys on (F8):
@@ -475,6 +499,13 @@ export interface AttemptRunnerOptions {
    *  next closure gate exactly as a real process crash would leave the
    *  journal. */
   spawnBarrier?: (info: { phase: "intent"; attemptId: string } | { phase: "forked"; attemptId: string; pid: number }) => Promise<void>;
+  /** G2 freshness gate (§14.11.4): consulted INSIDE the spawn critical
+   *  section before the intent append whenever the task carries
+   *  normPins. Returns pass, or fail with the refusal code (surfaced
+   *  as RunnerError "prompt-drift" unless the gate names bad-input).
+   *  REQUIRED when a task supplies normPins — pins without a gate
+   *  refuse at dispatch (unverified pins must never bind). */
+  pinFreshnessGate?: (task: AttemptTask) => { pass: true } | { pass: false; code: string };
 }
 
 interface ChildEntry {
@@ -742,6 +773,7 @@ export class AttemptRunner {
   private readonly commandCheck: (command: string) => boolean;
   private readonly spawner: WorkerSpawner;
   private readonly spawnBarrier?: (info: { phase: "intent"; attemptId: string } | { phase: "forked"; attemptId: string; pid: number }) => Promise<void>;
+  private readonly pinFreshnessGate?: (task: AttemptTask) => { pass: true } | { pass: false; code: string };
   private readonly root: string;
   private readonly episodeId: string;
   /** F7: serialization queue for run()/resume() — the fence, the
@@ -760,6 +792,7 @@ export class AttemptRunner {
     this.commandCheck = opts.commandCheck ?? defaultCommandExists;
     this.spawner = opts.spawner ?? treWorkerSpawner();
     this.spawnBarrier = opts.spawnBarrier;
+    this.pinFreshnessGate = opts.pinFreshnessGate;
   }
 
   /** Open (and register) the runner for one episode directory. `root` is
@@ -1986,11 +2019,33 @@ export class AttemptRunner {
   // ─────────────────────────── spawn internals ──────────────────────────────
 
   private async spawnAttempt(task: AttemptTask, attemptId: string, resume: boolean, spawnGen: number): Promise<AttemptHandle> {
+    // G2 freshness gate (§14.11.4): EVERY dispatch revalidates frozen
+    // pins against current norm state, inside this spawn critical
+    // section (the same serialization as norm transitions require).
+    // Refusal leaves NO intent record — fail-closed before any act.
+    if (task.normPins !== undefined) {
+      if (this.pinFreshnessGate === undefined) {
+        throw new RunnerError("bad-input", "task supplies normPins but this runner has no pinFreshnessGate — unverified pins never bind (§14.11.4)");
+      }
+      let verdict: { pass: true } | { pass: false; code: string };
+      try {
+        verdict = this.pinFreshnessGate(task);
+      } catch (e) {
+        throw new RunnerError("prompt-drift", `pin freshness gate threw — dispatch refused fail-closed: ${msg(e)}`, { cause: msg(e) });
+      }
+      if (!verdict.pass) {
+        throw new RunnerError(verdict.code === "bad-input" ? "bad-input" : "prompt-drift", `norm pin freshness refused dispatch (${verdict.code}) — regenerate pins+prompt atomically (§14.11.4)`);
+      }
+    }
     // intent BEFORE act (I2): unresolved record durable first.
+    // normPins/promptDigest ride the intent and are COPIED to every
+    // resolve via resolveLike's spread (spawnGen discipline).
     const intent: AttemptRecord = {
       schema: "tre-supervisor/1", id: newDecisionId(), ts: Date.now(), episodeId: this.episodeId, taskId: task.taskId,
       kind: "attempt", attemptId, taskRevision: task.taskRevision, sessionPath: task.session, model: task.model, worktreePath: task.worktreePath,
       spawnOutcome: null, spawnGen,
+      ...(task.normPins !== undefined ? { normPins: task.normPins.map((p) => ({ normId: p.normId, revision: p.revision, sha256: p.sha256 })) } : {}),
+      ...(task.promptDigest !== undefined ? { promptDigest: task.promptDigest } : {}),
     };
     await this.appendRecord(intent);
 
