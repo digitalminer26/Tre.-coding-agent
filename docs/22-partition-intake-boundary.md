@@ -3140,3 +3140,17 @@ Dot-form and template-literal global loader access were found to
 pass and are now rejected and pinned. Assembled or reflective
 loader names remain outside the named-form guarantee, as documented.
 No BLOCKER or MAJOR was found within the dependency-policy contract.
+
+## Step-9 self-audit cycle 7 (2026-12-10) — two-minor criterion met
+
+Cycle 7 closed the remaining checker false-positive class with a
+scope-aware declared-name exemption (verified against scope leaks),
+and rejected timer-string evaluation, member `.import()` calls, and
+case-mismatched specifiers deterministically. Re-running all prior
+probe suites leaves exactly two open MINOR residuals within the
+dependency-policy contract: (1) committed tests exercise the checker
+CLI rather than spawning the full quality gate against a violating
+fixture, and (2) assembled/reflective loader names (Reflect.get,
+string assembly, global aliasing) remain outside the named-form
+guarantee. No BLOCKER or MAJOR remains open under that contract;
+runtime capability isolation is still not claimed.

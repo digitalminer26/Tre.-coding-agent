@@ -58,6 +58,12 @@ function resolveRelative(fromFile, spec) {
   else return null;
   for (const c of candidates) {
     if (!fs.existsSync(c)) continue;
+    // Deterministic case: the final component must match directory
+    // entry case exactly (host FS may be case-insensitive).
+    try {
+      const entries = fs.readdirSync(path.dirname(c));
+      if (!entries.includes(path.basename(c))) continue;
+    } catch { continue; }
     if (fs.lstatSync(c).isSymbolicLink() || hasSymlinkComponent(c)) return 'SYMLINK';
     if (fs.statSync(c).isFile()) return fs.realpathSync(c);
   }
@@ -118,18 +124,54 @@ function checkDependencyEdge(fromFile, spec, kind, at) {
   fail(`${at}: runtime dependency ${spec} resolves outside partition/trusted policy (${path.relative(repoRoot, normalized)})`);
 }
 
+function collectBindingNames(nameNode, out) {
+  if (!nameNode) return;
+  if (ts.isIdentifier(nameNode)) out.add(nameNode.text);
+  else if (ts.isObjectBindingPattern(nameNode) || ts.isArrayBindingPattern(nameNode)) {
+    for (const el of nameNode.elements) collectBindingNames(ts.isOmittedExpression(el) ? null : el.name, out);
+  }
+}
+function declaredNamesInScope(node) {
+  const out = new Set();
+  const params = node.parameters ?? [];
+  for (const param of params) collectBindingNames(param.name, out);
+  const body = node.body;
+  const stmts = body && ts.isBlock(body) ? body.statements : (ts.isSourceFile(node) ? node.statements : []);
+  for (const st of stmts) {
+    if (ts.isVariableStatement(st)) for (const d of st.declarationList.declarations) collectBindingNames(d.name, out);
+    else if (ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st)) { if (st.name) out.add(st.name.text); }
+    else if (ts.isImportDeclaration(st) && st.importClause) {
+      if (st.importClause.name) out.add(st.importClause.name.text);
+      const nb = st.importClause.namedBindings;
+      if (nb && ts.isNamespaceImport(nb)) out.add(nb.name.text);
+      else if (nb && ts.isNamedImports(nb)) for (const el of nb.elements) collectBindingNames(el.name, out);
+    }
+  }
+  return out;
+}
+const LOADER_IDENT_NAMES = new Set(['require', 'eval', 'Function', 'createRequire']);
 function checkSyntaxForms(sf, fileRel, currentFileForSyntax = null) {
-  const visit = (node) => {
+  const visit = (node, scopeNames) => {
+    const declaredHere = (ts.isSourceFile(node) || ts.isBlock(node) || ts.isFunctionLike(node)) ? declaredNamesInScope(node) : null;
+    const activeScope = declaredHere && declaredHere.size ? new Set([...scopeNames, ...declaredHere]) : scopeNames;
+    const isDeclared = (name) => LOADER_IDENT_NAMES.has(name) && activeScope.has(name);
     const at = `${fileRel}:${sf.getLineAndCharacterOfPosition(node.getStart()) .line + 1}`;
     if (ts.isCallExpression(node)) {
       const expr = node.expression;
       if (expr.kind === ts.SyntaxKind.ImportKeyword) fail(`${at}: dynamic import() is rejected`);
-      if (ts.isIdentifier(expr) && expr.text === 'require') fail(`${at}: require() is rejected`);
-      if (ts.isIdentifier(expr) && (expr.text === 'eval' || expr.text === 'Function')) fail(`${at}: ${expr.text}() is rejected`);
+      if (ts.isIdentifier(expr) && expr.text === 'require' && !isDeclared(expr.text)) fail(`${at}: require() is rejected`);
+      if (ts.isIdentifier(expr) && (expr.text === 'eval' || expr.text === 'Function') && !isDeclared(expr.text)) fail(`${at}: ${expr.text}() is rejected`);
       if (ts.isPropertyAccessExpression(expr) && expr.expression.getText(sf) === 'process' && expr.name.text === 'getBuiltinModule') fail(`${at}: process.getBuiltinModule is rejected`);
-      if (ts.isIdentifier(expr) && expr.text === 'createRequire') fail(`${at}: createRequire is rejected`);
+      if (ts.isIdentifier(expr) && expr.text === 'createRequire' && !isDeclared(expr.text)) fail(`${at}: createRequire is rejected`);
+      // Timer-string evaluation: setTimeout("code") runs string code.
+      if (ts.isIdentifier(expr) && (expr.text === 'setTimeout' || expr.text === 'setInterval' || expr.text === 'setImmediate')) {
+        const first = node.arguments[0];
+        if (first && (ts.isStringLiteral(first) || ts.isNoSubstitutionTemplateLiteral(first))) {
+          fail(`${at}: ${expr.text}() with string-code argument is rejected`);
+        }
+      }
     }
-    if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Function') {
+    if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Function' && !isDeclared('Function')) {
       fail(`${fileRel}:${sf.getLineAndCharacterOfPosition(node.getStart()).line + 1}: new Function is rejected`);
     }
     if (ts.isImportEqualsDeclaration(node) && node.moduleReference && !ts.isLiteralTypeNode?.(node.moduleReference)) {
@@ -160,10 +202,10 @@ function checkSyntaxForms(sf, fileRel, currentFileForSyntax = null) {
     // from globalThis/global are the named forms spelled via members.
     if (ts.isCallExpression(node)) {
       const callee = node.expression;
-      if (ts.isPropertyAccessExpression(callee) && (callee.name.text === 'require' || callee.name.text === 'createRequire')) {
+      if (ts.isPropertyAccessExpression(callee) && (callee.name.text === 'require' || callee.name.text === 'createRequire' || callee.name.text === 'import')) {
         fail(`${at}: member ${callee.name.text}() loader call is rejected`);
       }
-      if (ts.isElementAccessExpression(callee) && ts.isStringLiteral(callee.argumentExpression) && (callee.argumentExpression.text === 'require' || callee.argumentExpression.text === 'createRequire')) {
+      if (ts.isElementAccessExpression(callee) && ts.isStringLiteral(callee.argumentExpression) && (callee.argumentExpression.text === 'require' || callee.argumentExpression.text === 'createRequire' || callee.argumentExpression.text === 'import')) {
         fail(`${at}: member ${callee.argumentExpression.text}() loader call is rejected`);
       }
     }
@@ -173,7 +215,7 @@ function checkSyntaxForms(sf, fileRel, currentFileForSyntax = null) {
     if (ts.isPropertyAccessExpression(node)) {
       const base = node.expression.getText(sf).replace(/\s*as\s+[^\s()]+/g, '').replace(/[()]/g, '').replace(/\?\.\s*$/, '').trim();
       const lit = node.name.text;
-      if ((base === 'globalThis' || base === 'global') && (lit === 'Function' || lit === 'eval' || lit === 'require' || lit === 'createRequire')) {
+      if ((base === 'globalThis' || base === 'global' || base === 'self' || base === 'window') && (lit === 'Function' || lit === 'eval' || lit === 'require' || lit === 'createRequire')) {
         fail(`${at}: global ${lit} property access is rejected`);
       }
     }
@@ -183,7 +225,7 @@ function checkSyntaxForms(sf, fileRel, currentFileForSyntax = null) {
         : (ts.isNoSubstitutionTemplateLiteral(arg) ? arg.text : null);
       if (lit !== null) {
         const base = node.expression.getText(sf).replace(/\s*as\s+[^\s()]+/g, '').replace(/[()]/g, '').trim();
-        if ((base === 'globalThis' || base === 'global') && (lit === 'Function' || lit === 'eval' || lit === 'require' || lit === 'createRequire')) {
+        if ((base === 'globalThis' || base === 'global' || base === 'self' || base === 'window') && (lit === 'Function' || lit === 'eval' || lit === 'require' || lit === 'createRequire')) {
           fail(`${at}: global ${lit} computed access is rejected`);
         }
         if (lit === 'getBuiltinModule') {
@@ -195,7 +237,7 @@ function checkSyntaxForms(sf, fileRel, currentFileForSyntax = null) {
     // rejected too (they can be returned/aliased and invoked later).
     // Type positions (e.g. `cls: Function`), declaration names, and
     // property names are not value references and are not flagged.
-    if (ts.isIdentifier(node) && (node.text === 'require' || node.text === 'eval' || node.text === 'Function' || node.text === 'createRequire')) {
+    if (ts.isIdentifier(node) && LOADER_IDENT_NAMES.has(node.text) && !isDeclared(node.text)) {
       const parent = node.parent;
       const isTypePosition = !!parent && (
         ts.isTypeReferenceNode(parent) || ts.isTypeQueryNode(parent) || ts.isExpressionWithTypeArguments(parent) && false ||
@@ -228,9 +270,9 @@ function checkSyntaxForms(sf, fileRel, currentFileForSyntax = null) {
     if (ts.isModuleDeclaration(node) && ts.isStringLiteral(node.name)) {
       fail(`${at}: ambient module declaration ${JSON.stringify(node.name.text)} is rejected`);
     }
-    ts.forEachChild(node, visit);
+    ts.forEachChild(node, (child) => visit(child, activeScope));
   };
-  visit(sf);
+  visit(sf, new Set());
   for (const ref of sf.referencedFiles ?? []) {
     fail(`${fileRel}: triple-slash reference directive is rejected`);
   }

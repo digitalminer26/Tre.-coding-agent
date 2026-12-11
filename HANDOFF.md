@@ -1,3 +1,18 @@
+## 2026-12-10 — step-9 self-audit cycle 7: ≤2-minor criterion met
+
+Confirmatory cycle 7 with fresh probes. Fixes: scope-aware declared-
+name exemption (shadow locals named require/eval/Function/
+createRequire no longer false-fire; inner shadows do not exempt
+outer uses — leak-tested), timer-string eval rejected, member
+`.import()` calls rejected, self/window global bases added,
+case-mismatched specifiers rejected deterministically. All cycle
+1-6 suites re-run; remaining passes are erased-type edges,
+documented ambient/reflective class, and correct positives.
+**Final open-minor enumeration: exactly 2** — (1) gate-entry spawn
+test depth, (2) assembled/reflective loader names beyond named
+forms (documented non-guarantee). 0 BLOCKER, 0 MAJOR within the
+dependency-policy contract. Runtime isolation remains unclaimed.
+
 ## 2026-12-10 — step-9 self-audit cycle 6 (fresh confirmatory)
 
 Fresh probe classes against the dependency checker: sequence/IIFE/

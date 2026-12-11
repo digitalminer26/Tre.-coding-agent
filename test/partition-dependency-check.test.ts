@@ -171,11 +171,16 @@ test("partition-dependency-check: relative edge through symlinked ancestor fails
 });
 
 test("partition-dependency-check: bare loader identifier references fail (cycle C1)", () => {
+  // NOTE (cycle C7): `declare const require` is an ambient declaration
+  // of the name, not a value binding the checker can scope-exempt --
+  // such fixtures previously borrowed the global via declare. The bare
+  // global references are exercised without any declaration now; the
+  // declared-shadow exemption is pinned by the C7 test below.
   for (const src of [
-    'declare const require: any; export function f() { return require; }\n',
-    'declare const eval: any; export function f() { return eval; }\n',
+    'export function f() { return require; }\n',
+    'export function f() { return eval; }\n',
     'export function f() { return Function; }\n',
-    'declare const require: any; const r = require; export const x = r;\n',
+    'const r = require; export const x = r;\n',
   ]) {
     const r = runCheckerInFixture({ "src/partition/a.ts": src });
     assert.notEqual(r.status, 0, src);
@@ -251,6 +256,44 @@ test("partition-dependency-check: dot-form and template-literal global loader ac
     assert.notEqual(r.status, 0, src);
     assert.match(r.output, /global .* (property|computed) access is rejected/);
   }
+});
+
+test("partition-dependency-check: scope-declared shadow names are exempt (cycle C7)", () => {
+  for (const src of [
+    'export function f(Function: any) { return Function; }\n',
+    'export function f() { const eval = (x: string) => x; return eval("a"); }\n',
+    'function require(s: string) { return s; } export function f() { return require("x"); }\n',
+    'import { createHash as createRequire } from "node:crypto"; export function f() { return createRequire; }\n',
+  ]) {
+    const r = runCheckerInFixture({ "src/partition/a.ts": src });
+    assert.equal(r.status, 0, src + r.output);
+  }
+  // BUT: a shadow in an inner scope must not exempt a top-level global use.
+  const leak = runCheckerInFixture({
+    "src/partition/a.ts": 'export function f() { const eval = (x: string) => x; return eval("a"); }\nexport function g(c: string) { return eval(c); }\n',
+  });
+  assert.notEqual(leak.status, 0);
+});
+
+test("partition-dependency-check: timer-string, member-import, self-global, case fixes (cycle C7)", () => {
+  const timer = runCheckerInFixture({ "src/partition/a.ts": 'setTimeout("evil()", 1); export const x = 1;\n' });
+  assert.notEqual(timer.status, 0);
+  assert.match(timer.output, /string-code/);
+  const memberImport = runCheckerInFixture({
+    "src/partition/a.ts": 'import { r } from "../findings/records.js"; export const x = r;\n',
+    "src/findings/records.ts": 'export const g = (o: any) => o.import("node:fs"); export const r = 1;\n',
+  });
+  assert.notEqual(memberImport.status, 0);
+  const selfG = runCheckerInFixture({
+    "src/partition/a.ts": 'declare const self: any; export function f(c: string) { return self.Function(c); }\n',
+  });
+  assert.notEqual(selfG.status, 0);
+  const caseSpec = runCheckerInFixture({
+    "src/partition/a.ts": 'import { x } from "./B.js"; export const y = x;\n',
+    "src/partition/b.ts": 'export const x = 1;\n',
+  });
+  assert.notEqual(caseSpec.status, 0);
+  assert.match(caseSpec.output, /unresolved/);
 });
 
 test("partition-dependency-check: parse failure fails", () => {
