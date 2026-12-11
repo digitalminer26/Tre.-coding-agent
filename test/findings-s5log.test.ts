@@ -1958,3 +1958,26 @@ test("bounded read: within-cap logs replay unchanged (docs/22 wiring is transpar
   assert.deepEqual(r.records.map((x) => x.id), ["a", "b"]);
   assert.deepEqual(r.corruptLines, []);
 });
+
+test("bounded read: oversize complete tail record refused (wiring audit A1-F1)", async () => {
+  const p = await freshLogPath("bounded-tail");
+  const { appendFileSync } = await import("node:fs");
+  appendFileSync(p, JSON.stringify({ id: "a", kind: "k" }) + "\n");
+  // Unterminated (V-g2-shaped) over-cap record as the tail.
+  appendFileSync(p, JSON.stringify({ id: "tail-" + "t".repeat(500), kind: "k" }));
+  const log = new S5Log<Rec>({ path: p, maxCompleteBytes: 100_000, maxRecordBytes: 128 });
+  let threw: unknown = undefined;
+  try { log.replay(); } catch (e) { threw = e; }
+  assert.ok(threw instanceof S5LogOverCapError, `expected S5LogOverCapError, got ${String(threw)}`);
+});
+
+test("bounded read: oversize PARTIAL tail stays repair residue, not over-cap (wiring audit A1-F1)", async () => {
+  const p = await freshLogPath("bounded-tail-partial");
+  const { appendFileSync } = await import("node:fs");
+  appendFileSync(p, JSON.stringify({ id: "a", kind: "k" }) + "\n");
+  appendFileSync(p, '{"id":"torn","pad":"' + "t".repeat(500)); // torn fragment, no terminator
+  const log = new S5Log<Rec>({ path: p, maxCompleteBytes: 100_000, maxRecordBytes: 128 });
+  const r = log.replay();
+  assert.deepEqual(r.records.map((x) => x.id), ["a"], "partial tail excluded from prefix, pass proceeds");
+  assert.ok(r.tornTailBytes > 128);
+});

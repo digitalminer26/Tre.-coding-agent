@@ -29,8 +29,10 @@ stays raw for the same reason (NDR-r owns that verdict on original
 bytes). Invalid cap options fail closed at construction. What this
 does NOT do: bound the initial whole-file `readFileSync` allocation
 (inherent to this transport — a streaming transport would inherit
-the same refusal points), or bound the unterminated tail beyond the
-existing tail classification. PTA-1's importer tripwire
+the same refusal points). A complete-classified unterminated tail
+(V-g2) IS a record downstream, so the per-record cap applies to it
+(wiring audit A1-F1); partial tails remain repair residue under
+the existing classification, never parsed as records. PTA-1's importer tripwire
 (`test/partition-boundary.test.ts`) covers the new
 findings→partition edge: `src/findings/` remains an accountable
 importer, exercised by the bounded-read tests in

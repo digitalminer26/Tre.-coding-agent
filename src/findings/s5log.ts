@@ -1496,7 +1496,7 @@ interface FileState {
   readonly contentDigest: string | null;
 }
 
-function readState(logPath: string, maxCompleteBytes: number, ingress: PartitionIngress): FileState {
+function readState(logPath: string, maxCompleteBytes: number, maxRecordBytes: number, ingress: PartitionIngress): FileState {
   const empty: FileState = {
     lines: [],
     completeBytes: 0,
@@ -1569,6 +1569,16 @@ function readState(logPath: string, maxCompleteBytes: number, ingress: Partition
     const c0 = t0 !== null && t0.endsWith("\r") && lineIsValid(t0.slice(0, -1));
     const k0: TailKind =
       t0 !== null && lineIsValid(t0) && !t0.endsWith("\n") ? "complete" : "partial";
+    // Bounded tail (wiring audit A1-F1): a complete-classified tail
+    // IS a record downstream (JSON.parse in buildPrefix) — the
+    // per-record raw cap applies to it exactly as to complete-region
+    // lines. Partial tails are repair residue, never parsed.
+    if (k0 === "complete" && tail.length > maxRecordBytes) {
+      throw new S5LogOverCapError(
+        logPath,
+        `complete tail record is ${tail.length} bytes, exceeding the per-record bound — pass REFUSED (docs/22 bounded intake)`,
+      );
+    }
     return { lines: [], completeBytes: 0, tailKind: k0, tailText: t0, tailBytes: tail.length, tailCorrupt: c0, invalidUtf8: false, identity, contentDigest };
   }
   const completeText = decodeStrict(Buffer.from(complete));
@@ -1646,6 +1656,12 @@ function readState(logPath: string, maxCompleteBytes: number, ingress: Partition
     tailText !== null && tailText.length > 0 && lineIsValid(tailText) && !tailText.endsWith("\n")
       ? "complete"
       : "partial";
+  if (kind === "complete" && tail.length > maxRecordBytes) {
+    throw new S5LogOverCapError(
+      logPath,
+      `complete tail record is ${tail.length} bytes, exceeding the per-record bound — pass REFUSED (docs/22 bounded intake)`,
+    );
+  }
   return { lines, completeBytes: lastNl + 1, tailKind: kind, tailText, tailBytes: tail.length, tailCorrupt, invalidUtf8: false, identity, contentDigest };
 }
 
@@ -1754,6 +1770,7 @@ export class S5Log<T extends { id: string }> {
 
   private readonly ingress: PartitionIngress;
   private readonly maxCompleteBytes: number;
+  private readonly maxRecordBytesStored: number;
 
   constructor(options: S5LogOptions) {
     // Bounded-read caps (docs/22): fail closed on invalid values —
@@ -1771,6 +1788,7 @@ export class S5Log<T extends { id: string }> {
       throw new TypeError("S5Log: maxRecordBytes must not exceed maxCompleteBytes");
     }
     this.maxCompleteBytes = maxCompleteBytes;
+    this.maxRecordBytesStored = maxRecordBytes;
     // Per-instance bounded ingress for readState's per-record raw
     // path (docs/22): concurrency 1 (reads are serialized by the
     // log claim), a generous real-time deadline (local bytes), and
@@ -1876,7 +1894,7 @@ export class S5Log<T extends { id: string }> {
   appendUnit(make: (prefix: ReplayResult<T>) => readonly T[]): UnitResult<T> {
     const held = acquireLock(this.opts.path, this.opts, this.opts.sync);
     try {
-      const state = readState(this.opts.path, this.maxCompleteBytes, this.ingress);
+      const state = readState(this.opts.path, this.maxCompleteBytes, this.maxRecordBytesStored, this.ingress);
 
       // (c0) VALIDATION WITHOUT MUTATION (V-g4): blank/corrupt
       // mid-file lines and invalid UTF-8 in the complete region
@@ -2200,7 +2218,7 @@ export class S5Log<T extends { id: string }> {
   replay(): ReplayResult<T> {
     const held = acquireLock(this.opts.path, this.opts, this.opts.sync);
     try {
-      const state = readState(this.opts.path, this.maxCompleteBytes, this.ingress);
+      const state = readState(this.opts.path, this.maxCompleteBytes, this.maxRecordBytesStored, this.ingress);
       // Cycle-3 fold: a complete region that is not valid UTF-8 has
       // NO line decomposition at all — report it as corruption
       // (throw, matching the pass path) rather than a clean empty
