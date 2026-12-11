@@ -226,6 +226,20 @@ test("partition-dependency-check: ordinary member data access is not a loader ca
   assert.equal(r.status, 0, r.output);
 });
 
+test("partition-dependency-check: ambient declarations and reference directives fail (cycle C3)", () => {
+  const amb = runCheckerInFixture({
+    "src/partition/a.ts": 'declare module "node:fs" { export const x: number; } export const y = 1;\n',
+  });
+  assert.notEqual(amb.status, 0);
+  assert.match(amb.output, /ambient module declaration/);
+  const ref = runCheckerInFixture({
+    "src/partition/a.ts": '/// <reference path="../findings/intake.ts" />\nexport const x = 1;\n',
+    "src/findings/intake.ts": 'export const z = 1;\n',
+  });
+  assert.notEqual(ref.status, 0);
+  assert.match(ref.output, /reference directive/);
+});
+
 test("partition-dependency-check: parse failure fails", () => {
   const r = runCheckerInFixture({
     "src/partition/a.ts": 'export const = ;\n',

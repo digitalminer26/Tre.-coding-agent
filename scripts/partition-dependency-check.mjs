@@ -209,9 +209,18 @@ function checkSyntaxForms(sf, fileRel, currentFileForSyntax = null) {
     if (ts.isElementAccessExpression(node) && ts.isStringLiteral(node.argumentExpression) && node.argumentExpression.text === 'getBuiltinModule') {
       fail(`${at}: getBuiltinModule computed access is rejected`);
     }
+    // Ambient module declarations and triple-slash reference
+    // directives name modules outside the import-edge inventory;
+    // they have no legitimate use in controlled/trusted sources.
+    if (ts.isModuleDeclaration(node) && ts.isStringLiteral(node.name)) {
+      fail(`${at}: ambient module declaration ${JSON.stringify(node.name.text)} is rejected`);
+    }
     ts.forEachChild(node, visit);
   };
   visit(sf);
+  for (const ref of sf.referencedFiles ?? []) {
+    fail(`${fileRel}: triple-slash reference directive is rejected`);
+  }
 }
 
 const files = discover(partitionRoot);
