@@ -1,3 +1,19 @@
+## 2026-12-10 — G2 increment-4 audits E1-E4 (fresh classes)
+
+E1 (framing/fold interop): grouped transitions refused the fold
+screen (MAJOR, fixed: optional validated framing) + builder
+oversize threw raw CanonError (fixed typed) + pinned.
+E2 (fence/recovery): clean; groupId-reuse + re-emit pins added.
+E3 (recovery semantics): interleaved tail bytes blessed done
+(MINOR, fixed: contiguity required) + pinned.
+E4 (crash-window e2e + remainder): plan-only recovery re-emit ->
+fold complete; CRLF member refused by round-trip; sweep clean.
+Severity within increment-4 scope: 0 BLOCKER / 0 MAJOR / 0 open
+MINOR. Standing limits unchanged (supervisor publication door,
+snapshot GC window, fault minting, P13, production wiring).
+**NEXT:** increment 5 scoping — P13 norm-ratification blocker
+recommended (smaller, additive) before production wiring.
+
 ## 2026-12-10 — G2 increment 4: atomic groups + group-plan (§14.11.2)
 
 - `group-plan` wire kind registered (closed set 23 -> 24) with the
