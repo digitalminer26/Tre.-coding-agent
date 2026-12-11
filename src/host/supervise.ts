@@ -61,6 +61,11 @@ import { integrateTestedCandidate, type IntegrationJournalPort, type Integration
 import { investigate as runInvestigation } from "../investigation/agent.js";
 import { makeEscalationChannel, makeEscalationDispatcher, type DeliverPort } from "../escalation/channel.js";
 import { AttemptRunner, type AttemptTask } from "../runner/attempt.js";
+import {
+  foldNorms, assertPinFreshness, promptDigestOf, type NormPinWire,
+} from "../findings/norms.js";
+import { S5Log } from "../findings/s5log.js";
+import { readFileSync } from "node:fs";
 import { FileSteeringQueue } from "../steer/file-queue.js";
 import { runSchedulerEpisode, type SchedulerDeps, type SchedulerResult } from "../supervisor/schedule.js";
 import { makeLedgerAdmissionCheck } from "./sched-gate.js";
@@ -136,6 +141,15 @@ export interface HostEpisodeOptions {
    *  primary defense is the post-swap lock-stamp ownership fence; this
    *  is the belt. Default 0 = no hold (pre-P20c3 behavior). */
   leaseSwapHoldMs?: number;
+  /** G2 dispatch pins (additive, opt-in): frozen pin set for this
+   *  episode's dispatches. When PRESENT, the host wires the runner
+   *  freshness gate (fold-backed) and binds pins+promptDigest into
+   *  every attempt intent. ABSENT = pre-G2 behavior (pinless tasks;
+   *  intake refuses norm-unpinned fail-closed for citing findings). */
+  normPins?: NormPinWire[];
+  /** Norms S5 log path for the freshness fold. Default:
+   *  <epPath>/findings.jsonl (the episode S5 log). */
+  normsLogPath?: string;
 }
 
 export interface HostEpisodeResult {
@@ -2739,6 +2753,42 @@ async function acquireEpisodeLease(args: {
   return { token: leaseToken, path: leasePath, held: () => leaseHeld, release: releaseOursClaim };
 }
 
+
+/** Build the runner pin-freshness gate from the episode S5 norm log
+ *  (fold-backed, §14.11.4 dispatch-time gate). Returns null when the
+ *  log cannot be constructed; the runner refuses pin-carrying tasks
+ *  without a gate (unverified pins never bind). */
+export function makeHostPinFreshnessGate(logPath: string): ((task: AttemptTask) => { pass: true } | { pass: false; code: string }) | null {
+  let slog: S5Log<{ id: string }>;
+  try {
+    slog = new S5Log({ path: logPath });
+  } catch {
+    return null;
+  }
+  return (task) => {
+    try {
+      const folded = foldNorms(slog.replay().records.filter((r) => (r as unknown as { kind: string }).kind.startsWith("norm-")));
+      if (!folded.ok) return { pass: false, code: "prompt-drift" };
+      const verdict = assertPinFreshness(task.normPins ?? [], folded.norms);
+      return verdict.pass ? { pass: true } : { pass: false, code: verdict.code };
+    } catch {
+      return { pass: false, code: "prompt-drift" };
+    }
+  };
+}
+
+/** Prompt digest for pin binding: sha256 over the promptRef file bytes
+ *  when readable and within the intake ceiling; null otherwise. */
+export function hostPromptDigest(epPath: string, task: { promptRef?: string }): string | null {
+  if (task.promptRef === undefined || task.promptRef === "") return null;
+  try {
+    const text = readFileSync(join(epPath, task.promptRef), "utf8");
+    return promptDigestOf(text);
+  } catch {
+    return null;
+  }
+}
+
 export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpisodeResult> {
   const log = opts.log ?? ((line: string) => { process.stderr.write(`supervisor-host: ${line}\n`); });
   const episodeId = opts.graph?.episodeId ?? "unknown";
@@ -2790,9 +2840,11 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
   const journal = await DecisionJournal.forEpisode(epPath);
   const ledger = await BudgetLedger.forEpisode(epPath);
   const policy = gatePolicyFromGraph(graph, epPath);
+  const pinGate = makeHostPinFreshnessGate(opts.normsLogPath ?? join(epPath, "findings.jsonl"));
   const runner = await AttemptRunner.open({
     root,
     episodeId: graph.episodeId,
+    ...(pinGate !== null ? { pinFreshnessGate: pinGate } : {}),
     ...(opts.workerCommand !== undefined ? { spawner: { kind: `tre:${opts.workerCommand}`, spawn: (t: AttemptTask, attemptId: string, o?: { resume?: boolean }) => ({
       command: opts.workerCommand ?? "tre.",
       args: [o?.resume ? "--resume" : "--session", sessionPath],
@@ -3978,7 +4030,8 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
         return task?.estimate ?? { usd: 0, turns: 0 }; // adapter clamps to class default
       },
     });
-    const runner = await AttemptRunner.open({ root, episodeId: graph.episodeId,
+    const pinGate = makeHostPinFreshnessGate((opts as { normsLogPath?: string }).normsLogPath ?? join(epPath, "findings.jsonl"));
+    const runner = await AttemptRunner.open({ root, episodeId: graph.episodeId, ...(pinGate !== null ? { pinFreshnessGate: pinGate } : {}),
       ...(opts.workerCommand ? { spawner: { kind: `tre:${opts.workerCommand}`, spawn: (t: AttemptTask, attemptId: string, o?: { resume?: boolean }) => ({
         command: opts.workerCommand!, args: [o?.resume ? "--resume" : "--session", t.session], cwd: t.worktreePath,
         env: { ...process.env, TRE_ATTEMPT_ID: attemptId, TRE_EPISODE_ID: t.episodeId, TRE_TASK_ID: t.taskId },

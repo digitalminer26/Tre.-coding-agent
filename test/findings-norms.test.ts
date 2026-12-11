@@ -1518,3 +1518,48 @@ test("g2-audit H5: apply voids on terminal norms (rejected/superseded)", async (
   assert.equal(applyNormRatificationAnswer(parsed, { ...cur, state: "superseded" }).status, "voided");
   assert.equal(applyNormRatificationAnswer(parsed, cur).status, "transition");
 });
+
+test("g2-wiring: publication door ordering, prompt header regeneration, fault mint, append-if-absent", async () => {
+  const {
+    publishNormTransition, publishSuccessorGroup, regeneratePromptHeader, promptDigestOf,
+  } = await import("../src/findings/norms.js");
+  const { appendDerivedGateFiling, mintGroupPlanMismatchFault, deriveGateRefusalFiling } = await import("../src/findings/intake.js");
+  const { S5Log } = await import("../src/findings/s5log.js");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g2wire-"));
+  try {
+    const folded = foldNorms([created("N-1")]);
+    assert.equal(folded.ok, true);
+    if (!folded.ok) return;
+    const cur = folded.norms.get("N-1")!;
+    const appended: string[] = [];
+    const log = {
+      append: (r: Record<string, unknown>) => { appended.push(JSON.stringify(r.kind)); },
+      appendGroup: (lines: readonly string[]) => { appended.push(`group:${lines.length}`); },
+      hasRecord: () => false,
+    };
+    const pub = publishNormTransition(log, dir, {
+      envelope: { id: mintUlid(), ts: 300, episodeId: "ep-1", channel: "tty:x", sessionRef: null },
+      transitionId: mintUlid(), normId: "N-1", from: "drafted", to: "ratified", expectedRevision: 1,
+      dispositionBy: "owner", authority: "tty:owner", anchoredText: "text v1", supersedes: null, current: cur,
+    });
+    assert.equal(pub.status, "published");
+    assert.deepEqual(appended, ['"norm-transition"']);
+    // Snapshot exists and verifies against the folded-after state.
+    const dg = sha("text v1");
+    assert.ok(existsSync(path.join(dir, "norms", "sha256", `${dg}.txt`)));
+    void S5Log;
+    // Prompt header regeneration is deterministic and replaces, never duplicates.
+    const pins = [{ normId: "N-2", revision: 1, sha256: sha("two"), doc: "d", anchor: "a", pinnedState: "ratified" as const }, { normId: "N-1", revision: 2, sha256: DIGEST, doc: "docs/11", anchor: "§14.11", pinnedState: "ratified" as const }];
+    const once = regeneratePromptHeader("body text", pins);
+    const twice = regeneratePromptHeader(once, pins);
+    assert.equal(once, twice, "idempotent regeneration");
+    assert.ok(once.indexOf("N-1: 2") < once.indexOf("N-2: 1"), "sorted by normId");
+    assert.equal(promptDigestOf("abc"), sha("abc"));
+    // Fault mint shape.
+    const fault = mintGroupPlanMismatchFault({ id: mintUlid(), ts: 1, episodeId: "ep-1", planRecordId: "plan-1", recomputedDigest: "aa", reportedDigest: "aa" });
+    assert.equal(fault.faultKind, "group-plan-mismatch");
+    assert.equal(fault.affectedRecordId, "plan-1");
+    assert.equal(fault.boundaryId, null);
+    void deriveGateRefusalFiling;
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

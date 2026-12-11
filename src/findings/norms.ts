@@ -1376,3 +1376,145 @@ export function applyNormRatificationAnswer(
   };
 }
 
+/* ============================ production wiring (increment 6) ============================ */
+
+/** Injected S5 append surface for the publication door (the supervisor
+ *  composition supplies S5Log.appendUnit-backed functions). */
+export interface NormPublicationLog {
+  append(rec: Record<string, unknown>): void;
+  appendGroup(lines: readonly string[]): void;
+  hasRecord(id: string): boolean;
+}
+
+export type NormPublicationResult =
+  | { status: "published"; transitionId: string }
+  | { status: "published-group"; planId: string; groupId: string }
+  | { status: "refused"; code: string; detail: string };
+
+/**
+ * The supervisor publication door for a single norm transition
+ * (§14.11.3 steps 1-2 ordering): for ratified transitions the
+ * content-addressed snapshot is published FIRST (verify-or-refuse),
+ * then the transition appends — a crash between leaves an orphan
+ * snapshot (harmless) or a committed transition whose snapshot was
+ * verified before append (never the reverse). CAS/authority/digest
+ * pre-checks run through buildNormTransitionAct (typed throws become
+ * refusals here, never partial writes beyond the snapshot).
+ */
+export function publishNormTransition(
+  log: NormPublicationLog,
+  episodeRoot: string,
+  args: {
+    envelope: NormTransitionActEnvelope;
+    transitionId: string;
+    normId: string;
+    from: NormState;
+    to: NormState;
+    expectedRevision: number;
+    dispositionBy: "owner" | "orchestrator";
+    authority: string | null;
+    anchoredText?: string;
+    supersedes: string | null;
+    current: NormStateView;
+  },
+): NormPublicationResult {
+  try {
+    // Snapshot step first for ratifications (verify-before-commit).
+    let sha256: string | null = null;
+    let anchorTextRef: string | null = null;
+    if (args.to === "ratified") {
+      if (args.anchoredText === undefined) {
+        return { status: "refused", code: "digest-required", detail: "ratified publication requires anchoredText" };
+      }
+      const pub = publishNormSnapshot(episodeRoot, args.anchoredText);
+      if (!pub.ok) return { status: "refused", code: "snapshot-refused", detail: pub.reason };
+      sha256 = pub.sha256;
+      anchorTextRef = pub.anchorTextRef;
+      const check = verifyNormSnapshot(episodeRoot, {
+        ...args.current, state: "ratified", sha256, anchorTextRef,
+      });
+      if (!check.ok) return { status: "refused", code: "snapshot-refused", detail: check.reason };
+    }
+    const { transition } = buildNormTransitionAct({
+      envelope: args.envelope, transitionId: args.transitionId,
+      normId: args.normId, from: args.from, to: args.to,
+      expectedRevision: args.expectedRevision, dispositionBy: args.dispositionBy,
+      authority: args.authority, sha256, anchorTextRef,
+      supersedes: args.supersedes, current: args.current,
+    });
+    log.append(transition as unknown as Record<string, unknown>);
+    return { status: "published", transitionId: args.transitionId };
+  } catch (e) {
+    return { status: "refused", code: "builder-refused", detail: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/**
+ * Successor-pair publication (§14.11.2 pinned order): snapshot for the
+ * successor's ratification, plan append, then the atomic group lines.
+ * A crash after the plan appends is recoverable by
+ * recoverPlannedGroup re-emission; a crash after the group is done.
+ */
+export function publishSuccessorGroup(
+  log: NormPublicationLog,
+  episodeRoot: string,
+  args: {
+    envelope: NormTransitionActEnvelope;
+    plannedAtTs: number;
+    ownerActRef: string;
+    groupId: string;
+    successorTransition: NormTransitionRecord;
+    predecessorTransition: NormTransitionRecord;
+    successorAnchoredText: string;
+  },
+): NormPublicationResult {
+  try {
+    const pub = publishNormSnapshot(episodeRoot, args.successorAnchoredText);
+    if (!pub.ok) return { status: "refused", code: "snapshot-refused", detail: pub.reason };
+    if (args.successorTransition.sha256 !== pub.sha256) {
+      return { status: "refused", code: "snapshot-refused", detail: "successor transition digest does not match the published snapshot" };
+    }
+    const built = buildSuccessorGroupPlan({
+      envelope: args.envelope, plannedAtTs: args.plannedAtTs,
+      ownerActRef: args.ownerActRef, groupId: args.groupId,
+      successorTransition: args.successorTransition,
+      predecessorTransition: args.predecessorTransition,
+    });
+    if (!built.ok) return { status: "refused", code: built.code, detail: built.detail };
+    log.append(built.plan as unknown as Record<string, unknown>);
+    log.appendGroup(built.memberLines);
+    return { status: "published-group", planId: built.plan.id, groupId: args.groupId };
+  } catch (e) {
+    return { status: "refused", code: "builder-refused", detail: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/** Regenerate the prompt header block (§14.11.3 step 4): deterministic
+ *  `normRevisions` header over the frozen pins, sorted by normId. Pure
+ *  function of (promptText, pins) — re-derivation is idempotent: a
+ *  prompt already carrying a generated header has it REPLACED (between
+ *  the marker lines), never duplicated. */
+const NORM_HEADER_BEGIN = "<!-- tre-normRevisions:begin -->";
+const NORM_HEADER_END = "<!-- tre-normRevisions:end -->";
+export function regeneratePromptHeader(promptText: string, pins: readonly NormPinWire[]): string {
+  const sorted = [...pins].sort((a, b) => (a.normId < b.normId ? -1 : a.normId > b.normId ? 1 : 0));
+  const body = sorted.map((p) => `  ${p.normId}: ${p.revision}`).join("\n");
+  const block = `${NORM_HEADER_BEGIN}\nnormRevisions:\n${body}\n${NORM_HEADER_END}`;
+  const beginIdx = promptText.indexOf(NORM_HEADER_BEGIN);
+  const endIdx = promptText.indexOf(NORM_HEADER_END);
+  if (beginIdx >= 0 && endIdx > beginIdx) {
+    return promptText.slice(0, beginIdx) + block + promptText.slice(endIdx + NORM_HEADER_END.length);
+  }
+  return block + "\n" + promptText;
+}
+
+/** Prompt digest for pin binding: sha256 over the delivered prompt
+ *  bytes (utf8), refusing inputs over the island's 1 MiB ceiling. */
+export function promptDigestOf(promptText: string): string {
+  const bytes = Buffer.byteLength(promptText, "utf8");
+  if (bytes > 1024 * 1024) {
+    throw new Error(`prompt exceeds the 1 MiB intake ceiling (${bytes} bytes)`);
+  }
+  return createHash("sha256").update(promptText, "utf8").digest("hex");
+}
+

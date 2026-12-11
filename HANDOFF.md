@@ -1,3 +1,22 @@
+## 2026-12-10 — G2 production-wiring increment: supervisor doors + host gate
+
+- `publishNormTransition` (snapshot-first ordering, verify-before-
+  commit) and `publishSuccessorGroup` (snapshot -> plan -> group)
+  over an injected append surface; typed refusals, never partial
+  writes beyond recoverable plan appends.
+- `appendDerivedGateFiling` append-if-absent door (dedupe by
+  deterministic derivedFindingId) + `mintGroupPlanMismatchFault`
+  record-shaped mint (append remains the supervisor door's act).
+- `regeneratePromptHeader` (deterministic, idempotent, sorted) +
+  `promptDigestOf` (1 MiB ceiling).
+- Host: opt-in `normPins`/`normsLogPath` on HostEpisodeOptions;
+  `makeHostPinFreshnessGate` (fold-backed, fail-closed) wired into
+  both AttemptRunner.open sites; `hostPromptDigest` helper.
+Tests: wiring pins (publication ordering, header determinism,
+fault shape); full gate green.
+Deferred (unchanged): full auditor-ingestion pipeline in supervise,
+prompt-file rewriting, snapshot GC window, G3 verdict consumption.
+
 ## 2026-12-10 — G2 increment-5 audits H1-H5 (5 cycles, freshness-first)
 
 H1 (forgery/CAS races): duplicate-key answers accepted — fixed

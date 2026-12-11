@@ -3251,3 +3251,59 @@ export function deriveGateRefusalFiling(
   return { status: "derived", filing };
 }
 
+/* ================= G2 derived-filing append door (increment 6) ================= */
+
+/**
+ * Append the derived human-review filing for a gate refusal,
+ * append-if-absent by its deterministic derivedFindingId (§14.11.4:
+ * redelivery appends it at most once). The door is injected (the
+ * supervisor composition supplies S5-backed has/append); derivation
+ * itself stays pure (deriveGateRefusalFiling). Corrupt refusals fail
+ * closed needs-owner and append NOTHING.
+ */
+export function appendDerivedGateFiling(
+  deps: {
+    has(id: string): boolean;
+    append(rec: Record<string, unknown>): void;
+  },
+  journal: NormGateRefusalJournalEntry,
+  cycle: number,
+): { status: "appended"; filingId: string } | { status: "already-present"; filingId: string } | { status: "needs-owner"; fails: string[] } {
+  const derived = deriveGateRefusalFiling(journal, cycle);
+  if (derived.status === "needs-owner") return derived;
+  if (deps.has(derived.filing.id)) return { status: "already-present", filingId: derived.filing.id };
+  deps.append(derived.filing as unknown as Record<string, unknown>);
+  return { status: "appended", filingId: derived.filing.id };
+}
+
+/**
+ * Mint the history-integrity-fault RECORD SHAPE for a group-plan
+ * mismatch (§14.12.3: faultKind group-plan-mismatch, identity tuple
+ * (faultKind, affectedRecordId = group-plan record id), boundaryId
+ * null; recomputed/reported digests per detection mode — equal
+ * digests is the noncanonical-encoding signature). Minting ≠
+ * appending: the supervisor door appends (exactly one per instance).
+ */
+export function mintGroupPlanMismatchFault(args: {
+  id: string;
+  ts: number;
+  episodeId: string;
+  planRecordId: string;
+  recomputedDigest: string | null;
+  reportedDigest: string | null;
+}): Record<string, unknown> {
+  return {
+    schema: "tre-supervisor/1",
+    id: args.id,
+    ts: args.ts,
+    episodeId: args.episodeId,
+    kind: "history-integrity-fault",
+    faultKind: "group-plan-mismatch",
+    affectedRecordId: args.planRecordId,
+    boundaryId: null,
+    recomputedDigest: args.recomputedDigest,
+    reportedDigest: args.reportedDigest,
+    evidenceRefs: [args.planRecordId],
+  };
+}
+
