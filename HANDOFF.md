@@ -1,3 +1,17 @@
+## 2026-12-10 — G2 increment-4 audits F1-F3 (freshness-first, complete)
+
+F1 (grouped-tail permutations + identity collisions): clean, pinned.
+F2 (hostile group shapes through every door): screens/verify threw on
+hostile carriers and accepted sloppy group shapes — totality +
+exact-shape fixes, pinned.
+F3 (remainder): duplicated-group recovery, replanned-bytes divergence,
+split-unit append refusal, full sweep (436/436) — clean.
+Cumulative increment-4 severity (E1-E5 + F1-F3): 0 BLOCKER / 0 MAJOR
+/ 0 open MINOR — every confirmed finding fixed and pinned across
+8 cycles. Standing limits unchanged.
+**NEXT:** increment 5 scoping — P13 norm-ratification blocker
+recommended (additive, completes §14.11.4's owner-facing half).
+
 ## 2026-12-10 — G2 increment-4 audit E5: tail-completed group classification fixed
 
 Final confirmatory cycle (fresh remainder classes): divergent-present
