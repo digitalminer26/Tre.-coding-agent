@@ -3075,3 +3075,11 @@ to binding positions (call arguments never shadow; untyped params
 shadow only in signature heads); direct computed Worker
 construction trips. Pins ZL-1/ZL-2. Inventory+retention 151/151;
 selfcheck PASS. **NEXT:** confirmatory cycle A4.
+
+## Step-9 audit cycle 28 (confirmatory A4) — ZM fixes (F1–F3)
+
+Fresh terra read on `fb522bf`: sibling-local bindings excluded
+from reassignment revocation; join-assembled computed keys and
+extracted effect members trip; bracketed merge invocation trips.
+Pins ZM-1..ZM-3. Inventory+retention 154/154; selfcheck PASS.
+**NEXT:** confirmatory cycle A5.

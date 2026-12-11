@@ -583,11 +583,19 @@ function assemblesComputedCall(code: string, targets: readonly string[]): boolea
 function assemblesVarKeyCall(code: string, targets: readonly string[]): boolean {
   const litAlt19 = `"([^"\\n]*)"|'([^'\\n]*)'|` + "`([^`\\n]*)`";
   const bindRe19 = new RegExp('\\b(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*(["\x27][^"\x27\\n]*["\x27]|\\`[^`\\n]*\\`)(?:\\s*\\+\\s*(?:["\x27][^"\x27\\n]*["\x27]|\\`[^`\\n]*\\`))*', "g");
+  const joinRe19 = new RegExp('\\b(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*\\[[^\\]]*\\]\\s*\\.\\s*join\\s*\\(', "g");
   const boundNames19 = new Set<string>();
   let bm19: RegExpExecArray | null;
   while ((bm19 = bindRe19.exec(code)) !== null) {
     const val19 = bm19[0].slice(bm19[0].indexOf("=") + 1).replace(/["'`+\s]/g, "").replace(/\$\{[^}]*\}/g, "");
     if (targets.includes(val19)) boundNames19.add(bm19[1]!);
+  }
+  let jm19: RegExpExecArray | null;
+  while ((jm19 = joinRe19.exec(code)) !== null) {
+    const arr19 = jm19[0].slice(jm19[0].indexOf("[") + 1, jm19[0].lastIndexOf("]"));
+    const parts19 = arr19.split(",").map((t19) => t19.trim().replace(/^["'`]|["'`]$/g, "")).filter((t19) => t19 !== "");
+    const joined19 = parts19.join("");
+    if (targets.includes(joined19)) boundNames19.add(jm19[1]!);
   }
   if (boundNames19.size === 0) return false;
   for (const name19 of boundNames19) {
@@ -716,7 +724,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
           .replace(/`([^`]*)`/g, (_whole, tpl: string) => "`" + tpl.replace(/\$\{([^{}]*)\}/g, (_m: string, expr: string) => expr) + "`");
         // Spawn/merge arms (row o: no worker-spawn, no merge):
         // spawn-shaped calls and merge-shaped identifiers in code.
-        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)\s*(?:\?\.)?\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)(?:\?\.|\.)(?:call|apply)\s*\(|\.(?:exec)\s*(?:\?\.)\s*\(|\.(?:exec)(?:\?\.|\.)(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\]\s*\(|\[\s*["'`]exec["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]exec["'`]\s*\]\s*\(|\[\s*["'`]fork["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]fork["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execSync["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execFileSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execFileSync["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]spawnSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawnSync["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]execFile["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execFile["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]spawn["'`]\s*\]\s*\?\.\(|\[\s*["'`]exec["'`]\s*\]\s*\?\.\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(|new\s+\(\s*[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[\s*["'`]Worker["'`]\s*\])\s*\)\s*\(|new\s+[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\[\s*["'`]Worker["'`]\s*\]\s*\(/.test(code)
+        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)\s*(?:\?\.)?\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)(?:\?\.|\.)(?:call|apply)\s*\(|\.(?:exec)\s*(?:\?\.)\s*\(|\.(?:exec)(?:\?\.|\.)(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\]\s*\(|\[\s*["'`]exec["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]exec["'`]\s*\]\s*\(|\[\s*["'`]fork["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]fork["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execSync["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execFileSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execFileSync["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]spawnSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawnSync["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]execFile["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execFile["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]spawn["'`]\s*\]\s*\?\.\(|\[\s*["'`]exec["'`]\s*\]\s*\?\.\(|\[\s*["'`]merge["'`]\s*\]\s*(?:\?\.)?\s*\(|\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\.(?:spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\b[^;\n]*;[^;\n]*\b\1\s*\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(|new\s+\(\s*[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[\s*["'`]Worker["'`]\s*\])\s*\)\s*\(|new\s+[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\[\s*["'`]Worker["'`]\s*\]\s*\(/.test(code)
           || assemblesComputedCall(code, ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"])
           || assemblesVarKeyCall(code, ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"])
           || Array.from(codeNoStrings.matchAll(/([A-Za-z_$][\w$]*)\.exec\s*\(/g)).some((mm) => {
@@ -887,6 +895,26 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
                   // the outer evidenced binding.
                   if (/\b(?:const|let|var)\s+$/.test(beforeW19.slice(-24))) continue;
                   const rhsW19 = amW19[1] ?? "";
+                  // Sibling-local binding exclusion (cycle-28
+                  // confirmatory F1): if the match sits inside a
+                  // sibling span that declares esc locally
+                  // (let/const/var/parameter), the write targets
+                  // that local binding, not the outer one.
+                  if (amW19.index >= callPos) continue;
+                  {
+                    let local19 = false;
+                    for (const spW19 of spans19) {
+                      if (amW19.index >= callPos) continue;
+                      if (spW19.start === 0 && spW19.end === assignWindow19.length) continue;
+                      if (amW19.index < spW19.start || amW19.index > spW19.end) continue;
+                      if (spW19.start === 0) continue;
+                      if (callPos >= spW19.start && callPos <= spW19.end) continue;
+                      const bodyW19 = whole19.slice(spW19.start, spW19.end + 1);
+                      if (new RegExp(`\\b(?:const|let|var)\\s+${esc}\\b`).test(bodyW19)
+                        || new RegExp(`[(,]\\s*${esc}\\b\\s*(?:,|\\)|:|=)`).test(bodyW19)) { local19 = true; break; }
+                    }
+                    if (local19) continue;
+                  }
                   if (/^\s*(?:new\s+RegExp\b|\/)/.test(rhsW19)) continue;
                   if (!/^\s*(?:new\s+RegExp\b|\/|RegExp\b)/.test(rhsW19)) return true;
                 }

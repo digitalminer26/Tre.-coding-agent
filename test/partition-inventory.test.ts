@@ -771,6 +771,26 @@ test("ZL-2: direct computed Worker construction trips (F2)", () => {
   assert.ok(eff.check([{ path: "x.ts", source: `new adapter["Worker"]("x")` }]).length > 0);
 });
 
+/* ============================ cycle-28 confirmatory pins (ZM-1..) ============================ */
+
+test("ZM-1: sibling-local let binding does not revoke an outer regex (F1)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.equal(eff.check([{ path: "x.ts", source: `const r = /x/;\nfunction sibling() { let r; r = adapter; }\nfunction ok() { return r.exec("x"); }` }]).length, 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `let r = /x/; function f(){ r = adapter; } function g(){r.exec('x')}` }]).length > 0, "outer write still revokes");
+});
+
+test("ZM-2: join-assembled var key and extracted spawn member trip (F2)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `const k = ["sp", "awn"].join(""); adapter[k]("x");` }]).length > 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `const run = adapter.spawn; run("x");` }]).length > 0);
+});
+
+test("ZM-3: bracketed merge invocation trips (F3)", () => {
+  const eff = NON_GOAL_WALLS.find((w) => w.id === "gr-o-refusals-are-verdicts-not-effects")!;
+  assert.ok(eff.check([{ path: "x.ts", source: `function f(git) { git["merge"]("x"); }` }]).length > 0);
+  assert.ok(eff.check([{ path: "x.ts", source: `function f(git) { git["merge"]?.("x"); }` }]).length > 0);
+});
+
 test("gr-o-totality: kind/condition/refusal closure holds over the shipped module set", () => {
   const intakeSrc = { path: "findings/intake.ts", source: readFileSync(path.join(process.cwd(), "src/findings/intake.ts"), "utf8") };
   const testSources = readdirSync(path.join(process.cwd(), "test")).filter((f) => f.endsWith(".test.ts")).map((f) => ({ path: f, source: readFileSync(path.join(process.cwd(), "test", f), "utf8") }));

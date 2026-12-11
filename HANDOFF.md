@@ -1,3 +1,19 @@
+## 2026-12-10 — step-9 confirmatory cycle A4 on fb522bf: FINDINGS (F1–F3) fixed
+
+Fresh terra read: 3 MAJORs, all reproduced locally.
+- F1: sibling-local `let r; r = adapter` revoked an outer regex —
+  sibling-local bindings (declaration separated from assignment)
+  excluded from the whole-file reassignment scan. NOTE: the
+  extracted-member arm added this cycle briefly false-fired via
+  unbounded gaps; fixed with a backreference to the extracted name.
+- F2: join-assembled var keys (`["sp","awn"].join("")`) and
+  extracted spawn members (`const run = adapter.spawn; run(...)`)
+  bypassed — both arms added.
+- F3: bracketed merge invocation (`git["merge"]("x")`, optional
+  form) bypassed the merge wall — arms added.
+Pins ZM-1..ZM-3; inventory+retention 154/154; selfcheck PASS.
+**NEXT:** confirmatory cycle A5 (final budgeted read).
+
 ## 2026-12-10 — step-9 confirmatory cycle A3 on 58a6206: FINDINGS (F1–F2) fixed
 
 Fresh terra read: 2 MAJORs, both reproduced locally.
