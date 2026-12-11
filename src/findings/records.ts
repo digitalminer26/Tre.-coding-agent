@@ -224,6 +224,10 @@ export interface NormCreatedRecord extends Envelope {
  * ratified/rejected, supersedes REQUIRED non-null for superseded. */
 export interface NormTransitionRecord extends Envelope {
   kind: "norm-transition";
+  /** Atomic-group framing (§14.11.2) when this transition is a group
+   *  member (successor ratification pair). Validated by the transport
+   *  predicate; the norm fold ignores framing semantics. */
+  group?: GroupFraming;
   normId: string;
   from: NormState;
   to: NormState;

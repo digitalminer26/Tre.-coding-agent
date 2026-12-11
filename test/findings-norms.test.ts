@@ -1144,3 +1144,45 @@ test("g2-plan: builder + verify + recovery (done/re-emit/needs-owner) and v15 co
   if (!tv.ok) { assert.equal(tv.code, "group-plan-mismatch"); assert.equal(tv.reportedDigest, sha("evil")); }
   assert.equal(recoverPlannedGroup(tampered, []).status, "needs-owner");
 });
+
+test("g2-audit E1: grouped transitions fold (framing accepted, semantics intact); builder oversize refuses typed", async () => {
+  const { buildSuccessorGroupPlan, verifyGroupPlan } = await import("../src/findings/norms.js");
+  const succ = { ...transition("N-2") } as never;
+  const pred = {
+    ...transition("N-1", { from: "ratified", to: "superseded", expectedRevision: 2, dispositionBy: "orchestrator", authority: null, sha256: null, anchorTextRef: null, supersedes: "N-2" }),
+  } as never;
+  const built = buildSuccessorGroupPlan({
+    envelope: { id: mintUlid(), ts: 500, episodeId: "ep-1" },
+    plannedAtTs: 500, ownerActRef: "01ACT0000000000000000000AA", groupId: "grp-1",
+    successorTransition: succ, predecessorTransition: pred,
+  });
+  assert.equal(built.ok, true);
+  if (!built.ok) return;
+  const members = built.memberLines.map((l) => JSON.parse(l));
+  const seq = [created("N-1"), transition("N-1"), created("N-2", { supersedes: "N-1" }), ...members];
+  const folded = foldNorms(seq);
+  assert.equal(folded.ok, true, JSON.stringify(folded));
+  if (folded.ok) {
+    assert.equal(folded.norms.get("N-1")!.state, "superseded");
+    assert.equal(folded.norms.get("N-2")!.state, "ratified");
+  }
+  // Oversize member refuses typed, never throws raw CanonError.
+  const huge = buildSuccessorGroupPlan({
+    envelope: { id: mintUlid(), ts: 500, episodeId: "ep-1" },
+    plannedAtTs: 500, ownerActRef: "01ACT0000000000000000000AA", groupId: "grp-1",
+    successorTransition: { ...(succ as object), authority: "tty:" + "x".repeat(1_200_000) } as never,
+    predecessorTransition: pred,
+  });
+  assert.equal(huge.ok, false);
+  if (!huge.ok) assert.equal(huge.code, "group-plan-oversize");
+  // Noncanonical stored spelling with EQUAL digests: third mode.
+  const noncanon = built.memberLines[0]!.replace("{\"anchorTextRef\"", "{ \"anchorTextRef\"");
+  const plan2 = { ...built.plan, memberLines: [noncanon, built.plan.memberLines[1]!] };
+  plan2.memberLineSha256 = [sha(noncanon), built.plan.memberLineSha256[1]!];
+  const v = verifyGroupPlan(plan2);
+  assert.equal(v.ok, false);
+  if (!v.ok) {
+    assert.match(v.detail, /noncanonical|round-trip/);
+    assert.equal(v.recomputedDigest, v.reportedDigest, "third mode signature: digests equal");
+  }
+});

@@ -70,7 +70,7 @@ function isNormId(v: unknown): v is string {
 
 const ENVELOPE_SCHEMA_VALUE = "tre-supervisor/1";
 const CREATED_KEYS = new Set(["schema", "id", "ts", "episodeId", "kind", "normId", "doc", "anchor", "supersedes"]);
-const TRANSITION_KEYS = new Set(["schema", "id", "ts", "episodeId", "kind", "normId", "from", "to", "expectedRevision", "dispositionBy", "authority", "sha256", "anchorTextRef", "supersedes"]);
+const TRANSITION_KEYS = new Set(["schema", "id", "ts", "episodeId", "kind", "normId", "from", "to", "expectedRevision", "dispositionBy", "authority", "sha256", "anchorTextRef", "supersedes", "group"]);
 
 function envelopeFails(v: Record<string, unknown>, allowedKeys: ReadonlySet<string>): string[] {
   const fails: string[] = [];
@@ -152,6 +152,24 @@ export function screenNormTransition(v: unknown): { ok: true; rec: NormTransitio
   if (!(anchorTextRef === null || (typeof anchorTextRef === "string" && anchorTextRef !== ""))) fails.push("anchorTextRef");
   const supersedes = ownData(v, "supersedes");
   if (!(supersedes === null || isNormId(supersedes))) fails.push("supersedes");
+  // Optional atomic-group framing (§14.11.2): shape-validated here;
+  // completeness/contiguity is the transport predicate's job.
+  const group = ownData(v, "group");
+  if (group !== undefined) {
+    if (group === null || typeof group !== "object" || Array.isArray(group)) {
+      fails.push("group");
+    } else {
+      const g = group as Record<string, unknown>;
+      const gid = ownData(g, "groupId");
+      const mi = ownData(g, "memberIndex");
+      const mc = ownData(g, "memberCount");
+      if (typeof gid !== "string" || gid === "" ||
+          typeof mi !== "number" || !Number.isSafeInteger(mi) || mi < 0 ||
+          typeof mc !== "number" || !Number.isSafeInteger(mc) || mc < 2 || mc > 64 || mi >= mc) {
+        fails.push("group");
+      }
+    }
+  }
   if (fails.length > 0) return { ok: false, fails };
   return { ok: true, rec: v as unknown as NormTransitionRecord };
 }
@@ -978,7 +996,12 @@ export function buildSuccessorGroupPlan(args: {
     ...m,
     group: { groupId: args.groupId, memberIndex: i, memberCount: 2 },
   }));
-  const memberLines = framed.map((m) => canonicalLineOf(m as unknown as Record<string, unknown>));
+  let memberLines: string[];
+  try {
+    memberLines = framed.map((m) => canonicalLineOf(m as unknown as Record<string, unknown>));
+  } catch {
+    return { ok: false, code: "group-plan-oversize", detail: "member line exceeds the canonical byte limit" };
+  }
   const memberLineSha256 = memberLines.map((l) => createHash("sha256").update(l, "utf8").digest("hex"));
   const plan: GroupPlanRecord = {
     schema: "tre-supervisor/1",
@@ -992,7 +1015,12 @@ export function buildSuccessorGroupPlan(args: {
     memberLineSha256,
     ownerActRef: args.ownerActRef,
   };
-  const planBytes = Buffer.byteLength(canonicalLineOf(plan as unknown as Record<string, unknown>), "utf8");
+  let planBytes: number;
+  try {
+    planBytes = Buffer.byteLength(canonicalLineOf(plan as unknown as Record<string, unknown>), "utf8");
+  } catch {
+    return { ok: false, code: "group-plan-oversize", detail: "serialized plan exceeds the canonical byte limit" };
+  }
   if (planBytes > GROUP_PLAN_MAX_BYTES) {
     return { ok: false, code: "group-plan-oversize", detail: `serialized plan ${planBytes} bytes exceeds ${GROUP_PLAN_MAX_BYTES}` };
   }
