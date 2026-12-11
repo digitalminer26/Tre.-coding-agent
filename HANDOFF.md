@@ -1,3 +1,17 @@
+## 2026-12-10 — G3-0 self-audits S1-S5 (5 cycles, self-run, fresh classes)
+
+S1 (capture/dedup/conflict): whitespace submissionId — fixed + pinned.
+S2 (blob races/ledger edges): clean + divergent-blob pin.
+S3 (hostile carriers): lying framed klass + ledger throws —
+  klass re-derivation + ledger totality, pinned.
+S4 (cross-door consistency): producer->admission->ledger chain clean,
+  pinned.
+S5 (remainder): DataView/string stream chunks silently captured empty
+  — fixed (Uint8Array-only chunks, else transport-read-error) + pinned;
+  sweep 341/341 clean.
+Severity within G3-0 scope: 0 BLOCKER / 0 MAJOR / 0 open MINOR.
+**NEXT:** G3-1 — policy store + wire kinds + kind derivation.
+
 ## 2026-12-10 — G2 increment G3-0: supervisor receipt lifecycle
 
 - `submission-receipt` wire kind (closed set 24 -> 25), discriminated

@@ -85,7 +85,12 @@ export async function captureSubmissionStream(
   let readError = false;
   try {
     for await (const chunk of chunks) {
-      const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      // Chunk-type discipline (audit S5): only real Uint8Array views
+      // (incl. Buffer) carry bytes; anything else (DataView, string,
+      // plain object) is a stream fault — classifying it transport-
+      // read-error beats silently capturing empty/garbage bytes.
+      if (!(chunk instanceof Uint8Array)) { readError = true; break; }
+      const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer as ArrayBuffer, chunk.byteOffset, chunk.byteLength);
       received += b.length;
       hash.update(b);
       if (capturedLen < RECEIPT_CAPTURE_CAP_BYTES) {

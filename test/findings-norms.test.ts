@@ -1856,3 +1856,19 @@ test("g2-audit S4: producer receipt binds through auditor admission into the led
     assert.equal(led.byAssignment.get("asg-1")?.[0]?.filedFindingId, adm.finding.id);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("g2-audit S5: non-Uint8Array stream chunks classify transport-read-error, never silent empty capture", async () => {
+  const { captureSubmissionStream } = await import("../src/findings/receipts.js");
+  async function* dv() { yield new DataView(new Uint8Array([123, 34, 97, 34, 58, 49, 125]).buffer) as never; }
+  const a = await captureSubmissionStream(dv());
+  assert.equal(a.klass, "transport-read-error");
+  assert.equal(a.fullBytesDigest, null);
+  async function* str() { yield '{"a":1}' as never; }
+  const b = await captureSubmissionStream(str());
+  assert.equal(b.klass, "transport-read-error");
+  // Real Uint8Array chunks (incl. subarray views) still capture bytes.
+  async function* ok() { yield new Uint8Array([123, 125]); }
+  const c = await captureSubmissionStream(ok());
+  assert.equal(c.klass, "framed");
+  assert.equal(c.captured.toString("utf8"), "{}");
+});
