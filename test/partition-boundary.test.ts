@@ -3609,9 +3609,13 @@ test("Step A contract coverage: every droppedWrite class from terra cycle-4 F6 m
 // loud in review only via the diff that added it; independent per-
 // occurrence review would need an expected-count field (not built).
 const LOADER_MENTION_BLESSED: Array<{ file: string; token: string; ctx: "type" | "string" }> = [
-  // (empty by design: the shipped tree is mention-clean outside the
-  // island — see the tripwire below. Add entries ONLY with an owner
-  // note in docs/22 naming the review that accepted the mention.)
+  // Owner note (docs/22, "Step-9 structural dependency-policy hardening"):
+  // scripts/partition-dependency-check.mjs names require/eval/Function
+  // only as detector vocabulary it rejects in partition sources; it does
+  // not invoke them. Accepted solely for that checker script.
+  { file: "scripts/partition-dependency-check.mjs", token: "require", ctx: "string" },
+  { file: "scripts/partition-dependency-check.mjs", token: "eval", ctx: "string" },
+  { file: "scripts/partition-dependency-check.mjs", token: "Function", ctx: "string" },
 ];
 
 test("flattened loader-mention rule (D-12.8 extension): loader-vocabulary mentions outside the island/findings are LOUD unless blessed", () => {

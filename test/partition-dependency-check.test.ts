@@ -1,0 +1,179 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+
+const root = process.cwd();
+const checker = path.join(root, "scripts/partition-dependency-check.mjs");
+
+function runCheckerInFixture(files: Record<string, string>): { status: number | null; output: string } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tre-partition-dep-"));
+  try {
+    const part = path.join(dir, "src/partition");
+    const find = path.join(dir, "src/findings");
+    fs.mkdirSync(part, { recursive: true });
+    fs.mkdirSync(find, { recursive: true });
+    // Trusted modules expected by checker contract.
+    fs.writeFileSync(path.join(find, "records.ts"), "export const x = 1;\n");
+    fs.writeFileSync(path.join(find, "ulid.ts"), 'import { randomBytes } from "node:crypto";\nexport const y = typeof randomBytes;\n');
+    for (const [rel, content] of Object.entries(files)) {
+      const p = path.join(dir, rel);
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, content);
+    }
+    // Checker resolves repo root from its own path, so copy it into fixture.
+    const scriptDir = path.join(dir, "scripts");
+    fs.mkdirSync(scriptDir, { recursive: true });
+    fs.copyFileSync(checker, path.join(scriptDir, "partition-dependency-check.mjs"));
+    fs.symlinkSync(path.join(root, "node_modules"), path.join(dir, "node_modules"), "dir");
+    const r = spawnSync(process.execPath, [path.join(scriptDir, "partition-dependency-check.mjs")], { cwd: dir, encoding: "utf8" });
+    return { status: r.status, output: `${r.stdout}\n${r.stderr}` };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("partition-dependency-check: current partition sources pass", () => {
+  const r = spawnSync(process.execPath, [checker], { cwd: root, encoding: "utf8" });
+  assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
+  assert.match(r.stdout, /PASS/);
+});
+
+test("partition-dependency-check: nested disallowed runtime import fails closed", () => {
+  const r = runCheckerInFixture({
+    "src/partition/nested/bad.ts": 'import { writeFileSync } from "node:fs";\nexport const z = writeFileSync;\n',
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.output, /node:fs/);
+});
+
+test("partition-dependency-check: dynamic import and Function forms fail", () => {
+  const dyn = runCheckerInFixture({
+    "src/partition/a.ts": 'export async function f(s: string) { return import(s); }\n',
+  });
+  assert.notEqual(dyn.status, 0);
+  assert.match(dyn.output, /dynamic import/);
+  const fn = runCheckerInFixture({
+    "src/partition/a.ts": 'export function f(c: string) { return Function(c)(); }\n',
+  });
+  assert.notEqual(fn.status, 0);
+  assert.match(fn.output, /Function/);
+});
+
+test("partition-dependency-check: empty controlled root fails", () => {
+  const r = runCheckerInFixture({});
+  assert.notEqual(r.status, 0);
+  assert.match(r.output, /no .ts sources|missing/);
+});
+
+
+test("partition-dependency-check: inline type specifier still loads runtime module", () => {
+  const r = runCheckerInFixture({
+    "src/partition/a.ts": 'import { type T } from "../findings/intake.js";\nexport const x = 1;\n',
+    "src/findings/intake.ts": 'import "node:fs";\nexport type T = string;\n',
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.output, /outside partition\/trusted policy|intake/);
+});
+
+test("partition-dependency-check: default node:crypto import is not a checker crash", () => {
+  const r = runCheckerInFixture({
+    "src/partition/a.ts": 'import crypto from "node:crypto";\nexport const x = crypto;\n',
+  });
+  assert.equal(r.status, 0, r.output);
+});
+
+test("partition-dependency-check: bare getBuiltinModule reference and import-type query fail", () => {
+  const ref = runCheckerInFixture({
+    "src/partition/a.ts": 'declare const process: any;\ndeclare function take(x: unknown): void;\ntake(process.getBuiltinModule);\n',
+  });
+  assert.notEqual(ref.status, 0);
+  assert.match(ref.output, /getBuiltinModule/);
+  const ty = runCheckerInFixture({
+    "src/partition/a.ts": 'export type T = import("node:fs").Stats;\n',
+  });
+  assert.notEqual(ty.status, 0);
+  assert.match(ty.output, /import-type/);
+});
+
+test("partition-dependency-check: trusted module dynamic import fails", () => {
+  const r = runCheckerInFixture({
+    "src/partition/a.ts": 'import "../findings/ulid.js";\nexport const x = 1;\n',
+    "src/findings/ulid.ts": 'export const f = () => import("node:fs");\n',
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.output, /dynamic import/);
+});
+
+test("partition-dependency-check: extensionless NodeNext specifier fails", () => {
+  const r = runCheckerInFixture({
+    "src/partition/a.ts": 'import \"./b\";\nexport const x = 1;\n',
+    "src/partition/b.ts": 'export const y = 1;\n',
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.output, /unresolved/);
+});
+
+test("partition-dependency-check: export type is erased, not a runtime edge", () => {
+  const r = runCheckerInFixture({
+    "src/partition/a.ts": 'export type { T } from "../findings/intake.js";\n',
+    "src/findings/intake.ts": 'export type T = string;\n',
+  });
+  assert.equal(r.status, 0, r.output);
+});
+
+test("partition-dependency-check: inline type re-export still loads runtime module", () => {
+  const r = runCheckerInFixture({
+    "src/partition/a.ts": 'export { type T } from "../findings/intake.js";\n',
+    "src/findings/intake.ts": 'import "node:fs";\nexport type T = string;\n',
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.output, /outside partition\/trusted policy|intake/);
+});
+
+test("partition-dependency-check: export type star is erased", () => {
+  const r = runCheckerInFixture({
+    "src/partition/a.ts": 'export type * from "../findings/intake.js";\n',
+    "src/findings/intake.ts": 'export type T = string;\n',
+  });
+  assert.equal(r.status, 0, r.output);
+});
+
+test("partition-dependency-check: in-policy import-type query resolves", () => {
+  const r = runCheckerInFixture({
+    "src/partition/a.ts": 'export type T = import("./b.js").T;\n',
+    "src/partition/b.ts": 'export type T = string;\n',
+  });
+  assert.equal(r.status, 0, r.output);
+});
+
+test("partition-dependency-check: relative edge through symlinked ancestor fails", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tre-partition-dep-link-"));
+  try {
+    const part = path.join(dir, "src/partition");
+    const find = path.join(dir, "src/findings");
+    fs.mkdirSync(path.join(part, "nested"), { recursive: true });
+    fs.mkdirSync(find, { recursive: true });
+    fs.writeFileSync(path.join(find, "records.ts"), "export const x = 1;\n");
+    fs.writeFileSync(path.join(find, "ulid.ts"), 'import { randomBytes } from "node:crypto";\nexport const y = typeof randomBytes;\n');
+    fs.writeFileSync(path.join(part, "nested/b.ts"), "export const y = 1;\n");
+    fs.symlinkSync(path.join(part, "nested"), path.join(part, "alias"), "dir");
+    fs.writeFileSync(path.join(part, "a.ts"), 'import "../partition/alias/b.js";\nexport const x = 1;\n');
+    const scriptDir = path.join(dir, "scripts"); fs.mkdirSync(scriptDir, { recursive: true });
+    fs.copyFileSync(checker, path.join(scriptDir, "partition-dependency-check.mjs"));
+    fs.symlinkSync(path.join(root, "node_modules"), path.join(dir, "node_modules"), "dir");
+    const r = spawnSync(process.execPath, [path.join(scriptDir, "partition-dependency-check.mjs")], { cwd: dir, encoding: "utf8" });
+    assert.notEqual(r.status, 0);
+    assert.match(`${r.stdout}\n${r.stderr}`, /symlink/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("partition-dependency-check: parse failure fails", () => {
+  const r = runCheckerInFixture({
+    "src/partition/a.ts": 'export const = ;\n',
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.output, /parse diagnostic/);
+});

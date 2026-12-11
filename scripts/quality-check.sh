@@ -271,8 +271,23 @@ elif true; then
   fi
 fi
 
-if [ "$DEPS_STATUS" -ne 0 ] || [ "$SCAN_STATUS" -ne 0 ] || [ "$CC_STATUS" -ne 0 ] || [ "$NDR10_STATUS" -ne 0 ] || [ "$GR11_STATUS" -ne 0 ]; then
-  echo "quality-check: FAILED — dependency freeze, source scan, contract, and/or NDR-coverage check failed (see messages above)" >&2
+# Check 12 — partition dependency policy (structural, fail-closed).
+# Contract: .tre/delegation/partition-capability-contract.md. Missing
+# checker FAILS (never silently skips), mirroring check 11.
+DEP14_STATUS=0
+if [ ! -f "$ROOT/scripts/partition-dependency-check.mjs" ]; then
+  DEP14_STATUS=1
+  echo "quality-check: check 12 FAILED — scripts/partition-dependency-check.mjs is MISSING (hard-enforced gate cannot skip)" >&2
+elif ! node "$ROOT/scripts/partition-dependency-check.mjs" >/dev/null 2>&1; then
+  DEP14_STATUS=1
+  echo "quality-check: check 12 FAILED — partition dependency-policy violations" >&2
+  node "$ROOT/scripts/partition-dependency-check.mjs" >&2 2>&1 | head -20
+else
+  echo "quality-check: check 12 OK — partition dependency policy holds" >&2
+fi
+
+if [ "$DEPS_STATUS" -ne 0 ] || [ "$SCAN_STATUS" -ne 0 ] || [ "$CC_STATUS" -ne 0 ] || [ "$NDR10_STATUS" -ne 0 ] || [ "$GR11_STATUS" -ne 0 ] || [ "$DEP14_STATUS" -ne 0 ]; then
+  echo "quality-check: FAILED — dependency freeze, source scan, contract, NDR/GR coverage, and/or partition dependency policy failed (see messages above)" >&2
   exit 1
 fi
 exit 0

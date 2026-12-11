@@ -3095,3 +3095,22 @@ reproduced and fixed, but no read returned CLEAN — the regex-wall
 spelling space is not exhaustible by enumeration. Close-out is an
 owner call: accept the documented heuristic residual, or replace
 the wall mechanism structurally.
+
+## Step-9 structural dependency-policy hardening (2026-12-10)
+
+Option 2 executed: a fail-closed structural dependency-policy checker now
+covers the complete recursive `src/partition/` source set (NodeNext resolution,
+runtime allowlist `node:crypto`/`node:util`, trusted runtime modules
+`findings/records` and the extracted narrow `findings/ulid`), rejects named
+dynamic-loading/evaluation forms, fails on missing/empty/unparseable/
+unresolved/symlinked inputs, and is wired as mandatory quality-gate check 12.
+The ULID mint was extracted from effectful findings intake (compatibility
+re-export retained), removing the retention -> intake runtime edge. Independent
+implementation audits drove fixes for inline-type runtime edges, canonical/
+symlink containment, trusted-module dynamic loading, import-type policy,
+default imports, export-type classification and NodeNext extension handling.
+This establishes dependency-policy acceptance only: injected adapters remain
+trusted authority, ambient/reflective paths beyond the named forms are not
+covered, and artifact integrity is not certified. Runtime capability isolation
+is not claimed and remains a separate architectural question. Existing GR-o
+regex walls remain heuristic tripwires.

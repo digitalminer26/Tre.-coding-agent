@@ -37,7 +37,7 @@
  */
 import { isCanonicalNumber, isCanonicalSized, isCanonicalString } from "./screen.js";
 import { ENVELOPE_SCHEMA, isSha256Hex, isUlid } from "../findings/records.js";
-import { mintUlid } from "../findings/intake.js";
+import { mintUlid } from "../findings/ulid.js";
 import type { TaskTipArchivedRecord } from "../findings/records.js";
 import type { S5LogLike } from "./snapshot.js";
 

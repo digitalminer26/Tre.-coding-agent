@@ -1,3 +1,32 @@
+## 2026-12-10 — step-9 structural dependency-policy hardening (Phases 0–4)
+
+Owner-approved Option 2 executed in phases. A narrow dependency-policy gate
+was implemented without claiming runtime isolation:
+- Phase 0 contract frozen in delegation notes: recursive src/partition
+  discovery, NodeNext resolution, runtime bare allowlist node:crypto/node:util,
+  trusted runtime modules findings/records + findings/ulid, fail-closed
+  missing/parse/unresolved/symlink handling, named loader/eval forms rejected.
+- Phase 1: mintUlid extracted to src/findings/ulid.ts (intake re-exports it for
+  compatibility); partition retention no longer imports findings/intake at runtime.
+- Phase 2/3: scripts/partition-dependency-check.mjs (TS parser, dev tooling
+  only) + test/partition-dependency-check.test.ts (15 tests) wired as mandatory
+  quality-check check 12 (missing checker fails closed).
+- Phase 4 independent re-audits reproduced and drove fixes for inline-type
+  runtime edges, symlink/canonical containment, trusted-module dynamic loads,
+  import-type resolution, default-import crash, export-type classification,
+  bare getBuiltinModule, and extensionless specifiers. Final fresh audit:
+  original 8 plan findings reassessed — 1,2,3(within scope),4(as scope),
+  6,7(within scope),8 CLOSED; 5 residual ancestor-symlink MINOR then fixed
+  locally with a regression test (no further fresh read yet).
+**Severity reassessment (dependency-policy scope):** original BLOCKER 1 -> closed;
+MAJORs 2,6,7 and scope-resolved 3,4 -> closed/none within contract; MAJOR 5
+coverage/canonical -> MINOR residual, fixed after audit; MINOR 8 wording -> closed.
+Broader runtime capability isolation remains OPEN/not claimed: trusted adapters,
+ambient/reflective authority beyond named forms, and artifact integrity are
+explicit non-guarantees. Existing GR-o regex walls retained as tripwires.
+**NEXT:** final confirmatory read on the committed HEAD, then decide step-9
+close-out language (dependency-policy acceptance vs broader isolation still open).
+
 ## 2026-12-10 — step-9 confirmatory cycle A5 on c8c4b1a: FINDINGS (F1–F2) fixed; budget spent
 
 Fresh terra read: 2 MAJORs, both reproduced locally.

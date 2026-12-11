@@ -629,7 +629,7 @@ function blankWallPatternLiterals(code: string): string {
 export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
   {
     id: "gr-o-no-child-process-import",
-    description: "src/partition/ imports only injected adapters — no child_process (no worker spawn, no git/fs execution in audited modules)",
+    description: "source-pattern tripwire: no src/partition/ source imports child_process/worker_threads (not a runtime-isolation guarantee)",
     check: (files) => {
       const violations: string[] = [];
       for (const f of files) {
