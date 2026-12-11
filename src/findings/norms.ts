@@ -1284,6 +1284,16 @@ export function parseNormRatificationAnswer(
   open: NormRatificationRequest,
 ): NormRatificationAnswerParse {
   if (typeof text !== "string") return { status: "unparseable", detail: "answer is not text" };
+  // Duplicate-key refusal (audit H1): JSON.parse is last-wins, so a
+  // duplicated required key would be ambiguous on its face — the
+  // canonical domain refuses duplicate keys (§14.12.3). Count literal
+  // key tokens in the raw text; each required key exactly once.
+  for (const k of ["blockerId", "choice", "normId", "expectedRevision"]) {
+    const hits = text.match(new RegExp(`"${k}"\\s*:`, "g"));
+    if (hits !== null && hits.length > 1) {
+      return { status: "unparseable", detail: `answer repeats key "${k}" (duplicate keys refused)` };
+    }
+  }
   let parsed: unknown;
   try { parsed = JSON.parse(text); } catch { return { status: "unparseable", detail: "answer is not JSON (prose never parses)" }; }
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {

@@ -1425,3 +1425,19 @@ test("g2-inc5: channel raises norm-ratification blocker end-to-end (raise -> pen
   assert.ok(resolved !== null);
   assert.equal((await channel.pending()).length, 0);
 });
+
+test("g2-audit H1: duplicate-key answers refused; permuted keys parse; apply-time CAS re-check voids", async () => {
+  const { parseNormRatificationAnswer, applyNormRatificationAnswer } = await import("../src/findings/norms.js");
+  const req = { blockerId: "esc-0123456789abcdef", normId: "N-1", expectedRevision: 1, options: ["ratify", "reject", "revise"] as const };
+  const dup = `{"blockerId":"esc-x","blockerId":"${req.blockerId}","choice":"ratify","normId":"N-1","expectedRevision":1}`;
+  assert.equal(parseNormRatificationAnswer(dup, req).status, "unparseable");
+  const permuted = `{"normId":"N-1","expectedRevision":1,"choice":"reject","blockerId":"${req.blockerId}"}`;
+  assert.equal(parseNormRatificationAnswer(permuted, req).status, "ok");
+  const folded = foldNorms([created("N-1")]);
+  assert.equal(folded.ok, true);
+  if (!folded.ok) return;
+  const ok = parseNormRatificationAnswer(
+    JSON.stringify({ blockerId: req.blockerId, choice: "ratify", normId: "N-1", expectedRevision: 1 }), req);
+  const moved = { ...folded.norms.get("N-1")!, revision: 2 };
+  assert.equal(applyNormRatificationAnswer(ok, moved).status, "voided");
+});
