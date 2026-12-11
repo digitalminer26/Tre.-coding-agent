@@ -133,7 +133,10 @@ export function screenNormTransition(v: unknown): { ok: true; rec: NormTransitio
   const dispositionBy = ownData(v, "dispositionBy");
   if (dispositionBy !== "owner" && dispositionBy !== "orchestrator") fails.push("dispositionBy");
   const authority = ownData(v, "authority");
-  if (!(authority === null || nonBlankString(authority))) fails.push("authority");
+  // Single-line wire discipline: an authority carrying a newline would
+  // smuggle a second pseudo-record into any line-oriented rendering
+  // (audit B1-F1). Non-blank + no CR/LF.
+  if (!(authority === null || (nonBlankString(authority) && !authority.includes("\n") && !authority.includes("\r")))) fails.push("authority");
   const sha256 = ownData(v, "sha256");
   if (!(sha256 === null || (typeof sha256 === "string" && isSha256Hex(sha256)))) fails.push("sha256");
   const anchorTextRef = ownData(v, "anchorTextRef");
@@ -708,6 +711,12 @@ export function buildNormTransitionAct(args: {
   }
   if ((args.to === "ratified" || args.to === "rejected") && (args.authority === null || args.authority === "")) {
     throw new Error(`norm-transition act: ${args.to} requires a TTY authority string`);
+  }
+  if (args.authority !== null && (args.authority.trim() === "" || args.authority.includes("\n") || args.authority.includes("\r"))) {
+    throw new Error("norm-transition act: authority must be a non-blank single-line string");
+  }
+  if (envelope.channel.includes("\n") || envelope.channel.includes("\r")) {
+    throw new Error("norm-transition act: channel must be single-line");
   }
   if (args.to === "ratified" && (args.sha256 === null || !isSha256Hex(args.sha256))) {
     throw new Error("norm-transition act: ratified requires a sha256 digest (O-G2-1)");

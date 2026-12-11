@@ -514,3 +514,17 @@ test("g2-audit A4: stamp discipline — a route-flipping gate is a contract brea
 test("g2-audit A4: whitespace-only authority refuses at the screen", () => {
   assert.equal(screenNormTransition(transition("N-1", { authority: "   " })).ok, false);
 });
+
+test("g2-audit B1: newline authority refused at screen and builder; S5 round-trip folds", async () => {
+  assert.equal(screenNormTransition(transition("N-1", { authority: "tty:x\nEVIL" })).ok, false);
+  const { buildNormTransitionAct } = await import("../src/findings/norms.js");
+  const folded = foldNorms([created("N-1")]);
+  assert.equal(folded.ok, true);
+  if (!folded.ok) return;
+  const cur = folded.norms.get("N-1")!;
+  assert.throws(() => buildNormTransitionAct({
+    envelope: { id: mintUlid(), ts: 3, episodeId: "ep-1", channel: "tty:x\nEVIL", sessionRef: null },
+    transitionId: mintUlid(), normId: "N-1", from: "drafted", to: "ratified", expectedRevision: 1,
+    dispositionBy: "owner", authority: "tty:x", sha256: DIGEST, anchorTextRef: REF, supersedes: null, current: cur,
+  }), /single-line/);
+});
