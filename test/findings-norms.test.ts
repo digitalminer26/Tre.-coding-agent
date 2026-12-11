@@ -1608,3 +1608,31 @@ test("g2-audit W2: duplicate normId pins refuse header regeneration", async () =
   ];
   assert.throws(() => regeneratePromptHeader("body", dup), /duplicate normId/);
 });
+
+test("g2-audit W3: host gate lifecycle — fresh dispatch runs, superseded pins refuse prompt-drift", async () => {
+  const { S5Log } = await import("../src/findings/s5log.js");
+  const { makeHostPinFreshnessGate } = await import("../src/host/supervise.js");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g2w3-"));
+  try {
+    const slogPath = path.join(dir, "findings.jsonl");
+    const slog = new S5Log({ path: slogPath });
+    slog.appendUnit(() => [created("N-1"), transition("N-1")]);
+    const gate = makeHostPinFreshnessGate(slogPath);
+    assert.ok(gate !== null);
+    assert.deepEqual(gate({ normPins: [PINWIRE] } as never), { pass: true });
+    // Supersede N-1 via successor pair in the same log.
+    const D2 = sha("text v2");
+    slog.appendUnit(() => [
+      created("N-2", { supersedes: "N-1" }),
+      transition("N-2", { sha256: D2, anchorTextRef: `norms/sha256/${D2}.txt` }),
+      transition("N-1", { from: "ratified", to: "superseded", expectedRevision: 2, dispositionBy: "orchestrator", authority: null, sha256: null, anchorTextRef: null, supersedes: "N-2" }),
+    ].map((r, i) => ({ ...r, id: "01" + String(20 + i).padStart(24, "0") })));
+    assert.deepEqual(
+      gate({ normPins: [PINWIRE] } as never),
+      { pass: false, code: "prompt-drift" },
+      "superseded pins refuse at dispatch",
+    );
+    const fresh2 = [{ normId: "N-2", revision: 2, sha256: D2, doc: "docs/11", anchor: "§14.11", pinnedState: "ratified" as const }];
+    assert.deepEqual(gate({ normPins: fresh2 } as never), { pass: true });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
