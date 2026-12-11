@@ -431,6 +431,23 @@ test("g31-u7: episode binding (publish door + resolve) and 1MiB blob cap", () =>
   } finally { h.cleanup(); }
 });
 
+test("g31-sweep: boundary digest echo derives from resolved snapshot; getter-revision records refuse typed", () => {
+  const h = harness();
+  try {
+    assert.equal(pub(h, 1).status, "published");
+    const good = h.records[0]!;
+    assert.equal(resolveBoundaryPolicy(h.dir, h.records, { revision: 1, digest: good.digest }).status, "resolved");
+    assert.equal(resolveBoundaryPolicy(h.dir, h.records, { revision: 1, digest: "sha256:" + "0".repeat(64) }).status, "digest-mismatch");
+    // record whose revision is an accessor: selection must refuse typed, getter never invoked
+    let invoked = false;
+    const hostileRec: Record<string, unknown> = { ...good };
+    Object.defineProperty(hostileRec, "revision", { enumerable: true, get: () => { invoked = true; return 1; } });
+    const r = resolvePolicyAt(h.dir, [hostileRec as unknown as PolicyRevisionRecord]);
+    assert.notEqual(r.status, "resolved");
+    assert.equal(invoked, false, "revision getter never invoked");
+  } finally { h.cleanup(); }
+});
+
 test("g31-f3: store-dir symlink refuses on publish+resolve; hostile revisions array refuses typed", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g31f3-"));
   const ext = mkdtempSync(path.join(os.tmpdir(), "tre-g31f3ext-"));

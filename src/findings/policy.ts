@@ -373,7 +373,7 @@ export function publishPolicyRevision(
 }
 
 export type PolicyResolution =
-  | { status: "resolved"; revision: number; policy: ConvergencePolicy }
+  | { status: "resolved"; revision: number; policy: ConvergencePolicy; revisionDigestHex: string }
   | { status: "missing-revision"; detail: string }
   | { status: "missing-blob"; detail: string }
   | { status: "digest-mismatch"; detail: string }
@@ -406,15 +406,13 @@ export function resolveBoundaryPolicy(
   const cRev = citedSnap.revision as number; const cDig = citedSnap.digest as string;
   const byRev = resolvePolicyAt(episodeRoot, revisions, { atIndex: oAt, revision: cRev, episodeId: oEp });
   if (byRev.status !== "resolved") return byRev;
-  if (oAt !== undefined && (!Number.isSafeInteger(oAt) || oAt < 0)) {
-    return { status: "digest-mismatch", detail: `atIndex must be a non-negative safe integer, got ${String(oAt)}` };
-  }
-  const scoped = revisions.slice(0, oAt === undefined ? revisions.length : Math.min(oAt, revisions.length));
-  const rec = scoped.find((r) => r.revision === cRev);
-  if (rec === undefined) return { status: "missing-revision", detail: `no policy-revision ${cRev} in prefix` };
+  // SWEEP fix (completeness): the digest echo is checked against the
+  // RESOLVED revision's digest (validated by resolvePolicyAt from its
+  // own snapshot) — never by re-finding/re-reading the caller's live
+  // array, which a hostile container could mutate between the two.
   if (typeof cDig !== "string") return { status: "digest-mismatch", detail: "cited digest malformed (non-data/hostile)" };
   const citedHex = cDig.startsWith("sha256:") ? cDig.slice(7) : cDig;
-  const recHex = rec.digest.startsWith("sha256:") ? rec.digest.slice(7) : rec.digest;
+  const recHex = byRev.revisionDigestHex;
   if (!/^[0-9a-f]{64}$/.test(citedHex) || citedHex !== recHex) {
     return { status: "digest-mismatch", detail: "boundary policyDigest does not echo the revision record it cites" };
   }
@@ -465,6 +463,7 @@ export function resolvePolicyAt(
   // — refuse in the digest-mismatch (history-fault) form rather than
   // silently selecting first/last. Read via own-data only; a hostile
   // revision field makes the whole prefix malformed (fail closed).
+  const scopedRevs: number[] = [];
   {
     let prev = 0;
     for (const r of scoped) {
@@ -482,12 +481,15 @@ export function resolvePolicyAt(
       if (typeof rev !== "number" || !Number.isSafeInteger(rev) || rev < 1 || rev <= prev) {
         return { status: "digest-mismatch", detail: `policy-revision sequence not strictly increasing in prefix (at revision ${String(rev)}) — malformed, refused` };
       }
-      prev = rev;
+      prev = rev; scopedRevs.push(rev);
     }
   }
   let chosen: PolicyRevisionRecord | undefined;
   if (oRev !== undefined) {
-    chosen = scoped.find((r) => r.revision === oRev);
+    // Selection by the snapshot-validated revision numbers (own-data
+    // pass above) — never a live .revision read via find callback.
+    const idx = scopedRevs.indexOf(oRev);
+    chosen = idx >= 0 ? scoped[idx] : undefined;
     if (chosen === undefined) {
       return { status: "missing-revision", detail: `no policy-revision ${oRev} in prefix` };
     }
@@ -540,7 +542,7 @@ export function resolvePolicyAt(
   if (!checked.ok) {
     return { status: "digest-mismatch", detail: `blob policy invalid: ${checked.fails.join(",")}` };
   }
-  return { status: "resolved", revision: chRev, policy: checked.policy };
+  return { status: "resolved", revision: chRev, policy: checked.policy, revisionDigestHex: digestHex };
 }
 
 /* ============================ round-kind derivation ============================ */

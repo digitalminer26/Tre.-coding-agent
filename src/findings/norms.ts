@@ -23,7 +23,7 @@
  * dispatch pin FREEZING are later increments (see .tre/delegation/g2/plan.md).
  */
 import { createHash } from "node:crypto";
-import { closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, constants, fstatSync, readSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs";
 import path from "node:path";
 import { mintUlid } from "./ulid.js";
 import { canonicalValue } from "../partition/canon.js";
@@ -432,15 +432,32 @@ export function verifyNormSnapshot(episodeRoot: string, norm: NormStateView): { 
     return { ok: false, reason: `anchorTextRef ${String(norm.anchorTextRef)} != ${expectedRef}` };
   }
   const snapPath = path.join(episodeRoot, "norms", "sha256", `${norm.sha256}.txt`);
-  let bytes: Buffer;
-  try {
-    bytes = readFileSync(snapPath);
-  } catch (e) {
+  let bytes: Buffer | null;
+  try { bytes = readSnapshotNoFollow(snapPath); }
+  catch (e) {
     return { ok: false, reason: `snapshot unreadable (${(e as NodeJS.ErrnoException).code ?? "error"})` };
   }
+  if (bytes === null) return { ok: false, reason: "snapshot unreadable (ENOENT)" };
   const digest = createHash("sha256").update(bytes).digest("hex");
   if (digest !== norm.sha256) return { ok: false, reason: "snapshot-bytes-digest-mismatch" };
   return { ok: true };
+}
+
+/** SWEEP fix: snapshot-store reads are O_NOFOLLOW regular files only
+ *  (mirrors policy/receipts readRegularNoFollow) — a symlinked entry
+ *  is refused by the caller as unreadable, never followed. Returns
+ *  null on ENOENT; throws on symlink/non-regular/I/O faults. */
+function readSnapshotNoFollow(p: string): Buffer | null {
+  let fd: number;
+  try { fd = openSync(p, constants.O_RDONLY | constants.O_NOFOLLOW); }
+  catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return null; throw e; }
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile()) throw new Error(`snapshot entry is not a regular file: ${p}`);
+    const chunks: Buffer[] = []; const buf = Buffer.alloc(64 * 1024);
+    for (;;) { const n = readSync(fd, buf, 0, buf.length, null); if (n <= 0) break; chunks.push(Buffer.from(buf.subarray(0, n))); }
+    return Buffer.concat(chunks);
+  } finally { closeSync(fd); }
 }
 
 /** Publish anchored text to the content-addressed snapshot store
@@ -472,12 +489,9 @@ export function publishNormSnapshot(
   const snapPath = path.join(dir, `${digest}.txt`);
   const ref = `norms/sha256/${digest}.txt`;
   let existing: Buffer | null = null;
-  try {
-    existing = readFileSync(snapPath);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
-      return { ok: false, reason: `snapshot probe failed (${(e as NodeJS.ErrnoException).code ?? "error"})` };
-    }
+  try { existing = readSnapshotNoFollow(snapPath); }
+  catch (e) {
+    return { ok: false, reason: `snapshot probe failed (${(e as NodeJS.ErrnoException).code ?? "error"})` };
   }
   if (existing !== null) {
     if (!existing.equals(bytes)) return { ok: false, reason: "snapshot-exists-with-different-bytes" };
@@ -505,7 +519,8 @@ export function publishNormSnapshot(
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "EEXIST") {
       try { unlinkSync(tmpPath); } catch { /* best-effort */ }
-      const raced = readFileSync(snapPath);
+      const raced = readSnapshotNoFollow(snapPath);
+      if (raced === null) return { ok: false, reason: "snapshot-exists-with-different-bytes" };
       if (!raced.equals(bytes)) return { ok: false, reason: "snapshot-exists-with-different-bytes" };
       return { ok: true, sha256: digest, anchorTextRef: ref, reused: true };
     }
