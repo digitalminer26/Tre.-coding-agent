@@ -724,7 +724,7 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
           .replace(/`([^`]*)`/g, (_whole, tpl: string) => "`" + tpl.replace(/\$\{([^{}]*)\}/g, (_m: string, expr: string) => expr) + "`");
         // Spawn/merge arms (row o: no worker-spawn, no merge):
         // spawn-shaped calls and merge-shaped identifiers in code.
-        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)\s*(?:\?\.)?\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)(?:\?\.|\.)(?:call|apply)\s*\(|\.(?:exec)\s*(?:\?\.)\s*\(|\.(?:exec)(?:\?\.|\.)(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\]\s*\(|\[\s*["'`]exec["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]exec["'`]\s*\]\s*\(|\[\s*["'`]fork["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]fork["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execSync["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execFileSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execFileSync["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]spawnSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawnSync["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]execFile["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execFile["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]spawn["'`]\s*\]\s*\?\.\(|\[\s*["'`]exec["'`]\s*\]\s*\?\.\(|\[\s*["'`]merge["'`]\s*\]\s*(?:\?\.)?\s*\(|\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\.(?:spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\b[^;\n]*;[^;\n]*\b\1\s*\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(|new\s+\(\s*[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[\s*["'`]Worker["'`]\s*\])\s*\)\s*\(|new\s+[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\[\s*["'`]Worker["'`]\s*\]\s*\(/.test(code)
+        if (/(?:^|[^\w.])(?:spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)\s*(?:\?\.)?\s*\(|\.(?:fork|spawn|spawnSync|execFileSync|execFile|execSync)(?:\?\.|\.)(?:call|apply)\s*\(|\.(?:exec)\s*(?:\?\.)\s*\(|\.(?:exec)(?:\?\.|\.)(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawn["'`]\s*\]\s*\(|\[\s*["'`]exec["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]exec["'`]\s*\]\s*\(|\[\s*["'`]fork["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]fork["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execSync["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]execFileSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execFileSync["'`]\s*\]\s*(?:\?\.)?\s*\(|\[\s*["'`]spawnSync["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]spawnSync["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]execFile["'`]\s*\](?:\?\.|\.)?(?:call|apply)\s*\(|\[\s*["'`]execFile["'`]\s*\]\s*(?:\?\.)?\(\s*|\[\s*["'`]spawn["'`]\s*\]\s*\?\.\(|\[\s*["'`]exec["'`]\s*\]\s*\?\.\(|\[\s*["'`]merge["'`]\s*\]\s*(?:\?\.)?\s*\(|\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\.(?:spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\b[\s\S]{0,200}?\b\1\s*\(|new\s+(?:[A-Za-z_$][\w$]*\.)*Worker\s*\(|new\s+\(\s*[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[\s*["'`]Worker["'`]\s*\])\s*\)\s*\(|new\s+[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\[\s*["'`]Worker["'`]\s*\]\s*\(/.test(code)
           || assemblesComputedCall(code, ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"])
           || assemblesVarKeyCall(code, ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"])
           || Array.from(codeNoStrings.matchAll(/([A-Za-z_$][\w$]*)\.exec\s*\(/g)).some((mm) => {
@@ -831,8 +831,21 @@ export const NON_GOAL_WALLS: readonly NonGoalWall[] = Object.freeze([
               let bm19: RegExpExecArray | null;
               while ((bm19 = bareParam19.exec(paramText19)) !== null) {
                 if (bareParam19.lastIndex <= bm19.index) bareParam19.lastIndex = bm19.index + 1;
+                // Locate the enclosing '(' (also for ','-started
+                // matches in non-first param positions, cycle-29 F1):
+                // walk backward to an unmatched '('.
+                let openIdx19 = bm19.index;
+                if (paramText19[bm19.index] !== "(") {
+                  let bd19 = 0;
+                  for (let bi19 = bm19.index; bi19 >= 0; bi19--) {
+                    const bc19 = paramText19[bi19]!;
+                    if (bc19 === ")") bd19++;
+                    else if (bc19 === "(") { if (bd19 === 0) { openIdx19 = bi19; break; } bd19--; }
+                    else if (bc19 === ";" || bc19 === "{") break;
+                  }
+                }
                 let d19 = 0;
-                for (let qi19 = bm19.index; qi19 < paramText19.length; qi19++) {
+                for (let qi19 = openIdx19; qi19 < paramText19.length; qi19++) {
                   const qc19 = paramText19[qi19]!;
                   if (qc19 === "(") d19++;
                   else if (qc19 === ")") {

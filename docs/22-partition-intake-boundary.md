@@ -3083,3 +3083,15 @@ from reassignment revocation; join-assembled computed keys and
 extracted effect members trip; bracketed merge invocation trips.
 Pins ZM-1..ZM-3. Inventory+retention 154/154; selfcheck PASS.
 **NEXT:** confirmatory cycle A5.
+
+## Step-9 audit cycle 29 (confirmatory A5) — ZN fixes (F1–F2); second budget spent
+
+Fresh terra read on `c8c4b1a`: non-first untyped parameters shadow
+outer RegExp evidence (backward paren locate in the bare-param
+scan); extracted effect aliases invoked across lines trip. Pins
+ZN-1/ZN-2. Inventory+retention 156/156; selfcheck PASS. Two
+5-cycle budgets (10 reads) spent: every round's findings were
+reproduced and fixed, but no read returned CLEAN — the regex-wall
+spelling space is not exhaustible by enumeration. Close-out is an
+owner call: accept the documented heuristic residual, or replace
+the wall mechanism structurally.

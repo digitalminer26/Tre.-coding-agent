@@ -1,3 +1,20 @@
+## 2026-12-10 — step-9 confirmatory cycle A5 on c8c4b1a: FINDINGS (F1–F2) fixed; budget spent
+
+Fresh terra read: 2 MAJORs, both reproduced locally.
+- F1: a non-first untyped parameter (`function f(a, r)`) did not
+  shadow outer RegExp evidence — the bare-param scan now locates
+  the enclosing '(' by backward walk for ','-started matches.
+- F2: extracted spawn aliases invoked on a later line bypassed —
+  the alias arm's gap now spans newlines (bounded 200 chars,
+  backreference to the extracted name).
+Pins ZN-1/ZN-2; inventory+retention 156/156; selfcheck PASS.
+**Second 5-cycle budget spent (A1–A5).** Every cycle's findings
+reproduced + fixed locally; no CLEAN verdict landed in either
+budget. The remaining defect class is uniformly regex-wall
+spelling coverage. **NEXT:** owner judgment — close step 9 with
+the documented residual (regex walls are heuristics), or fund a
+structural (AST-based) wall replacement.
+
 ## 2026-12-10 — step-9 confirmatory cycle A4 on fb522bf: FINDINGS (F1–F3) fixed
 
 Fresh terra read: 3 MAJORs, all reproduced locally.
