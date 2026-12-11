@@ -1,0 +1,391 @@
+/**
+ * G2 increment 1 — norm fold, snapshots, projection, pin-first gate
+ * (src/findings/norms.ts; §14.11). Pins: CAS + from-state replay,
+ * authority/digest rules, supersedes chain, snapshot verify/publish,
+ * projection derivation, pin resolution + stamping through BOTH real
+ * intake paths (owner-filing adjudicateFiling + auditor admission).
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  buildNormsProjection,
+  currentNormFor,
+  foldNorms,
+  makePinGate,
+  mintNormId,
+  publishNormSnapshot,
+  resolveAgainstPins,
+  verifyNormSnapshot,
+  type NormPin,
+} from "../src/findings/norms.js";
+import { DRAFT_MAGIC, admitAuditorFinding, adjudicateFiling, spoolDraft } from "../src/findings/intake.js";
+import { mintUlid } from "../src/findings/ulid.js";
+import type { AuditFinding, OwnerAct } from "../src/findings/records.js";
+import { ENVELOPE_SCHEMA } from "../src/findings/records.js";
+
+const sha = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
+const DIGEST = sha("anchored norm text v1");
+const REF = `norms/sha256/${DIGEST}.txt`;
+
+function created(normId = "N-1", over: Record<string, unknown> = {}) {
+  return {
+    kind: "norm-created", schema: ENVELOPE_SCHEMA, id: mintUlid(), ts: 100,
+    episodeId: "ep-1", normId, doc: "docs/11", anchor: "§14.11", supersedes: null, ...over,
+  };
+}
+function transition(normId = "N-1", over: Record<string, unknown> = {}) {
+  return {
+    kind: "norm-transition", schema: ENVELOPE_SCHEMA, id: mintUlid(), ts: 200,
+    episodeId: "ep-1", normId, from: "drafted", to: "ratified", expectedRevision: 1,
+    dispositionBy: "owner", authority: "tty:/dev/ttys000/owner-cli",
+    sha256: DIGEST, anchorTextRef: REF, supersedes: null, ...over,
+  };
+}
+
+test("g2-fold: creation + ratify folds to revision 2 ratified with digest", () => {
+  const r = foldNorms([created(), transition()]);
+  assert.equal(r.ok, true);
+  if (!r.ok) return;
+  const n = r.norms.get("N-1")!;
+  assert.equal(n.state, "ratified");
+  assert.equal(n.revision, 2);
+  assert.equal(n.sha256, DIGEST);
+  assert.equal(n.anchorTextRef, REF);
+  assert.equal(n.doc, "docs/11");
+});
+
+test("g2-fold: duplicate creation, unknown norm, CAS and from-state mismatches refuse", () => {
+  assert.equal(foldNorms([created(), created()]).ok, false);
+  const unk = foldNorms([transition("N-x")] as never);
+  assert.equal(unk.ok, false);
+  if (!unk.ok) assert.equal(unk.failure.code, "unknown-norm");
+  const cas = foldNorms([created(), transition("N-1", { expectedRevision: 7 })]);
+  assert.equal(cas.ok, false);
+  if (!cas.ok) assert.equal(cas.failure.code, "cas-revision-mismatch");
+  const from = foldNorms([created(), transition("N-1", { from: "ratified" })]);
+  assert.equal(from.ok, false);
+  if (!from.ok) assert.equal(from.failure.code, "from-state-mismatch");
+});
+
+test("g2-fold: authority and digest rules fail closed", () => {
+  const noAuth = foldNorms([created(), transition("N-1", { authority: null })]);
+  assert.equal(noAuth.ok, false);
+  if (!noAuth.ok) assert.equal(noAuth.failure.code, "authority-required");
+  const orch = foldNorms([created(), transition("N-1", { dispositionBy: "orchestrator" })]);
+  assert.equal(orch.ok, false);
+  if (!orch.ok) assert.equal(orch.failure.code, "authority-required");
+  const noDigest = foldNorms([created(), transition("N-1", { sha256: null })]);
+  assert.equal(noDigest.ok, false);
+  if (!noDigest.ok) assert.equal(noDigest.failure.code, "digest-required");
+  const noRef = foldNorms([created(), transition("N-1", { anchorTextRef: null })]);
+  assert.equal(noRef.ok, false);
+  if (!noRef.ok) assert.equal(noRef.failure.code, "snapshot-ref-required");
+});
+
+test("g2-fold: rejected/superseded are terminal; ratified->drafted illegal", () => {
+  const rej = foldNorms([created(), transition("N-1", { to: "rejected", sha256: null, anchorTextRef: null }), transition("N-1", { from: "rejected", to: "ratified", expectedRevision: 2 })]);
+  assert.equal(rej.ok, false);
+  if (!rej.ok) assert.equal(rej.failure.code, "terminal-transition");
+  const back = foldNorms([created(), transition(), transition("N-1", { from: "ratified", to: "drafted", expectedRevision: 2 })]);
+  assert.equal(back.ok, false);
+  if (!back.ok) assert.equal(back.failure.code, "illegal-transition");
+});
+
+test("g2-fold: supersedes chain — unknown predecessor and cycles refuse; successor ratify keeps predecessor current until its own transition", () => {
+  const unk = foldNorms([created("N-2", { supersedes: "N-9" })]);
+  assert.equal(unk.ok, false);
+  if (!unk.ok) assert.equal(unk.failure.code, "supersedes-unknown");
+  const okFold = foldNorms([
+    created("N-1"),
+    transition("N-1"),
+    created("N-2", { supersedes: "N-1" }),
+  ]);
+  assert.equal(okFold.ok, true);
+  if (!okFold.ok) return;
+  // Predecessor stays CURRENT while successor is merely drafted.
+  const cur = currentNormFor(okFold.norms, { doc: "docs/11", anchor: "§14.11" });
+  assert.equal(cur.status, "unique");
+  if (cur.status === "unique") assert.equal(cur.norm.normId, "N-1");
+});
+
+test("g2-current: two ratified same-locant norms are ambiguous (fail closed)", () => {
+  const d2 = sha("anchored norm text v2");
+  const r = foldNorms([
+    created("N-1"),
+    transition("N-1"),
+    created("N-2"),
+    transition("N-2", { sha256: d2, anchorTextRef: `norms/sha256/${d2}.txt` }),
+  ]);
+  assert.equal(r.ok, true);
+  if (!r.ok) return;
+  const cur = currentNormFor(r.norms, { doc: "docs/11", anchor: "§14.11" });
+  assert.equal(cur.status, "ambiguous");
+});
+
+test("g2-snapshot: verify ok on matching bytes; missing/mismatched/corrupt-path refuse", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g2-snap-"));
+  try {
+    const folded = foldNorms([created(), transition()]);
+    assert.equal(folded.ok, true);
+    if (!folded.ok) return;
+    const norm = folded.norms.get("N-1")!;
+    assert.equal(verifyNormSnapshot(dir, norm).ok, false, "missing snapshot refuses");
+    mkdirSync(path.join(dir, "norms", "sha256"), { recursive: true });
+    writeFileSync(path.join(dir, "norms", "sha256", `${DIGEST}.txt`), "anchored norm text v1");
+    assert.deepEqual(verifyNormSnapshot(dir, norm), { ok: true });
+    writeFileSync(path.join(dir, "norms", "sha256", `${DIGEST}.txt`), "tampered bytes");
+    assert.equal(verifyNormSnapshot(dir, norm).ok, false, "mismatched bytes refuse");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("g2-snapshot: publish is idempotent on equal bytes, refuses divergence", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g2-pub-"));
+  try {
+    mkdirSync(path.join(dir, "norms", "sha256"), { recursive: true });
+    const first = publishNormSnapshot(dir, "anchored norm text v1");
+    assert.equal(first.ok, true);
+    if (!first.ok) return;
+    assert.equal(first.sha256, DIGEST);
+    assert.equal(first.reused, false);
+    const snap = path.join(dir, "norms", "sha256", `${DIGEST}.txt`);
+    writeFileSync(snap, "anchored norm text v1");
+    const again = publishNormSnapshot(dir, "anchored norm text v1");
+    assert.equal(again.ok, true);
+    if (again.ok) assert.equal(again.reused, true);
+    writeFileSync(snap, "divergent");
+    const diverged = publishNormSnapshot(dir, "anchored norm text v1");
+    assert.equal(diverged.ok, false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("g2-projection: derives tre-norms/1 shape from the fold, sorted ids", () => {
+  const r = foldNorms([created("N-2"), created("N-1"), transition("N-1")]);
+  assert.equal(r.ok, true);
+  if (!r.ok) return;
+  const proj = buildNormsProjection("ep-1", r.norms);
+  assert.equal(proj.schema, "tre-norms/1");
+  assert.deepEqual(Object.keys(proj.norms), ["N-1", "N-2"]);
+  assert.equal(proj.norms["N-1"]!.state, "ratified");
+  assert.equal(proj.norms["N-1"]!.revision, 2);
+  assert.equal(proj.norms["N-2"]!.state, "drafted");
+});
+
+const PIN: NormPin = {
+  normId: "N-1", revision: 2, sha256: DIGEST,
+  doc: "docs/11", anchor: "§14.11", pinnedState: "ratified",
+};
+
+test("g2-pins: resolution order — unpinned without pins/match, ambiguous on two live matches, not-ratified on drafted pin, stamp on match", () => {
+  const cited = { doc: "docs/11", anchor: "§14.11" };
+  assert.deepEqual(resolveAgainstPins(cited, null), { pass: false, code: "norm-unpinned" });
+  assert.deepEqual(resolveAgainstPins(cited, []), { pass: false, code: "norm-unpinned" });
+  assert.deepEqual(resolveAgainstPins({ doc: "x", anchor: "y" }, [PIN]), { pass: false, code: "norm-unpinned" });
+  const amb = resolveAgainstPins(cited, [PIN, { ...PIN, normId: "N-2" }]);
+  assert.deepEqual(amb, { pass: false, code: "norm-ambiguous" });
+  const drafted = resolveAgainstPins(cited, [{ ...PIN, pinnedState: "drafted" }]);
+  assert.deepEqual(drafted, { pass: false, code: "norm-not-ratified" });
+  const good = resolveAgainstPins(cited, [PIN]);
+  assert.deepEqual(good, { pass: true, stamped: { normId: "N-1", sha256: DIGEST } });
+  assert.deepEqual(resolveAgainstPins(null, null), { pass: true, stamped: null });
+  // A superseded pin does not count as live.
+  const sup = resolveAgainstPins(cited, [{ ...PIN, pinnedState: "superseded" }, { ...PIN, normId: "N-2" }]);
+  assert.deepEqual(sup, { pass: true, stamped: { normId: "N-2", sha256: DIGEST } });
+});
+
+function finding(over: Partial<AuditFinding> = {}): AuditFinding {
+  return {
+    schema: ENVELOPE_SCHEMA, id: mintUlid(), ts: 1000, episodeId: "ep-1", taskId: "t1",
+    kind: "audit-finding", cycle: 1, origin: "auditor",
+    producer: { endpoint: "e", model: "m", sessionId: "s" },
+    ownerActRef: null, originRef: { origin: "intake", receiptId: "r1" }, correctionOf: null,
+    route: "code-fix", surface: "code", severity: "major", verdictBasis: "repro",
+    claim: "defect", claimDigest: sha("artifact"), findingRef: "findings/x",
+    scopeRefs: ["src/a.ts"],
+    repro: { kind: "probe", command: "npm t", preFixObserved: "bad", postFixExpected: "good" },
+    evidenceRefs: ["ev1"], cureActRef: null,
+    affectedNorm: { doc: "docs/11", anchor: "§14.11", sha256: null },
+    ...over,
+  } as AuditFinding;
+}
+
+test("g2-gate: stamps pin digest over worker null/forged digest; refuses unpinned with code", () => {
+  const gate = makePinGate(() => [PIN]);
+  const stamped = gate(finding());
+  assert.equal(stamped.pass, true);
+  if (stamped.pass) {
+    assert.equal(stamped.finding.affectedNorm?.sha256, DIGEST, "worker null digest overwritten by pin");
+  }
+  const forged = gate(finding({ affectedNorm: { doc: "docs/11", anchor: "§14.11", sha256: sha("forged") } }));
+  assert.equal(forged.pass, true);
+  if (forged.pass) assert.equal(forged.finding.affectedNorm?.sha256, DIGEST, "worker forged digest overwritten");
+  const noPins = makePinGate(() => null)(finding());
+  assert.deepEqual(noPins, { pass: false, code: "norm-unpinned" });
+  const pure = makePinGate(() => null)(finding({ affectedNorm: null }));
+  assert.equal(pure.pass, true, "pure-code finding passes without pins");
+  const human = makePinGate(() => null)(finding({ route: "human-review" }));
+  assert.equal(human.pass, true, "gate applies to code-fix only");
+});
+
+test("g2-intake: auditor admission through the real pin gate stamps and journals", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g2-adm-"));
+  try {
+    const candidate = {
+      schema: ENVELOPE_SCHEMA, ts: 1000, episodeId: "ep-1", taskId: "t1",
+      kind: "audit-finding", cycle: 1, origin: "auditor",
+      producer: { endpoint: "e", model: "m", sessionId: "s" },
+      ownerActRef: null, originRef: { origin: "intake", receiptId: "r1" }, correctionOf: null,
+      route: "code-fix", surface: "code", severity: "major", verdictBasis: "repro",
+      claim: "defect", scopeRefs: ["src/a.ts"],
+      repro: { kind: "probe", command: "npm t", preFixObserved: "bad", postFixExpected: "good" },
+      evidenceRefs: ["ev1"], cureActRef: null,
+      affectedNorm: { doc: "docs/11", anchor: "§14.11", sha256: null },
+    } as never;
+    const input = {
+      episodeId: "ep-1", taskId: "t1", receiptId: "r1", candidate, now: 1000,
+    } as never;
+    const admitted = admitAuditorFinding(dir, input, {
+      takenIds: new Set<string>(), artifactBytes: Buffer.from("artifact prose"),
+      normGate: makePinGate(() => [PIN]), journalPath: path.join(dir, "j.jsonl"),
+    });
+    assert.equal(admitted.status, "admitted");
+    if (admitted.status === "admitted") {
+      assert.equal(admitted.finding.affectedNorm?.sha256, DIGEST, "admitted record carries the PIN digest");
+    }
+    const refused = admitAuditorFinding(dir, input, {
+      takenIds: new Set<string>(), artifactBytes: Buffer.from("artifact prose 2"),
+      normGate: makePinGate(() => null), journalPath: path.join(dir, "j.jsonl"),
+    });
+    assert.equal(refused.status, "refused-gate");
+    if (refused.status === "refused-gate") {
+      assert.equal(refused.journal.refusalCode, "norm-unpinned");
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("g2-intake: owner-filing adjudication through the pin gate stamps the applied finding", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g2-own-"));
+  try {
+    const header = {
+      route: "code-fix", surface: "code", severity: "major", verdictBasis: "repro",
+      repro: { kind: "probe", command: "npm t", preFixObserved: "bad", postFixExpected: "good" },
+      claim: "defect", evidenceRefs: ["ev1"], scopeRefs: ["src/a.ts"], cureActRef: null,
+      correctionOf: null,
+      affectedNorm: { doc: "docs/11", anchor: "§14.11", sha256: null },
+    };
+    const bytes = Buffer.from(`${DRAFT_MAGIC}\n${JSON.stringify(header)}\nfull prose`, "utf8");
+    const digest = spoolDraft(dir, bytes);
+    const payload = {
+      findingDraftRef: "drafts/live.md",
+      draftSha256: digest,
+      claim: "defect", cycle: 1, taskId: "t1", cureActRef: null,
+    };
+    const act = {
+      schema: ENVELOPE_SCHEMA, id: "01ACT0000000000000000000AA", ts: 1, episodeId: "ep-1",
+      kind: "owner-act", op: "audit-filing", payload,
+      payloadDigest: sha("unused"), channel: "tty:dev", sessionRef: null, effectRecordIds: [],
+    } as unknown as OwnerAct<"audit-filing">;
+    const res = adjudicateFiling({
+      episodeDir: dir, episodeId: "ep-1", prefix: [], prefixLines: [],
+      act, producer: { endpoint: "ep", model: "m", sessionId: "s" },
+      existingIds: new Set<string>(), now: 1000,
+      normGate: makePinGate(() => [PIN]), gateJournalPath: path.join(dir, "j.jsonl"),
+    });
+    assert.equal(res.status, "applied", JSON.stringify(res));
+    if (res.status === "applied") {
+      assert.equal(res.finding.affectedNorm?.sha256, DIGEST, "applied finding carries the PIN digest");
+    }
+    const refused = adjudicateFiling({
+      episodeDir: dir, episodeId: "ep-1", prefix: [], prefixLines: [],
+      act, producer: { endpoint: "ep", model: "m", sessionId: "s" },
+      existingIds: new Set<string>(), now: 1000,
+      normGate: makePinGate(() => null), gateJournalPath: path.join(dir, "j.jsonl"),
+    });
+    assert.equal(refused.status, "refused-gate");
+    if (refused.status === "refused-gate") {
+      assert.equal(refused.journal.refusalCode, "norm-unpinned");
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("g2-fold: hostile carriers refuse, never throw (throwing getter, proxy, non-plain)", () => {
+  const hostile: Record<string, unknown> = {};
+  Object.defineProperty(hostile, "kind", { enumerable: true, get() { throw new Error("boom"); } });
+  hostile.normId = "N-1";
+  const r = foldNorms([hostile]);
+  assert.equal(r.ok, false);
+  const proxy = new Proxy({}, { get() { throw new Error("trap"); }, getPrototypeOf() { throw new Error("trap"); } });
+  assert.equal(foldNorms([proxy]).ok, false);
+  assert.equal(foldNorms([null, 42, "x"]).ok, false);
+});
+
+test("g2-mint: mintNormId is N-ULID shaped and collision-free over a taken set", () => {
+  const taken = new Set<string>(["N-x"]);
+  const id = mintNormId(taken);
+  assert.match(id, /^N-[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
+  assert.equal(taken.has(id), false);
+});
+
+test("g2-fold: successor lifecycle — predecessor superseded pair transition folds; wrong-edge supersession refuses", () => {
+  const okFold = foldNorms([
+    created("N-1"),
+    transition("N-1"),
+    created("N-2", { supersedes: "N-1" }),
+    transition("N-2", { expectedRevision: 1 }),
+    transition("N-1", { from: "ratified", to: "superseded", expectedRevision: 2, dispositionBy: "orchestrator", authority: null, sha256: null, anchorTextRef: null, supersedes: "N-2" }),
+  ]);
+  assert.equal(okFold.ok, true, JSON.stringify(okFold));
+  if (!okFold.ok) return;
+  assert.equal(okFold.norms.get("N-1")!.state, "superseded");
+  assert.equal(okFold.norms.get("N-2")!.state, "ratified");
+  const cur = currentNormFor(okFold.norms, { doc: "docs/11", anchor: "§14.11" });
+  assert.equal(cur.status, "unique");
+  if (cur.status === "unique") assert.equal(cur.norm.normId, "N-2");
+  const wrongEdge = foldNorms([
+    created("N-1"),
+    transition("N-1"),
+    transition("N-1", { from: "ratified", to: "superseded", expectedRevision: 2, dispositionBy: "orchestrator", authority: null, sha256: null, anchorTextRef: null, supersedes: "N-9" }),
+  ]);
+  assert.equal(wrongEdge.ok, false);
+  if (!wrongEdge.ok) assert.equal(wrongEdge.failure.code, "supersedes-mismatch");
+});
+
+test("g2-act: builder mints act+transition pair with re-derivable digest; CAS/authority/digest refusals throw", async () => {
+  const { buildNormTransitionAct, normTransitionPayloadDigest } = await import("../src/findings/norms.js");
+  const folded = foldNorms([created("N-1")]);
+  assert.equal(folded.ok, true);
+  if (!folded.ok) return;
+  const current = folded.norms.get("N-1")!;
+  const tid = mintUlid();
+  const { act, transition } = buildNormTransitionAct({
+    envelope: { id: mintUlid(), ts: 300, episodeId: "ep-1", channel: "tty:/dev/ttys000", sessionRef: null },
+    transitionId: tid, normId: "N-1", from: "drafted", to: "ratified", expectedRevision: 1,
+    dispositionBy: "owner", authority: "tty:/dev/ttys000/owner-cli",
+    sha256: DIGEST, anchorTextRef: REF, supersedes: null, current,
+  });
+  assert.equal(act.kind, "owner-act");
+  assert.equal(act.op, "norm-transition");
+  assert.deepEqual(act.effectRecordIds, [tid]);
+  assert.equal(act.payloadDigest, normTransitionPayloadDigest(act.payload as never));
+  // The minted pair folds: creation + transition = ratified rev 2.
+  const refold = foldNorms([created("N-1"), { ...transition, ts: 200 }]);
+  assert.equal(refold.ok, true);
+  assert.throws(() => buildNormTransitionAct({
+    envelope: { id: mintUlid(), ts: 300, episodeId: "ep-1", channel: "tty:/dev/ttys000", sessionRef: null },
+    transitionId: tid, normId: "N-1", from: "ratified", to: "ratified", expectedRevision: 1,
+    dispositionBy: "owner", authority: "tty:x", sha256: DIGEST, anchorTextRef: REF, supersedes: null, current,
+  }), /CAS pre-check/);
+  assert.throws(() => buildNormTransitionAct({
+    envelope: { id: mintUlid(), ts: 300, episodeId: "ep-1", channel: "tty:/dev/ttys000", sessionRef: null },
+    transitionId: tid, normId: "N-1", from: "drafted", to: "ratified", expectedRevision: 1,
+    dispositionBy: "orchestrator", authority: null, sha256: DIGEST, anchorTextRef: REF, supersedes: null, current,
+  }), /owner act/);
+  assert.throws(() => buildNormTransitionAct({
+    envelope: { id: mintUlid(), ts: 300, episodeId: "ep-1", channel: "tty:/dev/ttys000", sessionRef: null },
+    transitionId: tid, normId: "N-1", from: "drafted", to: "ratified", expectedRevision: 1,
+    dispositionBy: "owner", authority: "tty:x", sha256: null, anchorTextRef: REF, supersedes: null, current,
+  }), /sha256/);
+});

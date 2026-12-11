@@ -468,7 +468,11 @@ test("kind table: 12 in-scope kinds, runtime membership, closed-set helper", () 
   // scope-escape-waiver, task-tip-archived, audit-filing-deferral-
   // refusal — provenance rows in the same commit (see the
   // PROVENANCE block); the count pin moves 12 -> 21.
-  assert.equal(RECORD_KIND_CLOSED_SET.length, 21);
+  // G2 increment 1 (§14.11.2): + norm-created, norm-transition.
+  assert.equal(RECORD_KIND_CLOSED_SET.length, 23);
+  for (const g2 of ["norm-created", "norm-transition"]) {
+    assert.equal(isRecordKind(g2), true, `G2 kind ${g2} registered`);
+  }
   for (const g5 of [
     "partition",
     "dispatch-authorization",

@@ -1118,7 +1118,10 @@ export type FilingAdjudication =
  * §14.15 order honored). `pass` admits; `fail(code)` refuses with the
  * gate's own code; THROWING is fail-closed: a refusal with the error
  * journaled. */
-export type NormGate = (record: AuditFinding) => { pass: true } | { pass: false; code: string };
+export type NormGateResult =
+  | { pass: true; finding?: AuditFinding }
+  | { pass: false; code: string };
+export type NormGate = (record: AuditFinding) => NormGateResult;
 
 /** S5 decision-log record for a gate refusal (§14.10.1 M9 fold: G2
  * is an intake gate; refusals are S5 DECISION records, never
@@ -1547,7 +1550,9 @@ export function __journalFenceProbe(journalPath: string): { heartbeat: () => voi
 /** Run the gate over a candidate record and journal a refusal
  * (shared by BOTH admission paths — owner-filing and auditor —
  * MAJOR-7: the gate sits on every applicable code-fix admission).
- * Returns null on PASS. Journal write is durable BEFORE the ack
+ * Returns { finding } on PASS — the gate's stamped record when it
+ * supplies one (G2 pin stamping, O-G2-5), else the input verbatim —
+ * or { journal } on refusal. Journal write is durable BEFORE the ack
  * returns (journal-then-ack) with directory-entry durability
  * (MAJOR-9). */
 function gateOrJournal(
@@ -1556,8 +1561,8 @@ function gateOrJournal(
   journalPath: string,
   ids: { takenIds: ReadonlySet<string>; extraTaken?: string[] },
   meta: { ts: number; episodeId: string; taskId: string | null },
-): NormGateRefusalJournalEntry | null {
-  let gateResult: { pass: true } | { pass: false; code: string };
+): { finding: AuditFinding } | { journal: NormGateRefusalJournalEntry } {
+  let gateResult: NormGateResult;
   let gateError: string | null = null;
   try {
     gateResult = normGate(finding);
@@ -1571,7 +1576,7 @@ function gateOrJournal(
     gateError = describeIoError(e);
     gateResult = { pass: false, code: "gate-error" }; // fail-closed
   }
-  if (gateResult.pass) return null;
+  if (gateResult.pass) return { finding: gateResult.finding ?? finding };
   const line = JSON.stringify(finding);
   const taken = new Set(ids.takenIds);
   for (const x of ids.extraTaken ?? []) taken.add(x);
@@ -1662,7 +1667,7 @@ function gateOrJournal(
     );
   }
   syncPathChain(dirPath); // MAJOR-9 + g7-F2: full chain, not dir + one parent
-  return journal;
+  return { journal };
 }
 
 /**
@@ -2112,10 +2117,18 @@ export function adjudicateFiling(input: FilingAdjudicationInput): FilingAdjudica
   // artifact written above stays UNREFERENCED; a corrected resubmis-
   // sion is a NEW act next cycle).
   if (finding.route === "code-fix") {
-    const journal = gateOrJournal(finding, input.normGate, input.gateJournalPath,
+    const gated = gateOrJournal(finding, input.normGate, input.gateJournalPath,
       { takenIds: existingIds, extraTaken: [id] },
       { ts: now, episodeId, taskId: payload.taskId });
-    if (journal !== null) return { status: "refused-gate", journal };
+    if ("journal" in gated) return { status: "refused-gate", journal: gated.journal };
+    // G2 pin stamping (O-G2-5): the admitted record is the gate's
+    // stamped finding — the sole path by which a digest reaches the
+    // durable record; a gate returning a DIFFERENT id/kind is a
+    // contract breach, refused loud (never silently admitted).
+    if (gated.finding.id !== finding.id || gated.finding.kind !== finding.kind) {
+      throw new Error("norm gate returned a finding with a different identity — gate contract breach");
+    }
+    return { status: "applied", finding: gated.finding, artifactPath };
   }
   return { status: "applied", finding, artifactPath };
 }
@@ -2291,7 +2304,8 @@ export function auditorEnvelopeFails(
  * artifact bounds (g1s3-c2), claimDigest + artifact over the
  * finding's cited bytes, then the gate — ONLY for `route:"code-fix"`
  * records (G2 gates intake, never re-routes, so only code-fix records
- * can fail it; the gate result NEVER mutates the record). A refused
+ * can fail it; the gate MAY stamp norm identity/digest onto the admitted
+ * record — §14.11.4 O-G2-5 — and never changes route or identity). A refused
  * line: journaled, never an `audit-finding`; a corrected resubmission
  * is a NEW record next cycle.
  */
@@ -2442,10 +2456,17 @@ export function admitAuditorFinding(
   };
 
   if (finding.route === "code-fix") {
-    const journal = gateOrJournal(finding, opts.normGate, opts.journalPath,
+    const gated = gateOrJournal(finding, opts.normGate, opts.journalPath,
       { takenIds: opts.takenIds, extraTaken: [id] },
       { ts: input.now, episodeId: input.episodeId, taskId: input.taskId });
-    if (journal !== null) {
+    if (!("journal" in gated)) {
+      if (gated.finding.id !== finding.id || gated.finding.kind !== finding.kind) {
+        throw new Error("norm gate returned a finding with a different identity — gate contract breach");
+      }
+      return { status: "admitted", finding: gated.finding, artifactPath };
+    }
+    const journal = gated.journal;
+    if (true) {
       // The refused record NEVER becomes an `audit-finding`: the
       // artifact written above is UNREFERENCED by any record and the
       // caller receives NO finding — only the journal entry.

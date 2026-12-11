@@ -188,6 +188,66 @@ export interface AffectedNorm {
   sha256?: string | null;
 }
 
+/* ================= §14.11 G2 norm state — wire shapes ==================== */
+
+/** Norm lifecycle states (closed, §14.11.1). Initial state is
+ * `drafted`; there is no `ratified -> drafted` edge. */
+export const NORM_STATES = Object.freeze([
+  "drafted",
+  "ratified",
+  "rejected",
+  "superseded",
+] as const);
+export type NormState = (typeof NORM_STATES)[number];
+
+export function isNormState(v: unknown): v is NormState {
+  return typeof v === "string" && (NORM_STATES as readonly string[]).includes(v);
+}
+
+/** `norm-created` record (§14.11.2): the ONLY place doc/anchor live,
+ * so resolution and replay never depend on norms.json. Initial
+ * revision is 1 (positive integer, incremented on every transition,
+ * §14.11.1); the first transition therefore carries
+ * expectedRevision 1. `supersedes` is REQUIRED non-null for a
+ * successor norm (the predecessor normId it supersedes). */
+export interface NormCreatedRecord extends Envelope {
+  kind: "norm-created";
+  normId: string;
+  doc: string;
+  anchor: string;
+  supersedes: string | null;
+}
+
+/** `norm-transition` record (§14.11.2): from-state recorded (O-G2-2),
+ * CAS on expectedRevision, digest + content-addressed snapshot ref
+ * REQUIRED for ratified (O-G2-1/O-G2-4), authority REQUIRED for
+ * ratified/rejected, supersedes REQUIRED non-null for superseded. */
+export interface NormTransitionRecord extends Envelope {
+  kind: "norm-transition";
+  normId: string;
+  from: NormState;
+  to: NormState;
+  expectedRevision: number;
+  dispositionBy: "owner" | "orchestrator";
+  authority: string | null;
+  sha256: string | null;
+  anchorTextRef: string | null;
+  supersedes: string | null;
+}
+
+/** `norm-transition` OWNER-ACT payload (§14.10.3 closed per-op
+ * payload; exactly reconstructible from the §14.11.2 transition
+ * record — v9 c7-B1). */
+export interface NormTransitionPayload {
+  normId: string;
+  from: NormState;
+  to: NormState;
+  expectedRevision: number;
+  sha256: string | null;
+  anchorTextRef: string | null;
+  supersedes: string | null;
+}
+
 /** producer trio (v5: names whichever session produced the finding;
  * nullable for owner audits performed outside tre.). */
 export interface Producer {
@@ -725,6 +785,7 @@ export interface LineageEdgeRetirePayload {
 /** Map a G1-scope op name to its closed payload type (type-level
  * closed set — an op outside the map belongs to another contract). */
 export interface OwnerActPayloadMap {
+  "norm-transition": NormTransitionPayload;
   "finding-disposition": FindingDispositionPayload;
   "audit-filing": AuditFilingPayload;
   "finding-hold": FindingHoldPayload;
@@ -1718,6 +1779,24 @@ registerCondition({
   ref: "NDR-q inventory cycle row (v35) / NDR-n step 4 / §14.10.3 `lineage-edge-retire`",
 });
 registerCondition({
+  code: "norm-unpinned",
+  text: "code-fix finding cites a norm with no matching dispatch pin — refused at intake (O-G2-6 pin-first resolution; never resolved against head state)",
+  faultClass: "O",
+  ref: "§14.11.4 / O-G2-6",
+});
+registerCondition({
+  code: "norm-ambiguous",
+  text: "code-fix finding locant matches more than one non-superseded pinned norm — refused at intake, identity never guessed (§14.11.2 current-norm selection)",
+  faultClass: "O",
+  ref: "§14.11.2 / §14.11.4",
+});
+registerCondition({
+  code: "norm-not-ratified",
+  text: "code-fix finding's pinned norm is not ratified in the pin snapshot — refused at intake; supervisor files its own human-review carrying the original findingRef (§14.11.4)",
+  faultClass: "O",
+  ref: "§14.11.4",
+});
+registerCondition({
   code: "readjudication-owed",
   text: "intake-refusal fault withdrawn with no re-adjudication outcome record yet — named durable state, drain-progressing until the outcome lands (per NDR-l/NDR-i/NDR-k)",
   faultClass: "B",
@@ -2105,6 +2184,9 @@ export function derivedFindingIdFor(refusalId: string): string {
  *   audit-filing-deferral-refusal     mapping C4-F1 ninth kind; §14.14.5
  *                                     lineage (docs/11:11114–11118) + the
  *                                     §14.12.4 class table (docs/11:8432–8436)
+ * --- G2 additions (increment 1; §14.11.2):
+ *   norm-created                      §14.11.2 creation record (docs/11:6364)
+ *   norm-transition                   §14.11.2 transition record (docs/11:6383)
  */
 export const RECORD_KIND_CLOSED_SET = Object.freeze([
   "audit-finding",
@@ -2128,6 +2210,8 @@ export const RECORD_KIND_CLOSED_SET = Object.freeze([
   "scope-escape-waiver",
   "task-tip-archived",
   "audit-filing-deferral-refusal",
+  "norm-created",
+  "norm-transition",
 ] as const);
 export type RecordKind = (typeof RECORD_KIND_CLOSED_SET)[number];
 
@@ -2155,6 +2239,8 @@ export interface KindTable {
   "scope-escape-waiver": ScopeEscapeWaiverRecord;
   "task-tip-archived": TaskTipArchivedRecord;
   "audit-filing-deferral-refusal": AuditFilingDeferralRefusal;
+  "norm-created": NormCreatedRecord;
+  "norm-transition": NormTransitionRecord;
 }
 
 /** Any IN-SCOPE finding record (discriminated union over the kind

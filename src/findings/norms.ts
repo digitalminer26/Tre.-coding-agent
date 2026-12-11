@@ -1,0 +1,651 @@
+/**
+ * G2 increment 1 — norm fold, snapshot verification, projection, and the
+ * pin-first intake gate (§14.11, ratified O-G2-1…7).
+ *
+ * This module is BEHAVIOR over the wire shapes in records.ts:
+ *   - `foldNorms` replays norm-created/norm-transition records into the
+ *     derived norm state (CAS + from-state + authority rules), refusing
+ *     (never silently dropping) malformed histories fail-closed;
+ *   - `verifyRatifiedSnapshots` checks every ratified norm's
+ *     content-addressed snapshot BEFORE its digest is trusted (O-G2-7):
+ *     missing/mismatched => the norm is treated as NOT ratified;
+ *   - `buildNormsProjection` derives the norms.json shape from the fold
+ *     (never the reverse — the file is a rebuildable projection, §14.11.1);
+ *   - `makePinGate` builds a real NormGate: pin-FIRST resolution against
+ *     an injected dispatch pin set (locants never resolve against head
+ *     state at intake), supervisor stamping of {normId, sha256}.
+ *
+ * Hostile-carrier discipline mirrors intake.ts (PTA-1 / docs/22): records
+ * arriving here are JSON.parse output or in-process plain objects, but
+ * every field read on an untrusted record is descriptor-guarded — a
+ * throwing getter or revoked proxy refuses the record, never propagates.
+ * This module performs NO writes to the S5 log; snapshot publication and
+ * dispatch pin FREEZING are later increments (see .tre/delegation/g2/plan.md).
+ */
+import { createHash } from "node:crypto";
+import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs";
+import path from "node:path";
+import { mintUlid } from "./ulid.js";
+import {
+  isNormState,
+  isSha256Hex,
+  type AuditFinding,
+  type NormCreatedRecord,
+  type NormState,
+  type NormTransitionRecord,
+} from "./records.js";
+
+/* ============================ record screens ============================ */
+
+/** Own-data field read that never invokes accessors. Returns undefined
+ * when the field is absent, inherited, accessor-backed, or unreadable —
+ * every caller treats undefined as a shape refusal (fail closed). */
+function ownData(obj: object, key: string): unknown {
+  try {
+    const d = Object.getOwnPropertyDescriptor(obj, key);
+    if (d === undefined || !("value" in d)) return undefined;
+    return d.value;
+  } catch {
+    return undefined;
+  }
+}
+
+function isPlainRecordInput(v: unknown): v is Record<string, unknown> {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
+  try {
+    const proto = Object.getPrototypeOf(v);
+    return proto === Object.prototype || proto === null;
+  } catch {
+    return false;
+  }
+}
+
+const NORM_ID_RE = /^[^\s]{1,128}$/;
+
+function isNormId(v: unknown): v is string {
+  return typeof v === "string" && v !== "" && NORM_ID_RE.test(v);
+}
+
+/** Screen one candidate norm-created record. Returns the typed record or
+ * the list of failing fields. Envelope fields (schema/id/ts/episodeId)
+ * are the caller's transport concern — the fold additionally requires
+ * schema/id/episodeId binding when present on the record. */
+export function screenNormCreated(v: unknown): { ok: true; rec: NormCreatedRecord } | { ok: false; fails: string[] } {
+  const fails: string[] = [];
+  if (!isPlainRecordInput(v)) return { ok: false, fails: ["record-shape"] };
+  if (ownData(v, "kind") !== "norm-created") fails.push("kind");
+  const normId = ownData(v, "normId");
+  if (!isNormId(normId)) fails.push("normId");
+  const doc = ownData(v, "doc");
+  if (typeof doc !== "string" || doc === "") fails.push("doc");
+  const anchor = ownData(v, "anchor");
+  if (typeof anchor !== "string" || anchor === "") fails.push("anchor");
+  const supersedes = ownData(v, "supersedes");
+  if (!(supersedes === null || isNormId(supersedes))) fails.push("supersedes");
+  if (fails.length > 0) return { ok: false, fails };
+  return {
+    ok: true,
+    rec: v as unknown as NormCreatedRecord,
+  };
+}
+
+/** Screen one candidate norm-transition record. */
+export function screenNormTransition(v: unknown): { ok: true; rec: NormTransitionRecord } | { ok: false; fails: string[] } {
+  const fails: string[] = [];
+  if (!isPlainRecordInput(v)) return { ok: false, fails: ["record-shape"] };
+  if (ownData(v, "kind") !== "norm-transition") fails.push("kind");
+  const normId = ownData(v, "normId");
+  if (!isNormId(normId)) fails.push("normId");
+  const from = ownData(v, "from");
+  if (!isNormState(from)) fails.push("from");
+  const to = ownData(v, "to");
+  if (!isNormState(to)) fails.push("to");
+  const expectedRevision = ownData(v, "expectedRevision");
+  if (typeof expectedRevision !== "number" || !Number.isSafeInteger(expectedRevision) || expectedRevision < 1) {
+    fails.push("expectedRevision");
+  }
+  const dispositionBy = ownData(v, "dispositionBy");
+  if (dispositionBy !== "owner" && dispositionBy !== "orchestrator") fails.push("dispositionBy");
+  const authority = ownData(v, "authority");
+  if (!(authority === null || (typeof authority === "string" && authority !== ""))) fails.push("authority");
+  const sha256 = ownData(v, "sha256");
+  if (!(sha256 === null || (typeof sha256 === "string" && isSha256Hex(sha256)))) fails.push("sha256");
+  const anchorTextRef = ownData(v, "anchorTextRef");
+  if (!(anchorTextRef === null || (typeof anchorTextRef === "string" && anchorTextRef !== ""))) fails.push("anchorTextRef");
+  const supersedes = ownData(v, "supersedes");
+  if (!(supersedes === null || isNormId(supersedes))) fails.push("supersedes");
+  if (fails.length > 0) return { ok: false, fails };
+  return { ok: true, rec: v as unknown as NormTransitionRecord };
+}
+
+/* ============================ the fold ============================ */
+
+export interface NormStateView {
+  readonly normId: string;
+  readonly doc: string;
+  readonly anchor: string;
+  readonly state: NormState;
+  /** Positive integer; creation is revision 1, incremented on every
+   * accepted transition (§14.11.1). */
+  readonly revision: number;
+  /** Ratified digest (64-hex) once ratified; null otherwise. */
+  readonly sha256: string | null;
+  /** Content-addressed snapshot ref of the ratification, if any. */
+  readonly anchorTextRef: string | null;
+  /** Authority recorded at the last transition (ratified/rejected). */
+  readonly authority: string | null;
+  /** ratifiedAt (advisory ts of the ratifying transition), else null. */
+  readonly ratifiedAt: number | null;
+  /** The creation record's supersedes edge (null for a root norm). */
+  readonly supersedes: string | null;
+}
+
+export type NormFoldErrorCode =
+  | "record-unscreenable"
+  | "duplicate-norm"
+  | "unknown-norm"
+  | "cas-revision-mismatch"
+  | "from-state-mismatch"
+  | "terminal-transition"
+  | "illegal-transition"
+  | "authority-required"
+  | "authority-forbidden"
+  | "digest-required"
+  | "snapshot-ref-required"
+  | "supersedes-required"
+  | "supersedes-mismatch"
+  | "supersedes-cycle"
+  | "supersedes-unknown"
+  | "episode-mismatch";
+
+export interface NormFoldFailure {
+  readonly index: number;
+  readonly code: NormFoldErrorCode;
+  readonly detail: string;
+}
+
+const LEGAL_EDGES: Readonly<Record<string, ReadonlySet<string>>> = {
+  drafted: new Set(["ratified", "rejected", "superseded"]),
+  ratified: new Set(["superseded"]),
+  rejected: new Set<string>(),
+  superseded: new Set<string>(),
+};
+
+function reachesNorm(start: string, target: string, edges: ReadonlyMap<string, string | null>): boolean {
+  let cur: string | null = start;
+  const seen = new Set<string>();
+  while (cur !== null) {
+    if (cur === target) return true;
+    if (seen.has(cur)) return false;
+    seen.add(cur);
+    cur = edges.get(cur) ?? null;
+  }
+  return false;
+}
+
+/**
+ * Replay norm records (in log order) into derived norm state.
+ * Fail-closed: the FIRST malformed/illegal record refuses the whole
+ * fold with its index + code — a partially folded history is never
+ * returned as if valid. Episode binding: when `episodeId` is given,
+ * records naming a different episode refuse `episode-mismatch`.
+ *
+ * Authority rules (§14.11.2): ratified/rejected require
+ * dispositionBy "owner" AND a non-empty authority; the orchestrator
+ * may only mark superseded (drafted -> superseded) and propose
+ * creations. Digest + snapshot ref are REQUIRED for ratified
+ * (O-G2-1/O-G2-4); supersedes is REQUIRED non-null for superseded.
+ */
+export function foldNorms(
+  records: readonly unknown[],
+  opts: { episodeId?: string } = {},
+): { ok: true; norms: ReadonlyMap<string, NormStateView> } | { ok: false; failure: NormFoldFailure } {
+  const fail = (index: number, code: NormFoldErrorCode, detail: string) =>
+    ({ ok: false as const, failure: { index, code, detail } });
+
+  interface MutableNorm {
+    doc: string; anchor: string; state: NormState; revision: number;
+    sha256: string | null; anchorTextRef: string | null;
+    authority: string | null; ratifiedAt: number | null; supersedes: string | null;
+  }
+  const norms = new Map<string, MutableNorm>();
+  const supersedesEdges = new Map<string, string | null>();
+
+  for (let i = 0; i < records.length; i++) {
+    const raw = records[i];
+    if (!isPlainRecordInput(raw)) return fail(i, "record-unscreenable", "record is not a plain object");
+    const kind = ownData(raw, "kind");
+    if (opts.episodeId !== undefined) {
+      const ep = ownData(raw, "episodeId");
+      if (ep !== undefined && ep !== opts.episodeId) {
+        return fail(i, "episode-mismatch", `record episode ${String(ep)} != ${opts.episodeId}`);
+      }
+    }
+    if (kind === "norm-created") {
+      const screened = screenNormCreated(raw);
+      if (!screened.ok) return fail(i, "record-unscreenable", `norm-created fails screen: ${screened.fails.join(",")}`);
+      const rec = screened.rec;
+      if (norms.has(rec.normId)) return fail(i, "duplicate-norm", `norm ${rec.normId} created twice`);
+      if (rec.supersedes !== null) {
+        if (!norms.has(rec.supersedes)) {
+          return fail(i, "supersedes-unknown", `supersedes names unknown norm ${rec.supersedes}`);
+        }
+        // Cycle check: adding normId -> supersedes must not create a loop.
+        if (reachesNorm(rec.supersedes, rec.normId, supersedesEdges)) {
+          return fail(i, "supersedes-cycle", `supersedes edge ${rec.normId} -> ${rec.supersedes} closes a cycle`);
+        }
+      }
+      norms.set(rec.normId, {
+        doc: rec.doc, anchor: rec.anchor, state: "drafted", revision: 1,
+        sha256: null, anchorTextRef: null, authority: null, ratifiedAt: null,
+        supersedes: rec.supersedes,
+      });
+      supersedesEdges.set(rec.normId, rec.supersedes);
+      continue;
+    }
+    if (kind === "norm-transition") {
+      const screened = screenNormTransition(raw);
+      if (!screened.ok) return fail(i, "record-unscreenable", `norm-transition fails screen: ${screened.fails.join(",")}`);
+      const rec = screened.rec;
+      const cur = norms.get(rec.normId);
+      if (cur === undefined) return fail(i, "unknown-norm", `transition names unknown norm ${rec.normId}`);
+      if (cur.state === "rejected" || cur.state === "superseded") {
+        return fail(i, "terminal-transition", `norm ${rec.normId} is ${cur.state} (terminal)`);
+      }
+      if (rec.expectedRevision !== cur.revision) {
+        return fail(i, "cas-revision-mismatch", `expectedRevision ${rec.expectedRevision} != current ${cur.revision}`);
+      }
+      if (rec.from !== cur.state) {
+        return fail(i, "from-state-mismatch", `from ${rec.from} != derived state ${cur.state}`);
+      }
+      if (!LEGAL_EDGES[cur.state]?.has(rec.to)) {
+        return fail(i, "illegal-transition", `${cur.state} -> ${rec.to} is not a legal edge`);
+      }
+      if (rec.to === "ratified" || rec.to === "rejected") {
+        if (rec.dispositionBy !== "owner" || rec.authority === null || rec.authority === "") {
+          return fail(i, "authority-required", `${rec.to} requires dispositionBy owner + non-empty authority`);
+        }
+      }
+      if (rec.to === "superseded" && rec.dispositionBy === "owner" && rec.authority !== null) {
+        // Owner-marked supersession is permitted (authority recorded);
+        // orchestrator-marked carries no authority requirement.
+      }
+      if (rec.to === "ratified") {
+        if (rec.sha256 === null) return fail(i, "digest-required", "ratified requires sha256 (O-G2-1)");
+        if (rec.anchorTextRef === null) return fail(i, "snapshot-ref-required", "ratified requires anchorTextRef (O-G2-4)");
+      }
+      if (rec.to === "superseded") {
+        if (rec.supersedes === null) return fail(i, "supersedes-required", "superseded requires supersedes non-null");
+        // The transition names the SUCCESSOR causing this supersession
+        // (§14.11.2 successor lifecycle: the paired transition on the
+        // predecessor). It must name a known, distinct norm. When this
+        // norm was itself created as a successor, creation edge and
+        // transition edge are different directions and both stand.
+        if (rec.supersedes === rec.normId || !norms.has(rec.supersedes)) {
+          return fail(i, "supersedes-mismatch", `supersedes ${rec.supersedes} does not name a known distinct successor`);
+        }
+      }
+      cur.state = rec.to;
+      cur.revision += 1;
+      if (rec.authority !== null) cur.authority = rec.authority;
+      if (rec.to === "ratified") {
+        cur.sha256 = rec.sha256;
+        cur.anchorTextRef = rec.anchorTextRef;
+        const ts = ownData(raw, "ts");
+        cur.ratifiedAt = typeof ts === "number" && Number.isFinite(ts) ? ts : null;
+      }
+      continue;
+    }
+    return fail(i, "record-unscreenable", `unknown norm record kind ${String(kind)}`);
+  }
+
+  const views = new Map<string, NormStateView>();
+  for (const [normId, n] of norms) {
+    views.set(normId, Object.freeze({
+      normId, doc: n.doc, anchor: n.anchor, state: n.state, revision: n.revision,
+      sha256: n.sha256, anchorTextRef: n.anchorTextRef, authority: n.authority,
+      ratifiedAt: n.ratifiedAt, supersedes: n.supersedes,
+    }));
+  }
+  return { ok: true, norms: views };
+}
+
+/** The unique current (non-superseded) ratified norm for a locant, or
+ * the ambiguity/absence verdict (§14.11.2 current-norm selection). */
+export function currentNormFor(
+  norms: ReadonlyMap<string, NormStateView>,
+  locant: { doc: string; anchor: string },
+): { status: "unique"; norm: NormStateView } | { status: "none" } | { status: "ambiguous"; normIds: string[] } {
+  const matches = [...norms.values()].filter(
+    (n) => n.state === "ratified" && n.doc === locant.doc && n.anchor === locant.anchor,
+  );
+  if (matches.length === 0) return { status: "none" };
+  if (matches.length === 1) return { status: "unique", norm: matches[0] as NormStateView };
+  return { status: "ambiguous", normIds: matches.map((m) => m.normId).sort() };
+}
+
+/* ============================ snapshots ============================ */
+
+/** Verify one ratified norm's content-addressed snapshot under
+ * `<episodeRoot>`. The ref must be exactly `norms/sha256/<digest>.txt`
+ * (digest = the recorded sha256) and the file bytes must hash to it.
+ * Any deviation refuses (O-G2-7: treated as NOT ratified, needs-owner). */
+export function verifyNormSnapshot(episodeRoot: string, norm: NormStateView): { ok: true } | { ok: false; reason: string } {
+  if (norm.state !== "ratified") return { ok: false, reason: "not-ratified" };
+  if (norm.sha256 === null) return { ok: false, reason: "missing-digest" };
+  const expectedRef = `norms/sha256/${norm.sha256}.txt`;
+  if (norm.anchorTextRef !== expectedRef) {
+    return { ok: false, reason: `anchorTextRef ${String(norm.anchorTextRef)} != ${expectedRef}` };
+  }
+  const snapPath = path.join(episodeRoot, "norms", "sha256", `${norm.sha256}.txt`);
+  let bytes: Buffer;
+  try {
+    bytes = readFileSync(snapPath);
+  } catch (e) {
+    return { ok: false, reason: `snapshot unreadable (${(e as NodeJS.ErrnoException).code ?? "error"})` };
+  }
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  if (digest !== norm.sha256) return { ok: false, reason: "snapshot-bytes-digest-mismatch" };
+  return { ok: true };
+}
+
+/** Publish anchored text to the content-addressed snapshot store
+ * (§14.11.3 step 1): exclusive-create publication (tmp + link +
+ * rename — never overwrite), fsync(file) + fsync(dir). If the digest
+ * path already exists, its bytes are verified FIRST: equal =>
+ * idempotent reuse; mismatch => corruption refusal, never replaced.
+ * Returns the digest + ref. Throws on I/O faults (fail-stop: a
+ * snapshot whose durability is unproven must never be acked). */
+export function publishNormSnapshot(
+  episodeRoot: string,
+  anchoredText: string,
+): { ok: true; sha256: string; anchorTextRef: string; reused: boolean } | { ok: false; reason: string } {
+  const bytes = Buffer.from(anchoredText, "utf8");
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  const dir = path.join(episodeRoot, "norms", "sha256");
+  const snapPath = path.join(dir, `${digest}.txt`);
+  const ref = `norms/sha256/${digest}.txt`;
+  let existing: Buffer | null = null;
+  try {
+    existing = readFileSync(snapPath);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+      return { ok: false, reason: `snapshot probe failed (${(e as NodeJS.ErrnoException).code ?? "error"})` };
+    }
+  }
+  if (existing !== null) {
+    if (!existing.equals(bytes)) return { ok: false, reason: "snapshot-exists-with-different-bytes" };
+    return { ok: true, sha256: digest, anchorTextRef: ref, reused: true };
+  }
+  mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(dir, `.publish-${digest}-${process.pid}.tmp`);
+  let fd = -1;
+  try {
+    fd = openSync(tmpPath, "wx");
+    let off = 0;
+    while (off < bytes.length) {
+      const n = writeSync(fd, bytes, off, bytes.length - off);
+      if (n <= 0) throw new Error("snapshot tmp write made zero progress");
+      off += n;
+    }
+    fsyncSync(fd);
+  } finally {
+    if (fd >= 0) closeSync(fd);
+  }
+  // Exclusive publication: link() fails EEXIST if a racer published
+  // first; then verify-bytes decides reuse vs corruption.
+  try {
+    linkSync(tmpPath, snapPath);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EEXIST") {
+      try { unlinkSync(tmpPath); } catch { /* best-effort */ }
+      const raced = readFileSync(snapPath);
+      if (!raced.equals(bytes)) return { ok: false, reason: "snapshot-exists-with-different-bytes" };
+      return { ok: true, sha256: digest, anchorTextRef: ref, reused: true };
+    }
+    throw e;
+  }
+  try { unlinkSync(tmpPath); } catch { /* tmp cleanup best-effort */ }
+  // fsync the directory so the published NAME is durable before ack.
+  const dfd = openSync(dir, "r");
+  try { fsyncSync(dfd); } finally { closeSync(dfd); }
+  void renameSync; // (rename retained for the GC/fence increments)
+  return { ok: true, sha256: digest, anchorTextRef: ref, reused: false };
+}
+
+/* ============================ projection ============================ */
+
+export interface NormsProjection {
+  readonly schema: "tre-norms/1";
+  readonly episodeId: string;
+  readonly norms: Readonly<Record<string, {
+    readonly doc: string;
+    readonly anchor: string;
+    readonly sha256: string | null;
+    readonly state: NormState;
+    readonly revision: number;
+    readonly ratifiedAt: number | null;
+    readonly authority: string | null;
+  }>>;
+}
+
+/** Derive the norms.json projection from the fold (pure; the file is
+ * rebuilt from this on restart and drift repaired by rewriting it —
+ * never the reverse, §14.11.1). */
+export function buildNormsProjection(episodeId: string, norms: ReadonlyMap<string, NormStateView>): NormsProjection {
+  const out: Record<string, NormsProjection["norms"][string]> = {};
+  for (const id of [...norms.keys()].sort()) {
+    const n = norms.get(id) as NormStateView;
+    out[id] = {
+      doc: n.doc, anchor: n.anchor, sha256: n.sha256, state: n.state,
+      revision: n.revision, ratifiedAt: n.ratifiedAt, authority: n.authority,
+    };
+  }
+  return { schema: "tre-norms/1", episodeId, norms: out };
+}
+
+/* ============================ pin-first gate ============================ */
+
+/** One dispatch pin (§14.11.4): identity + revision + digest frozen at
+ * spawn. The pin set is INJECTED in increment 1 (dispatch-record
+ * freezing lands with the dispatch wiring increment). */
+export interface NormPin {
+  readonly normId: string;
+  readonly revision: number;
+  readonly sha256: string;
+  /** Locant carried by the pinned norm-created record (resolution runs
+   * against the pin set only — head state is never consulted). */
+  readonly doc: string;
+  readonly anchor: string;
+  /** State the norm held IN THE PIN SNAPSHOT (creation-time fold): a
+   * pin taken while drafted refuses norm-not-ratified even if head
+   * state later ratifies — the finding audits what the auditor saw. */
+  readonly pinnedState: NormState;
+}
+
+export type PinGateResult =
+  | { pass: true; stamped: { normId: string; sha256: string } }
+  | { pass: false; code: "norm-unpinned" | "norm-ambiguous" | "norm-not-ratified" | "norm-unknown" };
+
+/**
+ * Resolve a code-fix finding's affectedNorm against the dispatch PIN SET
+ * ONLY (§14.11.4, O-G2-6). No pin set / no locant match ⇒ norm-unpinned;
+ * multiple distinct pinned norms sharing the locant (non-superseded in
+ * the pin snapshot) ⇒ norm-ambiguous; matched pin whose pinned state is
+ * not ratified ⇒ norm-not-ratified. On pass, returns the stamp the
+ * supervisor writes over any worker-supplied digest (O-G2-5).
+ * Pure-code findings (affectedNorm null) pass unstamped.
+ */
+export function resolveAgainstPins(
+  affectedNorm: { doc: string; anchor: string } | null,
+  pins: readonly NormPin[] | null | undefined,
+): PinGateResult | { pass: true; stamped: null } {
+  if (affectedNorm === null) return { pass: true, stamped: null };
+  if (pins === null || pins === undefined || pins.length === 0) {
+    return { pass: false, code: "norm-unpinned" };
+  }
+  const matches = pins.filter((p) => p.doc === affectedNorm.doc && p.anchor === affectedNorm.anchor);
+  if (matches.length === 0) return { pass: false, code: "norm-unpinned" };
+  const live = matches.filter((p) => p.pinnedState !== "superseded");
+  if (live.length === 0) return { pass: false, code: "norm-unpinned" };
+  const normIds = [...new Set(live.map((p) => p.normId))];
+  if (normIds.length > 1) return { pass: false, code: "norm-ambiguous" };
+  const pin = live[0] as NormPin;
+  if (pin.pinnedState !== "ratified") return { pass: false, code: "norm-not-ratified" };
+  return { pass: true, stamped: { normId: pin.normId, sha256: pin.sha256 } };
+}
+
+/**
+ * Build the real NormGate over an injected pin provider. The provider
+ * is consulted per finding (per-call freshness of the seam, mirroring
+ * the intake gate's no-caching discipline): it returns the dispatch
+ * record's frozen pin set for the submitting task, or null when the
+ * task has no dispatch record / no pins (⇒ norm-unpinned for cited
+ * norms; pure-code findings still pass).
+ *
+ * STAMPING: a pass returns the stamped finding (pin {normId, sha256}
+ * written into affectedNorm.sha256, overwriting any worker digest —
+ * null worker digest is not an escape hatch, O-G2-5/O-G2-6). The
+ * intake paths consume the stamped record for admission.
+ */
+export function makePinGate(
+  pinsFor: (finding: AuditFinding) => readonly NormPin[] | null,
+): (record: AuditFinding) => { pass: true; finding: AuditFinding } | { pass: false; code: string } {
+  return (record) => {
+    if (record.route !== "code-fix") return { pass: true, finding: record };
+    const res = resolveAgainstPins(record.affectedNorm, pinsFor(record));
+    if (!res.pass) return { pass: false, code: res.code };
+    if (res.stamped === null) return { pass: true, finding: record };
+    return {
+      pass: true,
+      finding: {
+        ...record,
+        affectedNorm: record.affectedNorm === null
+          ? null
+          : { doc: record.affectedNorm.doc, anchor: record.affectedNorm.anchor, sha256: res.stamped.sha256 },
+      },
+    };
+  };
+}
+
+/** Mint a supervisor normId (episode-scoped, `N-` + ULID suffix). */
+export function mintNormId(taken: ReadonlySet<string>): string {
+  let id = "";
+  do {
+    id = `N-${mintUlid()}`;
+  } while (taken.has(id));
+  return id;
+}
+
+/* ============================ act builder ============================ */
+
+/** Domain separator for owner-act payload digests (§14.10.3):
+ * payloadDigest = sha256("tre-owner-act/1\n" + op + "\n" +
+ * canonical(payload)). canonicalValue here is JSON.stringify over the
+ * closed payload shape (all values are strings/numbers/null — the
+ * keys are emitted in the pinned order below so the digest is
+ * construction-stable, never key-order dependent). */
+const OWNER_ACT_DIGEST_PREFIX = "tre-owner-act/1";
+export function normTransitionPayloadDigest(payload: {
+  normId: string; from: NormState; to: NormState; expectedRevision: number;
+  sha256: string | null; anchorTextRef: string | null; supersedes: string | null;
+}): string {
+  const canonical = JSON.stringify({
+    normId: payload.normId, from: payload.from, to: payload.to,
+    expectedRevision: payload.expectedRevision, sha256: payload.sha256,
+    anchorTextRef: payload.anchorTextRef, supersedes: payload.supersedes,
+  });
+  return createHash("sha256").update(`${OWNER_ACT_DIGEST_PREFIX}\nnorm-transition\n${canonical}`, "utf8").digest("hex");
+}
+
+export interface NormTransitionActEnvelope {
+  readonly id: string;
+  readonly ts: number;
+  readonly episodeId: string;
+  /** TTY-confirmed owner channel (§14.10.3 D2) — required shape
+   * `tty:<dev>`; the string alone is never proof, validation
+   * re-digests the bound payload. */
+  readonly channel: string;
+  readonly sessionRef: string | null;
+}
+
+/**
+ * Build the `norm-transition` OWNER ACT + its transition record pair.
+ * The act is the authority; the transition record is its effect
+ * (effectRecordIds = [transition id], exactly one effect per the
+ * closed effect-binding rule). The builder refuses (throws) when the
+ * transition would not fold against the supplied derived state —
+ * a builder must never mint an act whose effect is already-refused
+ * history. Snapshot publication for ratified transitions is the
+ * CALLER's step-1 duty (publishNormSnapshot + verify before commit,
+ * §14.11.3); this builder does not write files.
+ */
+export function buildNormTransitionAct(args: {
+  envelope: NormTransitionActEnvelope;
+  transitionId: string;
+  normId: string;
+  from: NormState;
+  to: NormState;
+  expectedRevision: number;
+  dispositionBy: "owner" | "orchestrator";
+  authority: string | null;
+  sha256: string | null;
+  anchorTextRef: string | null;
+  supersedes: string | null;
+  /** derived current state the CAS is checked against (the fold) */
+  current: NormStateView;
+}): { act: Record<string, unknown>; transition: NormTransitionRecord } {
+  const { envelope, transitionId } = args;
+  if (args.from !== args.current.state) {
+    throw new Error(`norm-transition act: from ${args.from} != derived state ${args.current.state} (CAS pre-check)`);
+  }
+  if (args.expectedRevision !== args.current.revision) {
+    throw new Error(`norm-transition act: expectedRevision ${args.expectedRevision} != current ${args.current.revision} (CAS pre-check)`);
+  }
+  if ((args.to === "ratified" || args.to === "rejected") && args.dispositionBy !== "owner") {
+    throw new Error(`norm-transition act: ${args.to} requires an owner act`);
+  }
+  if ((args.to === "ratified" || args.to === "rejected") && (args.authority === null || args.authority === "")) {
+    throw new Error(`norm-transition act: ${args.to} requires a TTY authority string`);
+  }
+  if (args.to === "ratified" && (args.sha256 === null || !isSha256Hex(args.sha256))) {
+    throw new Error("norm-transition act: ratified requires a sha256 digest (O-G2-1)");
+  }
+  if (args.to === "ratified" && args.anchorTextRef === null) {
+    throw new Error("norm-transition act: ratified requires anchorTextRef (O-G2-4)");
+  }
+  if (args.to === "superseded" && args.supersedes === null) {
+    throw new Error("norm-transition act: superseded requires supersedes non-null");
+  }
+  const payload = {
+    normId: args.normId, from: args.from, to: args.to,
+    expectedRevision: args.expectedRevision, sha256: args.sha256,
+    anchorTextRef: args.anchorTextRef, supersedes: args.supersedes,
+  };
+  const transition: NormTransitionRecord = {
+    schema: "tre-supervisor/1",
+    id: transitionId,
+    ts: envelope.ts,
+    episodeId: envelope.episodeId,
+    kind: "norm-transition",
+    normId: args.normId, from: args.from, to: args.to,
+    expectedRevision: args.expectedRevision,
+    dispositionBy: args.dispositionBy, authority: args.authority,
+    sha256: args.sha256, anchorTextRef: args.anchorTextRef, supersedes: args.supersedes,
+  };
+  const act = {
+    schema: "tre-supervisor/1",
+    id: envelope.id,
+    ts: envelope.ts,
+    episodeId: envelope.episodeId,
+    kind: "owner-act",
+    op: "norm-transition",
+    payload,
+    payloadDigest: normTransitionPayloadDigest(payload),
+    channel: envelope.channel,
+    sessionRef: envelope.sessionRef,
+    effectRecordIds: [transitionId],
+  };
+  return { act, transition };
+}
+

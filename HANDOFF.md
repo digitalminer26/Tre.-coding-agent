@@ -1,3 +1,32 @@
+## 2026-12-10 — G2 increment 1: norm fold + snapshot verification + pin-first gate
+
+Owner selected scope A+B (full G2 program, sequenced increments).
+Increment 1 lands:
+- Wire kinds `norm-created`/`norm-transition` + typed
+  `norm-transition` owner-act payload (closed set 21 -> 23).
+- `src/findings/norms.ts`: hostile-carrier-safe screens + `foldNorms`
+  replay fold (CAS expectedRevision, from-state, authority/digest/
+  snapshot-ref rules, terminal states, supersedes chain incl. the
+  successor-pair transition), `verifyNormSnapshot` +
+  `publishNormSnapshot` (exclusive-create content-addressed store,
+  verify-or-refuse), `buildNormsProjection` (tre-norms/1),
+  `buildNormTransitionAct` (act+transition pair, digest re-derivable).
+- Pin-first gate: `resolveAgainstPins` + `makePinGate` over an
+  injected pin provider; NormGate pass may now carry the stamped
+  finding and BOTH intake paths (owner-filing + auditor) admit the
+  stamped record (identity-checked). Codes: norm-unpinned /
+  norm-ambiguous / norm-not-ratified (seeded class-O conditions +
+  inventory rows).
+- Tests: 17 pins in test/findings-norms.test.ts; closed-set count
+  updated; full gate green at commit.
+Deferred (later increments, per .tre/delegation/g2/plan.md):
+dispatch-record pin freezing + freshness gate, refusal+derived-
+filing protocol, atomic successor groups/group-plan substrate,
+P13 norm-ratification blocker, production NormGate caller wiring
+(intake paths still have no production caller).
+**NEXT:** increment 2 scoping — dispatch pins + freshness gate, or
+refusal/filing protocol first (owner call).
+
 ## 2026-12-10 — bounded-intake wiring audit cycles A1-A5 (5 cycles, complete)
 
 Five audit cycles on the S5 bounded-read wiring (5dd7f96 -> df1bfc7):
