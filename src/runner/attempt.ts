@@ -940,6 +940,29 @@ export class AttemptRunner {
       if (recordedSession !== t.session) {
         throw new RunnerError("bad-input", `attempt ${attemptId} is durably bound to session ${JSON.stringify(recordedSession)} — resuming it on ${JSON.stringify(t.session)} would split the ownership fence across two paths`, { attemptId, recordedSession });
       }
+      // G2 pin inheritance (audit C1-F1): resume is the SAME attempt —
+      // its frozen pin set may not change. Absent caller pins inherit
+      // the tuple's frozen set (freshness re-validated in spawnAttempt);
+      // supplied pins must deep-equal the frozen set, else refuse
+      // (regenerate via a fresh run() with a new attemptId).
+      const latestTuple = tuple[tuple.length - 1] as AttemptRecord;
+      const frozenPins = latestTuple.normPins;
+      const frozenDigest = latestTuple.promptDigest;
+      if (frozenPins !== undefined) {
+        if (t.normPins === undefined) {
+          t.normPins = frozenPins.map((p) => ({ normId: p.normId, revision: p.revision, sha256: p.sha256 }));
+          if (t.promptDigest === undefined) t.promptDigest = frozenDigest;
+        } else {
+          const same = t.normPins.length === frozenPins.length &&
+            t.normPins.every((p, i) => p.normId === frozenPins[i]!.normId && p.revision === frozenPins[i]!.revision && p.sha256 === frozenPins[i]!.sha256);
+          if (!same) {
+            throw new RunnerError("bad-input", `resume of ${attemptId} supplies normPins that differ from the attempt's frozen pin set — pins are frozen at spawn (§14.11.4); start a fresh run() to regenerate`, { attemptId });
+          }
+          if (t.promptDigest === undefined) t.promptDigest = frozenDigest;
+        }
+      } else if (t.normPins !== undefined) {
+        throw new RunnerError("bad-input", `resume of ${attemptId} supplies normPins but the attempt was spawned pinless — pins are frozen at spawn (§14.11.4); start a fresh run() to bind pins`, { attemptId });
+      }
       await this.fenceOrThrow(t, records, attemptId, true);
       return this.spawnAttempt(t, attemptId, true, nextSpawnGen(records, t.session));
     });
@@ -2023,7 +2046,13 @@ export class AttemptRunner {
     // pins against current norm state, inside this spawn critical
     // section (the same serialization as norm transitions require).
     // Refusal leaves NO intent record — fail-closed before any act.
-    if (task.normPins !== undefined) {
+    // Snapshot the caller's pins BEFORE any gate consult: the gate
+    // (and the caller, after dispatch) must never be able to mutate
+    // what binds (audit C1-F2). The intent binds this snapshot.
+    const frozenPins = task.normPins !== undefined
+      ? task.normPins.map((p) => ({ normId: p.normId, revision: p.revision, sha256: p.sha256 }))
+      : undefined;
+    if (frozenPins !== undefined) {
       if (this.pinFreshnessGate === undefined) {
         throw new RunnerError("bad-input", "task supplies normPins but this runner has no pinFreshnessGate — unverified pins never bind (§14.11.4)");
       }
@@ -2044,7 +2073,7 @@ export class AttemptRunner {
       schema: "tre-supervisor/1", id: newDecisionId(), ts: Date.now(), episodeId: this.episodeId, taskId: task.taskId,
       kind: "attempt", attemptId, taskRevision: task.taskRevision, sessionPath: task.session, model: task.model, worktreePath: task.worktreePath,
       spawnOutcome: null, spawnGen,
-      ...(task.normPins !== undefined ? { normPins: task.normPins.map((p) => ({ normId: p.normId, revision: p.revision, sha256: p.sha256 })) } : {}),
+      ...(frozenPins !== undefined ? { normPins: frozenPins } : {}),
       ...(task.promptDigest !== undefined ? { promptDigest: task.promptDigest } : {}),
     };
     await this.appendRecord(intent);

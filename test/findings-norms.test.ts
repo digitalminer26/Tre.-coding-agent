@@ -688,3 +688,49 @@ test("g2-pins: latestAttemptPins + joinPinsWithFold feed the intake gate from at
   assert.equal(joined[0]!.pinnedState, "ratified");
   assert.deepEqual(joinPinsWithFold([{ normId: "N-9", revision: 1, sha256: DIGEST }], folded.norms), []);
 });
+
+test("g2-audit C1: resume inherits frozen pins; differing pins refuse; gate mutation cannot rebind", async () => {
+  const sleepSpawner = { kind: "test-sleep", spawn: () => ({ command: "/bin/sleep", args: ["30"] }) };
+  // (a) pinless resume inherits the frozen set (freshness re-validated).
+  {
+    const { dir, session, runner } = await runnerFixture(() => ({ pass: true }));
+    try {
+      const h = await runner.run({ episodeId: "ep-pins", taskId: "t1", session, normPins: [PINWIRE], promptDigest: DIGEST });
+      await runner.stop(h);
+      const h2 = await runner.resume({ episodeId: "ep-pins", taskId: "t1", session }, h.attemptId);
+      const recs = (await runner.records()).filter((r) => r.kind === "attempt");
+      assert.deepEqual(recs[recs.length - 1]!.normPins, [PINWIRE], "resume intent inherits frozen pins");
+      await runner.stop(h2);
+    } finally { runner.close(true); }
+    void dir;
+  }
+  // (b) resume with DIFFERENT pins refuses bad-input, no new intent.
+  {
+    const { session, runner } = await runnerFixture(() => ({ pass: true }));
+    try {
+      const h = await runner.run({ episodeId: "ep-pins", taskId: "t1", session, normPins: [PINWIRE] });
+      await runner.stop(h);
+      const before = (await runner.records()).filter((r) => r.kind === "attempt").length;
+      await assert.rejects(
+        runner.resume({ episodeId: "ep-pins", taskId: "t1", session, normPins: [{ normId: "N-2", revision: 1, sha256: sha("two") }] }, h.attemptId),
+        /frozen pin set/,
+      );
+      const after = (await runner.records()).filter((r) => r.kind === "attempt").length;
+      assert.equal(after, before, "mismatch refusal appends nothing");
+    } finally { runner.close(true); }
+  }
+  // (c) gate mutation of task pins does not rebind.
+  {
+    const { session, runner } = await runnerFixture((task) => {
+      (task.normPins as { sha256: string }[])[0]!.sha256 = sha("gate-mutated");
+      return { pass: true };
+    });
+    try {
+      const h = await runner.run({ episodeId: "ep-pins", taskId: "t1", session, normPins: [{ ...PINWIRE }] });
+      const recs = (await runner.records()).filter((r) => r.kind === "attempt");
+      assert.equal(recs[0]!.normPins![0]!.sha256, DIGEST, "snapshot-before-gate binds");
+      await runner.stop(h);
+    } finally { runner.close(true); }
+    void sleepSpawner;
+  }
+});
