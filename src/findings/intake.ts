@@ -3291,6 +3291,11 @@ export function mintGroupPlanMismatchFault(args: {
   planRecordId: string;
   recomputedDigest: string | null;
   reportedDigest: string | null;
+  /** U5 fix: §14.12.3 requires detectionAnchorId (first-detection
+   *  position, permanent). Defaults to planRecordId — the record whose
+   *  verification triggered detection — when the detector does not
+   *  name an earlier anchor; callers with a distinct anchor pass it. */
+  detectionAnchorId?: string;
 }): Record<string, unknown> {
   return {
     schema: "tre-supervisor/1",
@@ -3304,6 +3309,7 @@ export function mintGroupPlanMismatchFault(args: {
     recomputedDigest: args.recomputedDigest,
     reportedDigest: args.reportedDigest,
     evidenceRefs: [args.planRecordId],
+    detectionAnchorId: args.detectionAnchorId ?? args.planRecordId,
   };
 }
 

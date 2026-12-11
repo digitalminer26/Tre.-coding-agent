@@ -354,6 +354,14 @@ test("g31-u2: non-integer/NaN atIndex + duplicate/regressed prefixes refuse (mal
   } finally { h.cleanup(); }
 });
 
+test("g31-u5: group-plan fault mint carries detectionAnchorId (§14.12.3 required field)", async () => {
+  const { mintGroupPlanMismatchFault } = await import("../src/findings/intake.js");
+  const f = mintGroupPlanMismatchFault({ id: mintUlid(), ts: 1, episodeId: "ep-1", planRecordId: "plan-1", recomputedDigest: "aa", reportedDigest: "aa" });
+  assert.equal(f.detectionAnchorId, "plan-1");
+  const f2 = mintGroupPlanMismatchFault({ id: mintUlid(), ts: 1, episodeId: "ep-1", planRecordId: "plan-1", recomputedDigest: null, reportedDigest: null, detectionAnchorId: "earlier-anchor" });
+  assert.equal(f2.detectionAnchorId, "earlier-anchor");
+});
+
 test("g31-u4: closed policy shape — extra/circular keys refuse; hostile paths array refuses", () => {
   assert.equal(validateConvergencePolicy({ ...POLICY, evilExtra: 1 }).ok, false);
   const circ: Record<string, unknown> = { ...POLICY }; circ.self = circ;
