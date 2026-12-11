@@ -1,3 +1,20 @@
+## 2026-12-10 — G2 audit cycle A4 (confirmatory, findings fixed)
+
+Fresh cross-surface probes on increment 1 (ad0b2e3):
+- A4-F1 MAJOR: local JSON.stringify payload digest diverged from the
+  canonical §14.10.3 derivation (tre-canonical-json/1) — fixed by
+  digesting via partition canonicalValue; digests now equal
+  ownerActPayloadDigest byte-for-byte (pinned).
+- A4-F2 MAJOR: a gate returning a route-flipped finding was admitted
+  stamped (identity check covered id/kind only) — fixed with stamp
+  discipline on BOTH intake paths: only affectedNorm.sha256 may
+  differ; any other delta throws as a contract breach (pinned).
+- A4-F3 MINOR: whitespace-only authority screened OK — fixed
+  (non-blank required at the screen; pinned).
+Confirmatory re-runs: A1/A2/A3 suites clean (A4's D5 probe now hits
+the intended stamp-discipline throw). Severity within increment-1
+scope: 0 BLOCKER / 0 MAJOR / 0 open MINOR.
+
 ## 2026-12-10 — G2 increment-1 audit cycles A1-A3 (3 cycles, complete)
 
 Three audit cycles on increment 1 (0fa0e7d -> 0fdc3da):
