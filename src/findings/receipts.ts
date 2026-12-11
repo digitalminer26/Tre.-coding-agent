@@ -199,7 +199,7 @@ export function produceReceipt(
   const isTransport = capture.klass !== "framed";
   // Framed dedup/conflict check BEFORE any write.
   if (!isTransport) {
-    if (args.submissionId === null || args.submissionId === "") {
+    if (args.submissionId === null || args.submissionId.trim() === "") {
       throw new Error("framed submission requires a non-empty submissionId");
     }
     for (const prior of deps.existingFramed()) {

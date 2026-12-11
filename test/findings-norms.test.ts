@@ -1743,3 +1743,30 @@ test("g2-g3-0: receipt lifecycle — capture, dedup, conflict, transport, ledger
     assert.equal(ledger.byAssignment.get("asg-1")?.[0]?.filedFindingId, "01FINDING0000000000000000");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("g2-audit S1: whitespace submissionId refused; null-digest prior refuses dedup as conflict", async () => {
+  const { produceReceipt, captureSubmission } = await import("../src/findings/receipts.js");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g2s1-"));
+  try {
+    const receipts: import("../src/findings/records.js").SubmissionReceiptRecord[] = [];
+    const deps = {
+      appendReceipt: (r: import("../src/findings/records.js").SubmissionReceiptRecord) => { receipts.push(r); },
+      existingFramed: () => receipts.filter((r) => r.submissionId !== null),
+      takenIds: () => new Set(receipts.map((r) => r.id)),
+    };
+    assert.throws(
+      () => produceReceipt(deps, dir, { episodeId: "ep-1", assignmentId: "a1", submissionId: " ", capture: captureSubmission(Buffer.from("{}")), now: 1 }),
+      /non-empty submissionId/,
+    );
+    receipts.push({
+      schema: "tre-supervisor/1", id: "01PRIOR000000000000000000", ts: 1, episodeId: "ep-1",
+      kind: "submission-receipt", assignmentId: "a1", submissionId: "s1",
+      sourceBytesRef: "submissions/x.json", transportError: null, capturedBytes: 10, fullBytesDigest: null,
+    });
+    const out = produceReceipt(deps, dir, {
+      episodeId: "ep-1", assignmentId: "a1", submissionId: "s1",
+      capture: captureSubmission(Buffer.from('{"submission":"hello"}')), now: 2,
+    });
+    assert.equal(out.status, "submission-conflict", "unprovable identity refuses dedup fail-closed");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
