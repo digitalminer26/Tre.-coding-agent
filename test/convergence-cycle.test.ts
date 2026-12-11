@@ -126,6 +126,25 @@ test("g36-prose: 3-cycle branch continue,continue,converged", () => {
   } finally { s.cleanup(); }
 });
 
+test("g36-a1: crash mid-cycle then rerun reuses standing partition+manifest (one per cycle, ever); bounded cycle rerun refuses", () => {
+  const s = setup({ "src/code.ts": "code\n", "docs/11.md": "contract\n" });
+  try {
+    s.log.append({ schema: "tre-supervisor/1", id: "anchor0", ts: 1, episodeId: "ep", kind: "audit-finding", cycle: 0, severity: "minor", verdictBasis: "runtime-observed", route: "code-fix", surface: "code", claim: "c", claimDigest: "sha256:" + "0".repeat(64), findingRef: "f/x.md", scopeRefs: [], affectedNorm: null, repro: { kind: "probe", command: "x", preFixObserved: "y", postFixExpected: "z" }, evidenceRefs: ["s1"], cureActRef: null, correctionOf: null, origin: "auditor", producer: { endpoint: null, model: null, sessionId: null }, ownerActRef: null, originRef: null } as never);
+    let crashed = false;
+    const deps2 = { ...s.deps, bootSample: () => { if (!crashed) { crashed = true; throw new Error("power-loss"); } return { bootId: "boot-A", monoMs: 250 }; } };
+    assert.throws(() => runConvergenceCycle(deps2, cycleReq(s.root, 1, "src/code.ts", true, { partitionPrefix: s.log.replay().records as never, computedOverRecordId: "anchor0" })), /AmbiguousAppend|power-loss/);
+    const r2 = runConvergenceCycle(deps2, cycleReq(s.root, 1, "src/code.ts", true, { partitionPrefix: s.log.replay().records as never, computedOverRecordId: "anchor0" }));
+    assert.equal(r2.status === "refused" ? `refused:${r2.reason}` : r2.status, "continue");
+    const kinds = (s.log.replay().records as unknown as { kind: string }[]).map((r) => r.kind);
+    assert.equal(kinds.filter((k) => k === "partition").length, 1, "one partition per cycle");
+    assert.equal(kinds.filter((k) => k === "auditor-manifest").length, 1, "one manifest per cycle");
+    assert.equal(kinds.filter((k) => k === "cycle-boundary").length, 1);
+    // bounded cycle rerun refuses (boundary is the commit point)
+    const r3 = runConvergenceCycle(s.deps, cycleReq(s.root, 1, "src/code.ts", true, { partitionPrefix: s.log.replay().records as never, computedOverRecordId: "anchor0" }));
+    assert.equal(r3.status, "refused");
+  } finally { s.cleanup(); }
+});
+
 test("g36-owner: owner condition + admitted => needs-owner; + denied => budget-exhausted", () => {
   const ownerFinding = {
     schema: "tre-supervisor/1", id: "FH1", ts: 1, episodeId: "ep", kind: "audit-finding", cycle: 0,

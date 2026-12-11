@@ -26,7 +26,7 @@ import path from "node:path";
 import { S5Log } from "../findings/s5log.js";
 import { appendWaveStartViaDoor, WaveStartDoorRefusal } from "../findings/wave-start-door.js";
 import type { PrefixRecord } from "../findings/wave-start-door.js";
-import { openManifest, type ManifestOpenDeps } from "../findings/manifest-open.js";
+import { openManifest, classifySnapshotRecovery, type ManifestOpenDeps } from "../findings/manifest-open.js";
 import {
   captureSubmission, produceReceipt, buildReceiptLedger,
   type ReceiptOutcome,
@@ -143,36 +143,67 @@ export function runConvergenceCycle(
     prefix0 as never);
   if (ensured === null) return { status: "refused", reason: "durable-policy-unresolvable" };
   const policy = ensured.policy;
-  // (admit — FIXTURE, G4 pending)
+  // (admit — FIXTURE, G4 pending). A1 idempotency: a cycle that
+  // already admitted (crash rerun) reuses its standing records —
+  // one partition/manifest per cycle, ever.
+  const already = log.replay().records.filter((r) => {
+    const c = (r as unknown as Record<string, unknown>).cycle;
+    return c === reqIn.cycle;
+  });
+  const standingPartition = already.find((r) => r.kind === "partition") as unknown as PartitionRecord | undefined;
+  const standingManifest = already.find((r) => r.kind === "auditor-manifest") as unknown as AuditorManifestRecord | undefined;
+  if (standingManifest !== undefined && already.some((r) => r.kind === "cycle-boundary")) {
+    return { status: "refused", reason: `cycle ${reqIn.cycle} already bounded (rerun refused — boundary is the commit point)` };
+  }
   const { admitRecordId } = fixture.appendAdmit(reqIn.cycle);
   void admitRecordId;
   // (partition — wave-start via the findings door (PTA-1 boundary);
   // the host never imports src/partition/* directly)
   let partitionRecord: PartitionRecord;
-  try {
-    const wave = appendWaveStartViaDoor(log as never, {
-      id: mintUlid(), ts: now(), episodeId: depsIn.episodeId, cycle: reqIn.cycle,
-      baseCommit: reqIn.baseCommit, taskId: reqIn.taskId,
-      computedOverRecordId: reqIn.computedOverRecordId,
-    }, (reqIn.partitionPrefix ?? []) as never);
-    partitionRecord = wave.record;
-  } catch (e) {
-    if (e instanceof WaveStartDoorRefusal) {
-      return { status: "refused", reason: `partition-build:refused:${e.code}:${e.message.slice(0, 80)}` };
+  if (standingPartition !== undefined) {
+    partitionRecord = standingPartition;
+  } else {
+    try {
+      const wave = appendWaveStartViaDoor(log as never, {
+        id: mintUlid(), ts: now(), episodeId: depsIn.episodeId, cycle: reqIn.cycle,
+        baseCommit: reqIn.baseCommit, taskId: reqIn.taskId,
+        computedOverRecordId: reqIn.computedOverRecordId,
+      }, (reqIn.partitionPrefix ?? []) as never);
+      partitionRecord = wave.record;
+    } catch (e) {
+      if (e instanceof WaveStartDoorRefusal) {
+        return { status: "refused", reason: `partition-build:refused:${e.code}:${e.message.slice(0, 80)}` };
+      }
+      return { status: "refused", reason: `partition-build:refused:${e instanceof Error ? e.message.slice(0, 80) : "error"}` };
     }
-    return { status: "refused", reason: `partition-build:refused:${e instanceof Error ? e.message.slice(0, 80) : "error"}` };
   }
-  // (manifest open — G3-4; snapshot-bound delivery asserted by digest)
-  const opened = openManifest({
-    workspaceRoot: depsIn.episodeRoot, targetPath: reqIn.targetPath,
-    contractTextPaths: [...policy.contractTextPaths],
-    assignments: reqIn.assignments, cycle: reqIn.cycle, episodeId: depsIn.episodeId,
-  }, {
-    ...depsIn.manifestOpen,
-    appendManifest: (rec) => { log.append(rec as unknown as BoundaryTxRecord); },
-  });
-  if (opened.status !== "opened") {
-    return { status: "refused", reason: `manifest-open:${opened.status}:${opened.reason}` };
+  // (manifest open — G3-4; snapshot-bound delivery asserted by digest.
+  //  A standing manifest for this cycle (crash rerun) is REUSED —
+  //  re-opening would mint a second manifest for one cycle.)
+  type OpenedOk = Extract<ReturnType<typeof openManifest>, { status: "opened" }>;
+  let opened: OpenedOk;
+  if (standingManifest !== undefined) {
+    // delivery bytes come from the verified snapshot store, never the live path
+    // (classifySnapshotRecovery imported at module top)
+    const rec = classifySnapshotRecovery(depsIn.episodeRoot, standingManifest.targetDigest.replace(/^sha256:/, ""), false);
+    if (rec.status !== "resumable") return { status: "refused", reason: `manifest-open:${rec.status}` };
+    opened = {
+      status: "opened", manifest: standingManifest, roundKind: standingManifest.roundKind ?? null,
+      targetDigest: standingManifest.targetDigest, snapshotBytes: rec.bytes, snapshotReused: true,
+    };
+  } else {
+    const o = openManifest({
+      workspaceRoot: depsIn.episodeRoot, targetPath: reqIn.targetPath,
+      contractTextPaths: [...policy.contractTextPaths],
+      assignments: reqIn.assignments, cycle: reqIn.cycle, episodeId: depsIn.episodeId,
+    }, {
+      ...depsIn.manifestOpen,
+      appendManifest: (rec) => { log.append(rec as unknown as BoundaryTxRecord); },
+    });
+    if (o.status !== "opened") {
+      return { status: "refused", reason: `manifest-open:${o.status}:${o.reason}` };
+    }
+    opened = o;
   }
   if (shaHex(opened.snapshotBytes) !== opened.targetDigest.slice(7)) {
     return { status: "refused", reason: "snapshot-delivery-mismatch" };
