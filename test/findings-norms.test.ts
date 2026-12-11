@@ -1186,3 +1186,30 @@ test("g2-audit E1: grouped transitions fold (framing accepted, semantics intact)
     assert.equal(v.recomputedDigest, v.reportedDigest, "third mode signature: digests equal");
   }
 });
+
+test("g2-audit E2: groupId reuse refuses fail-closed at read; re-emit bytes are plan-exact", async () => {
+  const { S5Log, S5LogGroupFramingError } = await import("../src/findings/s5log.js");
+  const { buildSuccessorGroupPlan, recoverPlannedGroup } = await import("../src/findings/norms.js");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-g2e2-"));
+  try {
+    const logPath = path.join(dir, "ep.jsonl");
+    const m = (i: number) => ({ kind: "x", id: "01" + String(i).padStart(24, "0"), group: { groupId: "grp-1", memberIndex: i % 2, memberCount: 2 } });
+    const log = new S5Log({ path: logPath });
+    log.appendUnit(() => [m(10) as never, m(11) as never]);
+    log.appendUnit(() => [m(12) as never, m(13) as never]);
+    assert.throws(() => log.replay(), S5LogGroupFramingError, "groupId reuse is malformed framing, fail closed");
+    // Re-emit bytes are exactly the planned member lines.
+    const succ = { ...transition("N-2") } as never;
+    const pred = { ...transition("N-1", { from: "ratified", to: "superseded", expectedRevision: 2, dispositionBy: "orchestrator", authority: null, sha256: null, anchorTextRef: null, supersedes: "N-2" }) } as never;
+    const built = buildSuccessorGroupPlan({
+      envelope: { id: mintUlid(), ts: 5, episodeId: "ep-1" }, plannedAtTs: 5,
+      ownerActRef: "01ACT0000000000000000000AA", groupId: "grp-1",
+      successorTransition: succ, predecessorTransition: pred,
+    });
+    assert.equal(built.ok, true);
+    if (!built.ok) return;
+    const rec = recoverPlannedGroup(built.plan, []);
+    assert.equal(rec.status, "re-emit");
+    if (rec.status === "re-emit") assert.equal(rec.bytes.toString("utf8"), built.memberLines.join(""));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
