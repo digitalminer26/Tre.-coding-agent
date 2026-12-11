@@ -85,7 +85,9 @@ export interface ConvergenceCycleRequest {
   readonly assignments: AuditorManifestRecord["assignments"];
   readonly implementerModel: string;
   readonly implementerFamily: string | null;
-  readonly auditorSubmissions: readonly { readonly assignmentId: string; readonly bytes: Buffer }[];
+  /** Source-assigned stable ids (G3-0 dedup key). Transport-class
+   *  captures (oversize/non-utf8/read-error) must carry null. */
+  readonly auditorSubmissions: readonly { readonly assignmentId: string; readonly submissionId: string | null; readonly bytes: Buffer }[];
   readonly completions: readonly AuditorRoundCompletionRecord[];
   readonly retries?: readonly AuditorRoundRetryRecord[];
   readonly partitionPrefix?: readonly PrefixRecord[];
@@ -211,16 +213,25 @@ export function runConvergenceCycle(
   // (receipts — G3-0 producer over auditor submissions)
   const receiptOutcomes: ReceiptOutcome[] = [];
   for (const sub of reqIn.auditorSubmissions) {
-    receiptOutcomes.push(produceReceipt({
-      appendReceipt: (rec) => { log.append(rec as unknown as BoundaryTxRecord); },
-      existingFramed: () => (log.replay().records.filter((r) => r.kind === "submission-receipt") as never),
-      takenIds: () => new Set((log.replay().records.filter((r) => r.kind === "submission-receipt").map((r) => r.id))),
-    }, depsIn.episodeRoot, {
-      episodeId: depsIn.episodeId, assignmentId: sub.assignmentId, submissionId: null,
-      capture: captureSubmission(sub.bytes), now: now(),
-    }));
+    try {
+      receiptOutcomes.push(produceReceipt({
+        appendReceipt: (rec) => { log.append(rec as unknown as BoundaryTxRecord); },
+        existingFramed: () => (log.replay().records.filter((r) => r.kind === "submission-receipt") as never),
+        takenIds: () => new Set((log.replay().records.filter((r) => r.kind === "submission-receipt").map((r) => r.id))),
+      }, depsIn.episodeRoot, {
+        episodeId: depsIn.episodeId, assignmentId: sub.assignmentId, submissionId: sub.submissionId ?? null,
+        capture: captureSubmission(sub.bytes), now: now(),
+      }));
+    } catch (e) {
+      // A producer throw (e.g. framed-without-id from a mis-wired
+      // caller) is a typed refusal, never an uncaught mid-cycle crash
+      // after the manifest already stands.
+      return { status: "refused", reason: `receipt-producer:${e instanceof Error ? e.message.slice(0, 80) : "error"}` };
+    }
   }
-  void receiptOutcomes;
+  if (receiptOutcomes.some((o) => o.status === "submission-conflict")) {
+    return { status: "refused", reason: "submission-conflict:needs-owner" };
+  }
   // (evaluate + boundary transaction — G3-5; terminals+closed FIXTURE door)
   const prefixNow = log.replay().records as unknown as BoundaryTxRecord[];
   const byKind = (k: string) => prefixNow.filter((r) => r.kind === k);
