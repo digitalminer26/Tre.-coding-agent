@@ -515,14 +515,22 @@ export type PinGateResult =
  */
 function isWellFormedPin(p: unknown): p is NormPin {
   if (p === null || typeof p !== "object") return false;
-  const q = p as Record<string, unknown>;
-  return (
-    isNormId(q.normId) &&
-    typeof q.revision === "number" && Number.isSafeInteger(q.revision) && q.revision >= 1 &&
-    typeof q.sha256 === "string" && isSha256Hex(q.sha256) &&
-    nonBlankString(q.doc) && nonBlankString(q.anchor) &&
-    isNormState(q.pinnedState)
-  );
+  // Descriptor-guarded reads only: a pin carrying accessors (throwing
+  // or flipping getters) is MALFORMED and never matches — the gate
+  // must be total over hostile pin carriers (audit A2).
+  try {
+    const q = p as Record<string, unknown>;
+    if (!isNormId(ownData(q, "normId"))) return false;
+    const revision = ownData(q, "revision");
+    if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1) return false;
+    const sha256 = ownData(q, "sha256");
+    if (typeof sha256 !== "string" || !isSha256Hex(sha256)) return false;
+    if (!nonBlankString(ownData(q, "doc")) || !nonBlankString(ownData(q, "anchor"))) return false;
+    if (!isNormState(ownData(q, "pinnedState"))) return false;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function resolveAgainstPins(
@@ -530,7 +538,7 @@ export function resolveAgainstPins(
   pins: readonly NormPin[] | null | undefined,
 ): PinGateResult | { pass: true; stamped: null } {
   if (affectedNorm === null) return { pass: true, stamped: null };
-  if (pins === null || pins === undefined || pins.length === 0) {
+  if (pins === null || pins === undefined || !Array.isArray(pins) || pins.length === 0) {
     return { pass: false, code: "norm-unpinned" };
   }
   // Malformed pins never match (a provider breach cannot stamp).
@@ -571,7 +579,18 @@ export function makePinGate(
   pinsFor: (finding: AuditFinding) => readonly NormPin[] | null,
 ): (record: AuditFinding) => { pass: true; finding: AuditFinding } | { pass: false; code: string } {
   return (record) => {
-    if (record.route !== "code-fix") return { pass: true, finding: record };
+    let affected: { doc: string; anchor: string } | null | undefined;
+    let route: unknown;
+    try {
+      route = (record as { route?: unknown }).route;
+      const raw = (record as { affectedNorm?: unknown }).affectedNorm;
+      affected = raw === null || raw === undefined
+        ? (raw as null | undefined)
+        : { doc: (raw as { doc: string }).doc, anchor: (raw as { anchor: string }).anchor };
+    } catch {
+      return { pass: false, code: "gate-error" };
+    }
+    if (route !== "code-fix") return { pass: true, finding: record };
     let pinSet: readonly NormPin[] | null;
     try {
       pinSet = pinsFor(record);
@@ -581,16 +600,23 @@ export function makePinGate(
       // here keeps makePinGate total for direct callers too).
       return { pass: false, code: "gate-error" };
     }
-    const res = resolveAgainstPins(record.affectedNorm, pinSet);
+    let res: PinGateResult | { pass: true; stamped: null };
+    try {
+      res = resolveAgainstPins(affected as { doc: string; anchor: string } | null, pinSet);
+    } catch {
+      // Hostile finding carrier (throwing accessor on the record):
+      // the gate is total — refuse, never propagate (audit A2).
+      return { pass: false, code: "gate-error" };
+    }
     if (!res.pass) return { pass: false, code: res.code };
     if (res.stamped === null) return { pass: true, finding: record };
     return {
       pass: true,
       finding: {
         ...record,
-        affectedNorm: record.affectedNorm === null
+        affectedNorm: affected == null
           ? null
-          : { doc: record.affectedNorm.doc, anchor: record.affectedNorm.anchor, sha256: res.stamped.sha256 },
+          : { doc: affected.doc, anchor: affected.anchor, sha256: res.stamped.sha256 },
       },
     };
   };

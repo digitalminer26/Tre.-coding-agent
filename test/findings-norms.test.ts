@@ -440,3 +440,23 @@ test("g2-audit A1: malformed/forked pins refuse; provider throw converts to gate
   const gate = makePinGate(() => { throw new Error("provider boom"); });
   assert.deepEqual(gate(finding()), { pass: false, code: "gate-error" });
 });
+
+test("g2-audit A2: pin resolution is total over hostile carriers (non-array, getters, proxy finding)", () => {
+  const cited = { doc: "docs/11", anchor: "§14.11" };
+  assert.deepEqual(
+    resolveAgainstPins(cited, { not: "array" } as never),
+    { pass: false, code: "norm-unpinned" },
+  );
+  const evilPin = { normId: "N-1", revision: 2, sha256: DIGEST, anchor: "§14.11", pinnedState: "ratified" } as Record<string, unknown>;
+  Object.defineProperty(evilPin, "doc", { enumerable: true, get() { throw new Error("getter boom"); } });
+  assert.deepEqual(
+    resolveAgainstPins(cited, [evilPin as never]),
+    { pass: false, code: "norm-unpinned" },
+  );
+  const evilFinding = new Proxy(
+    { route: "code-fix", affectedNorm: { doc: "docs/11", anchor: "§14.11" } },
+    { get(t, k) { if (k === "affectedNorm") throw new Error("boom"); return (t as Record<string, unknown>)[k as string]; } },
+  );
+  const gate = makePinGate(() => [PIN]);
+  assert.deepEqual(gate(evilFinding as never), { pass: false, code: "gate-error" });
+});
