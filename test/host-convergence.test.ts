@@ -364,6 +364,25 @@ test("stepB-disc3-n2: scheduled twin — prior log at maxCycles synthesizes refu
   assert.match(res.convergence?.status === "refused" ? res.convergence.reason : "", /no cycle ran/);
 });
 
+test("stepB-disc4-m2: scheduled convergenceCycle opt-in refuses disclosed (never silently dropped)", async (t) => {
+  const s = await setup(t);
+  const { runScheduledHostEpisode } = await import("../src/host/supervise.js");
+  const logs: string[] = [];
+  const res = await runScheduledHostEpisode({
+    episodesRoot: s.root, graph: s.graph as never, grantedBy: "test",
+    log: (l: string) => logs.push(l),
+    convergenceCycle: { deps: {}, request: {}, cycle: 1 } as never,
+    loop: async (cfg: { taskId: string; episodeId: string }, ports: { journal: { append(r: unknown): Promise<unknown> } }) => {
+      await ports.journal.append({ kind: "acceptance", schema: "tre-supervisor/1", id: `d-${cfg.taskId}-acc`,
+        episodeId: cfg.episodeId, taskId: cfg.taskId, ts: Date.now(), taskRevision: 1, verdict: "complete", criteria: [] });
+      return { stopped: "accepted-finish", iterations: [], investigationCount: 0 };
+    },
+  });
+  assert.equal(res.convergence?.status, "refused", "scheduled opt-in refuses: " + logs.join(" | "));
+  assert.match(res.convergence?.status === "refused" ? res.convergence.reason : "", /not honored in scheduled mode/);
+  assert.ok(logs.some((l) => l.includes("not honored in scheduled mode")), "refusal disclosed on host log");
+});
+
 test("stepB-disc1-m4: declared-but-malformed inputs disclose on the host log (reachable pin)", async (t) => {
   // JSON-loaded graph (plain data): targetPath declared, assignments
   // absent ⇒ derivation declines ⇒ disclosure line must appear.

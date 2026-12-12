@@ -5568,7 +5568,10 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
       // driver as the single-task path, under the lease, after the
       // scheduler drains. Absent blocks = pre-G3 behavior.
       if (convergenceOutcome === undefined && convergenceFromGraph(graph) !== null) {
-        const findingsLog = new S5Log<never>({ path: join(epPath, "findings.jsonl") });
+        // disc4 m3: honor normsLogPath like the single-task path
+        // (was hardcoded, splitting scheduled convergence evidence
+        // from the caller's findings log).
+        const findingsLog = new S5Log<never>({ path: opts.normsLogPath ?? join(epPath, "findings.jsonl") });
         const firstTask = graph.tasks[0]!;
         // Step B (audit1 MAJOR): graph-declared target+assignments
         // derive here, but implementerFamily stays null — scheduled
