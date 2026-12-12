@@ -949,8 +949,11 @@ test("stepC-episode: /episode handler — bound, unbound, task selection, unknow
   // per-task selection: header + that task's line only
   const one = handleSlashCommand(s, "/episode t2", undefined, undefined, status);
   assert.equal((one.state.items.at(-1) as { text: string }).text, status.split("\n")[0] + "\n  t2: done");
-  // prefix collision must NOT select (t1 vs t10): exact "  t1:" match
-  const collision = handleSlashCommand(s, "/episode t1", undefined, undefined, status.replace("  t2: done", "  t10: done"));
+  // prefix collision must NOT select (t1 vs t10): exact "  t1:" match.
+  // disc1 m3: t10 line comes FIRST (order-independent) — a colon-less
+  // prefix mutant (`startsWith("  t1")`) would wrongly hit t10 here.
+  const collisionStatus = "episode ep-1 (supervisor pid 42)\n  t10: done\n  t1: running attempt t1-a1 pid 100";
+  const collision = handleSlashCommand(s, "/episode t1", undefined, undefined, collisionStatus);
   assert.match((collision.state.items.at(-1) as { text: string }).text, /t1: running/);
   assert.doesNotMatch((collision.state.items.at(-1) as { text: string }).text, /t10/);
   // unknown task reports, still handled

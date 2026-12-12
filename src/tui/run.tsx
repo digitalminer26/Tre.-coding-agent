@@ -149,6 +149,19 @@ export function episodeStatusText(episodesRoot: string | undefined, episodeId: s
     return `episode: invalid episode id '${episodeId}'`;
   }
   const statePath = join(dir, "state.json");
+  // disc1 m1 bound: refuse oversize state before reading (a torn
+  // multi-GB cache must not freeze the TUI on /episode).
+  const MAX_STATE_BYTES = 4 * 1024 * 1024;
+  try {
+    if (statSync(statePath).size > MAX_STATE_BYTES) {
+      return `episode ${episodeId}: state oversize (>${MAX_STATE_BYTES} bytes — cannot render; journal remains authority)`;
+    }
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    return code === "ENOENT"
+      ? `episode ${episodeId}: no state yet (episode not started or wrong id; root ${root})`
+      : `episode ${episodeId}: state unreadable (${code ?? "read-failed"})`;
+  }
   let raw: string;
   try {
     raw = readFileSync(statePath, "utf8");
@@ -173,17 +186,28 @@ export function episodeStatusText(episodesRoot: string | undefined, episodeId: s
   const header = `episode ${episodeId} (supervisor pid ${pid}) — state.json cache, journal is authority`;
   const taskIds = Object.keys(state.tasks).sort((a, b) => a.localeCompare(b));
   if (taskIds.length === 0) return `${header}\n  (no tasks recorded)`;
-  const lines = taskIds.map((id) => {
-    const t = state.tasks![id]!;
-    const status = typeof t.status === "string" && t.status !== "" ? t.status : "unknown";
+  // disc1 m1 bounds: cap rendered tasks (honest truncation line).
+  const MAX_TASK_LINES = 200;
+  const shown = taskIds.slice(0, MAX_TASK_LINES);
+  const lines = shown.map((id) => {
+    const raw = state.tasks![id];
+    // disc1 M1: a null/non-object task entry renders honestly —
+    // NEVER throws (the reader's contract).
+    const t = raw !== null && typeof raw === "object" ? raw : null;
+    const status = t !== null && typeof t.status === "string" && t.status !== "" ? t.status : "unknown";
     let line = `  ${id}: ${status}`;
-    if (typeof t.attemptId === "string" && t.attemptId !== "") line += ` attempt ${t.attemptId}`;
-    if (typeof t.pid === "number") line += ` pid ${t.pid}`;
-    if (Array.isArray(t.modelsTried) && t.modelsTried.length > 0) {
-      line += ` models: ${t.modelsTried.filter((m): m is string => typeof m === "string").join(", ")}`;
+    if (t !== null) {
+      if (typeof t.attemptId === "string" && t.attemptId !== "") line += ` attempt ${t.attemptId}`;
+      if (typeof t.pid === "number") line += ` pid ${t.pid}`;
+      if (Array.isArray(t.modelsTried)) {
+        const models = t.modelsTried.filter((m): m is string => typeof m === "string" && m !== "");
+        // disc1 m2: label only when something survives the filter.
+        if (models.length > 0) line += ` models: ${models.slice(0, 8).join(", ")}${models.length > 8 ? ` (+${models.length - 8} more)` : ""}`;
+      }
     }
     return line;
   });
+  if (taskIds.length > shown.length) lines.push(`  … (${taskIds.length - shown.length} more tasks not shown)`);
   return [header, ...lines].join("\n");
 }
 

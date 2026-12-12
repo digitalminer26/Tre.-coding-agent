@@ -453,6 +453,41 @@ test("main: bare launch on piped stdin → plain REPL (ui auto), exits 0 on EOF"
   assert.match(S.out(), /hi there/); // the scripted turn's text was streamed
 });
 
+test("stepC-episode-repl: /episode in the plain REPL renders bound state / honest unbound", async (t) => {
+  if (process.stdin.isTTY) {
+    t.skip("stdin is a TTY");
+    return;
+  }
+  const { dir, models } = await workspace(t);
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const root = join(dir, "eps");
+  mkdirSync(join(root, "ep-9"), { recursive: true });
+  writeFileSync(join(root, "ep-9", "state.json"), JSON.stringify({
+    schema: "tre-episode-state/1", episodeId: "ep-9", supervisorPid: 7,
+    tasks: { t1: { status: "running", attemptId: "t1-a1" } },
+  }));
+  // bound: full status, then per-task selection
+  const S = mkSinks();
+  const code = await main(["--tools", "none", "--models", models, "--cwd", dir, "--episode", "ep-9", "--episodes-root", root], {
+    streamFn: fakeStream([{ type: "text", text: "unreachable" }]),
+    sinks: S.sinks,
+    stdin: pipedStdin(["/episode\n", "/episode t1\n", "/episode nope\n"]),
+  });
+  assert.equal(code, 0, S.err());
+  assert.match(S.err(), /episode ep-9 \(supervisor pid 7\)/);
+  assert.match(S.err(), /\n  t1: running attempt t1-a1\n/);
+  assert.match(S.err(), /unknown task 'nope'/);
+  // unbound: honest line, no crash
+  const S2 = mkSinks();
+  const code2 = await main(["--tools", "none", "--models", models, "--cwd", dir], {
+    streamFn: fakeStream([{ type: "text", text: "unreachable" }]),
+    sinks: S2.sinks,
+    stdin: pipedStdin(["/episode\n"]),
+  });
+  assert.equal(code2, 0, S2.err());
+  assert.match(S2.err(), /no episode bound/);
+});
+
 test("REPL: a line typed while a run is in flight STEERS the loop (not queued as the next prompt)", async (t) => {
   // node --test runs with non-TTY stdin; under a real TTY the auto resolver
   // would pick the TUI, so skip there.

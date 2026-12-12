@@ -278,6 +278,19 @@ test("stepC-episode-reader: episodeStatusText renders state.json honestly (absen
     // empty tasks
     writeFileSync(join(dir, "state.json"), JSON.stringify({ schema: "tre-episode-state/1", episodeId: "ep-1", tasks: {} }));
     assert.match(episodeStatusText(root, "ep-1") ?? "", /\(no tasks recorded\)/);
+    // disc1 M1: null/non-object task entries render "unknown", never throw
+    writeFileSync(join(dir, "state.json"), JSON.stringify({
+      schema: "tre-episode-state/1", episodeId: "ep-1",
+      tasks: { t1: null, t2: 42, t3: { status: 7, pid: "x", modelsTried: [1, null] } },
+    }));
+    const hostile = episodeStatusText(root, "ep-1") ?? "";
+    assert.match(hostile, /\n  t1: unknown$/m);
+    assert.match(hostile, /\n  t2: unknown$/m);
+    assert.match(hostile, /\n  t3: unknown$/m);
+    assert.doesNotMatch(hostile, /models: /, "all-non-string modelsTried renders no bare label (disc1 m2)");
+    // disc1 m1: oversize state refuses before read
+    writeFileSync(join(dir, "state.json"), " ".repeat(5 * 1024 * 1024));
+    assert.match(episodeStatusText(root, "ep-1") ?? "", /state oversize/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
