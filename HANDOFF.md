@@ -6150,3 +6150,28 @@ diminishing-returns territory reached; no further broad audit.
 
 REMAINING (unchanged): host provisioning DEFERRED (owner uid
 decision); Step-9 runtime isolation guardrail-zone (human commits).
+
+## 2026-12-12 — Astra confirmation review of 6926a7d: FINDINGS, fixed (HEAD d698cf3)
+
+Owner directed one narrow confirmation pass over `6926a7d` only,
+with gpt-6.3-astra instead of sol (`.tre/audits/orch6/review3/`).
+Verdict FINDINGS — 3 residual majors, each reproduced locally
+before fixing (commit `d698cf3`, gate **4566/0**, 4580 tests):
+
+- **R2**: `evaluateCoverage` accepted a complete zero-call proof
+  claim with no provider corroboration (null door ⇒ covered;
+  nonempty listing ignored). Provider-listing proofs now require
+  complete AND empty from the door; fence-window unchanged.
+- **R7**: the floor was one global max. Admission now charges per
+  closed cycle `max(closed.spentUsd, Σ that cycle's projections)`,
+  summed — disjoint histories add (`driver-r7-mixed`), represented
+  cycles charge once (`driver-r7-nodouble`); both mutation-checked.
+- **R5**: the seam's resolved-elapsed claim now also requires no
+  same-boot mono regression under the actual close sample.
+
+Seam anchor re-confirmed sound. The review loop (fix → narrow
+review → findings → fix) has now run twice with shrinking findings;
+per the standing recommendation this is the stop point — no third
+confirmation pass is scheduled. Reopen only for new code or a
+verdict-relevant defect. Push still pending (no GH creds in
+sandbox; `6926a7d`..`d698cf3` local on main).
