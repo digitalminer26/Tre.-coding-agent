@@ -160,11 +160,31 @@ test("stepD-disc4-helpers: readGraphEpisodeId bounded+typed; prepareLaunch order
     const t0 = Date.now();
     assert.equal(readGraphEpisodeId(join(root, "zero.json")), null);
     assert.ok(Date.now() - t0 < 3000, "special-file read is prompt");
+    // disc5 m3: FIFO class (O_NONBLOCK guard) + malformed body catch
+    const { execFileSync } = await import("node:child_process");
+    try {
+      execFileSync("mkfifo", [join(root, "fifo.json")]);
+      const tf = Date.now();
+      assert.equal(readGraphEpisodeId(join(root, "fifo.json")), null);
+      assert.ok(Date.now() - tf < 3000, "FIFO read is prompt (nonblock open + fstat refuse)");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") throw e;
+    }
+    writeFileSync(join(root, "malformed.json"), "{ not json");
+    assert.equal(readGraphEpisodeId(join(root, "malformed.json")), null, "malformed body -> null via parse catch");
+    // disc5 m2: ENOENT clear = success (nothing stale exists)
+    const { EpisodeController: EC } = await import("../src/tui/episode-control.js");
+    const probe = new EC({});
+    assert.equal(probe.clearStaleStopMarker(root, "ep-never-scaffolded"), true, "missing episode dir clears as success (no false warning)");
     // ordering: refuse before clear (clear fn must not run)
     let cleared = false;
     const refused = prepareLaunch("running", () => { cleared = true; return true; });
     assert.equal(refused.kind, "refuse");
     assert.equal(cleared, false, "refused launch never clears");
+    // disc5 m1: stopping equally refuses before clearing
+    const refusedStopping = prepareLaunch("stopping", () => { cleared = true; return true; });
+    assert.equal(refusedStopping.kind, "refuse");
+    assert.equal(cleared, false, "stopping launch never clears");
     const proceed = prepareLaunch("idle", () => { cleared = true; return false; });
     assert.deepEqual(proceed, { kind: "proceed", clearWarning: true });
     assert.equal(cleared, true);
