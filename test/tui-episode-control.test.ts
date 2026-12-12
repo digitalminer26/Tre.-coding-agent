@@ -107,6 +107,44 @@ test("stepD-disc1-guards: spawn-throw refused typed; launch-while-stopping refus
   assert.deepEqual(stubborn.kills, ["SIGTERM", "SIGKILL"]);
 });
 
+test("stepD-disc2: real spawn follow (stderr piped — production wiring), graceful reap window, stale clear", async () => {
+  // Real default spawn: node writes to stderr; follow must receive
+  // it (disc2 M1 mutant was stdio stderr=ignore with fake-only pins).
+  const lines: string[] = [];
+  const c = new EpisodeController({ onLogLine: (l) => lines.push(l), graceMs: 2000, stopGraceMs: 2000 });
+  const res = c.launch({
+    command: process.execPath,
+    args: ["-e", "process.stderr.write('hello-follow\\n'); setTimeout(() => process.exit(0), 4000);"],
+    detached: false,
+  });
+  assert.deepEqual(res, { ok: true });
+  const started = Date.now();
+  while (lines.length === 0 && Date.now() - started < 3000) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.deepEqual(lines, ["hello-follow"], "real stderr reached the follow ring");
+  assert.equal(await c.reap(), true, "reap terminates the real child");
+});
+
+test("stepD-disc2-grace: stopping child that exits itself within the window gets NO signal", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tre-stepd-grace-"));
+  try {
+    mkdirSync(episodeDir(root, "ep-1"), { recursive: true });
+    const child = new FakeChild();
+    const c = new EpisodeController({ spawnChild: () => child as unknown as EpisodeChildHandle, graceMs: 30, stopGraceMs: 2000 });
+    c.launch(spec());
+    assert.equal(c.requestStop(root, "ep-1"), true);
+    // supervisor shuts itself down gracefully after 100ms
+    setTimeout(() => child.emitExit(0, null), 100);
+    assert.equal(await c.reap(), true);
+    assert.deepEqual(child.kills, [], "graceful window: no SIGTERM sent to a self-stopping supervisor");
+    // stale surfaces cleared on next launch preparation
+    assert.equal(c.clearStaleStopMarker(root, "ep-1"), true);
+    assert.equal(existsSync(join(episodeDir(root, "ep-1"), "shutdown")), false);
+    assert.equal(readFileSync(join(episodeDir(root, "ep-1"), "steer.jsonl"), "utf8"), "", "stale steer stop line truncated (disc2 M4)");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("stepD-stop: marker written to episode dir; idle stop is a no-op false", () => {
   const root = mkdtempSync(join(tmpdir(), "tre-stepd-"));
   try {

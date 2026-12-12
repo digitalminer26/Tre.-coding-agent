@@ -1073,7 +1073,12 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
     onLogLine: (line) => {
       if (!mounted) return;
       episodeLogShown += 1;
-      if (episodeLogShown > 500) return;
+      if (episodeLogShown > 500) {
+        if (episodeLogShown === 501) {
+          setStateNow({ ...state, items: [...state.items, { kind: "info", text: "episode⁝ (follow line cap reached — further supervisor lines are kept in the controller ring only)" }] });
+        }
+        return;
+      }
       setStateNow({ ...state, items: [...state.items, { kind: "info", text: `episode⁝ ${line}` }] });
     },
     onState: (s) => {
@@ -1098,7 +1103,8 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
       }
       const root = opts.episodesRoot ?? join(homedir(), ".tre", "episodes");
       const ok = episodeController.requestStop(root, opts.episodeId);
-      setStateNow({ ...state, items: [...state.items, { kind: "info", text: ok ? "episode: stop requested (shutdown marker written)" : "episode: no supervisor running to stop" }] });
+      const alreadyStopping = episodeController.snapshot.kind === "stopping";
+      setStateNow({ ...state, items: [...state.items, { kind: "info", text: ok ? "episode: stop requested (shutdown marker written)" : alreadyStopping ? "episode: stop already in progress" : "episode: no supervisor running to stop" }] });
       return;
     }
     // launch
@@ -1119,10 +1125,12 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
       const root = opts.episodesRoot ?? join(homedir(), ".tre", "episodes");
       let graphEpisodeId: string | null = null;
       try {
-        const raw = readFileSync(action.graphPath, "utf8");
-        if (raw.length <= 1024 * 1024) {
+        // disc2 M3: size-check BEFORE reading (never load an
+        // unbounded/special file into the TUI event loop).
+        if (statSync(action.graphPath).size <= 1024 * 1024) {
+          const raw = readFileSync(action.graphPath, "utf8");
           const parsed = JSON.parse(raw) as { episodeId?: unknown };
-          if (typeof parsed?.episodeId === "string") graphEpisodeId = parsed.episodeId;
+          if (parsed !== null && typeof parsed === "object" && typeof parsed.episodeId === "string") graphEpisodeId = parsed.episodeId;
         }
       } catch { /* unreadable graph: supervisor refuses; launch proceeds */ }
       if (graphEpisodeId !== null && graphEpisodeId !== opts.episodeId) {
@@ -1133,6 +1141,7 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
       // does not instant-stop (scheduled poll reads it at start).
       episodeController.clearStaleStopMarker(root, opts.episodeId);
     }
+    episodeLogShown = 0;
     const spec = episodeLaunchSpec(process.execPath, episodeActivateEntry, action.graphPath, action.taskId, opts.episodesRoot);
     const res = episodeController.launch(spec);
     if (!res.ok) {

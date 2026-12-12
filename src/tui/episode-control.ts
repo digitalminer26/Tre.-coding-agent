@@ -90,7 +90,11 @@ export interface EpisodeChildHandle {
 export type SpawnEpisodeChild = (spec: EpisodeLaunchSpec) => EpisodeChildHandle;
 
 export const defaultSpawnEpisodeChild: SpawnEpisodeChild = (spec) =>
-  spawn(spec.command, [...spec.args], { stdio: ["ignore", "pipe", "ignore"], detached: spec.detached }) as unknown as EpisodeChildHandle;
+  // stderr MUST be piped (disc2 M1: supervisor logs to stderr;
+  // ignoring it made follow dead in production). stdout also piped
+  // and drained-to-nowhere by the ingest (supervisor writes little
+  // there; draining prevents a full-pipe block).
+  spawn(spec.command, [...spec.args], { stdio: ["ignore", "pipe", "pipe"], detached: spec.detached }) as unknown as EpisodeChildHandle;
 
 /** Bounded follow ring: last N stderr lines kept for display. */
 export const EPISODE_LOG_RING = 60;
@@ -107,6 +111,9 @@ export class EpisodeController {
     readonly onState?: (s: EpisodeControlState) => void;
     readonly now?: () => number;
     readonly graceMs?: number;
+    /** Graceful self-shutdown window after requestStop, before
+     *  any signal (default 5000ms). */
+    readonly stopGraceMs?: number;
   }) {}
 
   get snapshot(): EpisodeControlState { return this.state; }
@@ -136,6 +143,9 @@ export class EpisodeController {
     this.ring.length = 0;
     this.partial = "";
     child.stderr?.on("data", (chunk: Buffer) => this.ingest(chunk));
+    // stdout is piped to prevent a full-pipe block; drained/discarded
+    // (the supervisor's operational log is stderr).
+    (child as unknown as { stdout?: { on(ev: string, fn: (c: Buffer) => void): void } }).stdout?.on("data", () => { /* discarded */ });
     child.on("error", () => { /* classified via exit */ });
     child.on("exit", (code, signal) => {
       if (this.child === child) this.child = null;
@@ -188,25 +198,48 @@ export class EpisodeController {
     return true;
   }
 
-  /** disc1 m5: clear a stale stop marker before launch (scheduled
-   *  mode polls it at start — a leftover would instant-stop the
-   *  new supervisor). Best-effort; failure disclosed by caller. */
+  /** disc1 m5 / disc2 M4: clear stale stop surfaces before launch —
+   *  the marker file AND the steer file (a stale "shutdown" steer
+   *  line is re-read by the next supervisor poll and would
+   *  instant-stop the new run; the file is quiescent pre-launch,
+   *  so truncating it is safe). Best-effort; returns success. */
   clearStaleStopMarker(episodesRoot: string, episodeId: string): boolean {
-    try {
-      rmSync(join(episodeDir(episodesRoot, episodeId), "shutdown"), { force: true });
-      return true;
-    } catch { return false; }
+    const dir = episodeDir(episodesRoot, episodeId);
+    let ok = true;
+    try { rmSync(join(dir, "shutdown"), { force: true }); } catch { ok = false; }
+    try { writeFileSync(join(dir, "steer.jsonl"), "", "utf8"); } catch { ok = false; }
+    return ok;
   }
 
-  /** Reap for TUI quit/restart: marker first (requestStop already
-   *  attempted by caller paths), then SIGTERM, then SIGKILL after
-   *  grace. Resolves true only when the child is proven exited.
-   *  Never resolves while a child is still tracked alive. */
+  /** Reap for TUI quit/restart: when a stop was requested, give
+   *  the supervisor a graceful window to shut down ITSELF (its own
+   *  cleanup: runner close, lease release, worker fan-out) —
+   *  SIGTERM to a handler-less supervisor skips all finally blocks
+   *  and orphans its workers (disc2 M2). Only then SIGTERM, then
+   *  SIGKILL after grace. Resolves true only when the child is
+   *  proven exited. */
+  private reapInFlight: Promise<boolean> | null = null;
+
   async reap(): Promise<boolean> {
+    // disc2 m1: coalesce concurrent reaps (quit + restart paths) —
+    // one signal sequence, one shared verdict.
+    if (this.reapInFlight !== null) return this.reapInFlight;
+    const run = this.reapOnce();
+    this.reapInFlight = run;
+    try { return await run; } finally { if (this.reapInFlight === run) this.reapInFlight = null; }
+  }
+
+  private async reapOnce(): Promise<boolean> {
     const child = this.child;
     if (child === null) return true;
     const graceMs = this.opts.graceMs ?? 3000;
     const exited = new Promise<void>((res) => child.on("exit", () => res()));
+    const waitMs = (ms: number): Promise<boolean> =>
+      Promise.race([exited.then(() => true), new Promise<false>((res) => setTimeout(() => res(false), ms))]);
+    if (this.state.kind === "stopping") {
+      const graceful = await waitMs(this.opts.stopGraceMs ?? 5000);
+      if (graceful) return true;
+    }
     const kill = (sig: string): void => { try { child.kill(sig); } catch { /* already gone */ } };
     kill("SIGTERM");
     const done = await Promise.race([
