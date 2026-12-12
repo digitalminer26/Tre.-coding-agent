@@ -6378,3 +6378,97 @@ No production code changed for the smoke. Variant harness and
 logs are under the ignored `.tre/audits/orch6/responses-smoke/`
 directory. Per the standing recommendation, do not reopen a
 broad audit absent new verdict-relevant code.
+
+## 2026-12-12 — Orchestrator usage plan (pilot-first)
+
+Owner requested a plan for using the completed orchestrator.
+Grounded in current code, not just the contracts:
+
+### Entry points today
+
+- `tre.-episode --graph <file> --task <id>` — single-task recovery
+  loop (`runHostEpisode`); `--schedule` drives the DAG scheduler
+  (`runScheduledHostEpisode`). Both are real production paths.
+- Programmatic `driveGraphConvergence(...)` — graph-enabled
+  convergence driver used by the live Responses smoke. It requires
+  explicit `GraphCycleInputs` (targetPath + auditor assignments
+  with model/endpoint) and a real runner.
+- `runConvergenceCycle` / prepare+complete — one-cycle tested
+  wiring; useful for library embedding and regression tests.
+
+### Important operator gap
+
+The CLI activation path does **not** currently expose
+`convergenceInputs` or `providerSessionTransport`. If a graph declares
+both `policy.cycleBudget` and `policy.convergence`, the host attempts
+graph-enabled convergence after the recovery loop, but absent
+programmatic inputs it derives empty target/assignments and the open
+refuses fail-closed. Absent a provider transport, coverage also
+remains incomplete/fail-closed. Therefore the first production pilot
+should be a small programmatic launcher (or a narrow activation
+increment), not a claim that `tre.-episode` alone already completes
+the full convergence workflow end-to-end.
+
+### Pilot scope
+
+Start with one low-risk, real repository task in an isolated
+worktree:
+
+1. Freeze `baseCommit`; set narrow `authority.paths`/`notPaths`,
+   `allowInstalls=false`, `allowNetwork` only if the task needs it,
+   `allowExternalEffects=false`, and an explicit approved-model list.
+2. Declare graph `policy.cycleBudget` and `policy.convergence`:
+   small `maxCycles`, short wallclock, explicit USD cap,
+   `maxUsdScope:"audit+implement-only"`, code tier first
+   (cleanRoundsRequired=2), at least two distinct auditor families
+   excluding the implementer family.
+3. Run as `tresvc` with
+   `episodesRoot=/usr/local/share/tre-episodes`; verify attestation
+   and deployment ledger before launch.
+4. Supply real `convergenceInputs` and a provider-session transport
+   whose pages can prove exhaustive session listings. Until a real
+   transport exists for the chosen provider, treat incomplete
+   coverage as `needs-owner`, never as clean evidence.
+5. Keep `episodeBranch` unset for the first pilot (no merge port);
+   review the resulting diff manually. Add the merge port only after
+   the audit/convergence loop is operationally boring.
+6. Stop conditions are already fail-closed:
+   `budget-exhausted`, `needs-owner`, `refused`, unknown spend,
+   stale pins, endpoint mismatch, or incomplete provider evidence.
+   Use the episode shutdown marker / steer stop for operator stop;
+   preserve worktrees and journals as evidence.
+
+### Phases
+
+- **Phase 0 — launcher readiness:** add the smallest activation or
+  launcher surface needed to pass convergence inputs + provider
+  transport without weakening defaults; pin it with tests.
+- **Phase 1 — single-task pilot:** one task, one worktree, no merge,
+  manual review of diff + journals + spend.
+- **Phase 2 — recovery-only episodes:** use `tre.-episode --task`
+  for supervised worker recovery where convergence auditing is not
+  required; measure acceptance, human minutes, recovery spend, and
+  unnecessary interventions.
+- **Phase 3 — scheduled DAG:** only after single-task pilots are
+  stable, use `--schedule` with measured capacity and isolated
+  worktrees; keep merge unwired until the P12 path is deliberately
+  enabled.
+- **Phase 4 — broader autonomy:** consider merge/promotion, fleet
+  budget, richer views, and per-tool sandbox surfaces only with
+  operating evidence from Phases 1–3.
+
+### Success metrics
+
+Use the §11.4 productivity measures: accepted tasks without human
+intervention, active human minutes per accepted task, end-to-end
+accepted throughput, recovery spend/time, harmful or unnecessary
+interventions, and regressions/rework. Slot utilization alone is
+not success.
+
+### Renewals / operations
+
+Re-provision the tresvc attestation before ~2027-12. Append a
+deployment-ledger entry at the current log tip before deploying any
+new writer version. Keep the accepted residuals explicit:
+dependency-policy is not runtime capability isolation; provider
+listing lag remains provider semantics.
