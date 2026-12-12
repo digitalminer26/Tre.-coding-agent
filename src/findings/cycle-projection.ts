@@ -155,11 +155,14 @@ export function usageComplete(d: DispatchUsageFacts): boolean {
 function observedSums(d: DispatchUsageFacts): { initial: number | null; recovery: number | null } {
   const phases = snapArr(d.phases);
   if (phases === null) return { initial: null, recovery: null };
+  // observedByCall snapshotted ONCE (own-data; hostile carrier refuses)
+  const obsSnap = snapObj(d.observedByCall);
+  if (obsSnap === null) return { initial: null, recovery: null };
   let initial = 0; let recovery = 0;
   for (const p0 of phases) {
     const o = snapObj(p0);
     if (o === null || o.phase !== "call-started" || typeof o.callId !== "string") continue;
-    const amt = d.observedByCall[o.callId];
+    const amt = obsSnap[o.callId];
     if (amt === undefined) continue;
     if (typeof amt !== "number" || !Number.isSafeInteger(amt) || amt < 0) return { initial: null, recovery: null };
     const cls = o.recoveryClass;

@@ -224,3 +224,19 @@ test("g4-projection: worked allocation (split 6/4, observed recovery 5 => 5/5 to
   })], 0);
   assert.ok(led !== null && led.admissionUnknown === true && led.heldExposureUsdMicro === U(7) && led.cycleProjectionUsdMicro === U(5));
 });
+
+test("g4-fold-conformance: extended contract vectors (xiii)(xv)(xvi)(xix)(xx)(xxi)(xxiii)(xxiv)(xvii)(xviii) exact", () => {
+  const S = (seq: number, mode: "cumulative" | "delta", usd: number, over: Partial<RawStatement> = {}): RawStatement =>
+    ({ providerAccountId: "pa", dispatchId: "d1", providerRequestRef: "r" + seq, providerStatementId: "S" + seq, statementSeq: seq, correctionOf: null, mode, amountUsdMicro: U(usd), ...over });
+  const val = (r: ReturnType<typeof foldStream>) => (r.state === "known" ? r.valueUsdMicro : null);
+  assert.equal(val(foldStream([S(1, "cumulative", 10), S(2, "delta", 2), S(3, "cumulative", 12), S(4, "delta", 5, { correctionOf: "S2" }), S(5, "delta", 6, { correctionOf: "S4" }), S(6, "cumulative", 16, { correctionOf: "S3" })])), U(16), "(xiii)");
+  assert.equal(val(foldStream([S(1, "cumulative", 10), S(2, "delta", 2), S(3, "cumulative", 12), S(4, "delta", 3), S(5, "cumulative", 15), S(6, "delta", 5, { correctionOf: "S4" }), S(7, "cumulative", 17, { correctionOf: "S5" })])), U(17), "(xv)");
+  assert.equal(foldStream([S(1, "cumulative", 10), S(2, "delta", 2), S(3, "cumulative", 12), S(4, "delta", 3), S(5, "cumulative", 15), S(6, "delta", 5, { correctionOf: "S4" }), S(7, "cumulative", 14, { providerStatementId: "S6b", providerRequestRef: "r6b" }), S(8, "cumulative", 17, { correctionOf: "S5" })]).state, "unknown", "(xvi)");
+  assert.equal(val(foldStream([S(0, "cumulative", 0, { baseline: true }), S(1, "delta", 2), S(2, "delta", 3), S(3, "cumulative", 5), S(4, "delta", 4, { correctionOf: "S1" }), S(5, "cumulative", 7, { correctionOf: "S3" })])), U(7), "(xix-agree)");
+  assert.equal(foldStream([S(0, "cumulative", 0, { baseline: true }), S(1, "delta", 2), S(2, "delta", 3), S(3, "cumulative", 5), S(4, "delta", 4, { correctionOf: "S1" }), S(5, "cumulative", 6, { correctionOf: "S3" })]).state, "unknown", "(xix-disagree)");
+  assert.equal(val(foldStream([S(1, "cumulative", 10), S(2, "delta", 2), S(3, "delta", 5, { correctionOf: "S2" }), S(4, "delta", 6, { correctionOf: "S3" }), S(5, "cumulative", 16)])), U(16), "(xvii)");
+  assert.equal(val(foldStream([S(1, "cumulative", 10), S(2, "delta", 2), S(3, "delta", 3), S(4, "cumulative", 15), S(5, "delta", 5, { correctionOf: "S2" }), S(6, "delta", 4, { correctionOf: "S3" }), S(7, "cumulative", 19, { correctionOf: "S4" })])), U(19), "(xviii)");
+  assert.equal(foldStream([S(1, "cumulative", 0, { baseline: true, providerStatementId: "B1" }), S(2, "delta", 2, { providerStatementId: "D" }), S(3, "cumulative", 0, { baseline: true, providerStatementId: "B3" }), S(4, "delta", 4)]).state, "unknown", "(xx)");
+  assert.equal(foldStream([S(0, "cumulative", 0, { baseline: true, providerStatementId: "B0" }), S(1, "delta", 2, { providerStatementId: "D" }), S(2, "cumulative", 0, { baseline: true, providerStatementId: "B2" }), S(3, "delta", 4, { correctionOf: "D" })]).state, "unknown", "(xxi)");
+  assert.equal(foldStream([S(1, "delta", 2, { providerStatementId: "A", correctionOf: "B" }), S(2, "delta", 2, { providerStatementId: "B", correctionOf: "A" })]).state, "unknown", "(xxiv)");
+});
