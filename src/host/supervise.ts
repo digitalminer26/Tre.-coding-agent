@@ -69,6 +69,8 @@ import { runConvergenceCycle, type ConvergenceCycleDeps, type ConvergenceCycleRe
 import { makeNamespaceLockDoor } from "../findings/namespace-lock.js";
 import { makePlatformAclProbe } from "../findings/acl-probe.js";
 import { verifyAttestation } from "../findings/provisioning.js";
+import { makeCallEmissionDoor } from "../findings/call-emission.js";
+import { S5Log as FindingsS5Log } from "../findings/s5log.js";
 import { readFileSync } from "node:fs";
 import { FileSteeringQueue } from "../steer/file-queue.js";
 import { runSchedulerEpisode, type SchedulerDeps, type SchedulerResult } from "../supervisor/schedule.js";
@@ -2864,9 +2866,31 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
   const ledger = await BudgetLedger.forEpisode(epPath);
   const policy = gatePolicyFromGraph(graph, epPath);
   const pinGate = makeHostPinFreshnessGate(opts.normsLogPath ?? join(epPath, "findings.jsonl"));
+  // §14.13.4a call-ledger emission door: findings S5 log + attempt
+  // observations folded from the DecisionJournal (sessionId-bearing
+  // attempt records supply the mint join's observation fold).
+  const findingsLogForEmission = new FindingsS5Log({ path: opts.normsLogPath ?? join(epPath, "findings.jsonl") });
+  const journalEmissionCache: unknown[] = (await journal.read()).records;
+  const emissionObservations = (): { taskId: string; attemptNumber: number; sessionId: string | null }[] => {
+    const out: { taskId: string; attemptNumber: number; sessionId: string | null }[] = [];
+    for (const r of journalEmissionCache) {
+      const o = r as unknown as Record<string, unknown>;
+      if (o.kind !== "attempt") continue;
+      const m = /-a([0-9]+)$/.exec(String(o.attemptId ?? ""));
+      if (m === null) continue;
+      out.push({
+        taskId: String(o.taskId ?? ""), attemptNumber: Number(m[1]),
+        sessionId: typeof o.sessionId === "string" ? o.sessionId : null,
+      });
+    }
+    return out;
+  };
+  const callLedgerDoor = makeCallEmissionDoor(findingsLogForEmission as never, emissionObservations() as never, now);
   const runner = await AttemptRunner.open({
     root,
     episodeId: graph.episodeId,
+    callLedger: callLedgerDoor,
+    onEmissionFault: (detail) => log(`call-ledger-emission-fault:${detail.slice(0, 160)}`),
     ...(pinGate !== null ? { pinFreshnessGate: pinGate } : {}),
     ...(opts.workerCommand !== undefined ? { spawner: { kind: `tre:${opts.workerCommand}`, spawn: (t: AttemptTask, attemptId: string, o?: { resume?: boolean }) => ({
       command: opts.workerCommand ?? "tre.",

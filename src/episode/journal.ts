@@ -477,6 +477,11 @@ export interface AttemptRecord extends RecordEnvelope {
   pid?: number;
   /** Process-group id when spawned detached (stop() signals the group). */
   pgid?: number;
+  /** §14.3 provider session id, minted once at spawn by the runner and
+   *  recorded on the ok-resolve (and copied by confirmations via the
+   *  latest-record spread). Absent on legacy records — the §14.13.3
+   *  mint join REFUSES such records (never defaults a session). */
+  sessionId?: string;
   /** Causal spawn generation per session path (P7 audit finding 3): the
    *  runner stamps 1 + the max generation of ANY record on the session
    *  when it writes the intent, and every later record for that spawn
@@ -614,6 +619,7 @@ const RECORD_SCHEMAS: Record<SupervisorRecordKind, Shape> = {
     model: id, worktreePath: id, spawnOutcome: nullable(choice("ok", "failed")),
     pid: revision, pgid: revision, // P7 audit F1/F6: stamped on the "ok" resolve (see AttemptRecord)
     spawnGen: revision, // P7 audit finding 3: causal generation per session (see AttemptRecord)
+    sessionId: id, // §14.3/§14.13.4a: provider session minted once at spawn (additive; absent on legacy records)
     detached: bool, // A (audit): spawn mode stamped on the "ok" resolve (see AttemptRecord)
     spawnEvidence: bool, // A (audit): failed-resolve from the spawn machinery itself (see AttemptRecord)
     confirmation: bool, // A (audit): resolve written by confirmStopped — never spawn evidence (see AttemptRecord)

@@ -66,6 +66,7 @@
  * P4 guard names — the first module allowed to write episode files.
  */
 import { spawn as nodeSpawn, execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { accessSync, constants as fsConstants, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
@@ -223,6 +224,18 @@ function canonicalTask(t: AttemptTask): AttemptTask {
 }
 
 /** The attempt counter inside "t2-a3" ("t2-a10" → 10; malformed → 0). */
+/** §14.13.4a canonical callId: sha256 over canonical ["call", dispatchId, attemptNumber]. */
+export function canonicalCallId(dispatchId: string, attemptNumber: number): string {
+  return createHash("sha256").update(JSON.stringify(["call", dispatchId, attemptNumber]), "utf8").digest("hex");
+}
+/** Request digest over the canonical task identity (byte-identity operand). */
+export function canonicalRequestDigest(task: AttemptTask): string {
+  return createHash("sha256").update(JSON.stringify(["request", task.episodeId, task.taskId, task.session]), "utf8").digest("hex");
+}
+function mintSessionId(episodeId: string, taskId: string, attemptId: string, spawnGen: number): string {
+  return createHash("sha256").update(JSON.stringify(["session", episodeId, taskId, attemptId, spawnGen]), "utf8").digest("hex").slice(0, 32);
+}
+
 export function attemptNumber(attemptId: string): number {
   const m = /-a([0-9]+)$/.exec(attemptId);
   return m ? Number(m[1]) : 0;
@@ -509,9 +522,37 @@ export interface AttemptRunnerOptions {
    *  REQUIRED when a task supplies normPins — pins without a gate
    *  refuse at dispatch (unverified pins must never bind). */
   pinFreshnessGate?: (task: AttemptTask) => { pass: true } | { pass: false; code: string };
+  /** §14.13.4a call-ledger emission door (G4d): when supplied, the
+   *  runner mints dispatch-intent + intent-phase records into the
+   *  findings S5 log via this door, in contract order:
+   *  spawn-observation (the attempt "ok" resolve) -> dispatch-intent
+   *  -> intent-open -> call-started -> (exit) call-settled.
+   *  The door is STRUCTURAL (this compartment imports no findings
+   *  runtime code); composition wires the findings-side minters.
+   *  A door failure NEVER blocks the spawn — emission faults are
+   *  disclosed via `onEmissionFault` and the attempt proceeds
+   *  (the alternative, refusing spawns on ledger faults, would let
+   *  a findings-log outage brick the worker lane). */
+  callLedger?: {
+    readonly appendIntentAndPhases: (args: {
+      readonly episodeId: string; readonly cycle: number; readonly dispatchId: string;
+      readonly taskId: string; readonly taskAttemptNumber: number; readonly sessionId: string;
+      readonly model: string; readonly providerAccountId: string;
+      readonly callId: string; readonly requestDigest: string;
+      readonly idempotencyKey: string | null; readonly evidenceRef: string;
+    }) => { readonly ok: boolean; readonly detail?: string };
+    readonly settleCall: (args: {
+      readonly callId: string; readonly outcome: "issued" | "no-call" | "proven-not-issued";
+      readonly evidenceRef: string;
+    }) => { readonly ok: boolean; readonly detail?: string };
+  };
+  /** Disclosure sink for call-ledger emission faults. */
+  onEmissionFault?: (detail: string) => void;
 }
 
 interface ChildEntry {
+  sessionId?: string;
+  callId?: string;
   child: ReturnType<typeof nodeSpawn>;
   task: AttemptTask;
   attemptId: string;
@@ -777,6 +818,8 @@ export class AttemptRunner {
   private readonly spawner: WorkerSpawner;
   private readonly spawnBarrier?: (info: { phase: "intent"; attemptId: string } | { phase: "forked"; attemptId: string; pid: number }) => Promise<void>;
   private readonly pinFreshnessGate?: (task: AttemptTask) => { pass: true } | { pass: false; code: string };
+  private readonly callLedger?: AttemptRunnerOptions["callLedger"];
+  private readonly onEmissionFault?: AttemptRunnerOptions["onEmissionFault"];
   private readonly root: string;
   private readonly episodeId: string;
   /** F7: serialization queue for run()/resume() — the fence, the
@@ -796,6 +839,8 @@ export class AttemptRunner {
     this.spawner = opts.spawner ?? treWorkerSpawner();
     this.spawnBarrier = opts.spawnBarrier;
     this.pinFreshnessGate = opts.pinFreshnessGate;
+    this.callLedger = opts.callLedger;
+    this.onEmissionFault = opts.onEmissionFault;
   }
 
   /** Open (and register) the runner for one episode directory. `root` is
@@ -2167,7 +2212,45 @@ export class AttemptRunner {
     this.assertOpen();
     // "ok" resolve carries the process identity INTO THE JOURNAL (F6):
     // restart discovery no longer depends on the single-row state hint.
-    await this.appendRecord({ ...resolveLike(intent, "ok", { detached }), pid: child.pid, ...(entry.pgid !== undefined ? { pgid: entry.pgid } : {}) });
+    // §14.3/§14.13.4a: the provider session id is minted ONCE at spawn
+    // and recorded on the ok-resolve (the mint join reads it back).
+    const sessionId = mintSessionId(this.episodeId, task.taskId, attemptId, spawnGen);
+    await this.appendRecord({ ...resolveLike(intent, "ok", { detached }), pid: child.pid, sessionId, ...(entry.pgid !== undefined ? { pgid: entry.pgid } : {}) });
+    entry.sessionId = sessionId;
+    // §14.13.4a emission (door-supplied; faults disclosed, never block):
+    // dispatch-intent -> intent-open -> call-started, in contract order,
+    // AFTER the spawn observation (session established) is durable.
+    if (this.callLedger !== undefined) {
+      const dispatchId = `dispatch-${task.taskId}-a${attemptNumber(attemptId)}`;
+      const callId = canonicalCallId(dispatchId, 1);
+      const requestDigest = canonicalRequestDigest(task);
+      entry.callId = callId;
+      try {
+        const r = this.callLedger.appendIntentAndPhases({
+          episodeId: this.episodeId, cycle: 0, dispatchId,
+          taskId: task.taskId, taskAttemptNumber: attemptNumber(attemptId),
+          sessionId, model: task.model ?? "unknown",
+          providerAccountId: "local-supervisor",
+          callId, requestDigest,
+          idempotencyKey: null, evidenceRef: `attempt:${attemptId}`,
+        });
+        if (!r.ok) this.onEmissionFault?.(`call-ledger emission refused: ${r.detail ?? "unknown"}`);
+      } catch (e) {
+        this.onEmissionFault?.(`call-ledger emission threw: ${msg(e)}`);
+      }
+      // settlement on exit: issued requires provider evidence downstream;
+      // the runner's own exit observation settles `issued` ONLY via the
+      // door's evidence check (door returns ok:false => stays open).
+      void entry.exitPromise.then(() => {
+        if (this.callLedger === undefined || entry.callId === undefined) return;
+        try {
+          const r = this.callLedger.settleCall({ callId: entry.callId, outcome: "issued", evidenceRef: `attempt:${attemptId}:exit` });
+          if (!r.ok) this.onEmissionFault?.(`call-ledger settlement refused: ${r.detail ?? "unknown"}`);
+        } catch (e) {
+          this.onEmissionFault?.(`call-ledger settlement threw: ${msg(e)}`);
+        }
+      });
+    }
 
     const stateWarning = await this.writeStateHintLocked(task, attemptId, child.pid, "running");
     return { episodeId: task.episodeId, taskId: task.taskId, attemptId, session: task.session, pid: child.pid, detached, exited: exitPromise, stateWarning };
