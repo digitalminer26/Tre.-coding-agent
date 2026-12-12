@@ -70,6 +70,7 @@ import { makeNamespaceLockDoor } from "../findings/namespace-lock.js";
 import { makePlatformAclProbe } from "../findings/acl-probe.js";
 import { verifyAttestation } from "../findings/provisioning.js";
 import { makeCallEmissionDoor } from "../findings/call-emission.js";
+import { settleIssuedGate } from "../findings/ledger-facts.js";
 import { S5Log as FindingsS5Log } from "../findings/s5log.js";
 import { readFileSync } from "node:fs";
 import { FileSteeringQueue } from "../steer/file-queue.js";
@@ -2885,7 +2886,16 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
     }
     return out;
   };
-  const callLedgerDoor = makeCallEmissionDoor(findingsLogForEmission as never, emissionObservations() as never, now);
+  // Settlement gate: `issued` requires the call's request in the
+  // provider listing when a listing source is wired by the caller
+  // via opts.convergenceCycle settlementEvidence. Absent a source
+  // the gate is open (pre-step-2 posture, disclosed — settlements
+  // then rest on the runner's exit evidence alone).
+  const settlementListing: readonly string[] | null = (opts.convergenceCycle?.deps.admitClosed as unknown as { settlementListing?: readonly string[] } | undefined)?.settlementListing ?? null;
+  const callLedgerDoor = makeCallEmissionDoor(
+    findingsLogForEmission as never, emissionObservations() as never, now,
+    settlementListing !== null ? (callId: string) => settleIssuedGate(callId, settlementListing) : null,
+  );
   const runner = await AttemptRunner.open({
     root,
     episodeId: graph.episodeId,

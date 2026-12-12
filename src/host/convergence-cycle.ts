@@ -40,6 +40,7 @@ import { runBoundaryTransaction, BoundaryTxRefusedError, type BoundaryTxRecord }
 import { admitNextCycle, mintAdmitRecord, mintClosedRecord, validateCycleBudgetPolicy, type CycleBudgetPolicy } from "../findings/cycle-budget.js";
 import { exposureLedger, type DispatchUsageFacts } from "../findings/cycle-projection.js";
 import { evaluateCoverage, type CoverageFacts, type ProviderSessionQuery } from "../findings/coverage.js";
+import { deriveDispatchFacts, settleIssuedGate, type LedgerPrefix } from "../findings/ledger-facts.js";
 import { mintUlid } from "../findings/ulid.js";
 import type {
   AuditorManifestRecord, AuditorRoundCompletionRecord, AuditorRoundRetryRecord,
@@ -64,6 +65,12 @@ export interface AdmitClosedDeps {
    *  coverage is EVIDENCE, never an assertion. Absent door = the
    *  dispatchFacts' own completeness claims stand (test wiring). */
   readonly coverage?: readonly { readonly facts: CoverageFacts; readonly provider: ProviderSessionQuery }[];
+  /** Step 2: derive facts from the durable prefix (call ledger +
+   *  statements) instead of asserting them. When supplied, derived
+   *  facts REPLACE dispatchFacts for every dispatch in the prefix;
+   *  `settlements` gate on provider-listing membership. */
+  readonly ledgerPrefix?: LedgerPrefix;
+  readonly providerListing?: readonly string[];
 }
 
 export interface ConvergenceCycleDeps {
@@ -378,7 +385,21 @@ export function runConvergenceCycle(
     return { status: "refused", reason: "coverage-facts-malformed" };
   }
   const coverageUnknown = coverageUnknownEarly;
-  const exposure0 = exposureLedger(admitClosed.dispatchFacts, admitClosed.cycleLevelUsdMicro);
+  // Step 2 derivation: facts from the durable prefix when wired.
+  let effectiveFacts = admitClosed.dispatchFacts;
+  if (admitClosed.ledgerPrefix !== undefined && admitClosed.providerListing !== undefined) {
+    const derived: DispatchUsageFacts[] = [];
+    const seenDispatch = new Set<string>();
+    for (const intent of admitClosed.ledgerPrefix.intents) {
+      const did = String((intent as unknown as Record<string, unknown>).dispatchId ?? "");
+      if (did === "" || seenDispatch.has(did)) continue;
+      seenDispatch.add(did);
+      const d = deriveDispatchFacts(admitClosed.ledgerPrefix, did, admitClosed.providerListing);
+      if (d !== null) derived.push(d.usage);
+    }
+    if (derived.length > 0) effectiveFacts = derived;
+  }
+  const exposure0 = exposureLedger(effectiveFacts, admitClosed.cycleLevelUsdMicro);
   if (exposure0 === null) return { status: "refused", reason: "exposure-fold-refused (hostile/overflow)" };
   const exposure = coverageUnknown
     ? { ...exposure0, admissionUnknown: true, heldExposureUsdMicro: exposure0.heldExposureUsdMicro }

@@ -69,6 +69,7 @@ export function makeCallEmissionDoor(
   log: CallLedgerLogLike,
   observationsIn: readonly AttemptObservation[],
   now: () => number = () => Date.now(),
+  settlementGate: ((callId: string) => { readonly ok: boolean; readonly detail: string }) | null = null,
 ): CallEmissionDoors {
   // Observation fold accumulates: seeded from the journal at
   // construction, extended by every emission's own spawn observation
@@ -158,6 +159,12 @@ export function makeCallEmissionDoor(
     },
     settleCall(args) {
       try {
+        // Step 2 gate: `issued` requires provider-listing membership
+        // when a listing source is wired (settlementGate option).
+        if (settlementGate !== null && (args as { outcome?: unknown }).outcome === "issued") {
+          const g = settlementGate(String((args as { callId?: unknown }).callId ?? ""));
+          if (!g.ok) return fail(`settlement gate: ${g.detail}`);
+        }
         const a = snapObj(args);
         if (a === null || typeof a.callId !== "string" || a.callId === "" ||
             (a.outcome !== "issued" && a.outcome !== "no-call" && a.outcome !== "proven-not-issued") ||
