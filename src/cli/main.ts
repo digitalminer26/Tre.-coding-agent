@@ -1751,8 +1751,20 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
       sinks.err.write("error: worker prompt delivery needs an explicit --model (managed spawns name their model)\n");
       return 2;
     }
+    if (args.ui === "tui") {
+      // Pressure F3: `run tui` would validate-then-discard the
+      // delivered prompt (TUI branch ignores oneShot). Refuse.
+      sinks.err.write("error: worker prompt delivery with the TUI refused — delivery is a one-shot contract\n");
+      return 2;
+    }
     (args as { workerDeliveryBoundPrompt?: boolean }).workerDeliveryBoundPrompt = true;
     args.prompt = promptText;
+    // Pressure F4: scrub the delivery keys from THIS process env so
+    // bash-tool children (nested tre.) do not inherit a contract
+    // that bricks their launches. The delivered prompt is already
+    // bound above; nothing downstream needs the env.
+    delete process.env["TRE_WORKER_PROMPT_PATH"];
+    delete process.env["TRE_WORKER_PROMPT_DIGEST"];
   }
 
   // D15: one-shot auth subcommands run BEFORE any model loading — they do
@@ -2157,6 +2169,19 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
   const entryIds = new Map<AgentMessage, string>();
   if (sessionFile !== undefined) {
     try {
+      // Pressure F1: a torn create (0-byte file, or a partial first
+      // line with no newline — crash between Session.create's
+      // open(wx) and its header append) bricks the path forever:
+      // replaySession/loadSession throws before any delivery logic.
+      // With delivery bound, quarantine exactly that shape (unlink +
+      // fall through to create); mid-file corruption still throws.
+      if ((args as { workerDeliveryBoundPrompt?: boolean }).workerDeliveryBoundPrompt === true && !args.resumePath && existsSync(sessionFile)) {
+        const { readFileSync: rf, unlinkSync: uf } = await import("node:fs");
+        const rawHead = rf(sessionFile);
+        const nl = rawHead.indexOf(0x0a);
+        const tornCreate = rawHead.length === 0 || nl === -1;
+        if (tornCreate) uf(sessionFile);
+      }
       if (args.resumePath || existsSync(sessionFile)) {
         const replayed = await replaySession(sessionFile);
         // Pressure MAJOR-2 backstop: worker delivery binds once, at

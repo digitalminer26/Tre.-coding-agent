@@ -202,6 +202,14 @@ function assertTask(t: AttemptTask, runnerEpisodeId: string): void {
       throw new RunnerError("bad-input", "task.promptDigest must be sha256 hex when present");
     }
   }
+  // Pressure F2: promptDigest (intent-bound) and worker-delivery env
+  // digest must agree when both present — divergence would journal
+  // one prompt while the CLI runs another. Checked regardless of
+  // normPins: the intent binds promptDigest either way.
+  if (t.promptDigest !== undefined && t.env?.["TRE_WORKER_PROMPT_DIGEST"] !== undefined &&
+      t.promptDigest !== t.env["TRE_WORKER_PROMPT_DIGEST"]) {
+    throw new RunnerError("bad-input", "task.promptDigest disagrees with TRE_WORKER_PROMPT_DIGEST — intent digest and delivered prompt must bind the same bytes");
+  }
 }
 
 /** Canonicalize a path to the exact string the fence keys on (F8):

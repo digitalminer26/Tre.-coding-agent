@@ -176,6 +176,20 @@ test("treWorkerSpawner: CLI-compatible argv (F8) — XOR --session/--resume, no 
   assert.ok(!r.args.includes("--session"), "--resume and --session are mutually exclusive per the CLI (F8)");
 });
 
+test("stepA-runner: promptDigest disagreeing with delivery env digest refuses bad-input (F2)", async (t) => {
+  const { root } = await fixture();
+  const runner = await AttemptRunner.open({ root, episodeId: "ep-p7", spawner: sleepSpawner() });
+  t.after(() => runner.close(true));
+  await assert.rejects(
+    runner.run({
+      episodeId: "ep-p7", taskId: "t1", session: join(root, "s.jsonl"),
+      promptDigest: "cd".repeat(32),
+      env: { TRE_WORKER_PROMPT_PATH: "/x/p.md", TRE_WORKER_PROMPT_DIGEST: "ab".repeat(32) },
+    }),
+    /disagrees with TRE_WORKER_PROMPT_DIGEST/,
+  );
+});
+
 test("treWorkerSpawner stepA: worker-prompt delivery makes ordinary spawns one-shot; resume never carries delivery", () => {
   const s = treWorkerSpawner("tre.");
   const delivered: AttemptTask = {

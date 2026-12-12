@@ -958,6 +958,9 @@ test("stepA-worker-delivery: worker prompt env binds the exact prompt-file bytes
     if (replayed.context[0]?.role === "user") assert.equal(replayed.context[0].content, promptText);
 
     // Tampered bytes no longer bind to the declared digest: fail closed.
+    // (Re-arm: the happy-path run scrubbed the delivery env — F4.)
+    process.env["TRE_WORKER_PROMPT_PATH"] = promptPath;
+    process.env["TRE_WORKER_PROMPT_DIGEST"] = digest;
     await writeFile(promptPath, "tampered\n", "utf8");
     const S2 = mkSinks();
     let streamed2 = false;
@@ -1028,6 +1031,9 @@ test("stepA-worker-delivery: worker prompt env binds the exact prompt-file bytes
     const S8 = mkSinks();
     const authCode = await main(["auth", "status"], { sinks: S8.sinks, workerDir: join(dir, "workers8") });
     assert.equal(authCode, 0, S8.err());
+    // Re-arm delivery env (the happy-path run above scrubbed it).
+    process.env["TRE_WORKER_PROMPT_PATH"] = promptPath;
+    process.env["TRE_WORKER_PROMPT_DIGEST"] = digest;
     // Pressure MAJOR-2: delivery against an already-bound session
     // (retry re-delivery onto a replayed transcript) refuses.
     const S6 = mkSinks();
@@ -1039,6 +1045,8 @@ test("stepA-worker-delivery: worker prompt env binds the exact prompt-file bytes
     assert.equal(redeliver, 2);
     assert.match(S6.err(), /already bound a prompt/);
     // Empty prompt file refuses (no vacuous first turn).
+    // (Re-arm again: the torn-create run above scrubbed on success.)
+    process.env["TRE_WORKER_PROMPT_PATH"] = promptPath;
     await writeFile(promptPath, "", "utf8");
     const emptyDigest = createHash("sha256").update("", "utf8").digest("hex");
     process.env["TRE_WORKER_PROMPT_DIGEST"] = emptyDigest;
@@ -1051,6 +1059,41 @@ test("stepA-worker-delivery: worker prompt env binds the exact prompt-file bytes
     assert.equal(emptyRun, 2);
     assert.match(S7.err(), /worker prompt delivery is empty/);
     process.env["TRE_WORKER_PROMPT_DIGEST"] = digest;
+    // Pressure F1: torn-create session file (0-byte) under delivery
+    // is quarantined and bound fresh — not bricked forever.
+    // (Restore prompt bytes + re-arm env: empty arm above emptied it,
+    // and its refusal did not scrub.)
+    await writeFile(promptPath, promptText, "utf8");
+    process.env["TRE_WORKER_PROMPT_PATH"] = promptPath;
+    process.env["TRE_WORKER_PROMPT_DIGEST"] = digest;
+    const tornSession = join(dir, "torn.jsonl");
+    await writeFile(tornSession, "", "utf8");
+    const S9 = mkSinks();
+    const tornRun = await main(["run", "--tools", "none", "--models", models, "--session", tornSession, "--model", "fake-model"], {
+      streamFn: fakeStream([{ type: "text", text: "recovered" }]),
+      sinks: S9.sinks,
+      workerDir: join(dir, "workers9"),
+    });
+    assert.equal(tornRun, 0, S9.err());
+    const tornReplay = await replaySession(tornSession);
+    assert.equal(tornReplay.context[0]?.role, "user");
+    if (tornReplay.context[0]?.role === "user") assert.equal(tornReplay.context[0].content, promptText);
+    // Pressure F4: delivery env is scrubbed from process.env after
+    // binding, so nested tre. launches do not inherit the contract.
+    assert.equal(process.env["TRE_WORKER_PROMPT_PATH"], undefined, "worker prompt env scrubbed after binding");
+    assert.equal(process.env["TRE_WORKER_PROMPT_DIGEST"], undefined, "worker prompt digest scrubbed after binding");
+    // Re-arm for the F3 arm below (scrubbed by the torn run).
+    process.env["TRE_WORKER_PROMPT_PATH"] = promptPath;
+    process.env["TRE_WORKER_PROMPT_DIGEST"] = digest;
+    // Pressure F3: delivery + tui refuses (prompt would be discarded).
+    const S10 = mkSinks();
+    const tuiRun = await main(["run", "tui", "--tools", "none", "--models", models, "--session", join(dir, "tui.jsonl"), "--model", "fake-model"], {
+      streamFn: fakeStream([{ type: "text", text: "must not run" }]),
+      sinks: S10.sinks,
+      workerDir: join(dir, "workers10"),
+    });
+    assert.equal(tuiRun, 2);
+    assert.match(S10.err(), /worker prompt delivery with the TUI refused/);
   } finally {
     for (const k of keys) {
       const v = prior.get(k);
