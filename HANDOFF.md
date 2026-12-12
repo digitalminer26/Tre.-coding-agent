@@ -6175,3 +6175,26 @@ per the standing recommendation this is the stop point — no third
 confirmation pass is scheduled. Reopen only for new code or a
 verdict-relevant defect. Push still pending (no GH creds in
 sandbox; `6926a7d`..`d698cf3` local on main).
+
+## 2026-12-12 — Astra pass 3 (owner-directed): 2 majors fixed (HEAD 108da92)
+
+Third narrow confirmation pass (gpt-6.3-astra over `d698cf3` only,
+`.tre/audits/orch6/review4/`): R2 confirmed correct; 2 residual
+majors + 1 test gap, reproduced then fixed (`108da92`, gate 4568/0):
+
+- **R7 cumulative overlap**: closed `spentUsd` is a cumulative
+  prefix sum (§14.13.3 identity A), so summing successive closed
+  totals double-charged the overlap. The floor now telescopes
+  per-cycle deltas, maxed against that cycle's projections;
+  unattributed dispatches charge only outside closed cycles.
+  Pin `driver-r7-cumulative` (mutation-checked).
+- **R5 split sample**: cleanliness used an early boot sample, the
+  seam a later close sample — close-only regression could still
+  converge. One closing posture now governs cleanliness, streak,
+  and seam. Pin `g36-r5-close` (mutation-checked).
+
+Findings are shrinking each pass (7 majors → 3 → 2) but have not
+hit zero in three passes; the seam keeps yielding adjacent issues
+at the same doors. The loop's marginal value is now pins over
+fresh semantics, not new defect classes. Push still pending
+(local main: `6926a7d`..`108da92`).
