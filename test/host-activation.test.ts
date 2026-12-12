@@ -136,6 +136,10 @@ test("stepB-audit3-major: exitCodeForOutcome — convergence failure degrades ex
   assert.equal(exitCodeForOutcome("loop-error", conv("converged")), 3);
   assert.equal(exitCodeForOutcome("initial-run-denied", conv("converged")), 4);
   assert.equal(exitCodeForOutcome("halt", conv("needs-owner")), 5);
+  // disc2 m4: unknown/future statuses fail closed (≠ converged ⇒ 5)
+  assert.equal(exitCodeForOutcome("accepted-finish", conv("waived")), 5);
+  assert.equal(exitCodeForOutcome("completed", conv("")), 5);
+  assert.equal(exitCodeForOutcome("accepted-finish", conv("CONVERGED")), 5, "status match is exact, never case-folded");
 });
 
 test("stepB-activate: --provider-session-cmd collects repeated words; dangling/flag values refuse", () => {

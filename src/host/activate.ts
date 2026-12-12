@@ -384,7 +384,11 @@ export async function activate(argv: string[], logRaw: (line: string) => void = 
         }
         log(`episode ${res.episodePath} stopped: ${res.result.stopped} admissions=${res.admissions} denials=${res.denials.length}`);
         if (res.convergence != null) {
-          log(`convergence: ${res.convergence.status}${res.convergence.status === "refused" ? ` (${res.convergence.reason})` : ""}`);
+          // disc2 m5: terminal `continue` means the cycle budget
+          // exhausted without converging — say so (exit is 5).
+          log(res.convergence.status === "continue"
+            ? "convergence: continue (cycle budget exhausted — not converged)"
+            : `convergence: ${res.convergence.status}${res.convergence.status === "refused" ? ` (${res.convergence.reason})` : ""}`);
         }
         return exitCodeForOutcome(res.result.stopped, res.convergence);
       }
@@ -408,7 +412,9 @@ export async function activate(argv: string[], logRaw: (line: string) => void = 
         log(`loop error: ${safeErrText(r.error)}`);
       }
       if (res.convergence != null) {
-        log(`convergence: ${res.convergence.status}${res.convergence.status === "refused" ? ` (${res.convergence.reason})` : ""}`);
+        log(res.convergence.status === "continue"
+          ? "convergence: continue (cycle budget exhausted — not converged)"
+          : `convergence: ${res.convergence.status}${res.convergence.status === "refused" ? ` (${res.convergence.reason})` : ""}`);
       }
       return exitCodeForOutcome(r.stopped, res.convergence);
     } catch (err) {

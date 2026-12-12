@@ -5096,12 +5096,20 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
       // Step B: programmatic inputs win; otherwise the graph-declared
       // target+assignments (policy.convergence) derive them. Absent
       // either, the empty derivation refuses the open fail-closed.
-      const graphDeclared = graphCycleInputsFromConvergence(graph.policy?.convergence);
+      // disc2 m2: snapshot the carrier ONCE (guarded read) — a
+      // hostile getter on graph.policy must decline, never throw
+      // into host composition. Read failure counts as declared-
+      // malformed for disclosure (absence cannot be proven).
+      const cvSnapshot: { value: unknown; readFailed: boolean } = ((): { value: unknown; readFailed: boolean } => {
+        try { return { value: graph.policy?.convergence, readFailed: false }; }
+        catch { return { value: undefined, readFailed: true }; }
+      })();
+      const graphDeclared = graphCycleInputsFromConvergence(cvSnapshot.value);
       if (graphDeclared === null && opts.convergenceInputs === undefined) {
         // Step B audit1 minor: distinguish "inputs declared but
         // declined as malformed" from "not declared" — the operator
         // must not believe declared inputs were dropped silently.
-        if (declaresCycleInputs(graph.policy?.convergence)) {
+        if (cvSnapshot.readFailed || declaresCycleInputs(cvSnapshot.value)) {
           log("convergence-cycle:declared inputs declined as malformed (targetPath/assignments) — open refuses fail-closed");
         }
       }
@@ -5538,11 +5546,20 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
         shutdown, clock: { now }, log,
       };
       let convergenceOutcome: ConvergenceCycleResult | null | undefined;
+      // disc2 m1: the scheduled path types (but never honored) the
+      // programmatic convergenceCycle opt-in inherited from
+      // HostEpisodeOptions. Disclose + refuse honestly instead of
+      // silently dropping it (single-task path honors it; CLI
+      // never passes it).
+      if (opts.convergenceCycle !== undefined) {
+        convergenceOutcome = { status: "refused", reason: "convergenceCycle opt-in is not honored in scheduled mode" };
+        log("convergence-cycle:refused:convergenceCycle opt-in not honored in scheduled mode");
+      }
       const res = await runSchedulerEpisode({ episodeId: graph.episodeId }, deps);
       // Graph-enabled convergence (scheduled mode): same repeated
       // driver as the single-task path, under the lease, after the
       // scheduler drains. Absent blocks = pre-G3 behavior.
-      if (convergenceFromGraph(graph) !== null) {
+      if (convergenceOutcome === undefined && convergenceFromGraph(graph) !== null) {
         const findingsLog = new S5Log<never>({ path: join(epPath, "findings.jsonl") });
         const firstTask = graph.tasks[0]!;
         // Step B (audit1 MAJOR): graph-declared target+assignments
@@ -5553,12 +5570,20 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
         // null ⇒ diversity-undecidable ⇒ refuse, the pre-Step-B
         // posture, until a multi-implementer family rule exists.
         // Programmatic convergenceInputs may still supply a family.
-        const graphDeclared = graphCycleInputsFromConvergence(graph.policy?.convergence);
+        // disc2 m2: snapshot the carrier ONCE (guarded read) — a
+      // hostile getter on graph.policy must decline, never throw
+      // into host composition. Read failure counts as declared-
+      // malformed for disclosure (absence cannot be proven).
+      const cvSnapshot: { value: unknown; readFailed: boolean } = ((): { value: unknown; readFailed: boolean } => {
+        try { return { value: graph.policy?.convergence, readFailed: false }; }
+        catch { return { value: undefined, readFailed: true }; }
+      })();
+      const graphDeclared = graphCycleInputsFromConvergence(cvSnapshot.value);
       if (graphDeclared === null && opts.convergenceInputs === undefined) {
         // Step B audit1 minor: distinguish "inputs declared but
         // declined as malformed" from "not declared" — the operator
         // must not believe declared inputs were dropped silently.
-        if (declaresCycleInputs(graph.policy?.convergence)) {
+        if (cvSnapshot.readFailed || declaresCycleInputs(cvSnapshot.value)) {
           log("convergence-cycle:declared inputs declined as malformed (targetPath/assignments) — open refuses fail-closed");
         }
       }
