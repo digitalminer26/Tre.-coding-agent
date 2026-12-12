@@ -18,7 +18,7 @@
  * builtins + the episode journal path helper.
  */
 import { spawn } from "node:child_process";
-import { appendFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, constants, fstatSync, openSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { episodeDir } from "../episode/journal.js";
 
@@ -71,6 +71,47 @@ export function episodeLaunchRefusal(line: string): string | null {
   if (!/^\/episode\s+launch\b/.test(t)) return null;
   if (parseEpisodeControl(t) !== null) return null;
   return "episode: launch refused — usage: /episode launch <graphPath> <taskId>";
+}
+
+/** disc4 m1/m2 (extracted for direct pinning): read a graph file's
+ *  declared episodeId under the descriptor-bounded discipline
+ *  (O_NONBLOCK open, fstat regular-file + size gates, capped
+ *  readSync — special files refuse promptly, never hang).
+ *  Returns the id string, or null on ANY doubt (unreadable,
+ *  oversize, non-regular, malformed, non-string). */
+export function readGraphEpisodeId(graphPath: string): string | null {
+  let fd: number;
+  try {
+    fd = openSync(graphPath, constants.O_RDONLY | constants.O_NONBLOCK);
+  } catch { return null; }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > 1024 * 1024) return null;
+    const buf = Buffer.alloc(1024 * 1024 + 1);
+    const n = readSync(fd, buf, 0, 1024 * 1024 + 1, 0);
+    if (n > 1024 * 1024) return null;
+    const parsed = JSON.parse(buf.subarray(0, n).toString("utf8")) as { episodeId?: unknown };
+    return parsed !== null && typeof parsed === "object" && typeof parsed.episodeId === "string" ? parsed.episodeId : null;
+  } catch { return null; }
+  finally { try { closeSync(fd); } catch { /* best-effort */ } }
+}
+
+/** disc4 m2: launch preparation ordering as a pure decision —
+ *  refuse BEFORE clearing when running/stopping; otherwise clear
+ *  and report its honesty. The driver executes this verbatim. */
+export type LaunchPrep =
+  | { readonly kind: "refuse"; readonly reason: string }
+  | { readonly kind: "proceed"; readonly clearWarning: boolean };
+
+export function prepareLaunch(
+  snapshotKind: EpisodeControlState["kind"],
+  clearStale: () => boolean,
+): LaunchPrep {
+  if (snapshotKind === "running" || snapshotKind === "stopping") {
+    return { kind: "refuse", reason: `supervisor already ${snapshotKind}` };
+  }
+  const cleared = clearStale();
+  return { kind: "proceed", clearWarning: !cleared };
 }
 
 export type EpisodeControlState =
@@ -207,7 +248,13 @@ export class EpisodeController {
     const dir = episodeDir(episodesRoot, episodeId);
     let ok = true;
     try { rmSync(join(dir, "shutdown"), { force: true }); } catch { ok = false; }
-    try { writeFileSync(join(dir, "steer.jsonl"), "", "utf8"); } catch { ok = false; }
+    try {
+      writeFileSync(join(dir, "steer.jsonl"), "", "utf8");
+    } catch (e) {
+      // disc4 m3: a never-scaffolded episode dir has nothing stale
+      // (the supervisor scaffolds fresh at launch) — not a failure.
+      if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") ok = false;
+    }
     return ok;
   }
 

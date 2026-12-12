@@ -6,7 +6,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
@@ -142,6 +142,34 @@ test("stepD-disc2-grace: stopping child that exits itself within the window gets
     assert.equal(c.clearStaleStopMarker(root, "ep-1"), true);
     assert.equal(existsSync(join(episodeDir(root, "ep-1"), "shutdown")), false);
     assert.equal(readFileSync(join(episodeDir(root, "ep-1"), "steer.jsonl"), "utf8"), "", "stale steer stop line truncated (disc2 M4)");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("stepD-disc4-helpers: readGraphEpisodeId bounded+typed; prepareLaunch ordering", async () => {
+  const { readGraphEpisodeId, prepareLaunch } = await import("../src/tui/episode-control.js");
+  const root = mkdtempSync(join(tmpdir(), "tre-stepd-rg-"));
+  try {
+    writeFileSync(join(root, "g.json"), JSON.stringify({ episodeId: "ep-7" }));
+    assert.equal(readGraphEpisodeId(join(root, "g.json")), "ep-7");
+    writeFileSync(join(root, "bad.json"), JSON.stringify({ episodeId: 42 }));
+    assert.equal(readGraphEpisodeId(join(root, "bad.json")), null);
+    assert.equal(readGraphEpisodeId(join(root, "missing.json")), null);
+    // special file refuses promptly (never hangs)
+    const { symlinkSync } = await import("node:fs");
+    symlinkSync("/dev/zero", join(root, "zero.json"));
+    const t0 = Date.now();
+    assert.equal(readGraphEpisodeId(join(root, "zero.json")), null);
+    assert.ok(Date.now() - t0 < 3000, "special-file read is prompt");
+    // ordering: refuse before clear (clear fn must not run)
+    let cleared = false;
+    const refused = prepareLaunch("running", () => { cleared = true; return true; });
+    assert.equal(refused.kind, "refuse");
+    assert.equal(cleared, false, "refused launch never clears");
+    const proceed = prepareLaunch("idle", () => { cleared = true; return false; });
+    assert.deepEqual(proceed, { kind: "proceed", clearWarning: true });
+    assert.equal(cleared, true);
+    const clean = prepareLaunch("exited", () => true);
+    assert.deepEqual(clean, { kind: "proceed", clearWarning: false });
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

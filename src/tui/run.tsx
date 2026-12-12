@@ -35,7 +35,7 @@ const constantsO_NONBLOCK = constants.O_NONBLOCK;
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { EpisodeController, episodeLaunchSpec, episodeLaunchRefusal, parseEpisodeControl, type EpisodeControlAction } from "./episode-control.js";
+import { EpisodeController, episodeLaunchSpec, episodeLaunchRefusal, parseEpisodeControl, prepareLaunch, readGraphEpisodeId, type EpisodeControlAction } from "./episode-control.js";
 import { episodeDir } from "../episode/journal.js";
 import { render } from "ink";
 import { App } from "./app.js";
@@ -1108,7 +1108,8 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
       return;
     }
     // launch
-    if (opts.episodeId === undefined) {
+    const boundEpisodeId = opts.episodeId;
+    if (boundEpisodeId === undefined) {
       setStateNow({ ...state, items: [...state.items, { kind: "info", text: "episode: no episode bound — pass --episode <id> to bind before launch" }] });
       return;
     }
@@ -1123,39 +1124,19 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
     // refuses it itself; launch proceeds and follow shows why).
     {
       const root = opts.episodesRoot ?? join(homedir(), ".tre", "episodes");
-      let graphEpisodeId: string | null = null;
-      try {
-        // disc3 m1: descriptor-bounded read (same pattern as the
-        // Step C state reader): O_NONBLOCK open + fstat regular-file
-        // and size gates + capped readSync — a special file can
-        // never hang the TUI loop here.
-        const fd = openSync(action.graphPath, constants.O_RDONLY | constants.O_NONBLOCK);
-        try {
-          const st = fstatSync(fd);
-          if (st.isFile() && st.size <= 1024 * 1024) {
-            const buf = Buffer.alloc(1024 * 1024 + 1);
-            const n = readSync(fd, buf, 0, 1024 * 1024 + 1, 0);
-            if (n <= 1024 * 1024) {
-              const parsed = JSON.parse(buf.subarray(0, n).toString("utf8")) as { episodeId?: unknown };
-              if (parsed !== null && typeof parsed === "object" && typeof parsed.episodeId === "string") graphEpisodeId = parsed.episodeId;
-            }
-          }
-        } finally { try { closeSync(fd); } catch { /* best-effort */ } }
-      } catch { /* unreadable graph: supervisor refuses; launch proceeds */ }
-      if (graphEpisodeId !== null && graphEpisodeId !== opts.episodeId) {
+      // disc4: descriptor-bounded graph read + ordered preparation,
+      // both extracted pure helpers (directly pinnable).
+      const graphEpisodeId = readGraphEpisodeId(action.graphPath);
+      if (graphEpisodeId !== null && graphEpisodeId !== boundEpisodeId) {
         setStateNow({ ...state, items: [...state.items, { kind: "info", text: `episode: launch refused — graph episodeId '${graphEpisodeId}' ≠ bound '${opts.episodeId}' (stop marker would target the wrong episode)` }] });
         return;
       }
-      // disc3 m2: refuse BEFORE clearing (a refused launch must
-      // not wipe a running supervisor's stop surfaces), then clear
-      // checked — failure disclosed, launch still proceeds (the
-      // supervisor may instant-stop; follow lines show why).
-      const snap = episodeController.snapshot;
-      if (snap.kind === "running" || snap.kind === "stopping") {
-        setStateNow({ ...state, items: [...state.items, { kind: "info", text: `episode: launch refused — supervisor already ${snap.kind}` }] });
+      const prep = prepareLaunch(episodeController.snapshot.kind, () => episodeController.clearStaleStopMarker(root, boundEpisodeId));
+      if (prep.kind === "refuse") {
+        setStateNow({ ...state, items: [...state.items, { kind: "info", text: `episode: launch refused — ${prep.reason}` }] });
         return;
       }
-      if (!episodeController.clearStaleStopMarker(root, opts.episodeId)) {
+      if (prep.clearWarning) {
         setStateNow({ ...state, items: [...state.items, { kind: "info", text: "episode: warning — stale stop surfaces could not be cleared (new supervisor may instant-stop)" }] });
       }
     }
