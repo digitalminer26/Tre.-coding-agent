@@ -970,10 +970,38 @@ test("stepC-episode: /episode handler — bound, unbound, task selection, unknow
   assert.match((noTrunc.state.items.at(-1) as { text: string }).text, /unknown task/);
   // disc3 m1: colon ids select by RAW arg (handler escapes identically
   // to the renderer); distinct colon/control ids never collide.
-  const colonStatus = "episode ep-1 (supervisor pid 1)\n  a␦b: running\n  a␦␦b: done";
+  const colonStatus = "episode ep-1 (supervisor pid 1)\n  a␚b: running\n  a␦␦b: done\n  a␦b: queued";
   const colonHit = handleSlashCommand(s, "/episode a:b", undefined, undefined, colonStatus);
-  assert.match((colonHit.state.items.at(-1) as { text: string }).text, /a␦b: running/);
-  assert.doesNotMatch((colonHit.state.items.at(-1) as { text: string }).text, /done/);
+  assert.match((colonHit.state.items.at(-1) as { text: string }).text, /a␚b: running/);
+  assert.doesNotMatch((colonHit.state.items.at(-1) as { text: string }).text, /done|queued/);
+  // disc4 A: control-class id (a\x01b -> a␦b) is DISTINCT from colon
+  // class (a␚b) — selection by each raw arg hits its own line only.
+  const ctrlHit = handleSlashCommand(s, "/episode a\u0001b", undefined, undefined, colonStatus);
+  assert.match((ctrlHit.state.items.at(-1) as { text: string }).text, /a␦b: queued/);
+});
+
+test("stepC-disc4-b: trailer coupling — truncated renderer output drives handler honesty (no hand-crafted strings)", async () => {
+  const { episodeStatusText } = await import("../src/tui/run.js");
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const root = mkdtempSync(join(tmpdir(), "tre-stepc-trunc-"));
+  try {
+    const dir = join(root, "ep-1");
+    mkdirSync(dir, { recursive: true });
+    const tasks: Record<string, { status: string }> = {};
+    for (let i = 1; i <= 205; i++) tasks[`t${String(i).padStart(3, "0")}`] = { status: "running" };
+    writeFileSync(join(dir, "state.json"), JSON.stringify({ schema: "tre-episode-state/1", episodeId: "ep-1", tasks }));
+    const rendered = episodeStatusText(root, "ep-1") ?? "";
+    assert.match(rendered, /… \(5 more tasks not shown\)/);
+    const s = makeInitialState("m", {}, 131072, 32768, [], 5000);
+    const beyond = handleSlashCommand(s, "/episode t205", undefined, undefined, rendered);
+    assert.match((beyond.state.items.at(-1) as { text: string }).text, /beyond the shown cap/, "renderer trailer couples to handler honesty");
+    const shown = handleSlashCommand(s, "/episode t001", undefined, undefined, rendered);
+    assert.match((shown.state.items.at(-1) as { text: string }).text, /t001: running/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("bottomLineColors: the context line is tinted by urgency, the rest dim", () => {

@@ -3550,13 +3550,18 @@ export const startupInfoItem = (text: string): { kind: "info"; text: string; sta
  * file size in bytes, measured by the CALLER (the driver does the I/O —
  * this stays pure); undefined → the size renders as "?" (unknown).
  */
-/** Step C disc3 m1: the injective rendered form of a task id for
- *  `/episode` lines (driver renders with this; handlers escape the
- *  operator arg with this). Literal marker doubles FIRST, then
- *  control chars and ':' map to the single marker — distinct raw
- *  ids never collide rendered, and ordinary ids are unchanged. */
+/** Step C disc3 m1 / disc4 A: the injective rendered form of a
+ *  task id for `/episode` lines (driver renders with this;
+ *  handlers escape the operator arg with this). Each char class
+ *  gets a DISTINCT marker and the literal marker doubles first:
+ *  ␦→␦␦, control→␦, ':'→␚, newline→␤. Distinct raw ids never
+ *  collide rendered (decodable), ordinary ids unchanged. */
 export function episodeTaskIdRendered(id: string): string {
-  return id.replace(/␦/g, "␦␦").replace(/[\u0000-\u001f\u007f-\u009f:]/g, "␦");
+  return id
+    .replace(/␦/g, "␦␦")
+    .replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, "␦")
+    .replace(/\n/g, "␤")
+    .replace(/:/g, "␚");
 }
 
 export function handleSlashCommand(

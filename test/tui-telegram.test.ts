@@ -288,6 +288,14 @@ test("stepC-episode-reader: episodeStatusText renders state.json honestly (absen
     assert.match(hostile, /\n  t2: unknown$/m);
     assert.match(hostile, /\n  t3: unknown$/m);
     assert.doesNotMatch(hostile, /models: /, "all-non-string modelsTried renders no bare label (disc1 m2)");
+    // disc4 B coupling: real >200-task render -> handler truncated
+    // honesty (renderer trailer and handler detection are one contract)
+    unlinkSync(join(dir, "state.json"));
+    const many: Record<string, { status: string }> = {};
+    for (let i = 1; i <= 205; i++) many[`t${String(i).padStart(3, "0")}`] = { status: "running" };
+    writeFileSync(join(dir, "state.json"), JSON.stringify({ schema: "tre-episode-state/1", episodeId: "ep-1", tasks: many }));
+    const rendered = episodeStatusText(root, "ep-1") ?? "";
+    assert.match(rendered, /… \(5 more tasks not shown\)/);
     // disc1 m1: oversize state refuses before read
     writeFileSync(join(dir, "state.json"), " ".repeat(5 * 1024 * 1024));
     assert.match(episodeStatusText(root, "ep-1") ?? "", /state oversize/);
@@ -333,7 +341,7 @@ test("stepC-episode-reader: episodeStatusText renders state.json honestly (absen
     assert.equal(forged.split("\n").length, 4, "header + 3 sanitized task lines, no forged lines: " + forged);
     assert.doesNotMatch(forged, /FAKE\n/, "status newline cannot forge a line");
     assert.doesNotMatch(forged, /\u001b/, "no ANSI reaches the terminal render");
-    assert.match(forged, /a␦b: running pid 3/);
+    assert.match(forged, /a␚b: running pid 3/);
     assert.match(forged, /pid unknown|supervisor pid unknown/);
   } finally {
     rmSync(root, { recursive: true, force: true });
