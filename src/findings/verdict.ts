@@ -244,6 +244,8 @@ export interface SeamRefs {
 export interface SeamPrefixRecord {
   readonly id: string;
   readonly kind: string;
+  /** G4: admit/closed phases share kind "cycle" — phase binds the seam */
+  readonly phase?: string | null;
   readonly cycle: number | null;
   readonly episodeId: string | null;
 }
@@ -282,7 +284,7 @@ export function verifySeam(
     if (o === null || typeof o.id !== "string" || typeof o.kind !== "string") { fails.push("prefix record unreadable"); continue; }
     if (byId.has(o.id)) fails.push(`prefix duplicate id ${o.id} (shadowing refused)`);
     byId.set(o.id, {
-      id: o.id, kind: o.kind,
+      id: o.id, kind: o.kind, phase: typeof o.phase === "string" ? o.phase : null,
       cycle: typeof o.cycle === "number" && Number.isSafeInteger(o.cycle) ? o.cycle : null,
       episodeId: typeof o.episodeId === "string" ? o.episodeId : null,
     });
@@ -295,7 +297,13 @@ export function verifySeam(
     if (rec.episodeId !== episodeId) { fails.push(`${label} ${s} episode ${String(rec.episodeId)} != ${episodeId}`); return false; }
     if (needCycle && rec.cycle !== cycle) { fails.push(`${label} ${s} cycle ${String(rec.cycle)} != ${cycle}`); return false; }
     // W1-A: a ref resolving to the WRONG KIND does not support the claim.
-    if (expectKind !== undefined && rec.kind !== expectKind) { fails.push(`${label} ${s} kind ${rec.kind} != ${expectKind}`); return false; }
+    // G4: cycle admit/closed share kind "cycle" — phase binds them.
+    if (expectKind !== undefined) {
+      const kindOk = rec.kind === expectKind ||
+        (expectKind === "cycle-admit" && rec.kind === "cycle" && rec.phase === "admit") ||
+        (expectKind === "closed" && rec.kind === "cycle" && rec.phase === "closed");
+      if (!kindOk) { fails.push(`${label} ${s} kind ${rec.kind}${rec.phase ? "/" + rec.phase : ""} != ${expectKind}`); return false; }
+    }
     return true;
   };
   const resolveList = (v: unknown, label: string): void => {

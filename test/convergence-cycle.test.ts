@@ -56,15 +56,10 @@ function setup(files: Record<string, string>) {
       aclProbe: { principalsWithModifyAuthority: () => [] },
       attestedDedicatedEuid: EUID, currentEuid: () => EUID,
     },
-    fixtureAdmitClosed: {
-      appendAdmit: (cycle) => { appendedFixture.push(`admit:${cycle}`); return { admitRecordId: `fixture-admit-${cycle}` }; },
-      appendTerminalsAndClosed: (cycle) => {
-        appendedFixture.push(`closed:${cycle}`);
-        // fixture records are appended as plain S5 rows via the log
-        log.append({ schema: "tre-supervisor/1", id: `fixture-admit-${cycle}`, ts: 1, episodeId: "ep", kind: "cycle-admit", cycle } as never);
-        log.append({ schema: "tre-supervisor/1", id: `fixture-closed-${cycle}`, ts: 1, episodeId: "ep", kind: "closed", cycle } as never);
-        return { closedRecordId: `fixture-closed-${cycle}`, seam: { ...seam(cycle), partitionRecordId: "" } };
-      },
+    admitClosed: {
+      budgetPolicy: { maxCycles: 5, maxConfirmingCycles: 3, maxWallclockS: 14400, maxUsdMicro: 20_000_000, maxUsdScope: "audit+implement-only" },
+      dispatchFacts: [],
+      cycleLevelUsdMicro: 0,
     },
     bootSample: () => ({ bootId: "boot-A", monoMs: 250 }),
     now: () => 10000,
@@ -109,7 +104,7 @@ test("g36-code: continue -> converged at 2nd clean code round (durable policy bo
     // policy is durable: only ONE policy-revision stands, and resolve reads it
     const pols = s.log.replay().records.filter((r) => (r as unknown as { kind?: string }).kind === "policy-revision");
     assert.equal(pols.length, 1, "bootstrap published exactly once");
-    assert.equal(s.appendedFixture.filter((x) => x.startsWith("admit")).length, 2, "fixture admit door exercised (G4 seam labeled)");
+    assert.equal((s.log.replay().records as unknown as { kind: string; phase?: string }[]).filter((r) => r.kind === "cycle" && r.phase === "admit").length, 2, "real G4 admit records minted per cycle");
   } finally { s.cleanup(); }
 });
 
@@ -174,8 +169,9 @@ test("g36-a2: framed-without-submissionId refuses typed (never throws mid-cycle)
 
 test("g36-a4: fixture seam kinds stay out of the closed set until G4 registers them (no false conformance)", async () => {
   const { isRecordKind } = await import("../src/findings/records.js");
-  assert.equal(isRecordKind("cycle-admit"), false, "G4 owns cycle-admit registration — not yet in the closed set");
-  assert.equal(isRecordKind("closed"), false, "G4 owns closed registration — not yet in the closed set");
+  assert.equal(isRecordKind("cycle"), true, "G4 registers the single kind=cycle (phase admits/closed) — §14.13.4");
+  assert.equal(isRecordKind("cycle-admit"), false, "no separate cycle-admit kind exists (phase discriminator instead)");
+  assert.equal(isRecordKind("closed"), false, "no separate closed kind exists (phase discriminator instead)");
   assert.equal(isRecordKind("partition"), true);
   assert.equal(isRecordKind("cycle-boundary"), true);
 });
@@ -188,12 +184,9 @@ test("g36-a5: hostile carriers through the composed cycle refuse typed (getter c
     Object.defineProperty(hostileReq, "cycle", { enumerable: true, get: () => { throw new Error("cycle boom"); } });
     const r1 = runConvergenceCycle(s.deps, hostileReq as never);
     assert.equal(r1.status, "refused");
-    const hostileDeps = { ...s.deps, fixtureAdmitClosed: { ...s.deps.fixtureAdmitClosed, appendTerminalsAndClosed: (c: number) => {
-      const out = s.deps.fixtureAdmitClosed.appendTerminalsAndClosed(c);
-      const sm: Record<string, unknown> = { ...(out.seam as Record<string, unknown>) };
-      Object.defineProperty(sm, "admission", { enumerable: true, get: () => { throw new Error("adm boom"); } });
-      return { ...out, seam: sm };
-    } } };
+    const hostileBudget = { ...s.deps.admitClosed.budgetPolicy } as unknown as Record<string, unknown>;
+    Object.defineProperty(hostileBudget, "maxCycles", { enumerable: true, get: () => { throw new Error("budget boom"); } });
+    const hostileDeps = { ...s.deps, admitClosed: { ...s.deps.admitClosed, budgetPolicy: hostileBudget as never } };
     const r2 = runConvergenceCycle(hostileDeps, cycleReq(s.root, 1, "src/code.ts", true, { partitionPrefix: s.log.replay().records as never, computedOverRecordId: "anchor0" }));
     assert.equal(r2.status, "refused");
   } finally { s.cleanup(); }

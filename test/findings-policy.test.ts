@@ -289,7 +289,7 @@ test("g31-derive: requiredStreak tiers", () => {
 });
 
 test("g31-kinds: closed set 38, fault kinds closed, disposition+fault registered", () => {
-  assert.equal(RECORD_KIND_CLOSED_SET.length, 38);
+  assert.equal(RECORD_KIND_CLOSED_SET.length, 45);
   for (const k of ["auditor-manifest", "auditor-round-completion", "auditor-round-retry", "cycle-boundary", "convergence-verdict", "fence-engaged", "policy-revision", "round-abandoned", "finalization-wait-anchor", "channel-open", "quiesce-stall", "history-integrity-fault", "history-integrity-disposition"]) {
     assert.equal(isRecordKind(k), true, k);
   }

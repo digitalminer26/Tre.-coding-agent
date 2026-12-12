@@ -522,6 +522,116 @@ export interface HistoryIntegrityDispositionRecord extends Envelope {
   ownerActRef: string;
 }
 
+/* ================= §14.13 G4 cycle + call-ledger kinds (increment G4a/G4b) ==================== */
+
+/** `cycle` record (§14.13.4): ONE kind, `phase` discriminates
+ *  admit/closed. Exactly ONE admit per cycle number (§14.13.4);
+ *  a second admit for the same number is invalid (mint refuses in
+ *  cycle.ts). `admitted` is the admission DECISION on the admit
+ *  phase; on closed it is meaningless (carried for shape stability —
+ *  producers MUST write the admit's decision there too). Money is
+ *  MICRO-USD integers (§14.13.3 safe-integer domain). */
+export interface CycleRecord extends Envelope {
+  kind: "cycle";
+  cycle: number;
+  phase: "admit" | "closed";
+  admitted: boolean;
+  reason: "within-budget" | "budget-exhausted" | "wallclock-exhausted" | "spend-unknown";
+  estimateUsd: number;
+  /** observed (admit phase: 0 by construction — producers write 0) */
+  spentUsd: number;
+  /** micro-USD unknown spend counted at close (0 when fully resolved) */
+  unknownSpendUsd: number;
+  /** admission-side monotonic anchor (§14.13.4a v9) */
+  monoMsAtAdmit?: number;
+  /** close-side monotonic sample + boot identity (§14.13.4a) */
+  bootId?: string;
+  monoMsAtClose?: number;
+  /** charged elapsed seconds (closed phase; admit phase 0) */
+  elapsedS: number;
+  confirming: boolean;
+}
+
+/** `dispatch-intent` record (§14.13.4a; pre-call, session minted at
+ *  intent time). Full ownership tuple (taskId, taskAttemptNumber,
+ *  sessionId) is the dedup/conflict identity (cycle-13). */
+export interface DispatchIntentRecord extends Envelope {
+  kind: "dispatch-intent";
+  cycle: number;
+  dispatchId: string;
+  taskId: string;
+  taskAttemptNumber: number;
+  sessionId: string;
+  /** MODEL string of the dispatch (provenance; NOT an identity) */
+  model: string;
+}
+
+/** `intent-phase` record (§14.13.4a closed schema, 12 members):
+ *  one record per phase per callId; `recoveryClass` REQUIRED
+ *  non-null ONLY on call-started (placement rule c8-M15), REQUIRED
+ *  null elsewhere. Settlement outcomes closed:
+ *  issued | no-call | proven-not-issued | superseded-attempt. */
+export const CALL_SETTLEMENT_CLOSED_SET = Object.freeze([
+  "issued", "no-call", "proven-not-issued", "superseded-attempt",
+] as const);
+export type CallSettlementOutcome = (typeof CALL_SETTLEMENT_CLOSED_SET)[number];
+
+export const RECOVERY_CLASS_CLOSED_SET = Object.freeze(["initial", "recovery"] as const);
+export type RecoveryClass = (typeof RECOVERY_CLASS_CLOSED_SET)[number];
+
+export interface IntentPhaseRecord extends Envelope {
+  kind: "intent-phase";
+  cycle: number;
+  dispatchId: string;
+  providerAccountId: string;
+  callId: string;
+  /** per-call sequence within the dispatch (NOT the attempt number) */
+  attemptNumber: number;
+  phase: "intent-open" | "call-started" | "call-settled";
+  outcome: CallSettlementOutcome | null;
+  idempotencyKey: string | null;
+  /** canonical request digest (byte-identity operand) */
+  requestDigest: string;
+  recoveryClass: RecoveryClass | null;
+  evidenceRef: string;
+  retryOfCallId: string | null;
+}
+
+/** `zero-call-closure` record (§14.13.4a v11): the ONLY evidence a
+ *  call-free dispatch reaches measured-at-zero. Producer:
+ *  supervisor dispatch lane, with NAMED evidence source. */
+export interface ZeroCallClosureRecord extends Envelope {
+  kind: "zero-call-closure";
+  cycle: number;
+  dispatchId: string;
+  evidenceRef: string;
+}
+
+/** `usage-late-arrived` / `usage-recovered` fold statements
+ *  (§14.13.4a; stream identity (providerAccountId, dispatchId);
+ *  identity (dispatchId, providerRequestRef, providerStatementId)). */
+export interface UsageStatementRecord extends Envelope {
+  kind: "usage-late-arrived" | "usage-recovered";
+  providerAccountId: string;
+  dispatchId: string;
+  providerRequestRef: string;
+  providerStatementId: string;
+  statementSeq: number | null;
+  correctionOf: string | null;
+  mode: "cumulative" | "delta";
+  /** micro-USD integer amount (scaled domain) */
+  amountUsdMicro: number;
+}
+
+/** `provider-inability-evidence` record (§14.13.4a v10): verbatim
+ *  provider response / non-support proof captured at query time. */
+export interface ProviderInabilityEvidenceRecord extends Envelope {
+  kind: "provider-inability-evidence";
+  dispatchId: string;
+  evidenceRef: string;
+  evidenceClass: string;
+}
+
 /** producer trio (v5: names whichever session produced the finding;
  * nullable for owner audits performed outside tre.). */
 export interface Producer {
@@ -2566,6 +2676,13 @@ export const RECORD_KIND_CLOSED_SET = Object.freeze([
   "quiesce-stall",
   "history-integrity-fault",
   "history-integrity-disposition",
+  "cycle",
+  "dispatch-intent",
+  "intent-phase",
+  "zero-call-closure",
+  "usage-late-arrived",
+  "usage-recovered",
+  "provider-inability-evidence",
 ] as const);
 export type RecordKind = (typeof RECORD_KIND_CLOSED_SET)[number];
 
@@ -2610,6 +2727,13 @@ export interface KindTable {
   "quiesce-stall": QuiesceStallRecord;
   "history-integrity-fault": HistoryIntegrityFaultRecord;
   "history-integrity-disposition": HistoryIntegrityDispositionRecord;
+  cycle: CycleRecord;
+  "dispatch-intent": DispatchIntentRecord;
+  "intent-phase": IntentPhaseRecord;
+  "zero-call-closure": ZeroCallClosureRecord;
+  "usage-late-arrived": UsageStatementRecord;
+  "usage-recovered": UsageStatementRecord;
+  "provider-inability-evidence": ProviderInabilityEvidenceRecord;
 }
 
 /** Any IN-SCOPE finding record (discriminated union over the kind

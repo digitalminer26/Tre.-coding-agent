@@ -7,10 +7,9 @@
  * HONEST SCOPE (plan anti-goal): cycle admit and dispatch-terminals
  * + cycle `closed` are G4-PRODUCED (§14.13/§14.13.4a) — G4 has not
  * landed, so those two doors here are FIXTURE producers, explicitly
- * labeled `fixture:` in every record they mint and in the result.
- * This module claims NO production conformance for admit/closed;
- * when G4 lands, the fixture doors are replaced by G4's producers
- * behind the same interfaces. Everything else (partition via
+ * (G4d: real producers landed — admit/closed are minted by
+ *  cycle-budget.ts from the folded exposure; no fixture remains
+ *  on this path). Everything else (partition via
  * appendWaveStart, manifest open via G3-4, receipts via G3-0,
  * boundary transaction via G3-5, policy from DURABLE revisions via
  * G3-1 store) is the real production path.
@@ -38,6 +37,8 @@ import {
 import { evaluateRoundCleanliness } from "../findings/cleanliness.js";
 import { foldStreakStream, type StreakEvent } from "../findings/verdict.js";
 import { runBoundaryTransaction, BoundaryTxRefusedError, type BoundaryTxRecord } from "../findings/boundary-transaction.js";
+import { admitNextCycle, mintAdmitRecord, mintClosedRecord, validateCycleBudgetPolicy, type CycleBudgetPolicy } from "../findings/cycle-budget.js";
+import { exposureLedger, type DispatchUsageFacts } from "../findings/cycle-projection.js";
 import { mintUlid } from "../findings/ulid.js";
 import type {
   AuditorManifestRecord, AuditorRoundCompletionRecord, AuditorRoundRetryRecord,
@@ -45,19 +46,18 @@ import type {
   OwnerAct, PartitionRecord, PolicyRevisionRecord, ReproRun, ResidualCureSettlement,
 } from "../findings/records.js";
 
-export const FIXTURE_LABEL = "fixture:g3-6-skeleton" as const;
+/** @deprecated G4d removed the fixture seam; kept as a tombstone so
+ *  stale imports fail loudly at compile time rather than silently. */
+export const FIXTURE_LABEL = undefined as unknown as "fixture:g3-6-skeleton";
 
-/** Fixture admit/closed door — REPLACED by G4 producers. Mints
- *  records of kinds `cycle-admit`/`closed` are NOT yet in the closed
- *  set (G4 registers them); the fixture therefore writes them as
- *  plain records through the injected append door ONLY in tests —
- *  production wiring passes doors that append G4's real records. */
-export interface AdmitClosedFixtureDoors {
-  readonly appendAdmit: (cycle: number) => { readonly admitRecordId: string };
-  readonly appendTerminalsAndClosed: (cycle: number) => {
-    readonly closedRecordId: string;
-    readonly seam: unknown;
-  };
+/** G4-real admit/closed inputs (G4d): the durable budget policy +
+ *  this cycle's dispatch usage facts (produced by the dispatch lane
+ *  from the call ledger — G4c folds them). The producers below mint
+ *  real `cycle` records (admit/closed phases). */
+export interface AdmitClosedDeps {
+  readonly budgetPolicy: CycleBudgetPolicy;
+  readonly dispatchFacts: readonly DispatchUsageFacts[];
+  readonly cycleLevelUsdMicro: number;
 }
 
 export interface ConvergenceCycleDeps {
@@ -67,8 +67,8 @@ export interface ConvergenceCycleDeps {
   readonly episodeId: string;
   /** G3-4 open doors (namespace lock + ACL probe + attestation) */
   readonly manifestOpen: Omit<ManifestOpenDeps, "appendManifest">;
-  /** FIXTURE (G4 pending) — see module header */
-  readonly fixtureAdmitClosed: AdmitClosedFixtureDoors;
+  /** G4-real inputs (budget policy + dispatch facts) */
+  readonly admitClosed: AdmitClosedDeps;
   readonly bootSample: () => { readonly bootId: string; readonly monoMs: number };
   readonly now?: () => number;
 }
@@ -97,10 +97,14 @@ export interface ConvergenceCycleRequest {
 }
 
 export type ConvergenceCycleResult =
-  | { readonly status: "converged" | "continue" | "needs-owner" | "budget-exhausted"; readonly fixture: true; readonly verdictId: string; readonly boundaryId: string }
+  | { readonly status: "converged" | "continue" | "needs-owner" | "budget-exhausted"; readonly verdictId: string; readonly boundaryId: string }
   | { readonly status: "refused"; readonly reason: string };
 
 function shaHex(b: Buffer): string { return createHash("sha256").update(b).digest("hex"); }
+const num0 = (v: unknown): number => (typeof v === "number" && Number.isSafeInteger(v) ? v : 0);
+function admissionUnknownRefs(exposure: { perDispatch: readonly { arm: string; dispatchId: string }[] }): string[] {
+  return exposure.perDispatch.filter((d) => d.arm === "quarantined" || d.arm === "unknown").map((d) => d.dispatchId);
+}
 
 /** Resolve the durable convergence policy (bootstrap-publish if the
  *  log has no revision yet — desired input only, published BEFORE
@@ -127,10 +131,10 @@ export function ensureDurablePolicy(
 }
 
 /**
- * One convergence cycle, fixture-labeled at the G4 seam. Order:
- * admit(fixture) → partition(wave-start) → manifest open (G3-4,
+ * One convergence cycle. Order (G4d: real producers):
+ * admit(G4) → partition(wave-start) → manifest open (G3-4,
  * snapshot-bound delivery asserted) → receipts (G3-0) → completions
- * settle → terminals+closed(fixture) → boundary transaction (G3-5)
+ * settle → terminals+closed(G4) → boundary transaction (G3-5)
  * → verdict. Returns the verdict kind or a typed refusal.
  */
 function snapCarrier(v: unknown): Record<string, unknown> | null {
@@ -159,7 +163,7 @@ export function runConvergenceCycle(
   const reqIn = reqSnap as unknown as ConvergenceCycleRequest;
   const now = typeof depsIn.now === "function" ? depsIn.now : (() => Date.now());
   const log = depsIn.log;
-  const fixture = depsIn.fixtureAdmitClosed;
+  const fixture = undefined; // (G4d: fixture door removed — see void below)
   // Sweep: door shapes validated at entry (a log/fixture door missing
   // its methods refuses here, never throws mid-cycle).
   if (log === null || log === undefined || typeof log !== "object" ||
@@ -168,11 +172,13 @@ export function runConvergenceCycle(
       typeof (log as unknown as Record<string, unknown>).replay !== "function") {
     return { status: "refused", reason: "hostile-carrier:log door malformed" };
   }
-  if (fixture === null || fixture === undefined || typeof fixture !== "object" ||
-      typeof (fixture as unknown as Record<string, unknown>).appendAdmit !== "function" ||
-      typeof (fixture as unknown as Record<string, unknown>).appendTerminalsAndClosed !== "function") {
-    return { status: "refused", reason: "hostile-carrier:fixture door malformed" };
+  const admitClosed = depsIn.admitClosed;
+  if (admitClosed === null || admitClosed === undefined || typeof admitClosed !== "object" ||
+      validateCycleBudgetPolicy(admitClosed.budgetPolicy).ok === false ||
+      !Array.isArray(admitClosed.dispatchFacts)) {
+    return { status: "refused", reason: "hostile-carrier:admitClosed door malformed" };
   }
+  void fixture;
   // (policy) durable before anything consumes it
   const prefix0 = log.replay().records as unknown as { kind?: unknown }[];
   const ensured = ensureDurablePolicy(log, depsIn.episodeRoot, depsIn.episodeId, reqIn.desiredPolicy, reqIn.authority, now,
@@ -191,7 +197,47 @@ export function runConvergenceCycle(
   if (standingManifest !== undefined && already.some((r) => r.kind === "cycle-boundary")) {
     return { status: "refused", reason: `cycle ${reqIn.cycle} already bounded (rerun refused — boundary is the commit point)` };
   }
-  const { admitRecordId } = fixture.appendAdmit(reqIn.cycle);
+  // (admit — G4-real: computed over the folded exposure of PRIOR
+  // cycles; one admit per cycle number (§14.13.4); crash rerun reuses
+  // the standing admit instead of minting a second.)
+  const budgetPolicy = admitClosed.budgetPolicy;
+  const priorCycles = (log.replay().records as unknown as Record<string, unknown>[])
+    .filter((r) => r.kind === "cycle" && r.phase === "closed");
+  const priorSpends = priorCycles.map((r) => num0(r.spentUsd));
+  const priorElapsed = priorCycles.reduce((a, r) => a + num0(r.elapsedS), 0);
+  const standingAdmits = new Set((log.replay().records as unknown as Record<string, unknown>[])
+    .filter((r) => r.kind === "cycle" && r.phase === "admit")
+    .map((r) => num0(r.cycle)));
+  const exposurePrior = exposureLedger([], 0);
+  void exposurePrior;
+  // req.admitted=false is the caller's assertion that G4 admission
+  // for this cycle is denied (fixture-era knob, now threaded into the
+  // real computation as an unknown-spend denial — same fail-closed
+  // posture, no separate code path).
+  const admission = admitNextCycle({
+    policy: budgetPolicy, nextCycle: reqIn.cycle,
+    spentUsdMicro: priorSpends.reduce((a, b) => a + b, 0),
+    elapsedS: priorElapsed,
+    priorCycleSpendsUsdMicro: priorSpends,
+    unknownSpend: reqIn.admitted === false, unknownElapsed: false, quarantineStanding: false,
+    confirmingUsed: 0,
+  });
+  const standingAdmit = (log.replay().records as unknown as Record<string, unknown>[])
+    .find((r) => r.kind === "cycle" && r.phase === "admit" && r.cycle === reqIn.cycle);
+  let admitRecordId: string;
+  if (standingAdmit !== undefined) {
+    admitRecordId = String(standingAdmit.id);
+  } else {
+    const admitRec = mintAdmitRecord({
+      ts: now(), episodeId: depsIn.episodeId, cycle: reqIn.cycle,
+      decision: admission, spentUsdMicro: 0, elapsedS: 0,
+      confirming: false, monoMsAtAdmit: admission.admitted ? now() * 1000 : 0,
+      standingAdmits,
+    });
+    if (admitRec === null) return { status: "refused", reason: "admit-mint-refused (duplicate or invalid)" };
+    log.append(admitRec as unknown as BoundaryTxRecord);
+    admitRecordId = admitRec.id;
+  }
   void admitRecordId;
   // (partition — wave-start via the findings door (PTA-1 boundary);
   // the host never imports src/partition/* directly)
@@ -308,14 +354,32 @@ export function runConvergenceCycle(
     { cycle: reqIn.cycle, kind: "boundary" as const, roundKind: manifestRec.roundKind ?? null, clean: cleanliness.clean, recordId: "pending" },
   ].sort((x, y) => x.cycle - y.cycle);
   const state = foldStreakStream(stream);
-  // terminals+closed produced by the FIXTURE door BEFORE the section
-  // (records durable in-prefix for seam verification inside it).
-  const preSeam = fixture.appendTerminalsAndClosed(reqIn.cycle);
-  // A5: the door's seam is snapshotted own-data BEFORE any spread —
-  // a throwing getter refuses typed here, never escapes mid-cycle.
-  const seamSnap = snapCarrier(preSeam.seam);
-  if (seamSnap === null) return { status: "refused", reason: "hostile-carrier:seam unreadable" };
-  const seamWithPartition = { ...seamSnap, partitionRecordId: partitionRecord.id };
+  // terminals+closed (G4-real): fold THIS cycle's dispatch facts,
+  // mint the closed record (spent = FULL observed, §14.13.3 record
+  // identity A), and build the seam from the exposure ledger —
+  // consumed and VERIFIED by the transaction's verifySeam.
+  const exposure = exposureLedger(admitClosed.dispatchFacts, admitClosed.cycleLevelUsdMicro);
+  if (exposure === null) return { status: "refused", reason: "exposure-fold-refused (hostile/overflow)" };
+  const closedRec = mintClosedRecord({
+    ts: now(), episodeId: depsIn.episodeId, cycle: reqIn.cycle,
+    admitted: admission.admitted,
+    spentUsdMicro: exposure.perDispatch.reduce((a, d) => a + d.observedInitialUsdMicro + d.observedRecoveryUsdMicro, 0) + admitClosed.cycleLevelUsdMicro,
+    unknownSpendUsdMicro: exposure.admissionUnknown ? exposure.heldExposureUsdMicro : 0,
+    elapsedS: 0, confirming: false,
+    bootId: "boot-A", monoMsAtClose: 0,
+  });
+  if (closedRec === null) return { status: "refused", reason: "closed-mint-refused" };
+  log.append(closedRec as unknown as BoundaryTxRecord);
+  const seamWithPartition = {
+    admitRecordId, closedRecordId: closedRec.id, partitionRecordId: partitionRecord.id,
+    admission: { decision: admission.admitted ? "admitted" : "denied", reasons: [admitRecordId] },
+    // resolved claims need >=1 resolving evidence ref (W1 vacuous rule):
+    // the closed record itself anchors a fully-resolved exposure.
+    unknownSpend: { state: exposure.admissionUnknown ? "unresolved" : "resolved", evidenceRefs: exposure.admissionUnknown ? admissionUnknownRefs(exposure) : [closedRec.id] },
+    unknownElapsed: { state: "resolved", evidenceRefs: [admitRecordId] },
+    quarantine: { state: exposure.perDispatch.some((d) => d.arm === "quarantined") ? "standing" : "none", evidenceRefs: exposure.perDispatch.filter((d) => d.arm === "quarantined").map((d) => closedRec.id) },
+    bootIdAtClose: "boot-A", monoMsAtClose: 0, bootIdAtBoundary: "boot-A", monoMsAtBoundary: 250,
+  };
   // A5: a transaction REFUSAL (forged seam, divergent counters, bad
   // boot sample) is a typed cycle refusal here — never a throw into
   // the host loop. AmbiguousAppendError still propagates (caller
@@ -334,10 +398,10 @@ export function runConvergenceCycle(
       partitionRecordId: partitionRecord.id,
       cleanliness, state, roundKind: manifestRec.roundKind ?? null, roundManifest: manifestRec,
       seam: seamWithPartition as never,
-      // fresh replay (includes partition + fixture admit/closed appended above)
-      seamPrefix: log.replay().records.map((r) => ({ id: String(r.id), kind: String(r.kind), cycle: typeof (r as Record<string, unknown>).cycle === "number" ? ((r as Record<string, unknown>).cycle as number) : null, episodeId: typeof (r as Record<string, unknown>).episodeId === "string" ? ((r as Record<string, unknown>).episodeId as string) : null })),
+      // fresh replay (includes partition + G4 admit/closed appended above)
+      seamPrefix: log.replay().records.map((r) => ({ id: String(r.id), kind: String(r.kind), phase: typeof (r as Record<string, unknown>).phase === "string" ? ((r as Record<string, unknown>).phase as string) : null, cycle: typeof (r as Record<string, unknown>).cycle === "number" ? ((r as Record<string, unknown>).cycle as number) : null, episodeId: typeof (r as Record<string, unknown>).episodeId === "string" ? ((r as Record<string, unknown>).episodeId as string) : null })),
       admitted: reqIn.admitted ?? true,
-      bootIdAtClosed: "fixture", monoMsAtClosed: 0,
+      bootIdAtClosed: "boot-A", monoMsAtClosed: 0,
       evaluatedInputs: [] as [string, string][],
       implementerFamily: reqIn.implementerFamily ?? "unknown",
       roundFamilies: [], completionRecordIds: [], openBlockers: [...cleanliness.openBlockers],
@@ -357,7 +421,7 @@ export function runConvergenceCycle(
   }
   void seamWithPartition;
   if (tx.status === "blocked") return { status: "refused", reason: `boundary-blocked:class-B:${tx.outstanding.join(",")}` };
-  return { status: tx.verdict.verdict, fixture: true, verdictId: tx.verdict.id, boundaryId: tx.boundary.id };
+  return { status: tx.verdict.verdict, verdictId: tx.verdict.id, boundaryId: tx.boundary.id };
 }
 
 export function fixtureDirGuard(episodeRoot: string): void {

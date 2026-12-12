@@ -156,7 +156,7 @@ export interface HostEpisodeOptions {
    *  FIXTURE -> partition -> manifest-open -> receipts -> boundary
    *  protocol -> verdict) over the episode S5 log. ABSENT = no
    *  convergence-cycle behavior (pre-G3-6 host behavior, unchanged).
-   *  The admit/closed doors are fixture producers until G4 lands —
+   *  Admit/closed are G4-real producers (G4d) —
    *  see convergence-cycle.ts header. */
   convergenceCycle?: {
     readonly deps: Omit<ConvergenceCycleDeps, "log" | "episodeRoot" | "episodeId">;
@@ -3856,7 +3856,7 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
           { ...opts.convergenceCycle.deps, log: findingsLog as never, episodeRoot: epPath, episodeId: graph.episodeId },
           { ...opts.convergenceCycle.request, cycle: opts.convergenceCycle.cycle },
         );
-        log(`convergence-cycle:${cc.status === "refused" ? `refused:${cc.reason}` : `${cc.status} fixture=${cc.fixture}`}`);
+        log(`convergence-cycle:${cc.status === "refused" ? `refused:${cc.reason}` : cc.status}`);
       } catch (e) {
         log(`convergence-cycle:threw:${e instanceof Error ? e.message.slice(0, 120) : String(e)}`);
       }
