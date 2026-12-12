@@ -6111,3 +6111,42 @@ Host provisioning REMAINS owner-deferred (see top entry); Step-9 runtime
 isolation remains guardrail-zone (human commits). The compaction-auto-fire
 diagnosis that preceded this work (flat 16384 reserve = 98.3% trigger on 1M
 windows) is closed by the proportional default above.
+
+## 2026-12-12 — Audit rec executed: R1/R4/R5/R7 pins + narrow sol review (HEAD 6926a7d)
+
+The no-more-broad-audit recommendation above is executed: items (1)
+and (2) done, (3) skipped as optional (sol: "not required to
+establish these findings"). Full gate at HEAD: **4564 pass / 0 fail
+/ 14 skipped** (4578 tests). Commit `6926a7d`.
+
+Pins landed (all mutation-checked — revert the fix, pin goes red):
+- R1 `driver-r1`: dispatch emitted during collection reads unknown
+  at completion (`needs-owner`, boundary lands).
+- R4 cli: assignment endpoint != resolved `baseUrl` refuses pre-call.
+- R5 `g36-r5`: clean round under `UNPROVEN_BOOT_ID` never converges.
+- R7 `driver-r7`: closed-spend floor denies admission (valid
+  admit+closed+boundary history — the first fixture was vacuous,
+  closed-without-admit elapsed-denied; sol caught it, rewritten).
+
+Defects found en route, fixed in the same commit:
+- **Seam refs**: unknownSpend evidenceRefs carried dispatchIds;
+  `verifySeam` requires prefix record ids — every unknown-spend
+  cycle refused at the boundary instead of landing needs-owner.
+  Unresolved claims now anchor on the closed record id (sol: sound).
+- **R2 residue**: zero-call proof needed only `complete===true`;
+  a nonempty complete listing proves calls exist. Now complete AND
+  empty (`ledger-facts.ts`).
+- **R7 residue**: any derived dispatch disabled the floor. Now
+  `max(projection, closed totals)` unconditionally — projection
+  dominates when facts fully represent history, no double-count.
+- **R5 residue**: early elapsed posture now also compares the
+  closing wall-clock against the admit ts.
+
+Narrow sol review (`.tre/audits/orch6/review2/`, gpt-6.1-sol,
+read-only): seam fix sound; R1/R3/R4/R6 fixes correct; the three
+residues above + R7-pin vacuity were its findings — all reproduced
+locally before fixing. **Stop here per the recommendation**:
+diminishing-returns territory reached; no further broad audit.
+
+REMAINING (unchanged): host provisioning DEFERRED (owner uid
+decision); Step-9 runtime isolation guardrail-zone (human commits).
