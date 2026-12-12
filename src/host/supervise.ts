@@ -22,10 +22,10 @@
  */
 
 import { appendFile, link, mkdir, readdir, readFile, rename, lstat, open, readlink, stat, realpath, writeFile, unlink, rm, mkdtemp } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { spawn } from "node:child_process";
+import { tmpdir, uptime } from "node:os";
+import { spawn, execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { join, resolve, sep, basename, relative } from "node:path";
+import { join, resolve, sep, basename, relative, dirname } from "node:path";
 
 import {
   check as ledgerCheck,
@@ -59,19 +59,34 @@ import { planRecovery } from "../planner/plan.js";
 // (docs/15 §3) stays intact for every other caller.
 import { integrateTestedCandidate, type IntegrationJournalPort, type IntegrationGatePort } from "../integration/merge.js";
 import { investigate as runInvestigation } from "../investigation/agent.js";
-import { makeEscalationChannel, makeEscalationDispatcher, type DeliverPort } from "../escalation/channel.js";
+import { makeEscalationChannel, makeEscalationDispatcher, type DeliverPort, type EscalationChannel } from "../escalation/channel.js";
 import { AttemptRunner, type AttemptTask } from "../runner/attempt.js";
 import {
   foldNorms, assertPinFreshness, promptDigestOf, type NormPinWire,
 } from "../findings/norms.js";
 import { S5Log } from "../findings/s5log.js";
-import { runConvergenceCycle, type ConvergenceCycleDeps, type ConvergenceCycleRequest } from "./convergence-cycle.js";
+import { runConvergenceCycle, prepareConvergenceCycle, completePreparedConvergenceCycle, ensureDurablePolicy, type ConvergenceCycleDeps, type ConvergenceCycleRequest, type ConvergenceCycleResult } from "./convergence-cycle.js";
+import type { SessionQueryTransport } from "../findings/provider-session.js";
+import {
+  fetchCompleteSessionListing, sessionQueryFromListing,
+} from "../findings/provider-session.js";
+import { deriveDispatchFacts, type LedgerPrefix } from "../findings/ledger-facts.js";
+import type { CoverageFacts } from "../findings/coverage.js";
+import { mintUlid } from "../findings/ulid.js";
+import {
+  parseNormRatificationRequest, parseNormRatificationAnswer,
+  applyNormRatificationAnswer, publishNormTransition,
+  type NormPublicationLog, type NormStateView,
+} from "../findings/norms.js";
+import { openManifest } from "../findings/manifest-open.js";
+import type { AuditorSpawner } from "../findings/auditor-dispatch.js";
 import { makeNamespaceLockDoor } from "../findings/namespace-lock.js";
 import { makePlatformAclProbe } from "../findings/acl-probe.js";
-import { convergenceFromGraph } from "./convergence-enable.js";
+import { convergenceFromGraph, canonicalUsdToMicro } from "./convergence-enable.js";
 import { verifyAttestation } from "../findings/provisioning.js";
 import { makeCallEmissionDoor } from "../findings/call-emission.js";
 import { settleIssuedGate } from "../findings/ledger-facts.js";
+import { UNPROVEN_BOOT_ID } from "../findings/cycle-budget.js";
 import { S5Log as FindingsS5Log } from "../findings/s5log.js";
 import { readFileSync } from "node:fs";
 import { FileSteeringQueue } from "../steer/file-queue.js";
@@ -81,6 +96,930 @@ import { WorktreeProvisioner } from "../worktree/provision.js";
 import type { TaskAcceptanceSpec } from "../acceptance/evaluator.js";
 
 // ─── Host options ──────────────────────────────────────────────────────────
+
+// ─── Host convergence composition (provider door, ledger derivation,
+// auditor spawner, repeated driver, norm/P13 application) ───────────
+/** Fatal auditor-collection failure: a timed-out worker may still be
+ *  alive because the runner could not prove it stopped. This must never
+ *  be downgraded to an ordinary incomplete attempt that permits a retry
+ *  alongside the prior worker. */
+export class AuditorTerminationUnprovenError extends Error {
+  readonly code = "AUDITOR_TERMINATION_UNPROVEN";
+  constructor(detail: string) {
+    super(`auditor termination unproven: ${detail}`);
+    this.name = "AuditorTerminationUnprovenError";
+  }
+}
+
+export const failClosedSessionTransport: SessionQueryTransport = {
+  fetchPage() { throw new Error("provider session listing unavailable (no transport wired) — coverage unprovable"); },
+};
+
+/** (audit-fix 8) Real boot sample: boot identity from the OS
+ *  (Linux /proc/sys/kernel/random/boot_id; macOS sysctl kern.uuid
+ *  via `sysctl -n kern.uuid`) with uptime-based monoMs (CLOCK_MONOTONIC
+ *  domain — stable across supervisor restarts, never process-relative
+ *  performance.now()). Unavailable identity fails CLOSED: a synthetic
+ *  constant is returned ONLY as an explicit unproven marker
+ *  ("boot-unproven") and the cycle's cross-boot comparisons never
+ *  match it against a proven boot. */
+let cachedBootId: string | null = null;
+export function realBootSample(): { bootId: string; monoMs: number } {
+  if (cachedBootId === null) {
+    let id: string | null = null;
+    try {
+      if (process.platform === "linux") {
+        const t = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+        if (/^[0-9a-f-]{8,}$/i.test(t)) id = t;
+      }
+    } catch { /* fall through */ }
+    if (id === null && process.platform === "darwin") {
+      try {
+        const t = String(execFileSync("sysctl", ["-n", "kern.uuid"], { encoding: "utf8" })).trim();
+        if (/^[0-9A-Fa-f-]{8,}$/.test(t)) id = t;
+      } catch { /* fall through */ }
+    }
+    cachedBootId = id ?? UNPROVEN_BOOT_ID;
+  }
+  let monoMs = 0;
+  try { monoMs = Math.floor(uptime() * 1000); } catch { monoMs = 0; }
+  return { bootId: cachedBootId, monoMs };
+}
+
+
+/** Build a session query from an injected transport + a freshness
+ *  window supplier. Incomplete evidence maps to complete:false. */
+export function makeProviderSessionQuery(
+  transport: SessionQueryTransport,
+  windowFor: (sessionId: string) => { sinceMs: number; acquiredAtMs: number },
+) {
+  return sessionQueryFromListing((sessionId) => {
+    try {
+      return fetchCompleteSessionListing(transport, sessionId, windowFor(sessionId));
+    } catch {
+      return { complete: false, requestIds: [] as readonly string[], detail: "session fetch threw" };
+    }
+  });
+}
+
+/* ============================ ledger derivation ============================ */
+
+type Rec = Record<string, unknown>;
+
+function recordsOf(log: S5Log<never>): Rec[] {
+  try {
+    return log.replay().records as unknown as Rec[];
+  } catch { return []; }
+}
+
+const OWNER_QUEUE_DURABILITY_SUFFIX = ".durability";
+
+/** Standard production owner-queue reader: the episode's established
+ * `owner-queue.jsonl` S5 log beside `findings.jsonl`, replayed fresh for
+ * each cycle. Absence is unproven — never an empty queue. An empty log
+ * counts only after S5 establishment, proven by its well-formed
+ * durability marker; callers map every thrown absence/access/corruption
+ * case to `queueUnproven`. */
+export function ownerQueueEstablishedMarkerPath(queuePath: string): string {
+  return `${queuePath}${OWNER_QUEUE_DURABILITY_SUFFIX}`;
+}
+
+export async function readOwnerQueueEntries(queuePath: string): Promise<import("../findings/queue.js").QueueEntry[]> {
+  const { statSync } = await import("node:fs");
+  let queueStat: ReturnType<typeof statSync>;
+  try {
+    queueStat = statSync(queuePath);
+  } catch (e) {
+    throw new Error(`owner queue unavailable: ${(e as NodeJS.ErrnoException)?.code ?? "stat-failed"}`);
+  }
+  if (!queueStat.isFile()) throw new Error("owner queue is not a regular file");
+  // Provenance BEFORE replay: S5Log.replay() itself establishes an
+  // unestablished log (creates the marker), so checking after replay
+  // would bless any zero-byte file a caller dropped at the path.
+  // Require the well-formed marker to pre-exist; only then replay.
+  let marker: unknown;
+  try {
+    marker = JSON.parse(readFileSync(ownerQueueEstablishedMarkerPath(queuePath), "utf8")) as unknown;
+  } catch {
+    throw new Error("owner queue log is not S5-established (no durability marker)");
+  }
+  const m = marker !== null && typeof marker === "object" && !Array.isArray(marker)
+    ? marker as Record<string, unknown>
+    : null;
+  if (m === null || m.version !== 1 ||
+      typeof m.establishedAt !== "number" || !Number.isInteger(m.establishedAt) || m.establishedAt < 0) {
+    throw new Error("owner queue durability marker malformed");
+  }
+  const queueLog = new S5Log<never>({ path: queuePath });
+  const replay = queueLog.replay();
+  const entries: import("../findings/queue.js").QueueEntry[] = [];
+  for (const raw of replay.records as unknown as Rec[]) {
+    let entry: Rec;
+    try {
+      entry = {};
+      for (const k of Reflect.ownKeys(raw as object)) {
+        if (typeof k !== "string") throw new Error("queue entry malformed");
+        const d = Object.getOwnPropertyDescriptor(raw as object, k);
+        if (d === undefined || !d.enumerable || !("value" in d)) throw new Error("queue entry malformed");
+        entry[k] = d.value;
+      }
+    } catch { throw new Error("owner queue entry unreadable"); }
+    const seq = entry.seq;
+    const drained = entry.drained === true;
+    const voided = entry.voided === true;
+    if (
+      typeof entry.channelOpenRecordId !== "string" || entry.channelOpenRecordId === "" ||
+      typeof entry.channelId !== "string" || entry.channelId === "" ||
+      typeof entry.actId !== "string" || entry.actId === "" ||
+      typeof entry.queueReceiptId !== "string" || entry.queueReceiptId === "" ||
+      typeof entry.payload !== "string" ||
+      typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 1 ||
+      (entry.drained !== undefined && typeof entry.drained !== "boolean") ||
+      (entry.voided !== undefined && typeof entry.voided !== "boolean")
+    ) throw new Error("owner queue entry malformed");
+    // Drained/voided are fold views, never durable fields. Default
+    // both false here; the boundary transaction re-derives drained
+    // from durable owner-act receipts in `alreadyLoggedReceiptIds`.
+    entries.push({
+      channelOpenRecordId: entry.channelOpenRecordId,
+      channelId: entry.channelId,
+      actId: entry.actId,
+      seq,
+      queueReceiptId: entry.queueReceiptId,
+      payload: entry.payload,
+      drained,
+      voided,
+    });
+  }
+  entries.sort((a, b) => a.seq - b.seq);
+  for (let i = 0; i < entries.length; i++) {
+    if (entries[i]!.seq !== i + 1) throw new Error("owner queue seq is not dense from 1");
+  }
+  return entries;
+}
+
+/** Derive reconciliations in the LedgerPrefix micro-USD shape from
+ *  durable owner-act spend-reconciliations (chain tips by append
+ *  order). Malformed payloads are dropped (never asserted) — a
+ *  dispatch whose reconciliation cannot be read stays unreconciled
+ *  (unknown arm), fail-closed. */
+export function deriveReconciliations(prefix: readonly Rec[]): LedgerPrefix["reconciliations"] {
+  const out: { targetId: string; component: string; acceptedUsdMicro: number; classSplit: { initialUsdMicro: number; recoveryUsdMicro: number } | null }[] = [];
+  for (const r of prefix) {
+    if (r.kind !== "owner-act" || r.op !== "spend-reconciliation") continue;
+    const p = (r.payload ?? null) as Rec | null;
+    if (p === null || typeof p !== "object" || Array.isArray(p)) continue;
+    const targetId = typeof p.targetId === "string" ? p.targetId : null;
+    const component = typeof p.component === "string" ? p.component : null;
+    // Serialised-vs-scaled money domain (§14.13, cycle-21 fold):
+    // the durable payload carries `acceptedUsd` as a canonical
+    // DECIMAL STRING in USD units (≤6 fraction digits); the scaled
+    // micro-USD integer is derived by EXACT decimal conversion
+    // (never binary float). A numeric `acceptedUsdMicro` is the
+    // already-scaled form. Anything finer than micro refuses.
+    const accepted = typeof p.acceptedUsdMicro === "number" && Number.isSafeInteger(p.acceptedUsdMicro) && p.acceptedUsdMicro >= 0
+      ? p.acceptedUsdMicro
+      : typeof p.acceptedUsd === "string"
+        ? canonicalUsdToMicro(p.acceptedUsd)
+        : null;
+    if (targetId === null || component === null || accepted === null) continue;
+    let classSplit: { initialUsdMicro: number; recoveryUsdMicro: number } | null = null;
+    const cs = (p.classSplit ?? null) as Rec | null;
+    if (cs !== null && typeof cs === "object" && !Array.isArray(cs)) {
+      const i0 = typeof cs.initialUsdMicro === "number" && Number.isSafeInteger(cs.initialUsdMicro) && cs.initialUsdMicro >= 0 ? cs.initialUsdMicro
+        : typeof cs.initialUsd === "string" ? canonicalUsdToMicro(cs.initialUsd) : null;
+      const r0 = typeof cs.recoveryUsdMicro === "number" && Number.isSafeInteger(cs.recoveryUsdMicro) && cs.recoveryUsdMicro >= 0 ? cs.recoveryUsdMicro
+        : typeof cs.recoveryUsd === "string" ? canonicalUsdToMicro(cs.recoveryUsd) : null;
+      if (i0 !== null && r0 !== null && i0 >= 0 && r0 >= 0 && i0 + r0 === accepted) {
+        classSplit = { initialUsdMicro: i0, recoveryUsdMicro: r0 };
+      }
+    }
+    out.push({ targetId, component, acceptedUsdMicro: accepted, classSplit });
+  }
+  return out;
+}
+
+/** Open spend-class-relayer fault callIds (faults minus
+ *  dispositions). Any unreadable entry is dropped — the disputed
+ *  arm is additive evidence, never invented. */
+export function deriveDisputedCallIds(prefix: readonly Rec[]): ReadonlySet<string> {
+  const dispositioned = new Set<string>();
+  for (const r of prefix) {
+    if (r.kind === "history-integrity-disposition" && typeof r.faultId === "string") dispositioned.add(r.faultId);
+  }
+  const out = new Set<string>();
+  for (const r of prefix) {
+    if (r.kind !== "history-integrity-fault") continue;
+    if (typeof r.id === "string" && dispositioned.has(r.id)) continue;
+    if (r.faultKind !== "spend-class-relayer") continue;
+    const eid = typeof r.evidenceRefs === "string" ? [r.evidenceRefs] : Array.isArray(r.evidenceRefs) ? r.evidenceRefs : [];
+    for (const e of eid) if (typeof e === "string") out.add(e);
+    if (typeof r.affectedRecordId === "string") out.add(r.affectedRecordId);
+  }
+  return out;
+}
+
+/** Build the LedgerPrefix from the durable S5 prefix. */
+export function ledgerPrefixFromLog(log: S5Log<never>): LedgerPrefix {
+  const prefix = recordsOf(log);
+  const byKind = (k: string) => prefix.filter((r) => r.kind === k);
+  return {
+    intents: byKind("dispatch-intent") as never,
+    phases: byKind("intent-phase") as never,
+    statements: [...byKind("usage-late-arrived"), ...byKind("usage-recovered")] as never,
+    zeroCallClosures: byKind("zero-call-closure") as never,
+    reconciliations: deriveReconciliations(prefix),
+    disputedCallIds: deriveDisputedCallIds(prefix),
+  };
+}
+
+/** Per-dispatch provider listings via the session door: returns
+ *  { listings: sessionId -> requestIds (complete only), coverage }. */
+export function deriveCoverageAndListing(
+  log: S5Log<never>,
+  transport: SessionQueryTransport,
+  sinceMsFor: (sessionId: string) => number,
+  nowMs: number,
+): { providerListing: readonly string[]; coverage: readonly { facts: CoverageFacts; provider: ReturnType<typeof makeProviderSessionQuery> }[] } {
+  const prefix = ledgerPrefixFromLog(log);
+  void prefix;
+  const query = makeProviderSessionQuery(transport, (sessionId) => ({
+    sinceMs: sinceMsFor(sessionId), acquiredAtMs: nowMs,
+  }));
+  const intents = recordsOf(log).filter((r) => r.kind === "dispatch-intent");
+  const coverage: { facts: CoverageFacts; provider: typeof query }[] = [];
+  const allIds: string[] = [];
+  const seenSessions = new Set<string>();
+  for (const intent of intents) {
+    const sessionId = typeof intent.sessionId === "string" ? intent.sessionId : "";
+    const dispatchId = typeof intent.dispatchId === "string" ? intent.dispatchId : "";
+    if (sessionId === "" || dispatchId === "") continue;
+    const derived = deriveDispatchFacts(prefix, dispatchId, []);
+    if (derived === null) continue;
+    coverage.push({ facts: derived.coverage, provider: query });
+    if (!seenSessions.has(sessionId)) {
+      seenSessions.add(sessionId);
+      let listed: readonly string[] = [];
+      try {
+        const ev = fetchCompleteSessionListing(transport, sessionId, { sinceMs: sinceMsFor(sessionId), acquiredAtMs: nowMs });
+        if (ev.complete) listed = ev.requestIds;
+      } catch { /* incomplete: listing stays empty, coverage refuses */ }
+      for (const id of listed) if (!allIds.includes(id)) allIds.push(id);
+    }
+  }
+  return { providerListing: allIds, coverage };
+}
+
+/* ============================ auditor spawner ============================ */
+
+/** Collect framed submissions from an auditor session file:
+ *  assistant text blocks (in append order), each block its own
+ *  submission buffer. Non-text / unreadable lines are skipped
+ *  (transport failures downstream, never invented evidence). */
+export function collectSessionSubmissions(sessionPath: string): Buffer[] {
+  let text: string;
+  try { text = readFileSync(sessionPath, "utf8"); } catch { return []; }
+  const out: Buffer[] = [];
+  for (const line of text.split("\n")) {
+    if (line.trim() === "") continue;
+    let entry: Rec;
+    try { entry = JSON.parse(line) as Rec; } catch { continue; }
+    if (entry.type !== "message") continue;
+    const msg = (entry.message ?? null) as Rec | null;
+    if (msg === null || msg.role !== "assistant" || !Array.isArray(msg.content)) continue;
+    for (const block of msg.content as Rec[]) {
+      if (block?.type === "text" && typeof block.text === "string" && block.text !== "") {
+        out.push(Buffer.from(block.text, "utf8"));
+      }
+    }
+  }
+  return out;
+}
+
+/** AttemptRunner-backed AuditorSpawner: runs one auditor session
+ *  per assignment against ONLY the snapshot bytes (delivered via
+ *  the session file — the runner spawns with ignored stdio, so the
+ *  session JSONL is the submission channel). The runner is async;
+ *  this synchronous door drives it by awaiting completion before
+ *  returning — dispatchAuditors is synchronous, so production
+ *  wiring must use the async variant below. This sync export is a
+ *  fail-closed stub: without the async bridge it spawns nothing
+ *  (incomplete), never fabricates submissions. */
+export function makeAttemptRunnerAuditorSpawnerSyncRefused(): AuditorSpawner {
+  return {
+    runAuditor() {
+      throw new Error("AttemptRunner auditor spawner is async — use makeAttemptRunnerAuditorSpawner (awaited at the cycle door)");
+    },
+  };
+}
+
+/** Async auditor spawner over AttemptRunner. `runAuditor` awaits
+ *  the attempt exit, then collects the session file's framed text
+ *  submissions. Delivery is by FILE (audit-fix 2): the snapshot
+ *  bytes + target digest + endpoint are written ATOMICALLY
+ *  (tmp+fsync+rename, 0600) into sessionsDir beside the session
+ *  file BEFORE the spawn, and the AttemptTask is bound via
+ *  promptDigest over the snapshot bytes (the runner's frozen-pin
+ *  freshness gate). The workerCommand contract reads those files;
+ *  an unwritable/unverifiable delivery refuses BEFORE any spawn
+ *  (incomplete, never fabricated). */
+export function makeAttemptRunnerAuditorSpawner(args: {
+  runner: AttemptRunner;
+  episodeId: string;
+  sessionsDir: string;
+  worktreePath?: string;
+  timeoutMs?: number;
+}): AuditorSpawner & {
+  runAuditorAsync(a: Parameters<AuditorSpawner["runAuditor"]>[0]): Promise<readonly Buffer[]>;
+} {
+  const runAuditorAsync = async (a: {
+    assignmentId: string; model: string; endpoint: string;
+    snapshotBytes: Buffer; targetDigest: string; attempt: number;
+  }): Promise<readonly Buffer[]> => {
+    const sessionPath = join(args.sessionsDir, `auditor-${a.assignmentId}-a${a.attempt}.jsonl`);
+    // (audit-fix 2) Snapshot delivery BEFORE spawn: snapshot bytes +
+    // target digest + endpoint, atomically (tmp+fsync+rename, 0600)
+    // beside the session file; the task binds promptDigest over the
+    // snapshot bytes so the runner freshness gate ties the spawn to
+    // the exact snapshot. Delivery failure refuses pre-spawn.
+    const { mkdirSync, writeFileSync, renameSync, readFileSync: rdSync, chmodSync } = await import("node:fs");
+    const { openSync, fsyncSync, closeSync } = await import("node:fs");
+    mkdirSync(args.sessionsDir, { recursive: true, mode: 0o700 });
+    const deliver = (name: string, bytes: Buffer): string => {
+      const dest = join(args.sessionsDir, name);
+      const tmp = `${dest}.tmp-${process.pid}`;
+      const fd = openSync(tmp, "w", 0o600);
+      try { writeFileSync(fd, bytes); fsyncSync(fd); } finally { closeSync(fd); }
+      renameSync(tmp, dest);
+      try { chmodSync(dest, 0o600); } catch { /* best-effort hardening */ }
+      if (!rdSync(dest).equals(bytes)) throw new Error("auditor snapshot delivery verification failed");
+      return dest;
+    };
+    const snapshotPath = deliver(`auditor-${a.assignmentId}-a${a.attempt}.snapshot`, a.snapshotBytes);
+    const digestHex = a.targetDigest.replace(/^sha256:/, "");
+    if (!/^[0-9a-f]{64}$/.test(digestHex)) throw new Error("auditor targetDigest malformed");
+    const metaPath = deliver(`auditor-${a.assignmentId}-a${a.attempt}.meta.json`, Buffer.from(JSON.stringify({
+      assignmentId: a.assignmentId, endpoint: a.endpoint, model: a.model,
+      targetDigest: a.targetDigest, snapshotPath,
+    }), "utf8"));
+    void metaPath;
+    const snapshotDigest = createHash("sha256").update(a.snapshotBytes).digest("hex");
+    if (snapshotDigest !== digestHex) throw new Error("auditor snapshot bytes do not match targetDigest (pre-spawn refuse)");
+    const task: AttemptTask = {
+      episodeId: args.episodeId,
+      taskId: `auditor-${a.assignmentId}`,
+      session: sessionPath,
+      model: a.model,
+      // The delivered one-shot prompt is constructed by the CLI from
+      // these exact bytes; binding its digest here therefore binds the
+      // worker's actual prompt, not merely an unused metadata field.
+      promptDigest: snapshotDigest,
+      env: {
+        TRE_AUDITOR_SNAPSHOT_PATH: snapshotPath,
+        TRE_AUDITOR_META_PATH: metaPath,
+        TRE_AUDITOR_TARGET_DIGEST: a.targetDigest,
+        TRE_AUDITOR_ENDPOINT: a.endpoint,
+        TRE_AUDITOR_ASSIGNMENT_ID: a.assignmentId,
+      },
+      ...(args.worktreePath !== undefined ? { worktreePath: args.worktreePath } : {}),
+    };
+    const handle = await args.runner.run(task);
+    const timeoutMs = args.timeoutMs ?? 120_000;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new Error("auditor session timeout")), timeoutMs); });
+    let exit: { code: number | null; signal: NodeJS.Signals | null };
+    try {
+      exit = await Promise.race([handle.exited, timedOut]);
+    } catch (raceErr) {
+      // (audit-fix 7) Timeout: STOP the worker through the runner and
+      // require positive termination evidence before returning [] —
+      // never start a retry while the prior worker still runs.
+      try {
+        const stopped = await args.runner.stop({ session: sessionPath, attemptId: handle.attemptId });
+        if (!stopped.stopped) {
+          throw new AuditorTerminationUnprovenError(`stop unproven after timeout (groupStatus=${stopped.groupStatus})`);
+        }
+      } catch (stopErr) {
+        if (stopErr instanceof AuditorTerminationUnprovenError) throw stopErr;
+        throw new AuditorTerminationUnprovenError(stopErr instanceof Error ? stopErr.message : "stop failed after timeout");
+      }
+      throw raceErr instanceof Error ? raceErr : new Error("auditor session timeout");
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+    if (exit.code !== 0) {
+      // A failed auditor session is incomplete evidence (never a
+      // fabricated submission) — return nothing; dispatch retries.
+      return [];
+    }
+    return collectSessionSubmissions(sessionPath);
+  };
+  return {
+    runAuditor() {
+      // Synchronous door: the cycle runs synchronously, so hosts
+      // pre-collect via runAuditorAsync and inject a sync spawner
+      // over the collected set (see precollectAuditorSubmissions).
+      throw new Error("async spawner: pre-collect submissions before dispatchAuditors");
+    },
+    runAuditorAsync,
+  };
+}
+
+/** Pre-collect auditor submissions for a manifest's assignments by
+ *  running each auditor session to completion BEFORE the
+ *  synchronous dispatch. Returns a synchronous spawner serving the
+ *  collected buffers (attempt-keyed); an assignment that failed to
+ *  produce a session serves [] (incomplete → one retry).
+ *
+ *  Attempt 2 is collected LAZILY (Audit 6): the synchronous door
+ *  cannot await, so attempt-2 sessions are started on first use
+ *  via a fire-and-forget prefetch only when attempt 1 served
+ *  nothing framed — mirroring dispatch's own retry trigger (its
+ *  framed-completion test: at least one framed receipt). A
+ *  completed attempt 1 never spawns attempt 2. */
+export async function precollectAuditorSubmissions(args: {
+  spawner: { runAuditorAsync(a: Parameters<AuditorSpawner["runAuditor"]>[0]): Promise<readonly Buffer[]> };
+  assignments: readonly { assignmentId: string; model: string; endpoint: string }[];
+  snapshotBytes: Buffer;
+  targetDigest: string;
+}): Promise<AuditorSpawner> {
+  const { captureSubmission } = await import("../findings/receipts.js");
+  const collected = new Map<string, readonly Buffer[]>();
+  const pending = new Map<string, Promise<readonly Buffer[]>>();
+  const collect = (asg: { assignmentId: string; model: string; endpoint: string }, attempt: number): Promise<readonly Buffer[]> => {
+    const key = `${asg.assignmentId}#${attempt}`;
+    const existing = pending.get(key);
+    if (existing !== undefined) return existing;
+    const p = (async () => {
+      try {
+        return await args.spawner.runAuditorAsync({
+          assignmentId: asg.assignmentId, model: asg.model, endpoint: asg.endpoint,
+          snapshotBytes: args.snapshotBytes, targetDigest: args.targetDigest, attempt,
+        });
+      } catch (e) {
+        // Termination uncertainty is fatal to collection: the prior
+        // worker may still be alive, so attempt 2 must not start.
+        if (e instanceof AuditorTerminationUnprovenError) throw e;
+        return [];
+      }
+    })();
+    pending.set(key, p);
+    return p;
+  };
+  const framedComplete = (bufs: readonly Buffer[]): boolean =>
+    bufs.some((b) => { try { return captureSubmission(b).klass === "framed"; } catch { return false; } });
+  for (const asg of args.assignments) {
+    const bufs = await collect(asg, 1);
+    collected.set(`${asg.assignmentId}#1`, bufs);
+    if (!framedComplete(bufs)) {
+      // Only an incomplete attempt 1 spawns attempt 2 (mirrors
+      // dispatch's retry trigger); a completed attempt 1 never
+      // spawns — no eager amplification (Audit 6).
+      const b2 = await collect(asg, 2);
+      collected.set(`${asg.assignmentId}#2`, b2);
+    }
+  }
+  return {
+    runAuditor(a) {
+      const direct = collected.get(`${a.assignmentId}#${a.attempt}`);
+      if (direct !== undefined) return direct;
+      // Attempt 2 first use before its prefetch landed: serve []
+      // (incomplete — honest, never fabricated); the prefetch
+      // result lands for any later cycle.
+      return [];
+    },
+  };
+}
+
+/* ============================ norm / P13 seam ============================ */
+
+/** Folded norm states (normId -> state) + open norm-ratification
+ *  blockers from the P13 channel. Incomplete replay (complete:
+ *  false) fails CLOSED: every norm reads drafted-open. */
+export async function deriveNormSeam(
+  log: S5Log<never>,
+  episodeId: string,
+  channel: Pick<EscalationChannel, "pendingStatus"> | null,
+): Promise<{ normStates: Record<string, string>; openP13Blockers: readonly string[] }> {
+  const prefix = recordsOf(log).filter((r) => r.kind === "norm-created" || r.kind === "norm-transition");
+  const folded = foldNorms(prefix, { episodeId });
+  const normStates: Record<string, string> = {};
+  if (folded.ok) {
+    for (const [id, view] of folded.norms) normStates[id] = view.state;
+  } else {
+    // Fail closed: an unfolded norm history cannot prove any norm
+    // resolved — surface each created norm as drafted (open).
+    for (const r of prefix) {
+      if (r.kind === "norm-created" && typeof r.normId === "string") normStates[r.normId] = "drafted";
+    }
+  }
+  let openP13Blockers: string[] = [];
+  if (channel !== null) {
+    try {
+      const status = await channel.pendingStatus();
+      if (status.complete) {
+        openP13Blockers = status.open
+          .filter((e) => e.blocker === "norm-ratification" && e.episodeId === episodeId)
+          .map((e) => e.escalationId);
+      } else {
+        // Incomplete replay cannot prove zero open blockers.
+        openP13Blockers = status.open
+          .filter((e) => e.blocker === "norm-ratification" && e.episodeId === episodeId)
+          .map((e) => e.escalationId);
+        if (openP13Blockers.length === 0) openP13Blockers = ["unreadable-p13-replay"];
+      }
+    } catch {
+      openP13Blockers = ["unreadable-p13-replay"];
+    }
+  }
+  return { normStates, openP13Blockers };
+}
+
+/** Apply resolved norm-ratification answers from the channel's
+ *  durable log: each resolution whose `note` carries the exact
+ *  typed answer JSON (§14.11.4) for a still-open-then-resolved
+ *  norm-ratification blocker is CAS-validated against the folded
+ *  norm state and appended as an owner transition. Prose notes
+ *  never parse; voided CAS appends nothing. Returns the count of
+ *  transitions appended. The channel log is read through the
+ *  host-supplied `readChannelLog` door (the channel's own replay
+ *  source) — pending() holds only opens, so resolutions are read
+ *  from the durable lines directly. */
+export async function applyResolvedRatifications(args: {
+  log: S5Log<never>;
+  episodeRoot: string;
+  episodeId: string;
+  readChannelLog: () => Promise<readonly unknown[]>;
+  now: () => number;
+}): Promise<number> {
+  let lines: readonly unknown[];
+  try { lines = await args.readChannelLog(); } catch { return 0; }
+  // Index raises (blocker + evidence request) and resolutions.
+  // Snapshot discipline: every line is read ONCE through own-data
+  // descriptors — a hostile carrier (throwing getter) drops that
+  // ONE line, never throws raw into the caller (Audit 2).
+  const raises = new Map<string, { episodeId: string; blocker: string; evidence: readonly string[] }>();
+  const resolutions: { ref: string; by: string; note?: string; decision: string }[] = [];
+  const snapLine = (raw: unknown): Rec | null => {
+    try {
+      if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+      const o: Rec = {};
+      for (const k of Reflect.ownKeys(raw as object)) {
+        if (typeof k !== "string") return null;
+        const d = Object.getOwnPropertyDescriptor(raw as object, k);
+        if (d === undefined || !d.enumerable || !("value" in d)) return null;
+        o[k] = d.value;
+      }
+      return o;
+    } catch { return null; }
+  };
+  for (const raw of lines) {
+    const o = snapLine(raw);
+    if (o === null) continue;
+    if (o.kind === "escalation" && typeof o.escalationId === "string") {
+      raises.set(o.escalationId, {
+        episodeId: typeof o.episodeId === "string" ? o.episodeId : "",
+        blocker: typeof o.blocker === "string" ? o.blocker : "",
+        evidence: Array.isArray(o.evidence) ? (o.evidence as unknown[]).filter((x): x is string => typeof x === "string") : [],
+      });
+    } else if (o.kind === "resolution" && typeof o.ref === "string") {
+      resolutions.push({
+        ref: o.ref,
+        by: typeof o.by === "string" ? o.by : "",
+        note: typeof o.note === "string" ? o.note : undefined,
+        decision: typeof o.decision === "string" ? o.decision : "",
+      });
+    }
+  }
+  let applied = 0;
+  for (const res of resolutions) {
+    const raised = raises.get(res.ref);
+    if (raised === undefined || raised.blocker !== "norm-ratification" || raised.episodeId !== args.episodeId) continue;
+    if (res.note === undefined || res.by === "") continue;
+    const request = parseNormRatificationRequest(raised.evidence);
+    if (request === null) continue;
+    const outcome = applyRatificationAnswerText({
+      log: args.log, episodeRoot: args.episodeRoot, episodeId: args.episodeId,
+      answerText: res.note, request,
+      authority: res.by, channel: `p13:${res.ref}`, now: args.now,
+    });
+    if (outcome === "applied") applied += 1;
+  }
+  return applied;
+}
+
+/** Apply ONE resolved ratification answer text against the folded
+ *  norm state (CAS-validated). Returns "applied" | "voided" |
+ *  "unparseable" | "refused:<code>". Exported for the host door
+ *  that reads resolution notes off the channel. */
+export function applyRatificationAnswerText(args: {
+  log: S5Log<never>;
+  episodeRoot: string;
+  episodeId: string;
+  answerText: string;
+  request: { blockerId: string; normId: string; expectedRevision: number; options: readonly string[] };
+  authority: string;
+  channel: string;
+  now: () => number;
+}): string {
+  const prefix = recordsOf(args.log).filter((r) => r.kind === "norm-created" || r.kind === "norm-transition");
+  const folded = foldNorms(prefix, { episodeId: args.episodeId });
+  if (!folded.ok) return `refused:fold-${folded.failure.code}`;
+  const current = folded.norms.get(args.request.normId);
+  if (current === undefined) return "refused:unknown-norm";
+  const parsed = parseNormRatificationAnswer(args.answerText, {
+    blockerId: args.request.blockerId, normId: args.request.normId,
+    expectedRevision: args.request.expectedRevision,
+    options: ["ratify", "reject", "revise"],
+  });
+  const application = applyNormRatificationAnswer(parsed, current);
+  if (application.status === "voided") return "voided";
+  if (application.status === "reissue") return "reissue";
+  const transitionId = mintUlid();
+  const envelope = {
+    id: mintUlid(), ts: args.now(), episodeId: args.episodeId,
+    channel: args.channel, sessionRef: null,
+  };
+  const publicationLog: NormPublicationLog = {
+    append: (rec) => {
+      // Snapshot-first publication is handled inside
+      // publishNormTransition; here append the act + transition as
+      // one unit through the log's append door.
+      args.log.append(rec as never);
+    },
+    appendGroup: () => { throw new Error("group publication not used for single ratification"); },
+    hasRecord: (id) => recordsOf(args.log).some((r) => r.id === id),
+  };
+  const anchoredText = application.draft.to === "ratified"
+    ? readAnchoredText(args.episodeRoot, current)
+    : undefined;
+  const result = publishNormTransition(publicationLog, args.episodeRoot, {
+    envelope, transitionId,
+    normId: application.draft.normId,
+    from: application.draft.from, to: application.draft.to,
+    expectedRevision: application.draft.expectedRevision,
+    dispositionBy: "owner", authority: args.authority,
+    ...(anchoredText !== undefined ? { anchoredText } : {}),
+    supersedes: current.supersedes,
+    current,
+  });
+  return result.status === "published" ? "applied" : result.status === "refused" ? `refused:${result.code}` : "refused:published-group";
+}
+
+function readAnchoredText(episodeRoot: string, norm: NormStateView): string {
+  // The anchored text is the norm's doc file bytes (the locant's
+  // document) — ratification snapshots exactly those bytes.
+  try {
+    return readFileSync(join(episodeRoot, norm.doc), "utf8");
+  } catch {
+    return `${norm.doc}:${norm.anchor}`;
+  }
+}
+
+/* ============================ repeated host driver ============================ */
+
+export interface GraphCycleInputs {
+  readonly taskId: string;
+  readonly implementerModel: string;
+  readonly implementerFamily: string | null;
+  /** Graph-declared convergence target (workspace-relative). Empty
+   *  or unreadable refuses at manifest open (fail-closed). */
+  readonly targetPath: string;
+  /** Graph-declared auditor assignments. Empty refuses at open. */
+  readonly assignments: ConvergenceCycleRequest["assignments"];
+}
+
+export interface DriveConvergenceArgs {
+  readonly log: S5Log<never>;
+  readonly episodeRoot: string;
+  readonly episodeId: string;
+  readonly graph: EpisodeGraph;
+  readonly inputs: GraphCycleInputs;
+  readonly authority: string;
+  readonly grantedBy: string;
+  readonly runner: AttemptRunner | null;
+  readonly sessionsDir: string;
+  readonly worktreePath?: string;
+  readonly transport?: SessionQueryTransport;
+  readonly channel: EscalationChannel | null;
+  readonly now?: () => number;
+  /** Caller-supplied asserted completions (test wiring): when set,
+   *  auditor dispatch is skipped and these settle the round. */
+  readonly assertedCompletions?: ConvergenceCycleRequest["completions"];
+  readonly assertedSubmissions?: ConvergenceCycleRequest["auditorSubmissions"];
+  readonly manifestOpenOverrides?: Partial<ConvergenceCycleDeps["manifestOpen"]>;
+  /** Durable channel-log door for resolved-ratification
+   *  application (the same source the P13 channel replays). */
+  readonly readChannelLog?: () => Promise<readonly unknown[]>;
+  /** (audit-fix 5) Fresh durable owner-queue view supplier: returns
+   *  the FULL queue entries (identity + canonical payload +
+   *  drained/voided). Absent ⇒ queueUnproven (fail-closed open). */
+  readonly readQueueEntries?: () => Promise<import("../findings/queue.js").QueueEntry[]>;
+  readonly logLine: (line: string) => void;
+}
+
+/** Drive graph-enabled convergence: repeat cycles (next cycle =
+ *  max standing cycle + 1) until a terminal verdict
+ *  (converged/needs-owner/budget-exhausted) or a refusal. Each
+ *  cycle's inputs are derived fresh from the durable prefix. */
+export async function driveGraphConvergence(args: DriveConvergenceArgs): Promise<ConvergenceCycleResult | null> {
+  const enablement = convergenceFromGraph(args.graph);
+  if (enablement === null) return null;
+  const now = args.now ?? (() => Date.now());
+  const transport = args.transport ?? failClosedSessionTransport;
+  let last: ConvergenceCycleResult | null = null;
+  for (let guard = 0; guard < enablement.budgetPolicy.maxCycles + 1; guard++) {
+    const prefix = recordsOf(args.log);
+    // (audit-fix 6) Restart selection: an admit WITHOUT a boundary
+    // is an INCOMPLETE cycle — reconcile/complete IT (the cycle's
+    // standing-record path), never skip to max+1. Two open admits
+    // or an open admit behind a later closed cycle is ambiguous
+    // history ⇒ refuse (elapsed stays unknown, fail-closed).
+    const cycleNums = [...new Set(prefix.filter((r) => r.kind === "cycle" && typeof r.cycle === "number").map((r) => r.cycle as number))].sort((a, b) => a - b);
+    const admits = new Set(prefix.filter((r) => r.kind === "cycle" && r.phase === "admit" && typeof r.cycle === "number").map((r) => r.cycle as number));
+    const bounded = new Set(prefix.filter((r) => r.kind === "cycle-boundary" && typeof r.cycle === "number").map((r) => r.cycle as number));
+    const openAdmits = [...admits].filter((c) => !bounded.has(c)).sort((a, b) => a - b);
+    if (openAdmits.length > 1) {
+      args.logLine(`convergence-cycle:refused:ambiguous-open-admits:${openAdmits.join(",")}`);
+      return { status: "refused", reason: `ambiguous-open-admits:${openAdmits.join(",")}` };
+    }
+    const nextCycle = openAdmits.length === 1
+      ? openAdmits[0]!
+      : cycleNums.reduce((m, c) => Math.max(m, c), 0) + 1;
+    if (nextCycle > enablement.budgetPolicy.maxCycles && openAdmits.length === 0) break;
+    // Genesis anchor: the partition computes over a DURABLE record.
+    // On an empty log the cycle's own bootstrap policy publication
+    // (ensureDurablePolicy — the same door the cycle runs first)
+    // lands the policy-revision, and the partition anchors on that
+    // tail. Never an empty anchor (wave-start refuses it).
+    if (prefix.length === 0) {
+      ensureDurablePolicy(args.log as never, args.episodeRoot, args.episodeId,
+        enablement.desiredConvergence, args.authority, now, [] as never);
+    }
+    const prefixNow = recordsOf(args.log);
+    const computedOver = prefixNow.length > 0 ? String(prefixNow[prefixNow.length - 1]!.id ?? "") : "";
+    const ledgerPrefix = ledgerPrefixFromLog(args.log);
+    void ledgerPrefix;
+    const sinceBySession = (sessionId: string): number => {
+      const intent = prefix.find((r) => r.kind === "dispatch-intent" && r.sessionId === sessionId);
+      return intent !== undefined && typeof intent.ts === "number" ? (intent.ts as number) : 0;
+    };
+    const { providerListing, coverage } = deriveCoverageAndListing(args.log, transport, sinceBySession, now());
+    // Apply resolved ratifications BEFORE the seam reads norm
+    // states (a resolved answer advances the fold for this cycle).
+    if (args.readChannelLog !== undefined) {
+      try {
+        const n = await applyResolvedRatifications({
+          log: args.log, episodeRoot: args.episodeRoot, episodeId: args.episodeId,
+          readChannelLog: args.readChannelLog, now,
+        });
+        if (n > 0) args.logLine(`convergence-norm-ratifications-applied:${n}`);
+      } catch { /* application failures disclose via the seam (open) */ }
+    }
+    const normSeam = await deriveNormSeam(args.log, args.episodeId, args.channel);
+    const manifestOpen = {
+      lock: makeNamespaceLockDoor(),
+      aclProbe: makePlatformAclProbe(),
+      attestedDedicatedEuid: (() => {
+        const v = verifyAttestation(args.episodeRoot, typeof process.geteuid === "function" ? process.geteuid() : -1);
+        return v.ok ? v.attestedDedicatedEuid : null;
+      })(),
+      ...(args.manifestOpenOverrides ?? {}),
+    };
+    // Auditor collection is intentionally absent here. The cycle is
+    // first prepared through its durable admission/partition/manifest
+    // boundary below; only a `prepared` result may authorize spawning.
+    // With asserted completions, preparation is skipped and the
+    // synchronous asserted-input cycle runs as before.
+    const deps: ConvergenceCycleDeps = {
+      log: args.log as never,
+      episodeRoot: args.episodeRoot,
+      episodeId: args.episodeId,
+      manifestOpen,
+      admitClosed: {
+        budgetPolicy: enablement.budgetPolicy,
+        dispatchFacts: [],
+        cycleLevelUsdMicro: 0,
+        coverage,
+        ledgerPrefix,
+        providerListing,
+      },
+      bootSample: () => realBootSample(),
+      now,
+    };
+    // (audit-fix 5) Fresh durable queue view per cycle. An injected
+    // reader wins; otherwise the standard episode queue log beside
+    // the caller's findings log is replayed. Missing file = proven
+    // empty; unreadable/malformed = queueUnproven (never empty).
+    const readQueue = args.readQueueEntries ?? (async () => {
+      const findingsPath = (args.log as unknown as { opts?: { path?: unknown } }).opts?.path;
+      if (typeof findingsPath !== "string" || findingsPath === "") throw new Error("owner queue path unresolvable");
+      return readOwnerQueueEntries(join(resolve(dirname(findingsPath)), "owner-queue.jsonl"));
+    });
+    let queueFullEntries: import("../findings/queue.js").QueueEntry[] | undefined;
+    let queueUnproven = false;
+    try {
+      queueFullEntries = await readQueue();
+      if (!Array.isArray(queueFullEntries)) { queueFullEntries = undefined; queueUnproven = true; }
+    } catch { queueFullEntries = undefined; queueUnproven = true; }
+    const request: ConvergenceCycleRequest = {
+      cycle: nextCycle,
+      ...(queueFullEntries !== undefined ? { queueFullEntries } : {}),
+      ...(queueUnproven ? { queueUnproven: true } : {}),
+      taskId: args.inputs.taskId,
+      baseCommit: args.graph.policy?.baseCommit ?? "",
+      targetPath: args.inputs.targetPath,
+      desiredPolicy: enablement.desiredConvergence,
+      authority: args.authority,
+      assignments: args.inputs.assignments,
+      implementerModel: args.inputs.implementerModel,
+      implementerFamily: args.inputs.implementerFamily,
+      auditorSubmissions: [...(args.assertedSubmissions ?? [])],
+      // Asserted completions are cycle-keyed: only THIS cycle's
+      // completions settle this round (later cycles' completions
+      // would duplicate attempt-1 → unclean).
+      completions: (args.assertedCompletions ?? []).filter((c) => c.cycle === nextCycle),
+      partitionPrefix: prefixNow as never,
+      computedOverRecordId: computedOver,
+      admitted: true,
+      normStates: normSeam.normStates,
+      openP13Blockers: normSeam.openP13Blockers,
+    };
+    let cc: ConvergenceCycleResult;
+    try {
+      if (args.runner !== null && args.assertedCompletions === undefined) {
+        // Durable admission/partition/manifest first. A denied cycle
+        // returns budget-exhausted here and spawns nothing.
+        const prepared = prepareConvergenceCycle(deps, request);
+        if (prepared.status !== "prepared") {
+          cc = prepared;
+        } else {
+          const asyncSpawner = makeAttemptRunnerAuditorSpawner({
+            runner: args.runner, episodeId: args.episodeId, sessionsDir: args.sessionsDir,
+            ...(args.worktreePath !== undefined ? { worktreePath: args.worktreePath } : {}),
+          });
+          const collectedSpawner = await precollectAuditorSubmissions({
+            spawner: asyncSpawner,
+            assignments: prepared.manifest.assignments,
+            snapshotBytes: prepared.snapshotBytes,
+            targetDigest: prepared.targetDigest,
+          });
+          const completionDeps: ConvergenceCycleDeps = {
+            ...deps,
+            auditorDispatch: { spawner: collectedSpawner } as unknown as ConvergenceCycleDeps["auditorDispatch"],
+          };
+          cc = completePreparedConvergenceCycle(completionDeps, request);
+        }
+      } else {
+        cc = runConvergenceCycle(deps, request);
+      }
+    } catch (e) {
+      args.logLine(`convergence-cycle:threw:${e instanceof Error ? e.message.slice(0, 120) : String(e)}`);
+      return { status: "refused", reason: "threw" };
+    }
+    last = cc;
+    args.logLine(`convergence-cycle:${cc.status === "refused" ? `refused:${cc.reason}` : cc.status}`);
+    if (cc.status !== "continue") break;
+    // continue: next iteration derives the next cycle number.
+    if (args.assertedCompletions === undefined && args.runner === null) break;
+  }
+  return last;
+}
+
+/** Settlement gate over the injected transport's complete listing
+ *  (Step 2): issued settlements require provider membership when a
+ *  transport is wired; absent transport the gate is open (the
+ *  emission door's pre-Step-2 posture, disclosed by callers).
+ *  `resolveSession` maps a callId to its dispatch's provider
+ *  session (from the durable intent-phase prefix); the gate then
+ *  fetches that session's COMPLETE listing and checks membership.
+ *  Any doubt (unknown call, incomplete listing, transport throw)
+ *  refuses — the settlement stays open/unknown (Step 2). */
+export function makeSettlementGate(
+  transport: SessionQueryTransport | null,
+  sinceMsFor: (sessionId: string) => number,
+  nowMs: () => number,
+  resolveSession: (callId: string) => string | null,
+): ((callId: string) => { ok: boolean; detail: string }) | null {
+  if (transport === null) return null;
+  return (callId: string) => {
+    const sessionId = resolveSession(callId);
+    if (sessionId === null || sessionId === "") {
+      return { ok: false, detail: "settlement gate: call session unresolvable (stays open/unknown)" };
+    }
+    let listing: readonly string[] = [];
+    try {
+      const ev = fetchCompleteSessionListing(transport, sessionId, {
+        sinceMs: sinceMsFor(sessionId), acquiredAtMs: nowMs(),
+      });
+      if (!ev.complete) return { ok: false, detail: `settlement gate: provider listing incomplete (${ev.detail})` };
+      listing = ev.requestIds;
+    } catch (e) {
+      return { ok: false, detail: `settlement gate: provider listing threw (${e instanceof Error ? e.message : String(e)})` };
+    }
+    return settleIssuedGate(callId, listing);
+  };
+}
 
 export interface HostEpisodeOptions {
   /** Episodes root (S4). Default: ~/.tre/episodes via defaultEpisodesRoot. */
@@ -177,6 +1116,13 @@ export interface HostEpisodeOptions {
     readonly request: Omit<ConvergenceCycleRequest, "cycle">;
     readonly cycle: number;
   };
+  /** Graph-enabled convergence inputs (additive): derived auditor
+   *  assignments + target for the repeated driver. ABSENT = the
+   *  driver derives none (open refuses fail-closed). */
+  convergenceInputs?: GraphCycleInputs;
+  /** Provider session transport for coverage evidence. ABSENT =
+   *  fail-closed incomplete (coverage never reads complete). */
+  providerSessionTransport?: SessionQueryTransport;
 }
 
 export interface HostEpisodeResult {
@@ -2903,12 +3849,19 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
     callLedger: callLedgerDoor,
     onEmissionFault: (detail) => log(`call-ledger-emission-fault:${detail.slice(0, 160)}`),
     ...(pinGate !== null ? { pinFreshnessGate: pinGate } : {}),
-    ...(opts.workerCommand !== undefined ? { spawner: { kind: `tre:${opts.workerCommand}`, spawn: (t: AttemptTask, attemptId: string, o?: { resume?: boolean }) => ({
-      command: opts.workerCommand ?? "tre.",
-      args: [o?.resume ? "--resume" : "--session", sessionPath],
-      cwd: t.worktreePath ?? opts.worktreePath,
-      env: { ...process.env, TRE_ATTEMPT_ID: attemptId, TRE_EPISODE_ID: t.episodeId, TRE_TASK_ID: t.taskId },
-    }) } } : {}),
+    ...(opts.workerCommand !== undefined ? { spawner: { kind: `tre:${opts.workerCommand}`, spawn: (t: AttemptTask, attemptId: string, o?: { resume?: boolean }) => {
+      const isAuditor = t.env?.["TRE_AUDITOR_SNAPSHOT_PATH"] !== undefined;
+      const args: string[] = [];
+      if (isAuditor) args.push("run");
+      args.push(o?.resume ? "--resume" : "--session", t.session);
+      if (isAuditor && t.model !== undefined && t.model !== "") args.push("--model", t.model);
+      return {
+        command: opts.workerCommand ?? "tre.",
+        args,
+        cwd: t.worktreePath ?? opts.worktreePath,
+        env: { ...process.env, ...(t.env ?? {}), TRE_ATTEMPT_ID: attemptId, TRE_EPISODE_ID: t.episodeId, TRE_TASK_ID: t.taskId },
+      };
+    } } } : {}),
   });
 
   // P3b: one queue for the loop's poll; unmanaged (the supervisor IS the
@@ -3899,32 +4852,12 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
     // enable ONE convergence cycle with real doors. Absent blocks =
     // pre-G3 behavior (no cycle appended).
     const graphEnablement = opts.convergenceCycle === undefined ? convergenceFromGraph(graph) : null;
-    const convergenceOpt = opts.convergenceCycle ?? (graphEnablement !== null ? {
-      deps: {
-        manifestOpen: {},
-        admitClosed: {
-          budgetPolicy: graphEnablement.budgetPolicy,
-          dispatchFacts: [],
-          cycleLevelUsdMicro: 0,
-        },
-        bootSample: () => ({ bootId: "supervisor-boot", monoMs: performance.now() }),
-      },
-      request: {
-        cycle: 1, taskId: opts.taskId, baseCommit: graph.policy?.baseCommit ?? "",
-        targetPath: "", desiredPolicy: graphEnablement.desiredConvergence,
-        authority: opts.grantedBy, assignments: [],
-        implementerModel: task.model ?? "unknown", implementerFamily: null,
-        auditorSubmissions: [], completions: [],
-        partitionPrefix: [], computedOverRecordId: "", admitted: true,
-      },
-      cycle: 1,
-    } : undefined);
-    if (convergenceOpt !== undefined) {
+    if (opts.convergenceCycle !== undefined) {
       try {
         const findingsLog = new S5Log<never>({ path: opts.normsLogPath ?? join(epPath, "findings.jsonl") });
         const cc = runConvergenceCycle(
           {
-            ...convergenceOpt.deps,
+            ...opts.convergenceCycle.deps,
             manifestOpen: {
               // Real platform doors by default; caller overrides win.
               // Attestation: verified from the provisioned manifest
@@ -3936,17 +4869,55 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
                 const v = verifyAttestation(epPath, typeof process.geteuid === "function" ? process.geteuid() : -1);
                 return v.ok ? v.attestedDedicatedEuid : null;
               })(),
-              ...convergenceOpt.deps.manifestOpen,
+              ...opts.convergenceCycle.deps.manifestOpen,
             },
-            bootSample: (convergenceOpt.deps as { bootSample?: ConvergenceCycleDeps["bootSample"] }).bootSample ?? (() => ({ bootId: "supervisor-boot", monoMs: performance.now() })),
+            bootSample: (opts.convergenceCycle.deps as { bootSample?: ConvergenceCycleDeps["bootSample"] }).bootSample ?? (() => realBootSample()),
             log: findingsLog as never, episodeRoot: epPath, episodeId: graph.episodeId,
           },
-          { ...convergenceOpt.request, cycle: convergenceOpt.cycle },
+          { ...opts.convergenceCycle.request, cycle: opts.convergenceCycle.cycle },
         );
         log(`convergence-cycle:${cc.status === "refused" ? `refused:${cc.reason}` : cc.status}`);
       } catch (e) {
         log(`convergence-cycle:threw:${e instanceof Error ? e.message.slice(0, 120) : String(e)}`);
       }
+    } else if (graphEnablement !== null) {
+      // Graph-enabled repeated driver: cycles until a terminal
+      // verdict or refusal, inputs derived per cycle from the
+      // durable prefix. Absent convergenceInputs the open refuses
+      // fail-closed (empty target/assignments) — disclosed, never
+      // asserted as a clean round.
+      const inputs = opts.convergenceInputs ?? {
+        taskId: opts.taskId,
+        implementerModel: task.model ?? "unknown",
+        implementerFamily: (graphEnablement.desiredConvergence.families as Record<string, string>)[task.model ?? ""] ?? null,
+        targetPath: "",
+        assignments: [],
+      };
+      const findingsLog = new S5Log<never>({ path: opts.normsLogPath ?? join(epPath, "findings.jsonl") });
+      await driveGraphConvergence({
+        log: findingsLog,
+        episodeRoot: epPath,
+        episodeId: graph.episodeId,
+        graph,
+        inputs,
+        authority: opts.grantedBy,
+        grantedBy: opts.grantedBy,
+        runner,
+        sessionsDir: join(epPath, "sessions"),
+        ...(opts.worktreePath !== undefined ? { worktreePath: opts.worktreePath } : {}),
+        ...(opts.providerSessionTransport !== undefined ? { transport: opts.providerSessionTransport } : {}),
+        channel: escalation,
+        readChannelLog: async () => {
+          const raw = await readFile(escalationPath, "utf8").catch((e: unknown) => {
+            if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return "";
+            throw e;
+          });
+          return raw.split("\n").filter((l) => l !== "").map((l) => {
+            try { return JSON.parse(l) as unknown; } catch { return l; }
+          });
+        },
+        logLine: log,
+      });
     }
     return {
       result,
@@ -4147,10 +5118,17 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
     });
     const pinGate = makeHostPinFreshnessGate((opts as { normsLogPath?: string }).normsLogPath ?? join(epPath, "findings.jsonl"));
     const runner = await AttemptRunner.open({ root, episodeId: graph.episodeId, ...(pinGate !== null ? { pinFreshnessGate: pinGate } : {}),
-      ...(opts.workerCommand ? { spawner: { kind: `tre:${opts.workerCommand}`, spawn: (t: AttemptTask, attemptId: string, o?: { resume?: boolean }) => ({
-        command: opts.workerCommand!, args: [o?.resume ? "--resume" : "--session", t.session], cwd: t.worktreePath,
-        env: { ...process.env, TRE_ATTEMPT_ID: attemptId, TRE_EPISODE_ID: t.episodeId, TRE_TASK_ID: t.taskId },
-      }) } } : {}),
+      ...(opts.workerCommand ? { spawner: { kind: `tre:${opts.workerCommand}`, spawn: (t: AttemptTask, attemptId: string, o?: { resume?: boolean }) => {
+        const isAuditor = t.env?.["TRE_AUDITOR_SNAPSHOT_PATH"] !== undefined;
+        const args: string[] = [];
+        if (isAuditor) args.push("run");
+        args.push(o?.resume ? "--resume" : "--session", t.session);
+        if (isAuditor && t.model !== undefined && t.model !== "") args.push("--model", t.model);
+        return {
+          command: opts.workerCommand!, args, cwd: t.worktreePath,
+          env: { ...process.env, ...(t.env ?? {}), TRE_ATTEMPT_ID: attemptId, TRE_EPISODE_ID: t.episodeId, TRE_TASK_ID: t.taskId },
+        };
+      } } } : {}),
     });
     try {
       // M2 audit cycle 2 (R2): docs/20 §12 describes S6 state.json slots
@@ -4321,6 +5299,42 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
         shutdown, clock: { now }, log,
       };
       const res = await runSchedulerEpisode({ episodeId: graph.episodeId }, deps);
+      // Graph-enabled convergence (scheduled mode): same repeated
+      // driver as the single-task path, under the lease, after the
+      // scheduler drains. Absent blocks = pre-G3 behavior.
+      if (convergenceFromGraph(graph) !== null) {
+        const findingsLog = new S5Log<never>({ path: join(epPath, "findings.jsonl") });
+        const firstTask = graph.tasks[0]!;
+        const inputs = opts.convergenceInputs ?? {
+          taskId: firstTask.id,
+          implementerModel: firstTask.model ?? "unknown",
+          implementerFamily: null,
+          targetPath: "",
+          assignments: [],
+        };
+        await driveGraphConvergence({
+          log: findingsLog,
+          episodeRoot: epPath,
+          episodeId: graph.episodeId,
+          graph,
+          inputs,
+          authority: opts.grantedBy,
+          grantedBy: opts.grantedBy,
+          runner,
+          sessionsDir: join(epPath, "sessions"),
+          ...(opts.worktreePath !== undefined ? { worktreePath: opts.worktreePath } : {}),
+          ...(opts.providerSessionTransport !== undefined ? { transport: opts.providerSessionTransport } : {}),
+          channel: escalation,
+          readChannelLog: async () => {
+            const raw = await readFile(escalationPath, "utf8").catch((e: unknown) => {
+              if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return "";
+              throw e;
+            });
+            return raw.split("\n").filter(Boolean).map((line) => { try { return JSON.parse(line) as unknown; } catch { return line; } });
+          },
+          logLine: log,
+        });
+      }
       // runSchedulerEpisode returns ONLY after draining its live map. Thus
       // the terminal live projection is empty, including shutdown. Never
       // read or use state.json as admission authority — it is OUTPUT. The

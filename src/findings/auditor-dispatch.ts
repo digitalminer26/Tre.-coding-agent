@@ -180,6 +180,22 @@ export function dispatchAuditors(
     return { state: framed > 0 ? "completed" : "incomplete", receiptIds };
   };
 
+  // Duplicate pre-check BEFORE any spawn (Audit 6): a duplicate
+  // assignmentId refuses the whole dispatch with zero spawns —
+  // the in-loop check below stays as belt-and-braces.
+  {
+    const preSeen = new Set<string>();
+    for (const a0 of assignments) {
+      const a = snapObj(a0);
+      if (a === null || typeof a.assignmentId !== "string" || a.assignmentId === "") {
+        return { refused: "assignment entry malformed" };
+      }
+      if (preSeen.has(a.assignmentId)) {
+        return { refused: `duplicate assignmentId ${a.assignmentId} in manifest` };
+      }
+      preSeen.add(a.assignmentId);
+    }
+  }
   const seenAssignments = new Set<string>();
   for (const a0 of assignments) {
     const a = snapObj(a0);

@@ -23,6 +23,7 @@ import type {
   AuditFinding, CycleRecord,
 } from "./records.js";
 import type { QueueEntry } from "./queue.js";
+import { UNPROVEN_BOOT_ID } from "./cycle-budget.js";
 
 function snapObj(v: unknown): Record<string, unknown> | null {
   if (v === null || v === undefined || typeof v !== "object") return null;
@@ -95,11 +96,20 @@ export function deriveElapsed(cycleRecordsIn: readonly CycleRecord[]): ElapsedDe
     if (typeof aTs !== "number" || !Number.isSafeInteger(aTs) || typeof cTs !== "number" || !Number.isSafeInteger(cTs) || cTs < aTs) {
       return { unknownElapsed: true, elapsedS: total, detail: `cycle ${cyc} span invalid (close before admit)` };
     }
-    // mono continuity when both samples present under one boot
+    // mono continuity when both samples present under one boot.
+    // A missing or explicitly-unproven admit boot identity cannot prove
+    // continuity. Legacy admits that carry monoMsAtAdmit now fail closed
+    // rather than silently assuming the endpoint samples share a boot.
     const bootA = admit.bootId; const bootC = closed.bootId;
     const monoA = admit.monoMsAtAdmit; const monoC = closed.monoMsAtClose;
-    if (typeof monoA === "number" && typeof monoC === "number" && bootA === bootC && bootA !== undefined) {
-      if (monoC < monoA) return { unknownElapsed: true, elapsedS: total, detail: `cycle ${cyc} mono regression under one boot` };
+    if (typeof monoA === "number" && typeof monoC === "number") {
+      if (typeof bootA !== "string" || bootA === "" || bootA === UNPROVEN_BOOT_ID ||
+          typeof bootC !== "string" || bootC === "" || bootC === UNPROVEN_BOOT_ID) {
+        return { unknownElapsed: true, elapsedS: total, detail: `cycle ${cyc} monotonic sample without proven boot identity` };
+      }
+      if (bootA === bootC && monoC < monoA) {
+        return { unknownElapsed: true, elapsedS: total, detail: `cycle ${cyc} mono regression under one boot` };
+      }
     }
     total += Math.floor((cTs - aTs) / 1000);
     if (!Number.isSafeInteger(total)) return { unknownElapsed: true, elapsedS: 0, detail: "elapsed sum overflow (safe-integer domain)" };

@@ -174,16 +174,23 @@ export function admitNextCycle(inpIn: AdmissionInputs): AdmissionDecision {
  *  cycle number — `standingAdmits` (cycle numbers already admitted in
  *  the prefix) refusing a second is the caller's fold; mint returns
  *  null on a duplicate. */
+/** Explicit marker for a boot whose OS identity could not be proven.
+ *  It is never same-boot evidence: equal unproven samples do not establish
+ *  monotonic continuity. */
+export const UNPROVEN_BOOT_ID = "boot-unproven";
+
 export function mintAdmitRecord(args: {
   readonly id?: string; readonly ts: number; readonly episodeId: string;
   readonly cycle: number; readonly decision: AdmissionDecision;
   readonly spentUsdMicro: number; readonly elapsedS: number;
   readonly confirming: boolean; readonly monoMsAtAdmit: number;
+  readonly bootIdAtAdmit?: string;
   readonly standingAdmits: ReadonlySet<number>;
 }): CycleRecord | null {
   if (args.standingAdmits.has(args.cycle)) return null;
   if (typeof args.cycle !== "number" || !Number.isSafeInteger(args.cycle) || args.cycle < 1) return null;
   if (typeof args.monoMsAtAdmit !== "number" || !Number.isSafeInteger(args.monoMsAtAdmit) || args.monoMsAtAdmit < 0) return null;
+  if (args.bootIdAtAdmit !== undefined && (typeof args.bootIdAtAdmit !== "string" || args.bootIdAtAdmit === "")) return null;
   return {
     schema: "tre-supervisor/1",
     id: args.id ?? mintUlid(), ts: args.ts, episodeId: args.episodeId,
@@ -194,6 +201,7 @@ export function mintAdmitRecord(args: {
     spentUsd: 0,
     unknownSpendUsd: 0,
     monoMsAtAdmit: args.monoMsAtAdmit,
+    ...(args.bootIdAtAdmit !== undefined ? { bootId: args.bootIdAtAdmit } : {}),
     elapsedS: 0,
     confirming: args.confirming,
   };

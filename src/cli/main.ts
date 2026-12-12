@@ -53,9 +53,9 @@
  *   - I3: run failures are data (exit codes), never uncaught throws.
  */
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
-import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface, type Interface } from "node:readline";
@@ -369,7 +369,11 @@ export function parseArgs(argv: string[]): ParsedArgs {
       i++;
     }
   }
-  if (opts.oneShot && opts.prompt === undefined) {
+  const auditorDeliveryPresent =
+    process.env["TRE_AUDITOR_SNAPSHOT_PATH"] !== undefined ||
+    process.env["TRE_AUDITOR_META_PATH"] !== undefined ||
+    process.env["TRE_AUDITOR_TARGET_DIGEST"] !== undefined;
+  if (opts.oneShot && opts.prompt === undefined && !auditorDeliveryPresent) {
     opts.errors.push("`run` needs a prompt: tre. run \"your prompt\"");
   }
   if (plainFlag) {
@@ -1620,6 +1624,47 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
   if (args.errors.length > 0) {
     for (const e of args.errors) sinks.err.write(`error: ${e}\n`);
     return 2;
+  }
+
+  // Auditor delivery contract: a managed auditor spawn carries its
+  // snapshot/meta paths and target digest in the environment. The CLI
+  // validates those bytes before any model work and uses exactly them
+  // as the one-shot prompt. A missing/mismatched delivery fails closed.
+  const auditorSnapshotPath = process.env["TRE_AUDITOR_SNAPSHOT_PATH"];
+  const auditorMetaPath = process.env["TRE_AUDITOR_META_PATH"];
+  const auditorTargetDigest = process.env["TRE_AUDITOR_TARGET_DIGEST"];
+  const auditorEnvPresent =
+    auditorSnapshotPath !== undefined || auditorMetaPath !== undefined || auditorTargetDigest !== undefined;
+  if (auditorEnvPresent) {
+    if (!args.oneShot || args.prompt !== undefined ||
+        auditorSnapshotPath === undefined || auditorMetaPath === undefined ||
+        auditorTargetDigest === undefined || !/^sha256:[0-9a-f]{64}$/.test(auditorTargetDigest)) {
+      sinks.err.write("error: auditor delivery environment is incomplete or conflicts with CLI prompt\n");
+      return 2;
+    }
+    let snapshotBytes: Buffer;
+    let meta: unknown;
+    try {
+      snapshotBytes = readFileSync(auditorSnapshotPath);
+      meta = JSON.parse(readFileSync(auditorMetaPath, "utf8")) as unknown;
+    } catch (err) {
+      sinks.err.write(`error: auditor snapshot delivery unreadable: ${String(err)}\n`);
+      return 2;
+    }
+    const digest = `sha256:${createHash("sha256").update(snapshotBytes).digest("hex")}`;
+    const m = meta !== null && typeof meta === "object" && !Array.isArray(meta) ? meta as Record<string, unknown> : null;
+    if (digest !== auditorTargetDigest || m?.targetDigest !== auditorTargetDigest ||
+        m?.snapshotPath !== auditorSnapshotPath ||
+        typeof m?.assignmentId !== "string" || m.assignmentId === "" ||
+        process.env["TRE_AUDITOR_ASSIGNMENT_ID"] !== m.assignmentId ||
+        typeof m?.endpoint !== "string" || m.endpoint === "" ||
+        process.env["TRE_AUDITOR_ENDPOINT"] !== m.endpoint ||
+        typeof m?.model !== "string" || m.model === "" ||
+        args.modelId !== m.model) {
+      sinks.err.write("error: auditor snapshot delivery does not bind to target digest/meta/model\n");
+      return 2;
+    }
+    args.prompt = snapshotBytes.toString("utf8");
   }
 
   // D15: one-shot auth subcommands run BEFORE any model loading — they do

@@ -43,6 +43,19 @@ export function decimalUsdToMicro(text: string): number | null {
   return Number(scaled);
 }
 
+/** Canonical-domain decimal USD string → micro-USD (DURABLE owner
+ *  payloads, §14.13 serialised-vs-scaled): ≤6 fraction digits,
+ *  finer precision REFUSES (never rounds — rounding is the
+ *  provider-ingest domain only, `decimalUsdToMicro`). */
+export function canonicalUsdToMicro(text: string): number | null {
+  if (typeof text !== "string") return null;
+  const m = /^-?(0|[1-9][0-9]*)(?:\.([0-9]+))?$/.exec(text.trim());
+  if (m === null) return null;
+  const frac = m[2] ?? "";
+  if (frac.length > 6) return null;
+  return decimalUsdToMicro(text);
+}
+
 /** Graph maxUsd (number) → micro via its shortest-roundtrip token.
  *  Exponent spellings and >6-digit precision in the TOKEN refuse
  *  (the graph is a canonical record, not provider ingest — finer

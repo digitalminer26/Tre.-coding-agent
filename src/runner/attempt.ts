@@ -169,6 +169,10 @@ export interface AttemptTask {
   /** sha256 hex of the delivered prompt bytes the pins were
    *  generated for (required-malformed-checked when pins present). */
   promptDigest?: string;
+  /** Extra worker environment. Values are merged over the spawner's
+   * own environment, so an auditor spawn can bind its snapshot and
+   * digest explicitly for every command implementation. */
+  env?: Readonly<Record<string, string>>;
 }
 
 function assertTask(t: AttemptTask, runnerEpisodeId: string): void {
@@ -292,13 +296,21 @@ export function treWorkerSpawner(command = "tre.", baseArgs: string[] = []): Wor
     kind: `tre:${command}`,
     spawn(task, attemptId, opts) {
       const args = [...baseArgs];
+      const isAuditor = task.env?.["TRE_AUDITOR_SNAPSHOT_PATH"] !== undefined;
+      // Auditor delivery is a one-shot contract: `run` supplies the
+      // snapshot-built prompt mode; --model binds the assignment model.
+      // Ordinary managed workers retain REPL/session mode.
+      if (isAuditor) args.push("run");
       // XOR: exactly one of --resume / --session, and never --attempt-id.
       args.push(opts?.resume ? "--resume" : "--session", task.session);
+      if (isAuditor && task.model !== undefined && task.model !== "") {
+        args.push("--model", task.model);
+      }
       return {
         command,
         args,
         cwd: task.worktreePath,
-        env: { ...process.env, TRE_ATTEMPT_ID: attemptId, TRE_EPISODE_ID: task.episodeId, TRE_TASK_ID: task.taskId },
+        env: { ...process.env, ...(task.env ?? {}), TRE_ATTEMPT_ID: attemptId, TRE_EPISODE_ID: task.episodeId, TRE_TASK_ID: task.taskId },
       };
     },
   };
@@ -2161,7 +2173,14 @@ export class AttemptRunner {
     this.assertOpen();
     let child: ReturnType<typeof nodeSpawn>;
     try {
-      child = nodeSpawn(spec.command, spec.args, { cwd: spec.cwd, env: spec.env, detached, stdio: "ignore" });
+      child = nodeSpawn(spec.command, spec.args, {
+        cwd: spec.cwd,
+        // Task-bound delivery must reach every spawner implementation,
+        // including custom host spawners that construct their own spec.
+        env: { ...(spec.env ?? {}), ...(task.env ?? {}) },
+        detached,
+        stdio: "ignore",
+      });
     } catch (e) {
       await this.appendRecord(resolveLike(intent, "failed", { spawnEvidence: true })).catch(() => {});
       throw new RunnerError("spawn-failed", `spawn(${spec.command}) threw: ${msg(e)}`, { cause: msg(e) });

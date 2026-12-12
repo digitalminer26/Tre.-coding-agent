@@ -37,12 +37,14 @@ import {
 import { evaluateRoundCleanliness } from "../findings/cleanliness.js";
 import { foldStreakStream, type StreakEvent } from "../findings/verdict.js";
 import { runBoundaryTransaction, BoundaryTxRefusedError, type BoundaryTxRecord } from "../findings/boundary-transaction.js";
-import { admitNextCycle, mintAdmitRecord, mintClosedRecord, validateCycleBudgetPolicy, type CycleBudgetPolicy } from "../findings/cycle-budget.js";
+import { admitNextCycle, mintAdmitRecord, mintClosedRecord, UNPROVEN_BOOT_ID, validateCycleBudgetPolicy, type CycleBudgetPolicy } from "../findings/cycle-budget.js";
 import { exposureLedger, type DispatchUsageFacts } from "../findings/cycle-projection.js";
 import { evaluateCoverage, type CoverageFacts, type ProviderSessionQuery } from "../findings/coverage.js";
 import { dispatchAuditors, type AuditorDispatchDeps } from "../findings/auditor-dispatch.js";
 import { deriveElapsed, deriveNormRatification, derivePendingQueue, deriveRefusalFiling } from "../findings/seam-derivations.js";
+import { foldEscapesViaDoor } from "../findings/escape-door.js";
 import { derivedFindingIdFor } from "../findings/records.js";
+import { canonicalValue } from "../findings/canon-door.js";
 import { deriveDispatchFacts, settleIssuedGate, type LedgerPrefix } from "../findings/ledger-facts.js";
 import { mintUlid } from "../findings/ulid.js";
 import type {
@@ -121,10 +123,41 @@ export interface ConvergenceCycleRequest {
   readonly queueEntries?: readonly { readonly seq: number; readonly drained: boolean; readonly voided: boolean }[];
   readonly normStates?: Readonly<Record<string, string>>;
   readonly openP13Blockers?: readonly string[];
+  /** (audit-fix 5) Production queue posture: when the production
+   *  driver cannot establish a fresh durable queue view it passes
+   *  queueUnproven:true — the cycle then refuses to build clean
+   *  evidence (pending queue reads UNKNOWN/OPEN, never empty).
+   *  Absent = queue view established (empty or supplied). */
+  readonly queueUnproven?: boolean;
+  /** Full durable queue entries for the boundary drain (host-supplied
+   *  fold view: identity + canonical payload + drained/voided flags).
+   *  Absent = empty queue (pre-G3 posture for asserted-inputs wiring). */
+  readonly queueFullEntries?: import("../findings/queue.js").QueueEntry[];
+  /** Restart-reconciled assignment ids (assigned->incomplete at
+   *  restart, S3). Absent = none reconciled this activation. */
+  readonly restartReconciled?: readonly string[];
 }
 
 export type ConvergenceCycleResult =
   | { readonly status: "converged" | "continue" | "needs-owner" | "budget-exhausted"; readonly verdictId: string; readonly boundaryId: string }
+  | { readonly status: "refused"; readonly reason: string };
+
+/** Durable preparation boundary for asynchronous auditor collection.
+ * `prepareConvergenceCycle` performs policy/admission/partition/manifest
+ * work and stops before dispatch; `completePreparedConvergenceCycle`
+ * resumes from the standing admitted manifest. This ordering is the
+ * production safeguard: no auditor process can be spawned before the
+ * admitted cycle and its durable manifest exist. */
+export type PreparedConvergenceCycle =
+  | {
+      readonly status: "prepared";
+      readonly cycle: number;
+      readonly manifest: AuditorManifestRecord;
+      readonly targetDigest: string;
+      readonly snapshotBytes: Buffer;
+      readonly manifestRecordId: string;
+    }
+  | { readonly status: "budget-exhausted"; readonly verdictId: string; readonly boundaryId: string }
   | { readonly status: "refused"; readonly reason: string };
 
 function shaHex(b: Buffer): string { return createHash("sha256").update(b).digest("hex"); }
@@ -141,10 +174,12 @@ export function ensureDurablePolicy(
   log: S5Log<BoundaryTxRecord>, episodeRoot: string, episodeId: string,
   desired: ConvergencePolicy, authority: string, now: () => number,
   prefixRecords: readonly { kind?: unknown; revision?: unknown; digest?: unknown; policyRef?: unknown; canonicalizer?: unknown; authority?: unknown; id?: string; ts?: number; episodeId?: string }[],
-): { policy: ConvergencePolicy; revision: number } | null {
+): { policy: ConvergencePolicy; revision: number; digest: string } | null {
   const revisions = prefixRecords.filter((r) => r.kind === "policy-revision") as unknown as PolicyRevisionRecord[];
   const resolved = resolvePolicyAt(episodeRoot, revisions, { episodeId });
-  if (resolved.status === "resolved") return { policy: resolved.policy, revision: resolved.revision };
+  if (resolved.status === "resolved") {
+    return { policy: resolved.policy, revision: resolved.revision, digest: `sha256:${resolved.revisionDigestHex}` };
+  }
   if (revisions.length > 0) return null; // standing revisions exist but none resolve — fail closed, never re-bootstrap over them
   const checked = validateConvergencePolicy(desired);
   if (!checked.ok) return null;
@@ -154,7 +189,9 @@ export function ensureDurablePolicy(
   }, episodeRoot, checked.policy, {
     id: mintUlid(), ts: now(), episodeId, authority, revision: 1,
   });
-  return pub.status === "published" ? { policy: checked.policy, revision: 1 } : null;
+  return pub.status === "published"
+    ? { policy: checked.policy, revision: 1, digest: String((pub.record as { digest?: unknown }).digest ?? "") }
+    : null;
 }
 
 /**
@@ -178,9 +215,36 @@ function snapCarrier(v: unknown): Record<string, unknown> | null {
   } catch { return null; }
 }
 
+export function prepareConvergenceCycle(
+  depsInRaw: ConvergenceCycleDeps, reqInRaw: ConvergenceCycleRequest,
+): PreparedConvergenceCycle {
+  const result = runConvergenceCycleInternal(depsInRaw, reqInRaw, true);
+  if (result.status === "prepared" || result.status === "refused") return result;
+  if (result.status === "budget-exhausted") {
+    return { status: "budget-exhausted", verdictId: result.verdictId, boundaryId: result.boundaryId };
+  }
+  return { status: "refused", reason: "internal: preparation did not stop before dispatch" };
+}
+
+export function completePreparedConvergenceCycle(
+  depsInRaw: ConvergenceCycleDeps, reqInRaw: ConvergenceCycleRequest,
+): ConvergenceCycleResult {
+  const result = runConvergenceCycleInternal(depsInRaw, reqInRaw, false);
+  if (result.status === "prepared") return { status: "refused", reason: "internal: completion unexpectedly prepared" };
+  return result;
+}
+
 export function runConvergenceCycle(
   depsInRaw: ConvergenceCycleDeps, reqInRaw: ConvergenceCycleRequest,
 ): ConvergenceCycleResult {
+  const result = runConvergenceCycleInternal(depsInRaw, reqInRaw, false);
+  if (result.status === "prepared") return { status: "refused", reason: "internal: cycle unexpectedly prepared" };
+  return result;
+}
+
+function runConvergenceCycleInternal(
+  depsInRaw: ConvergenceCycleDeps, reqInRaw: ConvergenceCycleRequest, prepareOnly: boolean,
+): PreparedConvergenceCycle | ConvergenceCycleResult {
   // A5: carriers snapshotted ONCE (own-data; a throwing getter refuses
   // typed here, never escapes raw mid-cycle).
   const depsSnap = snapCarrier(depsInRaw);
@@ -228,45 +292,163 @@ export function runConvergenceCycle(
   // cycles; one admit per cycle number (§14.13.4); crash rerun reuses
   // the standing admit instead of minting a second.)
   const budgetPolicy = admitClosed.budgetPolicy;
-  const priorCycles = (log.replay().records as unknown as Record<string, unknown>[])
-    .filter((r) => r.kind === "cycle" && r.phase === "closed");
+  const prefixAtAdmit = log.replay().records as unknown as Record<string, unknown>[];
+  const cycleRecordsAtAdmit = prefixAtAdmit.filter((r) => r.kind === "cycle") as unknown as CycleRecord[];
+  const priorCycles = cycleRecordsAtAdmit.filter((r) => r.phase === "closed" && r.cycle !== reqIn.cycle);
   const priorSpends = priorCycles.map((r) => num0(r.spentUsd));
-  const elapsedDeriv = deriveElapsed((log.replay().records as unknown as CycleRecord[]).filter((r) => (r as unknown as Record<string, unknown>).kind === "cycle"));
+  const standingAdmitForCycle = cycleRecordsAtAdmit.find((r) => r.phase === "admit" && r.cycle === reqIn.cycle);
+  const recordsForElapsed = cycleRecordsAtAdmit.filter((r) => r.cycle !== reqIn.cycle);
+  const elapsedDeriv = deriveElapsed(recordsForElapsed);
   const priorElapsed = elapsedDeriv.elapsedS;
-  const standingAdmits = new Set((log.replay().records as unknown as Record<string, unknown>[])
-    .filter((r) => r.kind === "cycle" && r.phase === "admit")
+  const standingAdmits = new Set(cycleRecordsAtAdmit
+    .filter((r) => r.phase === "admit")
     .map((r) => num0(r.cycle)));
-  const exposurePrior = exposureLedger([], 0);
-  void exposurePrior;
-  // req.admitted=false is the caller's assertion that G4 admission
-  // for this cycle is denied (fixture-era knob, now threaded into the
-  // real computation as an unknown-spend denial — same fail-closed
-  // posture, no separate code path).
-  const admission = admitNextCycle({
-    policy: budgetPolicy, nextCycle: reqIn.cycle,
-    spentUsdMicro: priorSpends.reduce((a, b) => a + b, 0),
-    elapsedS: priorElapsed,
-    priorCycleSpendsUsdMicro: priorSpends,
-    unknownSpend: reqIn.admitted === false, unknownElapsed: elapsedDeriv.unknownElapsed, quarantineStanding: false,
-    confirmingUsed: 0,
-  });
-  const standingAdmit = (log.replay().records as unknown as Record<string, unknown>[])
-    .find((r) => r.kind === "cycle" && r.phase === "admit" && r.cycle === reqIn.cycle);
+  // Derived admission inputs (no placeholders): confirmingUsed from
+  // the durable streak fold over prior boundaries + abandonments;
+  // quarantine from this prefix's derived usage facts when the
+  // ledger-derivation door is wired (else no quarantine evidence in
+  // prefix ⇒ none stands — the exposure fold below re-derives it
+  // for THIS cycle's seam).
+  const claimedCleanOf = (b: Record<string, unknown>): boolean =>
+    typeof b.streakAfter === "number" && b.streakAfter > 0;
+  const priorStream: StreakEvent[] = [
+    ...prefixAtAdmit.filter((r) => r.kind === "cycle-boundary").map((b): StreakEvent => ({
+      cycle: num0(b.cycle), kind: "boundary",
+      roundKind: ((): StreakEvent["roundKind"] => {
+        const m = prefixAtAdmit.find((r) => r.kind === "auditor-manifest" && num0(r.cycle) === num0(b.cycle));
+        if (m === undefined) return "legacy";
+        return (m.roundKind as StreakEvent["roundKind"]) ?? null;
+      })(),
+      // (audit-fix 4) Reconstructed clean from the boundary's own
+      // claimed counters (streakAfter>0 ⇒ clean for its kind); the
+      // fold below compares every claim against recompute and
+      // diverges on forgery — the admission path refuses on it.
+      clean: claimedCleanOf(b as Record<string, unknown>), recordId: String(b.id),
+      claimedStreakAfter: typeof b.streakAfter === "number" ? b.streakAfter : undefined,
+      claimedConfirmingUsed: typeof b.confirmingUsed === "number" ? b.confirmingUsed : undefined,
+    })),
+    ...prefixAtAdmit.filter((r) => r.kind === "round-abandoned").map((a): StreakEvent => ({
+      cycle: num0((prefixAtAdmit.find((r) => r.id === String((a as Record<string, unknown>).manifestRecordId)) as Record<string, unknown> | undefined)?.cycle),
+      kind: "abandoned", roundKind: null, clean: false, recordId: String(a.id),
+    })),
+  ].sort((x, y) => x.cycle - y.cycle);
+  // (audit-fix 4) Prior cleanliness is RECONSTRUCTED from each
+  // prior boundary's own claimed counters — the durable verdict
+  // the boundary itself recorded — never by assuming clean. A
+  // boundary whose claimed streakAfter>0 was clean for its kind;
+  // claimed 0/0 was unclean (or a barrier). The fold then compares
+  // claims against recompute; ANY divergence refuses BEFORE
+  // admission (never laundered, never an admission input).
+  // (audit-fix 4) The reconstructed events ARE the prior stream —
+  // no provisional-clean suffix trick. Claimed counters are
+  // compared by the fold; divergence refuses before admission.
+  const priorState = foldStreakStream(priorStream);
+  if (priorState.divergences.length > 0) {
+    return { status: "refused", reason: `prior-streak-divergent:${priorState.divergences[0]!.slice(0, 120)}` };
+  }
+  // Derive the CURRENT exposure before minting a new admission. The
+  // durable prefix may contain late usage or reconciliations that closed
+  // records' observed spentUsd does not represent. Unresolved exposure
+  // and incomplete coverage deny admission; caller injection is only an
+  // additional denial input, never evidence that a cycle is admitted.
+  let admissionExposure: ReturnType<typeof exposureLedger> = null;
+  let admissionCoverageUnknown = false;
+  let admissionExposureUsable = true;
+  const derivedAdmissionFacts: DispatchUsageFacts[] = [];
+  if (admitClosed.ledgerPrefix !== undefined && admitClosed.providerListing !== undefined) {
+    const seenD = new Set<string>();
+    for (const intent of admitClosed.ledgerPrefix.intents) {
+      const did = String((intent as unknown as Record<string, unknown>).dispatchId ?? "");
+      if (did === "" || seenD.has(did)) continue;
+      seenD.add(did);
+      const d = deriveDispatchFacts(admitClosed.ledgerPrefix, did, admitClosed.providerListing);
+      if (d === null) {
+        admissionExposureUsable = false;
+      } else {
+        derivedAdmissionFacts.push(d.usage);
+      }
+    }
+  }
+  if (admitClosed.coverage !== undefined && admitClosed.coverage !== null) {
+    if (!Array.isArray(admitClosed.coverage)) {
+      admissionExposureUsable = false;
+    } else {
+      for (const c of admitClosed.coverage) {
+        if (!evaluateCoverage(c.facts, c.provider).covered) admissionCoverageUnknown = true;
+      }
+    }
+  }
+  // Ledger door wired but coverage evidence absent for dispatched work:
+  // an empty coverage array cannot prove zero spend. When the durable
+  // prefix contains dispatch intents, every one of them needs a covered
+  // coverage entry; missing entries are unknown, never vacuous-complete.
+  if (admitClosed.ledgerPrefix !== undefined && admitClosed.providerListing !== undefined &&
+      admitClosed.ledgerPrefix.intents.length > 0) {
+    const coveredIds = new Set<string>();
+    if (Array.isArray(admitClosed.coverage)) {
+      for (const c of admitClosed.coverage) {
+        const did = String((c.facts as unknown as Record<string, unknown>).dispatchId ?? "");
+        if (did !== "" && evaluateCoverage(c.facts, c.provider).covered) coveredIds.add(did);
+      }
+    }
+    const allCovered = admitClosed.ledgerPrefix.intents.every((i) => {
+      const did = String((i as unknown as Record<string, unknown>).dispatchId ?? "");
+      return did === "" || coveredIds.has(did);
+    });
+    if (!allCovered) admissionCoverageUnknown = true;
+  }
+  const admissionFacts = derivedAdmissionFacts.length > 0 ? derivedAdmissionFacts : admitClosed.dispatchFacts;
+  admissionExposure = admissionExposureUsable ? exposureLedger(admissionFacts, admitClosed.cycleLevelUsdMicro) : null;
+  if (admissionExposure === null) admissionExposureUsable = false;
+  const currentCycleCapUsdMicro = admissionExposure?.cycleProjectionUsdMicro ?? 0;
+  const admissionUnknownSpend =
+    reqIn.admitted === false ||
+    !admissionExposureUsable ||
+    admissionCoverageUnknown ||
+    admissionExposure?.admissionUnknown === true;
+  const quarantineAtAdmit = admissionExposure?.perDispatch.some((p) => p.arm === "quarantined") ?? false;
+
+  let admission: ReturnType<typeof admitNextCycle>;
   let admitRecordId: string;
-  if (standingAdmit !== undefined) {
-    admitRecordId = String(standingAdmit.id);
+  if (standingAdmitForCycle !== undefined) {
+    // A prepared/restarted cycle already has its admission decision. Do
+    // not recompute it against its own open interval, and do not accept a
+    // standing denial as authority to continue partition/manifest work.
+    if (standingAdmitForCycle.admitted !== true) {
+      return { status: "budget-exhausted", verdictId: String(standingAdmitForCycle.id), boundaryId: String(standingAdmitForCycle.id) };
+    }
+    admission = { admitted: true, estimateUsdMicro: num0(standingAdmitForCycle.estimateUsd) };
+    admitRecordId = String(standingAdmitForCycle.id);
   } else {
+    const bootAtAdmit = depsIn.bootSample();
+    admission = admitNextCycle({
+      policy: budgetPolicy, nextCycle: reqIn.cycle,
+      spentUsdMicro: currentCycleCapUsdMicro,
+      elapsedS: priorElapsed,
+      priorCycleSpendsUsdMicro: priorSpends,
+      unknownSpend: admissionUnknownSpend, unknownElapsed: elapsedDeriv.unknownElapsed, quarantineStanding: quarantineAtAdmit,
+      confirmingUsed: priorState.confirmingUsed,
+    });
     const admitRec = mintAdmitRecord({
       ts: now(), episodeId: depsIn.episodeId, cycle: reqIn.cycle,
       decision: admission, spentUsdMicro: 0, elapsedS: 0,
-      confirming: false, monoMsAtAdmit: admission.admitted ? now() * 1000 : 0,
+      confirming: priorState.hasCandidate,
+      monoMsAtAdmit: admission.admitted ? bootAtAdmit.monoMs : 0,
+      bootIdAtAdmit: admission.admitted ? bootAtAdmit.bootId : UNPROVEN_BOOT_ID,
       standingAdmits,
     });
     if (admitRec === null) return { status: "refused", reason: "admit-mint-refused (duplicate or invalid)" };
     log.append(admitRec as unknown as BoundaryTxRecord);
     admitRecordId = admitRec.id;
+    // (audit-fix 1) ADMISSION GATE: a denied cycle mints the admit
+    // record (budget-exhausted evidence) and STOPS — no partition,
+    // no manifest, no auditor spawn, no dispatch work. The verdict
+    // needs-owner/budget-exhausted path runs through the boundary
+    // transaction only for ADMITTED cycles; denied returns here.
+    if (!admission.admitted) {
+      return { status: "budget-exhausted", verdictId: admitRecordId, boundaryId: admitRecordId };
+    }
   }
-  void admitRecordId;
   // (partition — wave-start via the findings door (PTA-1 boundary);
   // the host never imports src/partition/* directly)
   let partitionRecord: PartitionRecord;
@@ -317,6 +499,16 @@ export function runConvergenceCycle(
   }
   if (shaHex(opened.snapshotBytes) !== opened.targetDigest.slice(7)) {
     return { status: "refused", reason: "snapshot-delivery-mismatch" };
+  }
+  if (prepareOnly) {
+    return {
+      status: "prepared",
+      cycle: reqIn.cycle,
+      manifest: opened.manifest,
+      targetDigest: opened.targetDigest,
+      snapshotBytes: Buffer.from(opened.snapshotBytes),
+      manifestRecordId: opened.manifest.id,
+    };
   }
   // (auditor dispatch — step 4: real sessions when wired; the
   //  dispatched completions/retries REPLACE asserted inputs below)
@@ -398,6 +590,29 @@ export function runConvergenceCycle(
   const exposure = coverageUnknown
     ? { ...exposure0, admissionUnknown: true, heldExposureUsdMicro: exposure0.heldExposureUsdMicro }
     : exposure0;
+  // Derived cleanliness inputs (no placeholders):
+  //  - escapesOpen: partition escape fold over this prefix (door).
+  //  - faultsOpen: history-integrity-fault records minus those with a
+  //    durable history-integrity-disposition in the prefix.
+  //  - artifactTie: candidate-artifact binding — a run ties to the
+  //    candidate iff its executedArtifactDigest equals the manifest
+  //    targetDigest hex (bare sha), the NDR-s baseline the view uses.
+  //  - pendingQueue: full queue entries when supplied, else the
+  //    light fold view (req.queueEntries).
+  const escapeFold = foldEscapesViaDoor(prefixNow as never[], depsIn.episodeId);
+  const dispositionedFaultIds = new Set(
+    (byKind("history-integrity-disposition") as unknown as { faultId?: unknown }[])
+      .map((d) => (typeof d.faultId === "string" ? d.faultId : null))
+      .filter((x): x is string => x !== null),
+  );
+  const faultsOpen = (byKind("history-integrity-fault") as unknown as { id?: unknown }[])
+    .map((f) => (typeof f.id === "string" ? f.id : null))
+    .filter((x): x is string => x !== null && !dispositionedFaultIds.has(x));
+  const manifestTargetHex = typeof manifestRec.targetDigest === "string"
+    ? manifestRec.targetDigest.replace(/^sha256:/, "")
+    : null;
+  const queueEntriesForPending = reqIn.queueFullEntries ?? reqIn.queueEntries ?? [];
+  const reloadFacts = admitClosed.ledgerPrefix !== undefined && admitClosed.providerListing !== undefined;
   const cleanliness = evaluateRoundCleanliness({
     manifest: manifestRec,
     completions: dispatchedCompletions ?? reqIn.completions, retries: dispatchedCompletions !== null ? dispatchedRetries : (reqIn.retries ?? []),
@@ -409,63 +624,184 @@ export function runConvergenceCycle(
     settlements: byKind("residual-cure-settlement") as unknown as ResidualCureSettlement[],
     ledger, policy,
     implementerModel: reqIn.implementerModel, implementerFamily: reqIn.implementerFamily,
-    boundaryPosition: Number.MAX_SAFE_INTEGER, restartReconciled: [],
-    escapesOpen: [], faultsOpen: [], artifactTie: () => false,
+    boundaryPosition: Number.MAX_SAFE_INTEGER, restartReconciled: [...(reqIn.restartReconciled ?? [])],
+    // (audit-fix 3) Escape-fold integrity faults BLOCK (any entry —
+    // the fold's own contract): open escapes + integrity faults are
+    // both blocking evidence, never just the open set.
+    escapesOpen: [...escapeFold.openEscapeIds, ...escapeFold.integrityFaultRecordIds],
+    faultsOpen,
+    artifactTie: manifestTargetHex === null
+      ? undefined
+      : (_f: AuditFinding, r: ReproRun) => typeof r.executedArtifactDigest === "string" && r.executedArtifactDigest === manifestTargetHex,
     seam: {
       unknownSpend: coverageUnknownEarly,
       unknownElapsed: elapsedDeriv.unknownElapsed,
       quarantineStanding: exposure.perDispatch.some((d) => d.arm === "quarantined"),
       remoteTerminalUnproven: coverageUnknownEarly,
-      pendingQueueNonempty: derivePendingQueue((reqIn.queueEntries ?? []) as never).nonempty,
+      // (audit-fix 5) Unproven queue view reads OPEN, never empty.
+      pendingQueueNonempty: reqIn.queueUnproven === true ? true : derivePendingQueue(queueEntriesForPending as never).nonempty,
       refusalFilingMissing: deriveRefusalFiling(prefixNow as never, derivedFindingIdFor).refusalFilingMissing,
       normRatificationOpen: deriveNormRatification(findings, reqIn.normStates ?? {}, reqIn.openP13Blockers ?? []).normRatificationOpen,
     },
   });
-  const priorBoundaries = byKind("cycle-boundary");
-  const abandoned = byKind("round-abandoned");
+  void reloadFacts;
+  // Durable streak stream (derived, never asserted): prior boundaries
+  // carry their OWN manifest roundKinds + claimed counters (divergence
+  // refuses downstream); abandonments resolve to their manifest cycle.
+  const manifestByCycle = new Map<number, Record<string, unknown>>();
+  for (const r of prefixNow as unknown as Record<string, unknown>[]) {
+    if (r.kind === "auditor-manifest" && typeof r.cycle === "number") manifestByCycle.set(r.cycle, r);
+  }
+  const roundKindOfManifest = (cycle: number): StreakEvent["roundKind"] => {
+    const m = manifestByCycle.get(cycle);
+    if (m === undefined) return "legacy";
+    return Object.prototype.hasOwnProperty.call(m, "roundKind")
+      ? (m.roundKind as StreakEvent["roundKind"])
+      : "legacy";
+  };
+  const priorBoundaries = byKind("cycle-boundary") as unknown as Record<string, unknown>[];
+  const abandoned = byKind("round-abandoned") as unknown as Record<string, unknown>[];
+  const currentRoundKind: StreakEvent["roundKind"] = Object.prototype.hasOwnProperty.call(manifestRec, "roundKind")
+    ? ((manifestRec.roundKind ?? null) as StreakEvent["roundKind"])
+    : "legacy";
+  // Prior-round cleanliness is derived by FOLDING the prior stream
+  // itself (with claimed counters compared along the way): a forged
+  // boundary claiming streakAfter=5 recomputes to its honest value
+  // and diverges — refusing this build — instead of laundering
+  // through a `streakAfter > 0` shortcut that skips the compare.
+  // Legacy rounds (no manifest) are barriers in the fold, so their
+  // claimed counters compare against the post-barrier recompute.
+  const priorEvents: StreakEvent[] = [
+    ...priorBoundaries.map((b): StreakEvent => {
+      const cyc = num0(b.cycle);
+      return {
+        cycle: cyc, kind: "boundary", roundKind: roundKindOfManifest(cyc),
+        clean: claimedCleanOf(b), recordId: String(b.id),
+        claimedStreakAfter: typeof b.streakAfter === "number" ? b.streakAfter : undefined,
+        claimedConfirmingUsed: typeof b.confirmingUsed === "number" ? b.confirmingUsed : undefined,
+      };
+    }),
+    ...abandoned.map((a): StreakEvent => {
+      const m = (prefixNow as unknown as Record<string, unknown>[]).find((r) => r.id === String(a.manifestRecordId));
+      return {
+        cycle: m !== undefined && typeof m.cycle === "number" ? m.cycle : reqIn.cycle,
+        kind: "abandoned", roundKind: null, clean: false, recordId: String(a.id),
+      };
+    }),
+  ].sort((x, y) => x.cycle - y.cycle);
+  // (audit-fix 4) PriorEvents already carry reconstructed cleanliness
+  // (claimed streakAfter>0); the fold compares every claim against
+  // recompute — a forged claim diverges and the build refuses.
   const stream: StreakEvent[] = [
-    ...priorBoundaries.map((b): StreakEvent => ({
-      cycle: Number((b as unknown as Record<string, unknown>).cycle),
-      kind: "boundary",
-      roundKind: manifestRec.roundKind ?? null,
-      clean: true,
-      recordId: String(b.id),
-    })),
-    ...abandoned.map((a): StreakEvent => ({
-      cycle: reqIn.cycle,
-      kind: "abandoned",
-      roundKind: null,
-      clean: false,
-      recordId: String(a.id),
-    })),
-    { cycle: reqIn.cycle, kind: "boundary" as const, roundKind: manifestRec.roundKind ?? null, clean: cleanliness.clean, recordId: "pending" },
+    ...priorEvents,
+    { cycle: reqIn.cycle, kind: "boundary" as const, roundKind: currentRoundKind, clean: cleanliness.clean, recordId: "pending" },
   ].sort((x, y) => x.cycle - y.cycle);
   const state = foldStreakStream(stream);
+  if (state.divergences.length > 0) {
+    return { status: "refused", reason: `streak-divergent:${state.divergences[0]!.slice(0, 120)}` };
+  }
   // terminals+closed (G4-real): fold THIS cycle's dispatch facts,
   // mint the closed record (spent = FULL observed, §14.13.3 record
   // identity A), and build the seam from the exposure ledger —
   // consumed and VERIFIED by the transaction's verifySeam.
-  // Coverage gate: a dispatch whose provider coverage is unproven
+  // Elapsed/boot are SAMPLED evidence (never constants): the closed
+  // sample comes from the injected bootSample door at close; elapsed
+  // is the wall span admit.ts→closed.ts (§14.13.4a) when the admit
+  // record is readable, else 0 with unknownElapsed standing.
+  const admitRecForElapsed = (log.replay().records.find((r) => r.kind === "cycle" && (r as unknown as Record<string, unknown>).phase === "admit" && (r as unknown as Record<string, unknown>).cycle === reqIn.cycle) ?? null) as unknown as Record<string, unknown> | null;
+  const closedTs = now();
+  // (audit-fix 3b) Unreadable span ⇒ elapsed UNKNOWN (seam resolves
+  // as unknownElapsed from elapsedDeriv, re-derived INCLUDING this
+  // cycle's closed record below), never a fabricated 0-resolved.
+  const admitBootId = typeof admitRecForElapsed?.bootId === "string" ? admitRecForElapsed.bootId : null;
+  const spanReadable = admitRecForElapsed !== null && typeof admitRecForElapsed.ts === "number" && closedTs >= admitRecForElapsed.ts;
+  const elapsedThisCycleS = spanReadable ? Math.floor((closedTs - (admitRecForElapsed!.ts as number)) / 1000) : 0;
+  const closeSample = depsIn.bootSample();
   const closedRec = mintClosedRecord({
-    ts: now(), episodeId: depsIn.episodeId, cycle: reqIn.cycle,
+    ts: closedTs, episodeId: depsIn.episodeId, cycle: reqIn.cycle,
     admitted: admission.admitted,
     spentUsdMicro: exposure.perDispatch.reduce((a, d) => a + d.observedInitialUsdMicro + d.observedRecoveryUsdMicro, 0) + admitClosed.cycleLevelUsdMicro,
     unknownSpendUsdMicro: exposure.admissionUnknown ? exposure.heldExposureUsdMicro : 0,
-    elapsedS: 0, confirming: false,
-    bootId: "boot-A", monoMsAtClose: 0,
+    elapsedS: elapsedThisCycleS, confirming: priorState.hasCandidate,
+    bootId: closeSample.bootId, monoMsAtClose: closeSample.monoMs,
   });
   if (closedRec === null) return { status: "refused", reason: "closed-mint-refused" };
   log.append(closedRec as unknown as BoundaryTxRecord);
+  const boundarySample = depsIn.bootSample();
   const seamWithPartition = {
     admitRecordId, closedRecordId: closedRec.id, partitionRecordId: partitionRecord.id,
-    admission: { decision: admission.admitted ? "admitted" : "denied", reasons: [admitRecordId] },
+    admission: { decision: admission.admitted ? "admitted" : "denied", reasons: [admitRecordId, closedRec.id] },
     // resolved claims need >=1 resolving evidence ref (W1 vacuous rule):
     // the closed record itself anchors a fully-resolved exposure.
     unknownSpend: { state: exposure.admissionUnknown ? "unresolved" : "resolved", evidenceRefs: exposure.admissionUnknown ? admissionUnknownRefs(exposure) : [closedRec.id] },
-    unknownElapsed: { state: "resolved", evidenceRefs: [admitRecordId] },
+    // (audit-fix 3b) An unreadable span leaves elapsed unresolved —
+    // never "resolved" on the admit id alone. A missing/unproven admit
+    // boot id or an unproven close boot id likewise leaves it unresolved.
+    unknownElapsed: spanReadable && admitBootId !== null && admitBootId !== UNPROVEN_BOOT_ID &&
+      closeSample.bootId !== UNPROVEN_BOOT_ID && closeSample.bootId !== ""
+      ? { state: "resolved", evidenceRefs: [admitRecordId] }
+      : { state: "unresolved", evidenceRefs: [] },
     quarantine: { state: exposure.perDispatch.some((d) => d.arm === "quarantined") ? "standing" : "none", evidenceRefs: exposure.perDispatch.filter((d) => d.arm === "quarantined").map((d) => closedRec.id) },
-    bootIdAtClose: "boot-A", monoMsAtClose: 0, bootIdAtBoundary: "boot-A", monoMsAtBoundary: 250,
+    bootIdAtClose: closeSample.bootId, monoMsAtClose: closeSample.monoMs,
+    bootIdAtBoundary: boundarySample.bootId, monoMsAtBoundary: boundarySample.monoMs,
   };
+  // Boundary inputs derived from the durable prefix (no constants):
+  // queue drain views from standing owner-acts + supplied full
+  // entries; evaluated inputs are the cleanliness-relevant durable
+  // records with their dispositions; families from the policy table
+  // over completed assignments; completions are this cycle's
+  // effective completion record ids.
+  const prefixAtBoundary = log.replay().records as unknown as Record<string, unknown>[];
+  const ownerActsAtBoundary = prefixAtBoundary.filter((r) => r.kind === "owner-act");
+  const logActViews = ownerActsAtBoundary.map((a) => ({
+    channelOpenRecordId: String(a.channelOpenRecordId ?? ""),
+    channelId: String(a.channelId ?? ""),
+    actId: String(a.actId ?? ""),
+    queueReceiptId: String(a.queueReceiptId ?? ""),
+    payload: typeof a.payload === "string" ? a.payload : canonicalValue((a.payload ?? {}) as Record<string, unknown>),
+  }));
+  const alreadyLoggedReceiptIds = ownerActsAtBoundary
+    .map((a) => (typeof a.queueReceiptId === "string" ? a.queueReceiptId : null))
+    .filter((x): x is string => x !== null);
+  // Channel collisions + closed fault identities from the prefix fold.
+  const channelOpens = prefixAtBoundary.filter((r) => r.kind === "channel-open");
+  const seenChannelIds = new Map<string, string[]>();
+  for (const co of channelOpens) {
+    const cid = String(co.channelId ?? "");
+    const list = seenChannelIds.get(cid) ?? [];
+    list.push(String(co.id ?? ""));
+    seenChannelIds.set(cid, list);
+  }
+  const duplicateChannelOpenRecordIds = [...seenChannelIds.values()]
+    .filter((l) => l.length > 1).flat().sort();
+  const closedFaultIdentities = (prefixAtBoundary.filter((r) => r.kind === "history-integrity-disposition") as Record<string, unknown>[])
+    .map((d) => {
+      const fault = prefixAtBoundary.find((r) => r.id === String(d.faultId));
+      if (fault === undefined) return null;
+      const affected = typeof fault.affectedRecordId === "string" ? fault.affectedRecordId : null;
+      return affected === null ? null : `${String(fault.faultKind ?? "")}:${affected}`;
+    })
+    .filter((x): x is string => x !== null);
+  const queueFull = reqIn.queueFullEntries ?? [];
+  const effectiveCompletions = dispatchedCompletions ?? reqIn.completions;
+  const effectiveRetries = dispatchedCompletions !== null ? dispatchedRetries : (reqIn.retries ?? []);
+  const completionRecordIds = effectiveCompletions.map((c) => String(c.id));
+  const familiesTable = (policy.families ?? {}) as Record<string, string>;
+  const roundFamilies = [...new Set(
+    (manifestRec.assignments ?? [])
+      .filter((a) => cleanliness.assignmentOutcomes[a.assignmentId] === "completed")
+      .map((a) => familiesTable[a.model])
+      .filter((f): f is string => typeof f === "string" && f !== ""),
+  )].sort();
+  const evaluatedInputs: [string, string][] = [];
+  for (const r of prefixAtBoundary) {
+    const id = String(r.id ?? "");
+    if (id === "") continue;
+    if (r.kind === "audit-finding") evaluatedInputs.push([id, `finding:${String(r.route ?? "")}:${String(r.severity ?? "")}`]);
+    else if (r.kind === "audit-finding-update") evaluatedInputs.push([id, `update:${String(r.to ?? "")}`]);
+    else if (r.kind === "repro-run") evaluatedInputs.push([id, `repro:${String(r.result ?? "")}`]);
+    else if (r.kind === "owner-act") evaluatedInputs.push([id, `act:${String(r.op ?? "")}`]);
+  }
   // A5: a transaction REFUSAL (forged seam, divergent counters, bad
   // boot sample) is a typed cycle refusal here — never a throw into
   // the host loop. AmbiguousAppendError still propagates (caller
@@ -474,23 +810,27 @@ export function runConvergenceCycle(
   try {
     tx = runBoundaryTransaction(log, {
     episodeId: depsIn.episodeId, cycle: reqIn.cycle, ts: now(),
-    queueEntries: [], scanInput: { acts: [] },
-    alreadyLoggedReceiptIds: [], quiesceWaitMaxMs: reqIn.quiesceWaitMaxMs ?? 1000,
+    queueEntries: queueFull, scanInput: {
+      acts: logActViews,
+      duplicateChannelOpenRecordIds,
+      closedFaultIdentities,
+    },
+    alreadyLoggedReceiptIds, quiesceWaitMaxMs: reqIn.quiesceWaitMaxMs ?? 1000,
     build: {
       episodeId: depsIn.episodeId, cycle: reqIn.cycle,
       policy, policyRevision: ensured.revision,
-      policyDigest: "sha256:" + "0".repeat(64),
+      policyDigest: ensured.digest,
       partitionRecord: partitionRecord as unknown,
       partitionRecordId: partitionRecord.id,
-      cleanliness, state, roundKind: manifestRec.roundKind ?? null, roundManifest: manifestRec,
+      cleanliness, state, roundKind: (currentRoundKind === "legacy" ? null : currentRoundKind) ?? null, roundManifest: manifestRec,
       seam: seamWithPartition as never,
       // fresh replay (includes partition + G4 admit/closed appended above)
       seamPrefix: log.replay().records.map((r) => ({ id: String(r.id), kind: String(r.kind), phase: typeof (r as Record<string, unknown>).phase === "string" ? ((r as Record<string, unknown>).phase as string) : null, cycle: typeof (r as Record<string, unknown>).cycle === "number" ? ((r as Record<string, unknown>).cycle as number) : null, episodeId: typeof (r as Record<string, unknown>).episodeId === "string" ? ((r as Record<string, unknown>).episodeId as string) : null })),
-      admitted: reqIn.admitted ?? true,
-      bootIdAtClosed: "boot-A", monoMsAtClosed: 0,
-      evaluatedInputs: [] as [string, string][],
+      admitted: admission.admitted,
+      bootIdAtClosed: closeSample.bootId, monoMsAtClosed: closeSample.monoMs,
+      evaluatedInputs,
       implementerFamily: reqIn.implementerFamily ?? "unknown",
-      roundFamilies: [], completionRecordIds: [], openBlockers: [...cleanliness.openBlockers],
+      roundFamilies, completionRecordIds, openBlockers: [...cleanliness.openBlockers],
       foldSummary: { foldSummaryVersion: 1, warnings: [] },
       streamEvents: stream,
     } as never,

@@ -875,6 +875,59 @@ test("main one-shot: prompt → streamed text → exit 0, session persisted, fin
   assert.deepEqual(replayed.model, { id: MODEL.id, provider: "fake" });
 });
 
+test("main one-shot: auditor env delivery binds the exact snapshot as prompt; mismatch refuses", async (t) => {
+  const { dir, models } = await workspace(t);
+  const session = join(dir, "auditor.jsonl");
+  const snapshot = "snapshot-bytes-for-audit\n";
+  const { createHash } = await import("node:crypto");
+  const digest = `sha256:${createHash("sha256").update(snapshot, "utf8").digest("hex")}`;
+  const snapshotPath = join(dir, "a.snapshot");
+  const metaPath = join(dir, "a.meta.json");
+  await writeFile(snapshotPath, snapshot, "utf8");
+  await writeFile(metaPath, JSON.stringify({
+    assignmentId: "A1", endpoint: "e", model: "fake-model", targetDigest: digest, snapshotPath,
+  }), "utf8");
+  const keys = [
+    "TRE_AUDITOR_SNAPSHOT_PATH", "TRE_AUDITOR_META_PATH", "TRE_AUDITOR_TARGET_DIGEST",
+    "TRE_AUDITOR_ENDPOINT", "TRE_AUDITOR_ASSIGNMENT_ID",
+  ] as const;
+  const prior = new Map(keys.map((k) => [k, process.env[k]]));
+  const S = mkSinks();
+  try {
+    process.env["TRE_AUDITOR_SNAPSHOT_PATH"] = snapshotPath;
+    process.env["TRE_AUDITOR_META_PATH"] = metaPath;
+    process.env["TRE_AUDITOR_TARGET_DIGEST"] = digest;
+    process.env["TRE_AUDITOR_ENDPOINT"] = "e";
+    process.env["TRE_AUDITOR_ASSIGNMENT_ID"] = "A1";
+    const code = await main(["run", "--tools", "none", "--models", models, "--session", session, "--model", "fake-model"], {
+      streamFn: fakeStream([{ type: "text", text: "reviewed" }]),
+      sinks: S.sinks,
+      workerDir: join(dir, "workers"),
+    });
+    assert.equal(code, 0, S.err());
+    const replayed = await replaySession(session);
+    assert.equal(replayed.context[0]?.role, "user");
+    if (replayed.context[0]?.role === "user") assert.equal(replayed.context[0].content, snapshot);
+
+    // Tampered bytes no longer bind to the declared digest: fail closed.
+    await writeFile(snapshotPath, "tampered\n", "utf8");
+    const S2 = mkSinks();
+    const bad = await main(["run", "--tools", "none", "--models", models, "--session", join(dir, "bad.jsonl"), "--model", "fake-model"], {
+      streamFn: fakeStream([{ type: "text", text: "must not run" }]),
+      sinks: S2.sinks,
+      workerDir: join(dir, "workers2"),
+    });
+    assert.equal(bad, 2);
+    assert.match(S2.err(), /auditor snapshot delivery/);
+    assert.equal(S2.out(), "", "mismatched delivery must not reach the model");
+  } finally {
+    for (const k of keys) {
+      const v = prior.get(k);
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  }
+});
+
 test("main one-shot: a HUNG background pricing fetch is aborted on exit (can't hold the process open)", async (t) => {
   const { dir, models } = await workspace(t);
   const home = await fakeHome(t); // isolated home → no pre-existing price cache → the fetch is attempted

@@ -46,6 +46,7 @@ import type {
 } from "./records.js";
 import { requiredStreak, type ConvergencePolicy } from "./policy.js";
 import type { CleanlinessResult, NeedsOwnerCondition } from "./cleanliness.js";
+import { UNPROVEN_BOOT_ID } from "./cycle-budget.js";
 
 /* ============================ snapshot discipline ============================ */
 
@@ -150,6 +151,21 @@ export function foldStreakStream(eventsIn: readonly StreakEvent[]): RecurrenceSt
     const rk = o.roundKind as RoundKind | "legacy" | null;
     if (kind === "abandoned" || rk === "legacy") {
       barrier(recId);
+      // Audit 5: claimed counters on a BARRIER boundary are still
+      // compared (post-barrier recompute is 0/0) — a forged legacy
+      // boundary claiming streakAfter>0 diverges here instead of
+      // laundering through the barrier continue.
+      if (kind === "boundary") {
+        const csB = num(o.claimedStreakAfter);
+        const ccB = num(o.claimedConfirmingUsed);
+        if (csB !== null && ccB !== null) {
+          if (csB !== 0 || ccB !== 0) {
+            divergences.push(`boundary ${recId} counters diverge: claimed streakAfter=${csB} confirmingUsed=${ccB}, recomputed streakAfter=0 confirmingUsed=0`);
+          }
+        } else if (csB !== null || ccB !== null) {
+          divergences.push(`boundary ${recId} partial cache claim (one counter present)`);
+        }
+      }
       continue;
     }
     const clean = o.clean === true;
@@ -482,7 +498,12 @@ export function buildBoundary(inpIn: BoundaryBuildInputs): BoundaryBuildResult {
     fails.push("boot/monotonic samples invalid");
   }
   let finalizationTailMs: number | null = null;
-  if (bootClosed !== null && bootClosed === bootBoundary && monoClosed !== null && monoBoundary !== null) {
+  if (bootClosed !== null && bootBoundary !== null &&
+      (bootClosed === UNPROVEN_BOOT_ID || bootBoundary === UNPROVEN_BOOT_ID)) {
+    // The sentinel names absent evidence. It is not a comparable boot
+    // identity, so no tail can be derived from equal sentinels.
+    finalizationTailMs = null;
+  } else if (bootClosed !== null && bootClosed === bootBoundary && monoClosed !== null && monoBoundary !== null) {
     if (monoBoundary < monoClosed) fails.push("monoMsAtBoundary < monoMsAtClosed under one boot id (clock-domain)");
     else finalizationTailMs = monoBoundary - monoClosed;
   }
