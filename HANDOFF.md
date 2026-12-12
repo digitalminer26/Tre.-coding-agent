@@ -6221,3 +6221,36 @@ follow-up) → 3 (astra) → 2 (astra) → minors-only (ember). The
 ember pass is the first with no major; per the standing
 recommendation the loop stops here. Push pending (local main
 `6926a7d`..`7956197`).
+
+## 2026-12-12 — Post-push audit fix: cycleLevel single-entry + incremental estimate (HEAD be5aae9)
+
+Owner-directed audit of `24d775b..b884a90` found 1 medium + 2
+minors in cycle-spend accounting; owner approved a narrow fix +
+one confirmation pass (not a reopened broad loop). Fixed in
+`be5aae9` (gate 4572/0):
+
+- **First admission omitted cycleLevel** (medium, latent —
+  production passes 0): the ledger branch's floor had no
+  addend before the first close, when no delta embeds it.
+  Now charged once from caller input when
+  `closedCycles.length === 0`. Pin
+  `g36-r7-cyclelevel-first` (mutation-checked both ways).
+- **Eviction** (ember review6 minor): when `proj_0 > delta_0`
+  the per-cycle max discarded `delta_0` and its embedded
+  cycleLevel. Cycle-0 charge is now
+  `cycleLevel + max(max(0, delta_0-cycleLevel), proj_0)` —
+  correct on delta-wins, proj-wins, and shrunk-total shapes.
+  Pin `g36-r7-cyclelevel-evict` (mutation-checked).
+- **Estimate over cumulative totals** (minor): the mean now
+  runs over per-cycle clamped increments
+  (`priorIncrementalSpends`). Pins
+  `g36-r7-estimate-incremental`; `driver-r7-mixed`
+  retightened to a $0.85 cap so the summed floor —
+  not the estimate — discriminates (review6 minor 2).
+
+Ember review6 (`.tre/audits/orch6/review6/`, first launch
+stalled mid-turn like review5, relaunched bounded): FINDINGS
+— the two minors above; fallback single-entry and INV2
+confirmed clean. Both minors fixed and mutation-checked
+in the same commit. Loop stays closed; reopen only for new
+code in these doors.
