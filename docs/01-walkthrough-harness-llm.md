@@ -265,8 +265,8 @@ descriptions:
 `docs/compaction.md` + `dist/core/compaction/`. When context grows, the harness summarizes
 its own history *between turns*:
 
-- **Trigger:** `contextTokens > contextWindow − reserveTokens` (reserve default 16384 —
-  headroom for the model's own output). Checked after each tool batch and before each new
+- **Trigger:** `contextTokens > contextWindow − reserveTokens` (reserve default 8% of
+  the window, floored at 16384 — headroom for the model's own output). Checked after each tool batch and before each new
   prompt; compaction happens inside the running agent loop, transparently.
 - **Cut point:** walk back from the newest message until `keepRecentTokens` (default ~20k)
   is covered. Cut at user/assistant/bashExecution/custom boundaries — **never between a
