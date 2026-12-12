@@ -44,3 +44,10 @@ test("seam-queue+refusal+norm: drained/voided settle; refusal needs derived fili
   assert.equal(deriveNormRatification([], {}, ["blk1"]).normRatificationOpen, true, "unanswered P13 blocker opens");
   assert.equal(deriveNormRatification(null as never, {}, []).normRatificationOpen, true, "hostile fails closed open");
 });
+
+test("seam-audit: duplicate admit/closed fault closed; hostile queue entry fails closed nonempty", () => {
+  const dupAdmit = deriveElapsed([cyc("a1", 1, "admit", { ts: 0 }), cyc("a2", 1, "admit", { ts: 999999 }), cyc("c1", 1, "closed", { ts: 3600_000 })]);
+  assert.equal(dupAdmit.unknownElapsed, true);
+  assert.equal(derivePendingQueue([{ seq: "x", drained: false, voided: false } as never]).nonempty, true, "malformed entry never settles the queue");
+  assert.equal(derivePendingQueue([{ seq: 1, drained: "yes", voided: false } as never]).nonempty, true, "non-boolean drained fails closed");
+});

@@ -73,8 +73,16 @@ export function deriveElapsed(cycleRecordsIn: readonly CycleRecord[]): ElapsedDe
     if (o === null || o.kind !== "cycle") continue;
     const cyc = typeof o.cycle === "number" && Number.isSafeInteger(o.cycle) ? o.cycle : null;
     if (cyc === null) return { unknownElapsed: true, elapsedS: 0, detail: "cycle record malformed (cycle)" };
-    if (o.phase === "admit") admits.set(cyc, o);
-    else if (o.phase === "closed") closes.set(cyc, o);
+    if (o.phase === "admit") {
+      // §14.13.4: exactly ONE admit per cycle number — a second is
+      // invalid history; derivation fails closed (unknown elapsed).
+      if (admits.has(cyc)) return { unknownElapsed: true, elapsedS: 0, detail: `duplicate admit for cycle ${cyc}` };
+      admits.set(cyc, o);
+    }
+    else if (o.phase === "closed") {
+      if (closes.has(cyc)) return { unknownElapsed: true, elapsedS: 0, detail: `duplicate closed for cycle ${cyc}` };
+      closes.set(cyc, o);
+    }
     else return { unknownElapsed: true, elapsedS: 0, detail: `cycle ${cyc} phase malformed` };
   }
   let total = 0;
@@ -116,7 +124,10 @@ export function derivePendingQueue(
   for (const e0 of arr) {
     const o = snapObj(e0);
     if (o === null) return { nonempty: true, outstandingSeqs: [] };
-    if (o.drained !== true && o.voided !== true && typeof o.seq === "number") outstanding.push(o.seq);
+    // S5: a malformed entry (non-numeric seq) fails CLOSED nonempty —
+    // never silently settled.
+    if (typeof o.seq !== "number" || !Number.isSafeInteger(o.seq)) return { nonempty: true, outstandingSeqs: [] };
+    if (o.drained !== true && o.voided !== true) outstanding.push(o.seq);
   }
   return { nonempty: outstanding.length > 0, outstandingSeqs: outstanding };
 }
