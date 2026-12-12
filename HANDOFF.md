@@ -6472,3 +6472,28 @@ deployment-ledger entry at the current log tip before deploying any
 new writer version. Keep the accepted residuals explicit:
 dependency-policy is not runtime capability isolation; provider
 listing lag remains provider semantics.
+
+## 2026-12-12 — Step A: ordinary worker prompt seeding landed (HEAD de63d11)
+
+Owner approved Step A first (before B/C) with the standing audit
+discipline. Root cause of the pilot preflight failure: ordinary
+managed workers spawned as empty REPL sessions — `promptRef`
+was read only for pin digests, never delivered. Auditors already
+had snapshot delivery; workers had none.
+
+Landed (`de63d11`, gate 4585/0): host resolves graph `promptRef`
+under the episode dir (`workerPromptDeliveryEnv`), fresh spawns
+carry `TRE_WORKER_PROMPT_PATH`+digest and run one-shot; resume
+strips delivery at both spawner and runner env merge; CLI
+validates digest over decoded text and refuses tamper / partial
+env / both-contracts / resume+delivery before any model call.
+Unreadable promptRef discloses on the host log and proceeds
+delivery-less (never silent, never spawn-blocking). Pins:
+`stepA-worker-delivery`, `treWorkerSpawner stepA` (+ auditor
+shape asserts), `stepA-host`; 3 mutations caught. Ember
+review8: no blocker/major; 4 minors (non-UTF8 decode, resume
+strip defeat, site-1 byte-identity, pin gaps) all fixed.
+
+Next per plan: Step B spike (exhaustive provider listing for a
+real provider), then `tre.-episode` convergence wiring (Step B),
+then the TUI `/episode` surface (Step C).
