@@ -459,10 +459,13 @@ test("stepC-episode-flags: --episode refused outside interactive surfaces (parse
   assert.deepEqual(parseArgs(["tui", "--episode", "ep-1"]).errors, []);
   // one-shot prompt context: refused loudly (never silently ignored)
   const oneShot = parseArgs(["run", "say hi", "--episode", "ep-1"]);
-  assert.ok(oneShot.errors.some((e) => /--episode applies only/.test(e)), JSON.stringify(oneShot.errors));
+  assert.ok(oneShot.errors.some((e) => /--episode\/--episodes-root apply only/.test(e)), JSON.stringify(oneShot.errors));
   // auth subcommand context: refused loudly
   const auth = parseArgs(["auth", "status", "--episode", "ep-1"]);
-  assert.ok(auth.errors.some((e) => /--episode applies only/.test(e)), JSON.stringify(auth.errors));
+  assert.ok(auth.errors.some((e) => /--episode\/--episodes-root apply only/.test(e)), JSON.stringify(auth.errors));
+  // disc6 m4: --episodes-root alone gets the same guard
+  assert.ok(parseArgs(["run", "say hi", "--episodes-root", "/tmp/eps"]).errors.some((e) => /apply only/.test(e)));
+  assert.deepEqual(parseArgs(["--episodes-root", "/tmp/eps", "--episode", "ep-1"]).errors, [], "both flags accepted interactively");
 });
 
 test("stepC-episode-repl: /episode in the plain REPL renders bound state / honest unbound", async (t) => {

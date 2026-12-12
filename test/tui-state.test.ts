@@ -970,14 +970,20 @@ test("stepC-episode: /episode handler — bound, unbound, task selection, unknow
   assert.match((noTrunc.state.items.at(-1) as { text: string }).text, /unknown task/);
   // disc3 m1: colon ids select by RAW arg (handler escapes identically
   // to the renderer); distinct colon/control ids never collide.
-  const colonStatus = "episode ep-1 (supervisor pid 1)\n  a␚␦b: running\n  a␦␦b: done\n  a␦␚b: queued";
+  const colonStatus = "episode ep-1 (supervisor pid 1)\n  a␚␦b: running\n  a␦␦b: done\n  a␦␚01b: queued";
   const colonHit = handleSlashCommand(s, "/episode a:b", undefined, undefined, colonStatus);
   assert.match((colonHit.state.items.at(-1) as { text: string }).text, /a␚␦b: running/);
   assert.doesNotMatch((colonHit.state.items.at(-1) as { text: string }).text, /done|queued/);
   // disc4 A: control-class id (a\x01b -> a␦b) is DISTINCT from colon
   // class (a␚b) — selection by each raw arg hits its own line only.
   const ctrlHit = handleSlashCommand(s, "/episode a\u0001b", undefined, undefined, colonStatus);
-  assert.match((ctrlHit.state.items.at(-1) as { text: string }).text, /a␦␚b: queued/);
+  assert.match((ctrlHit.state.items.at(-1) as { text: string }).text, /a␦␚01b: queued/);
+  // disc6 A: distinct control chars encode distinctly (char-exact)
+  const ctrl2Status = "episode ep-1 (supervisor pid 1)\n  a␦␚01b: one\n  a␦␚02b: two";
+  const c1 = handleSlashCommand(s, "/episode a\u0001b", undefined, undefined, ctrl2Status);
+  assert.match((c1.state.items.at(-1) as { text: string }).text, /a␦␚01b: one/);
+  const c2 = handleSlashCommand(s, "/episode a\u0002b", undefined, undefined, ctrl2Status);
+  assert.match((c2.state.items.at(-1) as { text: string }).text, /a␦␚02b: two/);
 });
 
 test("stepC-disc4-b: trailer coupling — truncated renderer output drives handler honesty (no hand-crafted strings)", async () => {

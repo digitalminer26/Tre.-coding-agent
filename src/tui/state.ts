@@ -3561,11 +3561,15 @@ export const startupInfoItem = (text: string): { kind: "info"; text: string; sta
  *  class escapes apply (their marker chars are already doubled,
  *  so class codes never re-match). Ordinary ids unchanged. */
 export function episodeTaskIdRendered(id: string): string {
+  // disc6 A: char-exact — each control char encodes its own hex
+  // pair (␦␚cx where cx = two lowercase hex digits of the code
+  // point), so distinct controls never collide. Markers double
+  // first; class escapes introduce markers only afterwards.
   return id
     .replace(/␦/g, "␦␦")
     .replace(/␚/g, "␚␚")
     .replace(/␤/g, "␤␤")
-    .replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, "␦␚")
+    .replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, (c) => `␦␚${c.charCodeAt(0).toString(16).padStart(2, "0")}`)
     .replace(/\n/g, "␦␤")
     .replace(/:/g, "␚␦");
 }
@@ -3597,6 +3601,9 @@ export function handleSlashCommand(
         return { state: withInfo(s, "episode: no episode bound to this session (pass --episode <id> to bind one)"), handled: true };
       }
       const arg = (em[1] ?? "").trim();
+      // disc6 m2: operator echo in replies is sanitized (the arg may
+      // contain control chars typed/pasted into the input line).
+      const argShown = arg.replace(/[\u0000-\u001f\u007f-\u009f]/g, "␦");
       if (arg === "") {
         return { state: withInfo(s, episodeStatus), handled: true };
       }
@@ -3610,8 +3617,8 @@ export function handleSlashCommand(
         const truncated = lines.some((l) => l.startsWith("  … (") && l.includes("more tasks not shown"));
         return {
           state: withInfo(s, truncated
-            ? `episode: task '${arg}' is beyond the shown cap (listing truncated — try /episode for the shown set)`
-            : `episode: unknown task '${arg}' (try /episode)`),
+            ? `episode: task '${argShown}' is beyond the shown cap (listing truncated — try /episode for the shown set)`
+            : `episode: unknown task '${argShown}' (try /episode)`),
           handled: true,
         };
       }

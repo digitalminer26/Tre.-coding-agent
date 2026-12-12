@@ -406,8 +406,8 @@ export function parseArgs(argv: string[]): ParsedArgs {
   // Step C disc2 m3: --episode binds ONLY the interactive surfaces
   // (TUI/REPL /episode). Present anywhere else it would be silently
   // ignored — refuse loudly instead.
-  if (opts.episodeId !== undefined && (opts.command !== undefined || opts.prompt !== undefined)) {
-    opts.errors.push("--episode applies only to the interactive TUI/REPL session (not one-shot or auth subcommands)");
+  if ((opts.episodeId !== undefined || opts.episodesRoot !== undefined) && (opts.command !== undefined || opts.prompt !== undefined)) {
+    opts.errors.push("--episode/--episodes-root apply only to the interactive TUI/REPL session (not one-shot or auth subcommands)");
   }
   if (opts.sessionPath && opts.resumePath) {
     opts.errors.push("--session and --resume are mutually exclusive");
@@ -1692,6 +1692,12 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
       sinks.err.write("error: auditor snapshot delivery does not bind to target digest/meta/model\n");
       return 2;
     }
+    // Step C disc6 m3: auditor-delivery one-shot twin of the worker
+    // delivery refusal — --episode can never surface here.
+    if (args.episodeId !== undefined || args.episodesRoot !== undefined) {
+      sinks.err.write("error: --episode/--episodes-root apply only to the interactive TUI/REPL session (not one-shot runs)\n");
+      return 2;
+    }
     args.prompt = snapshotBytes.toString("utf8");
     auditorMetaForEndpoint = typeof m?.endpoint === "string" ? m.endpoint : null;
   }
@@ -1775,8 +1781,8 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
     }
     // Step C disc3 m3: a delivery-bound one-shot can never surface
     // /episode — refuse loudly instead of silently ignoring it.
-    if (args.episodeId !== undefined) {
-      sinks.err.write("error: --episode applies only to the interactive TUI/REPL session (not one-shot runs)\n");
+    if (args.episodeId !== undefined || args.episodesRoot !== undefined) {
+      sinks.err.write("error: --episode/--episodes-root apply only to the interactive TUI/REPL session (not one-shot runs)\n");
       return 2;
     }
     (args as { workerDeliveryBoundPrompt?: boolean }).workerDeliveryBoundPrompt = true;
@@ -2923,11 +2929,12 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
             const { episodeTaskIdRendered } = await import("../tui/state.js");
             const hit = lines.find((l) => l.startsWith(`  ${episodeTaskIdRendered(arg)}:`));
             const truncated = hit === undefined && lines.some((l) => l.startsWith("  … (") && l.includes("more tasks not shown"));
+            const argShown = arg.replace(/[\u0000-\u001f\u007f-\u009f]/g, "␦");
             sinks.err.write(hit !== undefined
               ? `${lines[0] ?? "episode"}\n${hit}\n`
               : truncated
-                ? `episode: task '${arg}' is beyond the shown cap (listing truncated — try /episode for the shown set)\n`
-                : `episode: unknown task '${arg}' (try /episode)\n`);
+                ? `episode: task '${argShown}' is beyond the shown cap (listing truncated — try /episode for the shown set)\n`
+                : `episode: unknown task '${argShown}' (try /episode)\n`);
           }
         }
         continue;
