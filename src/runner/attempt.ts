@@ -534,6 +534,20 @@ export interface AttemptRunnerOptions {
    *  REQUIRED when a task supplies normPins — pins without a gate
    *  refuse at dispatch (unverified pins must never bind). */
   pinFreshnessGate?: (task: AttemptTask) => { pass: true } | { pass: false; code: string };
+  /** Freshness audit F1: locked variant of the gate. When supplied,
+   *  spawnAttempt runs validate-then-bind-intent INSIDE `critical`
+   *  under the gate's serialization domain (the host holds the
+   *  findings S5 claim across replay+verdict+intent append), so a
+   *  norm transition cannot land between the freshness verdict and
+   *  the pin bind (§14.11.4 "same serialization as norm
+   *  transitions"). `critical` runs AT MOST once, only on pass.
+   *  When absent, the legacy single-consult path is used (test
+   *  doubles); production wiring MUST supply this. Supplying BOTH
+   *  is refused at open (ambiguous authority). */
+  pinFreshnessGateLocked?: (
+    task: AttemptTask,
+    critical: () => Promise<void>,
+  ) => Promise<{ pass: true } | { pass: false; code: string }>;
   /** §14.13.4a call-ledger emission door (G4d): when supplied, the
    *  runner mints dispatch-intent + intent-phase records into the
    *  findings S5 log via this door, in contract order:
@@ -830,6 +844,7 @@ export class AttemptRunner {
   private readonly spawner: WorkerSpawner;
   private readonly spawnBarrier?: (info: { phase: "intent"; attemptId: string } | { phase: "forked"; attemptId: string; pid: number }) => Promise<void>;
   private readonly pinFreshnessGate?: (task: AttemptTask) => { pass: true } | { pass: false; code: string };
+  private readonly pinFreshnessGateLocked?: AttemptRunnerOptions["pinFreshnessGateLocked"];
   private readonly callLedger?: AttemptRunnerOptions["callLedger"];
   private readonly onEmissionFault?: AttemptRunnerOptions["onEmissionFault"];
   private readonly root: string;
@@ -851,6 +866,10 @@ export class AttemptRunner {
     this.spawner = opts.spawner ?? treWorkerSpawner();
     this.spawnBarrier = opts.spawnBarrier;
     this.pinFreshnessGate = opts.pinFreshnessGate;
+    this.pinFreshnessGateLocked = opts.pinFreshnessGateLocked;
+    if (this.pinFreshnessGate !== undefined && this.pinFreshnessGateLocked !== undefined) {
+      throw new RunnerError("bad-input", "supply pinFreshnessGate OR pinFreshnessGateLocked, not both — ambiguous freshness authority (F1)");
+    }
     this.callLedger = opts.callLedger;
     this.onEmissionFault = opts.onEmissionFault;
   }
@@ -2112,32 +2131,12 @@ export class AttemptRunner {
     const frozenPins = task.normPins !== undefined
       ? task.normPins.map((p) => ({ normId: p.normId, revision: p.revision, sha256: p.sha256, doc: p.doc, anchor: p.anchor, pinnedState: p.pinnedState }))
       : undefined;
-    if (frozenPins !== undefined) {
-      if (this.pinFreshnessGate === undefined) {
-        throw new RunnerError("bad-input", "task supplies normPins but this runner has no pinFreshnessGate — unverified pins never bind (§14.11.4)");
-      }
-      let verdict: { pass: true } | { pass: false; code: string };
-      try {
-        const raw: unknown = this.pinFreshnessGate(task);
-        // Gate-result validation (audit C2): a malformed verdict is a
-        // gate contract breach — refuse prompt-drift, never a raw
-        // TypeError past the runner boundary.
-        if (raw === null || typeof raw !== "object" || typeof (raw as { pass?: unknown }).pass !== "boolean" ||
-            ((raw as { pass: boolean }).pass === false && typeof (raw as { code?: unknown }).code !== "string")) {
-          throw new RunnerError("prompt-drift", "pin freshness gate returned a malformed verdict — dispatch refused fail-closed (§14.11.4)");
-        }
-        verdict = raw as { pass: true } | { pass: false; code: string };
-      } catch (e) {
-        if (e instanceof RunnerError) throw e;
-        throw new RunnerError("prompt-drift", `pin freshness gate threw — dispatch refused fail-closed: ${msg(e)}`, { cause: msg(e) });
-      }
-      if (!verdict.pass) {
-        throw new RunnerError(verdict.code === "bad-input" ? "bad-input" : "prompt-drift", `norm pin freshness refused dispatch (${verdict.code}) — regenerate pins+prompt atomically (§14.11.4)`);
-      }
-    }
     // intent BEFORE act (I2): unresolved record durable first.
     // normPins/promptDigest ride the intent and are COPIED to every
     // resolve via resolveLike's spread (spawnGen discipline).
+    // Built BEFORE the gate so the locked path can bind it inside
+    // the gate's critical section (F1); building is pure — nothing
+    // is durable until appendRecord runs.
     const intent: AttemptRecord = {
       schema: "tre-supervisor/1", id: newDecisionId(), ts: Date.now(), episodeId: this.episodeId, taskId: task.taskId,
       kind: "attempt", attemptId, taskRevision: task.taskRevision, sessionPath: task.session, model: task.model, worktreePath: task.worktreePath,
@@ -2145,7 +2144,56 @@ export class AttemptRunner {
       ...(frozenPins !== undefined ? { normPins: frozenPins } : {}),
       ...(task.promptDigest !== undefined ? { promptDigest: task.promptDigest } : {}),
     };
-    await this.appendRecord(intent);
+    const checkGateVerdict = (raw: unknown): { pass: true } | { pass: false; code: string } => {
+      // Gate-result validation (audit C2): a malformed verdict is a
+      // gate contract breach — refuse prompt-drift, never a raw
+      // TypeError past the runner boundary.
+      if (raw === null || typeof raw !== "object" || typeof (raw as { pass?: unknown }).pass !== "boolean" ||
+          ((raw as { pass: boolean }).pass === false && typeof (raw as { code?: unknown }).code !== "string")) {
+        throw new RunnerError("prompt-drift", "pin freshness gate returned a malformed verdict — dispatch refused fail-closed (§14.11.4)");
+      }
+      return raw as { pass: true } | { pass: false; code: string };
+    };
+    if (frozenPins !== undefined && this.pinFreshnessGateLocked !== undefined) {
+      // F1 locked path: verdict and intent bind under ONE findings
+      // claim — a norm transition cannot interleave. `critical`
+      // runs at most once, only on pass; a throw from it (journal
+      // fault) propagates as-is after the claim releases.
+      let bound = false;
+      const verdict = checkGateVerdict(await this.pinFreshnessGateLocked(task, async () => {
+        bound = true;
+        await this.appendRecord(intent);
+      }).catch((e: unknown) => {
+        if (e instanceof RunnerError) throw e;
+        throw new RunnerError("prompt-drift", `pin freshness gate (locked) threw — dispatch refused fail-closed: ${msg(e)}`, { cause: msg(e) });
+      }));
+      if (!verdict.pass) {
+        throw new RunnerError(verdict.code === "bad-input" ? "bad-input" : "prompt-drift", `norm pin freshness refused dispatch (${verdict.code}) — regenerate pins+prompt atomically (§14.11.4)`);
+      }
+      if (!bound) {
+        // Gate claimed pass without running critical — contract
+        // breach: the intent was never bound. Refuse fail-closed
+        // rather than spawn unbound.
+        throw new RunnerError("prompt-drift", "pin freshness gate (locked) passed without binding the intent — dispatch refused fail-closed (F1 contract breach)");
+      }
+    } else if (frozenPins !== undefined) {
+      if (this.pinFreshnessGate === undefined) {
+        throw new RunnerError("bad-input", "task supplies normPins but this runner has no pinFreshnessGate — unverified pins never bind (§14.11.4)");
+      }
+      let verdict: { pass: true } | { pass: false; code: string };
+      try {
+        verdict = checkGateVerdict(this.pinFreshnessGate(task));
+      } catch (e) {
+        if (e instanceof RunnerError) throw e;
+        throw new RunnerError("prompt-drift", `pin freshness gate threw — dispatch refused fail-closed: ${msg(e)}`, { cause: msg(e) });
+      }
+      if (!verdict.pass) {
+        throw new RunnerError(verdict.code === "bad-input" ? "bad-input" : "prompt-drift", `norm pin freshness refused dispatch (${verdict.code}) — regenerate pins+prompt atomically (§14.11.4)`);
+      }
+      await this.appendRecord(intent);
+    } else {
+      await this.appendRecord(intent);
+    }
 
     // KILL-WINDOW TEST SEAM (W0): intent durable, fork not yet attempted.
     // Production: undefined, no-op.

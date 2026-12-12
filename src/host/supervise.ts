@@ -3797,6 +3797,55 @@ export function makeHostPinFreshnessGate(logPath: string): ((task: AttemptTask) 
   };
 }
 
+/** Locked variant (freshness audit F1): holds the findings S5
+ *  claim across fold+verdict+the runner's intent append
+ *  (`critical`), so a norm transition cannot land between the
+ *  freshness verdict and the pin bind — §14.11.4's "same
+ *  serialization as norm transitions". Returns null when the log
+ *  cannot be constructed (same lifecycle as the unlocked gate).
+ *  Production wiring should prefer this; the unlocked gate remains
+ *  for callers that cannot bind under the claim. */
+export function makeHostPinFreshnessGateLocked(logPath: string): ((task: AttemptTask, critical: () => Promise<void>) => Promise<{ pass: true } | { pass: false; code: string }>) | null {
+  let slog: S5Log<{ id: string }>;
+  try {
+    slog = new S5Log({ path: logPath });
+  } catch {
+    return null;
+  }
+  return async (task, critical) => {
+    let verdict: { pass: true } | { pass: false; code: string } = { pass: false, code: "prompt-drift" };
+    let criticalError: unknown;
+    let criticalRan = false;
+    try {
+      await slog.withClaimHeld(async (records) => {
+        const folded = foldNorms(records.filter((r) => (r as unknown as { kind: string }).kind.startsWith("norm-")));
+        if (!folded.ok) return;
+        const v = assertPinFreshness(task.normPins ?? [], folded.norms);
+        if (!v.pass) {
+          verdict = { pass: false, code: v.code };
+          return;
+        }
+        verdict = { pass: true };
+        criticalRan = true;
+        try {
+          await critical();
+        } catch (e) {
+          criticalError = e;
+        }
+      });
+    } catch {
+      // Claim/snapshot faults refuse fail-closed — but a critical
+      // (journal) error already captured above wins as the more
+      // precise failure; rethrow after the claim releases.
+      if (criticalError !== undefined) throw criticalError;
+      return { pass: false, code: "prompt-drift" };
+    }
+    if (criticalError !== undefined) throw criticalError;
+    if (verdict.pass && !criticalRan) return { pass: false, code: "prompt-drift" };
+    return verdict;
+  };
+}
+
 /** Prompt digest for pin binding: sha256 over the promptRef file bytes
  *  when readable and within the intake ceiling; null otherwise. */
 export function hostPromptDigest(epPath: string, task: { promptRef?: string }): string | null {
@@ -3861,6 +3910,7 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
   const ledger = await BudgetLedger.forEpisode(epPath);
   const policy = gatePolicyFromGraph(graph, epPath);
   const pinGate = makeHostPinFreshnessGate(opts.normsLogPath ?? join(epPath, "findings.jsonl"));
+  const pinGateLocked = makeHostPinFreshnessGateLocked(opts.normsLogPath ?? join(epPath, "findings.jsonl"));
   // §14.13.4a call-ledger emission door: findings S5 log + attempt
   // observations folded from the DecisionJournal (sessionId-bearing
   // attempt records supply the mint join's observation fold).
@@ -3895,7 +3945,7 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
     episodeId: graph.episodeId,
     callLedger: callLedgerDoor,
     onEmissionFault: (detail) => log(`call-ledger-emission-fault:${detail.slice(0, 160)}`),
-    ...(pinGate !== null ? { pinFreshnessGate: pinGate } : {}),
+    ...(pinGateLocked !== null ? { pinFreshnessGateLocked: pinGateLocked } : pinGate !== null ? { pinFreshnessGate: pinGate } : {}),
     ...(opts.workerCommand !== undefined ? { spawner: { kind: `tre:${opts.workerCommand}`, spawn: (t: AttemptTask, attemptId: string, o?: { resume?: boolean }) => {
       const isAuditor = t.env?.["TRE_AUDITOR_SNAPSHOT_PATH"] !== undefined;
       const args: string[] = [];
@@ -5164,7 +5214,8 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
       },
     });
     const pinGate = makeHostPinFreshnessGate((opts as { normsLogPath?: string }).normsLogPath ?? join(epPath, "findings.jsonl"));
-    const runner = await AttemptRunner.open({ root, episodeId: graph.episodeId, ...(pinGate !== null ? { pinFreshnessGate: pinGate } : {}),
+    const pinGateLocked = makeHostPinFreshnessGateLocked((opts as { normsLogPath?: string }).normsLogPath ?? join(epPath, "findings.jsonl"));
+    const runner = await AttemptRunner.open({ root, episodeId: graph.episodeId, ...(pinGateLocked !== null ? { pinFreshnessGateLocked: pinGateLocked } : pinGate !== null ? { pinFreshnessGate: pinGate } : {}),
       ...(opts.workerCommand ? { spawner: { kind: `tre:${opts.workerCommand}`, spawn: (t: AttemptTask, attemptId: string, o?: { resume?: boolean }) => {
         const isAuditor = t.env?.["TRE_AUDITOR_SNAPSHOT_PATH"] !== undefined;
         const args: string[] = [];

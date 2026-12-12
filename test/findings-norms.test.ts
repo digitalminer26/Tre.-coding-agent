@@ -573,7 +573,7 @@ test("g2-audit B4: builder refuses self-supersession at mint time", async () => 
 
 /* ---- increment 2: dispatch pin freezing + freshness gate ---- */
 
-async function runnerFixture(gate?: (task: AttemptTask) => { pass: true } | { pass: false; code: string }) {
+async function runnerFixture(gate?: (task: AttemptTask) => { pass: true } | { pass: false; code: string }, lockedGate?: (task: AttemptTask, critical: () => Promise<void>) => Promise<{ pass: true } | { pass: false; code: string }>) {
   const root = mkdtempSync(path.join(os.tmpdir(), "tre-g2pins-"));
   const graph: EpisodeGraph = {
     schema: GRAPH_SCHEMA_ID, episodeId: "ep-pins", goal: "pins",
@@ -586,7 +586,7 @@ async function runnerFixture(gate?: (task: AttemptTask) => { pass: true } | { pa
   const runner = await AttemptRunner.open({
     root, episodeId: "ep-pins",
     spawner: { kind: "test-sleep", spawn: () => ({ command: "/bin/sleep", args: ["30"] }) },
-    ...(gate !== undefined ? { pinFreshnessGate: gate } : {}),
+    ...(lockedGate !== undefined ? { pinFreshnessGateLocked: lockedGate } : gate !== undefined ? { pinFreshnessGate: gate } : {}),
   });
   return { root, dir, session, runner };
 }
@@ -1635,6 +1635,68 @@ test("g2-audit W3: host gate lifecycle — fresh dispatch runs, superseded pins 
     const fresh2 = [{ normId: "N-2", revision: 2, sha256: D2, doc: "docs/11", anchor: "§14.11", pinnedState: "ratified" as const }];
     assert.deepEqual(gate({ normPins: fresh2 } as never), { pass: true });
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("fresh-audit F1 (cycle 1): locked gate serializes verdict+bind — transition inside the window cannot land", async () => {
+  // §14.11.4: freshness gate "under the same serialization as norm
+  // transitions". The unlocked path (replay, release, append intent
+  // to a different log) lets a transition land between verdict and
+  // bind (reproduced pre-fix: dispatch bound stale pins). The
+  // locked gate holds the findings S5 claim across fold+verdict+
+  // intent append. Deterministic probe: an interloper transition
+  // attempted from INSIDE the critical section (short lock wait)
+  // must REFUSE while the claim is held; after dispatch, the same
+  // transition lands and the NEXT dispatch refuses prompt-drift.
+  const { S5Log } = await import("../src/findings/s5log.js");
+  const { makeHostPinFreshnessGateLocked } = await import("../src/host/supervise.js");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-fresh-f1-"));
+  let runner: AttemptRunner | undefined;
+  try {
+    const slogPath = path.join(dir, "findings.jsonl");
+    const slog = new S5Log({ path: slogPath });
+    slog.appendUnit(() => [created("N-1"), transition("N-1")]);
+    const locked = makeHostPinFreshnessGateLocked(slogPath);
+    assert.ok(locked !== null);
+    const D2 = sha("text v2");
+    const interloperRecords = () => [
+      created("N-2", { supersedes: "N-1" }),
+      transition("N-2", { sha256: D2, anchorTextRef: `norms/sha256/${D2}.txt` }),
+      transition("N-1", { from: "ratified", to: "superseded", expectedRevision: 2, dispositionBy: "orchestrator", authority: null, sha256: null, anchorTextRef: null, supersedes: "N-2" }),
+    ].map((r, ii) => ({ ...r, id: "03" + String(40 + ii).padStart(24, "0") }));
+    let interloperRefusedInside = false;
+    const probingGate = async (task: AttemptTask, critical: () => Promise<void>) =>
+      locked(task, async () => {
+        // Inside the held claim: a transition append on a second
+        // instance (short wait) must refuse — serialization proof.
+        const other = new S5Log({ path: slogPath, lockWaitMs: 60, lockStaleMs: 60_000 });
+        try {
+          other.appendUnit(() => interloperRecords());
+        } catch {
+          interloperRefusedInside = true;
+        }
+        await critical();
+      });
+    const f = await runnerFixture(undefined, probingGate);
+    runner = f.runner;
+    const handle = await f.runner.run({
+      episodeId: "ep-pins", taskId: "t1", session: path.join(f.dir, "sessions", "t1.jsonl"),
+      normPins: [PINWIRE],
+    });
+    assert.equal(interloperRefusedInside, true, "transition refused while the gate held the findings claim (serialized)");
+    const recs = (await f.runner.records()).filter((r) => r.kind === "attempt");
+    assert.ok(recs.length >= 2, "intent bound under the locked gate");
+    await f.runner.stop(handle);
+    // After dispatch: transition lands; next dispatch refuses.
+    slog.appendUnit(() => interloperRecords());
+    await assert.rejects(
+      f.runner.run({
+        episodeId: "ep-pins", taskId: "t1", session: path.join(f.dir, "sessions", "t1.jsonl"),
+        normPins: [PINWIRE],
+      }),
+      (e: unknown) => e instanceof Error && (e as { code?: string }).code === "prompt-drift",
+      "post-transition dispatch refuses prompt-drift under the locked gate",
+    );
+  } finally { runner?.close(true); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("g2-audit W4: successor group publishes over real S5 and dedupes on republish", async () => {

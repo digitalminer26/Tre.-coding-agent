@@ -2523,6 +2523,52 @@ export class S5Log<T extends { id: string }> {
       releaseLock(held);
     }
   }
+
+  /** Hold the S5 claim across an async critical section (freshness
+   *  audit F1): `fn` receives the under-claim record snapshot and
+   *  runs WHILE the claim is held — writers (norm transitions) on
+   *  this log cannot interleave between the snapshot and whatever
+   *  `fn` does (e.g. appending an intent to ANOTHER log). This is
+   *  the "same serialization" §14.11.4 requires of the dispatch
+   *  freshness gate: gate verdict and intent bind under one claim.
+   *  The snapshot is read inline under the claim (replay() cannot
+   *  be reused here: it acquires its own claim and would deadlock
+   *  against ours under the sole-occupancy proof).
+   *  Deadlock discipline: callers must not acquire THIS log's
+   *  claim again inside fn (appendUnit/replay on the same path
+   *  will refuse after lockWaitMs — fail-closed, never silent).
+   *  Claim loss detected after fn ran throws with fn's effect
+   *  already landed — callers binding external effects inside fn
+   *  must treat a throw as "outcome unproven" (discard verdict). */
+  async withClaimHeld<R>(fn: (records: readonly T[]) => Promise<R> | R): Promise<R> {
+    const held = acquireLock(this.opts.path, this.opts, this.opts.sync);
+    try {
+      const state = readState(this.opts.path, this.maxCompleteBytes, this.maxRecordBytesStored, this.ingress);
+      if (state.invalidUtf8) {
+        throw new S5LogCorruptionError(this.opts.path, 0, "invalid-utf8");
+      }
+      if (state.identity !== null && !existsSync(this.opts.path)) {
+        throw new S5LogIdentityError(this.opts.path);
+      }
+      this.ensureEstablished();
+      const recordTexts = state.tailKind === "complete" && state.tailText !== null
+        ? [...state.lines, state.tailText]
+        : state.lines;
+      const records: T[] = [];
+      for (const text of recordTexts) {
+        if (lineIsValid(text)) records.push(JSON.parse(text) as T);
+      }
+      assertSnapshotIntact(state, this.provenOn, this.opts.path);
+      assertClaimHeld(held);
+      const out = await fn(records);
+      // Re-prove after fn: if the claim was lost/taken over while
+      // fn ran, the verdict fn acted on is void — surface it.
+      assertClaimHeld(held);
+      return out;
+    } finally {
+      releaseLock(held);
+    }
+  }
 }
 
 function buildPrefix<T>(
