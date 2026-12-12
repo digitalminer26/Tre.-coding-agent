@@ -403,14 +403,47 @@ function runConvergenceCycleInternal(
   // when ledger facts ARE derived, the projection is authoritative and
   // closed totals must not double-count against it.
   const closedSpendFloorUsdMicro = priorSpends.reduce((a, b) => a + b, 0);
-  // (sol review) The floor is per-history, not global: derived facts
-  // represent spend only for cycles whose closed totals they cover.
-  // Charge max(projection, closed totals) whenever ANY closed spend
-  // is unrepresented — a single derived dispatch must not launder
-  // older unledgered history. When facts fully represent history the
-  // projection dominates and no double-count occurs (projection >= closed).
+  // (sol + astra reviews) The floor is PER-CYCLE, never a single
+  // global max: disjoint histories SUM. For each closed prior cycle,
+  // charge max(closed.spentUsd, Σ initial projections of dispatches
+  // whose intent belongs to that cycle) — represented cycles charge
+  // their projection once (no double-count vs the closed total),
+  // unrepresented cycles charge their closed total, and the two sum.
+  // Dispatches with no closed cycle (current-cycle work) charge via
+  // the global projection. Without the ledger door there is no cycle
+  // attribution for asserted facts, so the floor is their global max
+  // (max of the asserted projection and the closed totals).
   const projectionUsdMicro = admissionExposure?.cycleProjectionUsdMicro ?? 0;
-  const currentCycleCapUsdMicro = Math.max(projectionUsdMicro, closedSpendFloorUsdMicro);
+  let currentCycleCapUsdMicro: number;
+  if (admitClosed.ledgerPrefix !== undefined && admitClosed.providerListing !== undefined && admissionExposure !== null) {
+    const cycleOfDispatch = new Map<string, number>();
+    for (const intent of admitClosed.ledgerPrefix.intents) {
+      const o = intent as unknown as Record<string, unknown>;
+      const did = String(o.dispatchId ?? "");
+      const cyc = typeof o.cycle === "number" && Number.isSafeInteger(o.cycle) ? o.cycle : null;
+      if (did !== "" && cyc !== null && !cycleOfDispatch.has(did)) cycleOfDispatch.set(did, cyc);
+    }
+    const closedCycles = new Set(priorCycles.map((r) => num0(r.cycle)));
+    const projByCycle = new Map<number, number>();
+    let currentSeamProj = 0;
+    for (const p of admissionExposure.perDispatch) {
+      const cyc = cycleOfDispatch.get(p.dispatchId);
+      if (cyc === undefined || !closedCycles.has(cyc)) {
+        currentSeamProj += p.arm === "quarantined" || p.arm === "unknown" ? p.heldFloorUsdMicro : p.initialProjUsdMicro;
+      } else {
+        const charge = p.arm === "quarantined" || p.arm === "unknown" ? p.heldFloorUsdMicro : p.initialProjUsdMicro;
+        projByCycle.set(cyc, (projByCycle.get(cyc) ?? 0) + charge);
+      }
+    }
+    let perCycleFloor = admitClosed.cycleLevelUsdMicro + currentSeamProj;
+    for (const cyc of closedCycles) {
+      const closedTotal = priorCycles.filter((r) => num0(r.cycle) === cyc).reduce((a, r) => a + num0(r.spentUsd), 0);
+      perCycleFloor += Math.max(closedTotal, projByCycle.get(cyc) ?? 0);
+    }
+    currentCycleCapUsdMicro = perCycleFloor;
+  } else {
+    currentCycleCapUsdMicro = Math.max(projectionUsdMicro, closedSpendFloorUsdMicro);
+  }
   const admissionUnknownSpend =
     reqIn.admitted === false ||
     !admissionExposureUsable ||
@@ -743,9 +776,17 @@ function runConvergenceCycleInternal(
   // as unknownElapsed from elapsedDeriv, re-derived INCLUDING this
   // cycle's closed record below), never a fabricated 0-resolved.
   const admitBootId = typeof admitRecForElapsed?.bootId === "string" ? admitRecForElapsed.bootId : null;
+  const admitMonoAtClose = typeof admitRecForElapsed?.monoMsAtAdmit === "number" ? admitRecForElapsed.monoMsAtAdmit : null;
   const spanReadable = admitRecForElapsed !== null && typeof admitRecForElapsed.ts === "number" && closedTs >= admitRecForElapsed.ts;
   const elapsedThisCycleS = spanReadable ? Math.floor((closedTs - (admitRecForElapsed!.ts as number)) / 1000) : 0;
   const closeSample = depsIn.bootSample();
+  // (astra review) The seam's resolved-elapsed claim must also hold
+  // under the ACTUAL close sample: same-boot mono regression at
+  // close leaves elapsed unresolved (cleanliness already used the
+  // early sample; the seam must not upgrade it to resolved).
+  const closeMonoRegressed =
+    admitMonoAtClose !== null && admitBootId !== null && admitBootId !== UNPROVEN_BOOT_ID &&
+    closeSample.bootId === admitBootId && closeSample.monoMs < admitMonoAtClose;
   const closedRec = mintClosedRecord({
     ts: closedTs, episodeId: depsIn.episodeId, cycle: reqIn.cycle,
     admitted: admission.admitted,
@@ -771,7 +812,7 @@ function runConvergenceCycleInternal(
     // (audit-fix 3b) An unreadable span leaves elapsed unresolved —
     // never "resolved" on the admit id alone. A missing/unproven admit
     // boot id or an unproven close boot id likewise leaves it unresolved.
-    unknownElapsed: spanReadable && admitBootId !== null && admitBootId !== UNPROVEN_BOOT_ID &&
+    unknownElapsed: spanReadable && !closeMonoRegressed && admitBootId !== null && admitBootId !== UNPROVEN_BOOT_ID &&
       closeSample.bootId !== UNPROVEN_BOOT_ID && closeSample.bootId !== ""
       ? { state: "resolved", evidenceRefs: [admitRecordId] }
       : { state: "unresolved", evidenceRefs: [] },

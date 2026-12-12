@@ -216,6 +216,20 @@ export function evaluateCoverage(
       (proof.kind === "provider-listing" || proof.kind === "fence-window");
     if (!hasClosure) return fail("zero-call dispatch without closure attestation (vacuous coverage refused)");
     if (!proofOk) return fail("zero-call closure without complete proof (provider listing/fence window)");
+    // (astra review) The proof claim alone never suffices: the
+    // provider door must corroborate — complete AND empty. A null,
+    // incomplete, throwing, or nonempty listing refuses (a nonempty
+    // listing proves calls exist; it can never prove zero-call).
+    // Fence-window claims have no provider listing to corroborate
+    // against and keep the claim-only path.
+    if (proof?.kind === "provider-listing") {
+      if (provider === null) return fail("zero-call provider-listing proof without provider door (unprovable)");
+      let observed: { complete: boolean; requestIds: readonly string[] } | null;
+      try { observed = provider.querySession(sessionId); }
+      catch { return fail("provider session query threw (unprovable)"); }
+      if (observed === null || observed.complete !== true) return fail("provider session query incomplete (proves nothing)");
+      if (observed.requestIds.length > 0) return fail(`provider listing nonempty (${observed.requestIds.length} requests) contradicts zero-call proof`);
+    }
     return { covered: true, detail: "zero-call closure proven", logicalOps: [], winnerByLineage: {} };
   }
 

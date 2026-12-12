@@ -96,6 +96,16 @@ test("cov-zero: empty universe without closure => false; with closure+complete p
     zeroCallProof: { kind: "provider-listing", complete: true },
   });
   assert.equal(evaluateCoverage(closed, provider([])).covered, true);
+  // (astra review) The proof CLAIM alone never suffices: a null
+  // door, an incomplete query, or a NONEMPTY listing contradicts it.
+  assert.equal(evaluateCoverage(closed, null).covered, false, "provider-listing proof without a provider door is unprovable");
+  assert.equal(evaluateCoverage(closed, provider(["req-real"])).covered, false, "nonempty listing contradicts zero-call proof");
+  assert.equal(evaluateCoverage(closed, provider([], false)).covered, false, "incomplete query proves nothing");
+  const fence = facts({
+    zeroCallClosures: closed.zeroCallClosures,
+    zeroCallProof: { kind: "fence-window", complete: true },
+  });
+  assert.equal(evaluateCoverage(fence, null).covered, true, "fence-window claims keep the claim-only path (no listing to corroborate)");
   const incomplete = facts({
     zeroCallClosures: closed.zeroCallClosures,
     zeroCallProof: { kind: "provider-listing", complete: false },
