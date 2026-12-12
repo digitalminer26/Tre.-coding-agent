@@ -211,6 +211,29 @@ test("stepA-runner F2-residual: spawner-originated delivery digest disagreeing w
   );
 });
 
+test("stepA-runner F2-residual cycle-5: stale spec.env digest on RESUME does not false-refuse (stripped before check)", async (t) => {
+  const { root, session } = await fixture();
+  // Resume-aware spawner: clean on first spawn, stale delivery digest
+  // in spec.env on resume. Delivery is stripped on resume BEFORE the
+  // F2 cross-check, so the stale digest never reaches the worker and
+  // must not refuse the resume (cycle-5 finding on b599b83).
+  const staleOnResume: WorkerSpawner = {
+    kind: "test-stale-resume",
+    spawn: (_task, _id, opts) => opts?.resume
+      ? { command: "/bin/sleep", args: ["30"], env: { TRE_WORKER_PROMPT_PATH: "/x/p2.md", TRE_WORKER_PROMPT_DIGEST: "ef".repeat(32) } }
+      : { command: "/bin/sleep", args: ["30"] },
+  };
+  const runner = await AttemptRunner.open({ root, episodeId: "ep-p7", spawner: staleOnResume });
+  t.after(() => runner.close(true));
+  const digest = "cd".repeat(32);
+  const h1 = await runner.run(task(session, { promptDigest: digest }));
+  await runner.stop(h1);
+  const h2 = await runner.resume(task(session, { promptDigest: digest }), "t1-a1");
+  assert.equal(h2.attemptId, "t1-a1", "resume spawns despite the stale (stripped) spec.env digest");
+  assert.ok(typeof h2.pid === "number" && h2.pid > 0);
+  await runner.stop(h2);
+});
+
 test("treWorkerSpawner stepA: worker-prompt delivery makes ordinary spawns one-shot; resume never carries delivery", () => {
   const s = treWorkerSpawner("tre.");
   const delivered: AttemptTask = {

@@ -2247,37 +2247,40 @@ export class AttemptRunner {
       await this.appendRecord(resolveLike(intent, "failed", { spawnEvidence: true })).catch(() => { /* journal divergence surfaces below via records() */ });
       throw new RunnerError("spawn-failed", `spawner ${JSON.stringify(this.spawner.kind)} returned an invalid spawn spec: ${specError}`);
     }
-    // Pressure F2 residual: a spawner-originated delivery digest in
-    // spec.env must agree with the intent-bound promptDigest (when
-    // present) — otherwise the journal attests one prompt while the
-    // CLI runs another. Checked AFTER spec validation, BEFORE fork.
-    const specDeliveryDigest = spec.env?.["TRE_WORKER_PROMPT_DIGEST"];
-    if (task.promptDigest !== undefined && specDeliveryDigest !== undefined && specDeliveryDigest !== task.promptDigest) {
-      await this.appendRecord(resolveLike(intent, "failed", { spawnEvidence: true })).catch(() => { /* journal divergence surfaces below via records() */ });
-      throw new RunnerError("spawn-failed", `spawner ${JSON.stringify(this.spawner.kind)} returned a TRE_WORKER_PROMPT_DIGEST disagreeing with the intent promptDigest — spawn refused fail-closed`);
-    }
     const detached = spec.detached ?? true;
     // F3 (audit): closure recheck immediately before the process is
     // created (forced close may have landed during the awaits above).
     this.assertOpen();
+    // Step A (review8 minor 2): on resume the worker-prompt delivery
+    // keys are stripped from the TASK env too — the spawner's strip
+    // alone was defeated by this merge ({...spec.env, ...task.env}
+    // re-applied them, handing the CLI --resume + delivery, which it
+    // refuses). Delivery binds once at first spawn, nowhere else.
+    const taskEnv: Record<string, string> = { ...(task.env ?? {}) };
+    const specEnv: Record<string, string> = { ...(spec.env ?? {}) };
+    if (resume) {
+      // Pressure MINOR-1: strip from BOTH sources — spec.env keys
+      // survived the taskEnv-only strip because this merge re-applies
+      // task.env last and spec.env keys are never deleted by absence.
+      delete taskEnv["TRE_WORKER_PROMPT_PATH"];
+      delete taskEnv["TRE_WORKER_PROMPT_DIGEST"];
+      delete specEnv["TRE_WORKER_PROMPT_PATH"];
+      delete specEnv["TRE_WORKER_PROMPT_DIGEST"];
+    }
+    // Pressure F2 residual (cycle-5 ordering fix): the EFFECTIVE
+    // delivery digest (post-resume-strip, task wins the merge) must
+    // agree with the intent-bound promptDigest — otherwise the
+    // journal attests one prompt while the CLI runs another. On
+    // resume the effective digest is stripped (undefined), so a
+    // stale spawner digest cannot false-refuse a resume that never
+    // sees it. Checked AFTER spec validation + strip, BEFORE fork.
+    const effectiveDeliveryDigest = taskEnv["TRE_WORKER_PROMPT_DIGEST"] ?? specEnv["TRE_WORKER_PROMPT_DIGEST"];
+    if (task.promptDigest !== undefined && effectiveDeliveryDigest !== undefined && effectiveDeliveryDigest !== task.promptDigest) {
+      await this.appendRecord(resolveLike(intent, "failed", { spawnEvidence: true })).catch(() => { /* journal divergence surfaces below via records() */ });
+      throw new RunnerError("spawn-failed", `spawner ${JSON.stringify(this.spawner.kind)} returned a TRE_WORKER_PROMPT_DIGEST disagreeing with the intent promptDigest — spawn refused fail-closed`);
+    }
     let child: ReturnType<typeof nodeSpawn>;
     try {
-      // Step A (review8 minor 2): on resume the worker-prompt delivery
-      // keys are stripped from the TASK env too — the spawner's strip
-      // alone was defeated by this merge ({...spec.env, ...task.env}
-      // re-applied them, handing the CLI --resume + delivery, which it
-      // refuses). Delivery binds once at first spawn, nowhere else.
-      const taskEnv: Record<string, string> = { ...(task.env ?? {}) };
-      const specEnv: Record<string, string> = { ...(spec.env ?? {}) };
-      if (resume) {
-        // Pressure MINOR-1: strip from BOTH sources — spec.env keys
-        // survived the taskEnv-only strip because this merge re-applies
-        // task.env last and spec.env keys are never deleted by absence.
-        delete taskEnv["TRE_WORKER_PROMPT_PATH"];
-        delete taskEnv["TRE_WORKER_PROMPT_DIGEST"];
-        delete specEnv["TRE_WORKER_PROMPT_PATH"];
-        delete specEnv["TRE_WORKER_PROMPT_DIGEST"];
-      }
       child = nodeSpawn(spec.command, spec.args, {
         cwd: spec.cwd,
         // Task-bound delivery must reach every spawner implementation,

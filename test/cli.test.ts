@@ -1094,6 +1094,26 @@ test("stepA-worker-delivery: worker prompt env binds the exact prompt-file bytes
     });
     assert.equal(tuiRun, 2);
     assert.match(S10.err(), /worker prompt delivery with the TUI refused/);
+    // Pressure F3 residual (cycle-5 pin): ui=auto on a TTY resolves to
+    // the TUI later, so delivery refuses there too — not just the
+    // explicit `tui` form. Stub isTTY for this arm only.
+    process.env["TRE_WORKER_PROMPT_PATH"] = promptPath;
+    process.env["TRE_WORKER_PROMPT_DIGEST"] = digest;
+    const priorIsTTY = process.stdin.isTTY;
+    try {
+      (process.stdin as { isTTY?: boolean }).isTTY = true;
+      const S11 = mkSinks();
+      const autoTuiRun = await main(["run", "--tools", "none", "--models", models, "--session", join(dir, "autotui.jsonl"), "--model", "fake-model"], {
+        streamFn: fakeStream([{ type: "text", text: "must not run" }]),
+        sinks: S11.sinks,
+        workerDir: join(dir, "workers11"),
+      });
+      assert.equal(autoTuiRun, 2);
+      assert.match(S11.err(), /worker prompt delivery with the TUI refused/);
+    } finally {
+      if (priorIsTTY === undefined) delete (process.stdin as { isTTY?: boolean }).isTTY;
+      else (process.stdin as { isTTY?: boolean }).isTTY = priorIsTTY;
+    }
   } finally {
     for (const k of keys) {
       const v = prior.get(k);
