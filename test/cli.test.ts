@@ -928,6 +928,107 @@ test("main one-shot: auditor env delivery binds the exact snapshot as prompt; mi
   }
 });
 
+test("stepA-worker-delivery: worker prompt env binds the exact prompt-file bytes as the one-shot prompt; tamper/resume refuse", async (t) => {
+  // Step A: ordinary managed workers receive their task prompt via
+  // TRE_WORKER_PROMPT_PATH + TRE_WORKER_PROMPT_DIGEST (the host
+  // resolves graph promptRef the same way auditors get snapshots).
+  // The CLI must use exactly those bytes as the turn prompt — this
+  // is what was missing (REPL spawn with an empty session).
+  const { dir, models } = await workspace(t);
+  const session = join(dir, "worker.jsonl");
+  const promptText = "worker task: prune audit files\n";
+  const { createHash } = await import("node:crypto");
+  const digest = createHash("sha256").update(promptText, "utf8").digest("hex");
+  const promptPath = join(dir, "prompts-t1.md");
+  await writeFile(promptPath, promptText, "utf8");
+  const keys = ["TRE_WORKER_PROMPT_PATH", "TRE_WORKER_PROMPT_DIGEST"] as const;
+  const prior = new Map(keys.map((k) => [k, process.env[k]]));
+  try {
+    process.env["TRE_WORKER_PROMPT_PATH"] = promptPath;
+    process.env["TRE_WORKER_PROMPT_DIGEST"] = digest;
+    const S = mkSinks();
+    const code = await main(["run", "--tools", "none", "--models", models, "--session", session, "--model", "fake-model"], {
+      streamFn: fakeStream([{ type: "text", text: "done" }]),
+      sinks: S.sinks,
+      workerDir: join(dir, "workers"),
+    });
+    assert.equal(code, 0, S.err());
+    const replayed = await replaySession(session);
+    assert.equal(replayed.context[0]?.role, "user");
+    if (replayed.context[0]?.role === "user") assert.equal(replayed.context[0].content, promptText);
+
+    // Tampered bytes no longer bind to the declared digest: fail closed.
+    await writeFile(promptPath, "tampered\n", "utf8");
+    const S2 = mkSinks();
+    let streamed2 = false;
+    const bad = await main(["run", "--tools", "none", "--models", models, "--session", join(dir, "bad.jsonl"), "--model", "fake-model"], {
+      streamFn: (model, ctx, opts) => { streamed2 = true; return fakeStream([{ type: "text", text: "must not run" }])(model, ctx, opts); },
+      sinks: S2.sinks,
+      workerDir: join(dir, "workers2"),
+    });
+    assert.equal(bad, 2);
+    assert.match(S2.err(), /worker prompt delivery/);
+    assert.equal(S2.out(), "", "mismatched worker delivery must not reach the model");
+    assert.equal(streamed2, false, "no provider call on worker-prompt mismatch");
+
+    // Resume with delivery env refuses: the prompt binds once, at
+    // first spawn; a resumed session replays its transcript.
+    await writeFile(promptPath, promptText, "utf8");
+    const S3 = mkSinks();
+    const badResume = await main(["run", "--tools", "none", "--models", models, "--resume", session, "--model", "fake-model"], {
+      streamFn: fakeStream([{ type: "text", text: "must not run" }]),
+      sinks: S3.sinks,
+      workerDir: join(dir, "workers3"),
+    });
+    assert.equal(badResume, 2);
+    assert.match(S3.err(), /worker prompt delivery.*resume|resume.*worker prompt delivery/);
+    // Partial env (path only) refuses: incomplete delivery.
+    delete process.env["TRE_WORKER_PROMPT_DIGEST"];
+    const S4 = mkSinks();
+    const partial = await main(["run", "--tools", "none", "--models", models, "--session", join(dir, "partial.jsonl"), "--model", "fake-model"], {
+      streamFn: fakeStream([{ type: "text", text: "must not run" }]),
+      sinks: S4.sinks,
+      workerDir: join(dir, "workers4"),
+    });
+    assert.equal(partial, 2);
+    assert.match(S4.err(), /worker prompt delivery/);
+    process.env["TRE_WORKER_PROMPT_DIGEST"] = digest;
+    // Both contracts present refuses (ambiguous delivery authority):
+    // a COMPLETE auditor env, so the refusal is the both-check itself,
+    // not the auditor-incomplete arm that runs first.
+    const audSnapshot = "auditor-snapshot\n";
+    const audDigest = `sha256:${createHash("sha256").update(audSnapshot, "utf8").digest("hex")}`;
+    const audSnapPath = join(dir, "both.snapshot");
+    await writeFile(audSnapPath, audSnapshot, "utf8");
+    await writeFile(join(dir, "both.meta.json"), JSON.stringify({
+      assignmentId: "A1", endpoint: "http://fake.invalid/v1", model: "fake-model", targetDigest: audDigest, snapshotPath: audSnapPath,
+    }), "utf8");
+    process.env["TRE_AUDITOR_SNAPSHOT_PATH"] = audSnapPath;
+    process.env["TRE_AUDITOR_META_PATH"] = join(dir, "both.meta.json");
+    process.env["TRE_AUDITOR_TARGET_DIGEST"] = audDigest;
+    process.env["TRE_AUDITOR_ENDPOINT"] = "http://fake.invalid/v1";
+    process.env["TRE_AUDITOR_ASSIGNMENT_ID"] = "A1";
+    const S5 = mkSinks();
+    const both = await main(["run", "--tools", "none", "--models", models, "--session", join(dir, "both.jsonl"), "--model", "fake-model"], {
+      streamFn: fakeStream([{ type: "text", text: "must not run" }]),
+      sinks: S5.sinks,
+      workerDir: join(dir, "workers5"),
+    });
+    assert.equal(both, 2);
+    assert.match(S5.err(), /worker prompt delivery conflicts with auditor/);
+    delete process.env["TRE_AUDITOR_SNAPSHOT_PATH"];
+    delete process.env["TRE_AUDITOR_META_PATH"];
+    delete process.env["TRE_AUDITOR_TARGET_DIGEST"];
+    delete process.env["TRE_AUDITOR_ENDPOINT"];
+    delete process.env["TRE_AUDITOR_ASSIGNMENT_ID"];
+  } finally {
+    for (const k of keys) {
+      const v = prior.get(k);
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  }
+});
+
 test("main one-shot: auditor assignment endpoint != resolved model endpoint refuses (R4 provenance)", async (t) => {
   const { dir, models } = await workspace(t);
   const snapshot = "snapshot-bytes-for-audit\n";

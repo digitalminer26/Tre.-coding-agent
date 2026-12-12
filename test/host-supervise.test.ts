@@ -32,7 +32,7 @@ import { createEpisodeLayout, type EpisodeGraph } from "../src/episode/journal.j
 // sweeps them ALL. Reverting the t.after teardown fails that test with the
 // orphaned count (teardown necessity pin — the c5f fix had none).
 const LEAK_SENTINELS: string[] = [];
-import { runHostEpisode, runShell, collectAcceptanceEvidence, observeIdentity, runObservedGit, fileDigest, filterNeutralizeArgs } from "../src/host/supervise.js";
+import { runHostEpisode, runShell, collectAcceptanceEvidence, observeIdentity, runObservedGit, fileDigest, filterNeutralizeArgs, workerPromptDeliveryEnv } from "../src/host/supervise.js";
 import { sameArtifact } from "../src/acceptance/evaluator.js";
 import { makeTelegramDeliver } from "../src/telegram/escalation.js";
 
@@ -1455,4 +1455,25 @@ test("M2 acceptance: freshEpisode teardown necessity — no sentinel survives (m
   const orphans = LEAK_SENTINELS.filter((s) => existsSync(s));
   assert.equal(orphans.length, 0, `leaked episode roots: ${JSON.stringify(orphans.slice(0, 5))}`);
   assert.ok(LEAK_SENTINELS.length >= 16, `expected ≥16 freshEpisode roots swept (got ${LEAK_SENTINELS.length})`);
+});
+
+test("stepA-host: workerPromptDeliveryEnv resolves promptRef under the episode dir; missing/oversize refuse loudly", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "tre-stepa-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFile: wf, mkdir: mk } = await import("node:fs/promises");
+  await mk(join(root, "prompts"), { recursive: true });
+  const text = "worker task bytes\n";
+  await wf(join(root, "prompts", "t1.md"), text, "utf8");
+  const env = workerPromptDeliveryEnv(root, { promptRef: "prompts/t1.md" });
+  assert.ok(env !== null);
+  assert.equal(env["TRE_WORKER_PROMPT_PATH"], join(root, "prompts", "t1.md"));
+  assert.equal(env["TRE_WORKER_PROMPT_DIGEST"], createHash("sha256").update(text, "utf8").digest("hex"));
+  // No promptRef -> null (legacy REPL spawn unchanged).
+  assert.equal(workerPromptDeliveryEnv(root, {}), null);
+  assert.equal(workerPromptDeliveryEnv(root, { promptRef: "" }), null);
+  // Declared but unreadable -> THROWS (never a silent empty spawn).
+  assert.throws(() => workerPromptDeliveryEnv(root, { promptRef: "prompts/missing.md" }), /worker prompt delivery unreadable/);
+  // Oversize (>1 MiB intake ceiling) -> THROWS via promptDigestOf.
+  await wf(join(root, "prompts", "big.md"), "x".repeat(1024 * 1024 + 1), "utf8");
+  assert.throws(() => workerPromptDeliveryEnv(root, { promptRef: "prompts/big.md" }), /1 MiB/);
 });

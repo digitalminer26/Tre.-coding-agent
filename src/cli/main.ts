@@ -381,7 +381,10 @@ export function parseArgs(argv: string[]): ParsedArgs {
     process.env["TRE_AUDITOR_SNAPSHOT_PATH"] !== undefined ||
     process.env["TRE_AUDITOR_META_PATH"] !== undefined ||
     process.env["TRE_AUDITOR_TARGET_DIGEST"] !== undefined;
-  if (opts.oneShot && opts.prompt === undefined && !auditorDeliveryPresent) {
+  const workerDeliveryPresent =
+    process.env["TRE_WORKER_PROMPT_PATH"] !== undefined ||
+    process.env["TRE_WORKER_PROMPT_DIGEST"] !== undefined;
+  if (opts.oneShot && opts.prompt === undefined && !auditorDeliveryPresent && !workerDeliveryPresent) {
     opts.errors.push("`run` needs a prompt: tre. run \"your prompt\"");
   }
   if (plainFlag) {
@@ -1676,6 +1679,54 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
     }
     args.prompt = snapshotBytes.toString("utf8");
     auditorMetaForEndpoint = typeof m?.endpoint === "string" ? m.endpoint : null;
+  }
+
+  // Step A worker delivery contract: an ordinary managed worker spawn
+  // carries its task prompt file + digest in the environment (the host
+  // resolves graph promptRef under the episode dir). The CLI validates
+  // the digest and uses exactly those bytes as the one-shot prompt —
+  // without this, managed workers spawned empty REPL sessions and
+  // waited for interactive input that never arrives. Delivery binds
+  // ONCE at first spawn: --resume with delivery env refuses (the
+  // transcript is the resume authority). Auditor delivery above takes
+  // precedence when both are present is impossible by construction
+  // (the host sets exactly one contract per spawn) — both present
+  // refuses rather than guessing.
+  const workerPromptPath = process.env["TRE_WORKER_PROMPT_PATH"];
+  const workerPromptDigest = process.env["TRE_WORKER_PROMPT_DIGEST"];
+  const workerEnvPresent = workerPromptPath !== undefined || workerPromptDigest !== undefined;
+  if (auditorEnvPresent && workerEnvPresent) {
+    sinks.err.write("error: worker prompt delivery conflicts with auditor delivery (both env contracts present)\n");
+    return 2;
+  }
+  if (workerEnvPresent) {
+    if (!args.oneShot || args.prompt !== undefined ||
+        workerPromptPath === undefined || workerPromptDigest === undefined ||
+        !/^[0-9a-f]{64}$/.test(workerPromptDigest)) {
+      sinks.err.write("error: worker prompt delivery environment is incomplete or conflicts with CLI prompt\n");
+      return 2;
+    }
+    if (args.resumePath !== undefined) {
+      sinks.err.write("error: worker prompt delivery with --resume refused — the prompt binds once at first spawn; resume replays the transcript\n");
+      return 2;
+    }
+    let promptBytes: Buffer;
+    try {
+      promptBytes = readFileSync(workerPromptPath);
+    } catch (err) {
+      sinks.err.write(`error: worker prompt delivery unreadable: ${String(err)}\n`);
+      return 2;
+    }
+    // Digest over the DECODED text (host mints via promptDigestOf over
+    // utf8 text): non-UTF8 bytes can never verify — fail-closed rather
+    // than lossy-decode prompt substitution (review8 minor 1).
+    const promptText = promptBytes.toString("utf8");
+    const digest = createHash("sha256").update(promptText, "utf8").digest("hex");
+    if (digest !== workerPromptDigest) {
+      sinks.err.write("error: worker prompt delivery does not bind to its digest\n");
+      return 2;
+    }
+    args.prompt = promptText;
   }
 
   // D15: one-shot auth subcommands run BEFORE any model loading — they do

@@ -3858,6 +3858,30 @@ export function hostPromptDigest(epPath: string, task: { promptRef?: string }): 
   }
 }
 
+/** Step A worker-prompt delivery env for an ordinary (non-auditor)
+ *  spawn: resolves the graph task's promptRef under the episode dir
+ *  and returns the delivery env the spawner passes through (and the
+ *  CLI validates against the file bytes). Null when the task carries
+ *  no promptRef (legacy REPL spawn, unchanged). A promptRef that is
+ *  present but unreadable/oversize THROWS — a graph declaring a
+ *  prompt that cannot be delivered must fail loudly at spawn, never
+ *  silently spawn an empty REPL worker (the pre-step-A defect). */
+export function workerPromptDeliveryEnv(
+  epPath: string,
+  task: { promptRef?: string },
+): Readonly<Record<string, string>> | null {
+  if (task.promptRef === undefined || task.promptRef === "") return null;
+  const promptPath = join(epPath, task.promptRef);
+  let text: string;
+  try {
+    text = readFileSync(promptPath, "utf8");
+  } catch (e) {
+    throw new Error(`worker prompt delivery unreadable: promptRef ${JSON.stringify(task.promptRef)} (${e instanceof Error ? e.message : String(e)})`);
+  }
+  const digest = promptDigestOf(text); // >1 MiB throws (intake ceiling)
+  return { TRE_WORKER_PROMPT_PATH: promptPath, TRE_WORKER_PROMPT_DIGEST: digest };
+}
+
 export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpisodeResult> {
   const log = opts.log ?? ((line: string) => { process.stderr.write(`supervisor-host: ${line}\n`); });
   const episodeId = opts.graph?.episodeId ?? "unknown";
@@ -3948,15 +3972,19 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
     ...(pinGateLocked !== null ? { pinFreshnessGateLocked: pinGateLocked } : pinGate !== null ? { pinFreshnessGate: pinGate } : {}),
     ...(opts.workerCommand !== undefined ? { spawner: { kind: `tre:${opts.workerCommand}`, spawn: (t: AttemptTask, attemptId: string, o?: { resume?: boolean }) => {
       const isAuditor = t.env?.["TRE_AUDITOR_SNAPSHOT_PATH"] !== undefined;
+      const hasWorkerDelivery = t.env?.["TRE_WORKER_PROMPT_PATH"] !== undefined && t.env?.["TRE_WORKER_PROMPT_DIGEST"] !== undefined;
+      const oneShot = isAuditor || (hasWorkerDelivery && !o?.resume);
       const args: string[] = [];
-      if (isAuditor) args.push("run");
+      if (oneShot) args.push("run");
       args.push(o?.resume ? "--resume" : "--session", t.session);
-      if (isAuditor && t.model !== undefined && t.model !== "") args.push("--model", t.model);
+      if (oneShot && t.model !== undefined && t.model !== "") args.push("--model", t.model);
+      const env: Record<string, string> = { ...(t.env ?? {}) };
+      if (o?.resume) { delete env["TRE_WORKER_PROMPT_PATH"]; delete env["TRE_WORKER_PROMPT_DIGEST"]; }
       return {
         command: opts.workerCommand ?? "tre.",
         args,
         cwd: t.worktreePath ?? opts.worktreePath,
-        env: { ...process.env, ...(t.env ?? {}), TRE_ATTEMPT_ID: attemptId, TRE_EPISODE_ID: t.episodeId, TRE_TASK_ID: t.taskId },
+        env: { ...process.env, ...env, TRE_ATTEMPT_ID: attemptId, TRE_EPISODE_ID: t.episodeId, TRE_TASK_ID: t.taskId },
       };
     } } } : {}),
   });
@@ -4075,7 +4103,14 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
     t.taskId === undefined || t.taskId === opts.taskId ? sessionPath : join(epPath, "sessions", `${t.taskId}.jsonl`);
 
   const runnerPort: RunnerPort = {
-    run: async (t) => runner.run({ episodeId: graph.episodeId, taskId: t.taskId, session: t.session || sessionFor(t), ...(t.attemptId ? { attemptId: t.attemptId } : {}), ...(t.model ? { model: t.model } : {}), ...((t.worktreePath ?? opts.worktreePath) ? { worktreePath: t.worktreePath ?? opts.worktreePath } : {}) }),
+    // Step A: fresh ordinary spawns carry the graph promptRef delivery
+    // env (resolved under the episode dir); resume never re-delivers.
+    run: async (t) => {
+      let delivery: Readonly<Record<string, string>> | null = null;
+      try { delivery = workerPromptDeliveryEnv(epPath, (graph.tasks.find((x) => x.id === t.taskId) ?? task) as { promptRef?: string }); }
+      catch (e) { log(`worker prompt delivery unavailable (${e instanceof Error ? e.message : String(e)}) — spawning without task prompt`); }
+      return runner.run({ episodeId: graph.episodeId, taskId: t.taskId, session: t.session || sessionFor(t), ...(t.attemptId ? { attemptId: t.attemptId } : {}), ...(t.model ? { model: t.model } : {}), ...((t.worktreePath ?? opts.worktreePath) ? { worktreePath: t.worktreePath ?? opts.worktreePath } : {}), ...(delivery ? { env: { ...(t.env ?? {}), ...delivery } } : {}) });
+    },
     reconcile: async (t) => runner.reconcile({ episodeId: graph.episodeId, taskId: (t as { taskId: string }).taskId, session: (t as { session?: string }).session ?? sessionFor(t as { taskId?: string }) }),
     resume: async (t, attemptId) => runner.resume({ episodeId: graph.episodeId, taskId: (t as { taskId: string }).taskId, session: (t as { session?: string }).session ?? sessionFor(t as { taskId?: string }) }, attemptId),
     stop: async (h) => runner.stop({ session: h.session, ...(h.attemptId !== undefined ? { attemptId: h.attemptId } : {}) }),
@@ -5218,13 +5253,17 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
     const runner = await AttemptRunner.open({ root, episodeId: graph.episodeId, ...(pinGateLocked !== null ? { pinFreshnessGateLocked: pinGateLocked } : pinGate !== null ? { pinFreshnessGate: pinGate } : {}),
       ...(opts.workerCommand ? { spawner: { kind: `tre:${opts.workerCommand}`, spawn: (t: AttemptTask, attemptId: string, o?: { resume?: boolean }) => {
         const isAuditor = t.env?.["TRE_AUDITOR_SNAPSHOT_PATH"] !== undefined;
+        const hasWorkerDelivery = t.env?.["TRE_WORKER_PROMPT_PATH"] !== undefined && t.env?.["TRE_WORKER_PROMPT_DIGEST"] !== undefined;
+        const oneShot = isAuditor || (hasWorkerDelivery && !o?.resume);
         const args: string[] = [];
-        if (isAuditor) args.push("run");
+        if (oneShot) args.push("run");
         args.push(o?.resume ? "--resume" : "--session", t.session);
-        if (isAuditor && t.model !== undefined && t.model !== "") args.push("--model", t.model);
+        if (oneShot && t.model !== undefined && t.model !== "") args.push("--model", t.model);
+        const env: Record<string, string> = { ...(t.env ?? {}) };
+        if (o?.resume) { delete env["TRE_WORKER_PROMPT_PATH"]; delete env["TRE_WORKER_PROMPT_DIGEST"]; }
         return {
           command: opts.workerCommand!, args, cwd: t.worktreePath,
-          env: { ...process.env, ...(t.env ?? {}), TRE_ATTEMPT_ID: attemptId, TRE_EPISODE_ID: t.episodeId, TRE_TASK_ID: t.taskId },
+          env: { ...process.env, ...env, TRE_ATTEMPT_ID: attemptId, TRE_EPISODE_ID: t.episodeId, TRE_TASK_ID: t.taskId },
         };
       } } } : {}),
     });
@@ -5331,7 +5370,15 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
           };
           let model = t.model;
           const runnerPort: RunnerPort = {
-            run: (task) => runner.run({ ...task, episodeId: graph.episodeId, session, worktreePath: treeFor(t.id) }),
+            // Step A: fresh spawns carry promptRef delivery env
+            // (graph task `t` is in scope here); resume strips it.
+            run: (task) => {
+              let delivery: Readonly<Record<string, string>> | null = null;
+              try { delivery = workerPromptDeliveryEnv(epPath, t as { promptRef?: string }); }
+              catch (e) { log(`${t.id}: worker prompt delivery unavailable (${e instanceof Error ? e.message : String(e)}) — spawning without task prompt`); }
+              const env = { ...((task as { env?: Record<string, string> }).env ?? {}), ...(delivery ?? {}) };
+              return runner.run({ ...task, episodeId: graph.episodeId, session, worktreePath: treeFor(t.id), ...(Object.keys(env).length > 0 ? { env } : {}) });
+            },
             reconcile: () => runner.reconcile({ episodeId: graph.episodeId, taskId: t.id, session, worktreePath: treeFor(t.id) }),
             resume: async (task, attemptId) => {
               const target = (task as { model?: string }).model ?? model;

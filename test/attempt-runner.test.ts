@@ -176,6 +176,35 @@ test("treWorkerSpawner: CLI-compatible argv (F8) — XOR --session/--resume, no 
   assert.ok(!r.args.includes("--session"), "--resume and --session are mutually exclusive per the CLI (F8)");
 });
 
+test("treWorkerSpawner stepA: worker-prompt delivery makes ordinary spawns one-shot; resume never carries delivery", () => {
+  const s = treWorkerSpawner("tre.");
+  const delivered: AttemptTask = {
+    episodeId: "e", taskId: "t1", session: "/x/y/s1.jsonl", model: "m1",
+    env: { TRE_WORKER_PROMPT_PATH: "/x/prompts/t1.md", TRE_WORKER_PROMPT_DIGEST: "ab".repeat(32) },
+  };
+  const fresh = s.spawn(delivered, "t1-a1");
+  assert.deepEqual(fresh.args, ["run", "--session", "/x/y/s1.jsonl", "--model", "m1"],
+    "delivered ordinary worker spawns one-shot like an auditor (step A)");
+  const resumed = s.spawn(delivered, "t1-a2", { resume: true });
+  assert.deepEqual(resumed.args, ["--resume", "/x/y/s1.jsonl"],
+    "resume never re-delivers the prompt (binds once at first spawn)");
+  assert.equal(resumed.env?.TRE_WORKER_PROMPT_PATH, undefined, "resume env strips prompt delivery");
+  assert.equal(resumed.env?.TRE_WORKER_PROMPT_DIGEST, undefined, "resume env strips prompt digest");
+  // No delivery: legacy REPL/session mode unchanged.
+  const plain = s.spawn({ episodeId: "e", taskId: "t1", session: "/x/y/s2.jsonl", model: "m1" }, "t1-a1");
+  assert.deepEqual(plain.args, ["--session", "/x/y/s2.jsonl"], "undelivered spawn stays REPL/session mode");
+  // Auditor shapes byte-identical to pre-step-A (review8): fresh and
+  // resume both keep run+--model; auditor env is never stripped.
+  const aud: AttemptTask = {
+    episodeId: "e", taskId: "auditor-A1", session: "/x/y/a.jsonl", model: "m1",
+    env: { TRE_AUDITOR_SNAPSHOT_PATH: "/x/a.snapshot" },
+  };
+  assert.deepEqual(s.spawn(aud, "auditor-A1-a1").args, ["run", "--session", "/x/y/a.jsonl", "--model", "m1"]);
+  const audR = s.spawn(aud, "auditor-A1-a2", { resume: true });
+  assert.deepEqual(audR.args, ["run", "--resume", "/x/y/a.jsonl", "--model", "m1"], "auditor resume shape unchanged (pre-step-A)");
+  assert.equal(audR.env?.TRE_AUDITOR_SNAPSHOT_PATH, "/x/a.snapshot", "auditor env never stripped");
+});
+
 // ────────────────────────────── happy paths ─────────────────────────────────
 
 test("run(): intent durable before spawn, resolve 'ok' after, S6 hint written; stop() gives exit evidence", async (t) => {

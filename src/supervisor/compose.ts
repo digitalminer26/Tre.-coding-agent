@@ -98,7 +98,7 @@ export interface AttemptHandleLike {
 }
 
 export interface RunnerPort {
-  run(task: { episodeId: string; taskId: string; session: string; attemptId?: string; model?: string; worktreePath?: string }): Promise<AttemptHandleLike>;
+  run(task: { episodeId: string; taskId: string; session: string; attemptId?: string; model?: string; worktreePath?: string; env?: Readonly<Record<string, string>> }): Promise<AttemptHandleLike>;
   /** P7 reconcile — passed through to the executor untouched. */
   reconcile?(task: object): Promise<{ decision?: { action?: string } } & object>;
   resume?(task: object, attemptId: string): Promise<AttemptHandleLike>;

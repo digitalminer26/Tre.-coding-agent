@@ -297,20 +297,36 @@ export function treWorkerSpawner(command = "tre.", baseArgs: string[] = []): Wor
     spawn(task, attemptId, opts) {
       const args = [...baseArgs];
       const isAuditor = task.env?.["TRE_AUDITOR_SNAPSHOT_PATH"] !== undefined;
-      // Auditor delivery is a one-shot contract: `run` supplies the
-      // snapshot-built prompt mode; --model binds the assignment model.
-      // Ordinary managed workers retain REPL/session mode.
-      if (isAuditor) args.push("run");
+      // Step A: ordinary-worker prompt delivery is the same one-shot
+      // contract as auditor snapshot delivery — the CLI validates the
+      // delivered bytes against their digest and runs exactly them
+      // as the prompt. Delivery binds once at first spawn.
+      const hasWorkerDelivery =
+        task.env?.["TRE_WORKER_PROMPT_PATH"] !== undefined &&
+        task.env?.["TRE_WORKER_PROMPT_DIGEST"] !== undefined;
+      // Worker delivery is a FIRST-spawn contract (resume replays the
+      // transcript in REPL mode, delivery stripped below); auditor
+      // delivery keeps its pre-step-A shape on every spawn.
+      const oneShot = isAuditor || (hasWorkerDelivery && !opts?.resume);
+      if (oneShot) args.push("run");
       // XOR: exactly one of --resume / --session, and never --attempt-id.
       args.push(opts?.resume ? "--resume" : "--session", task.session);
-      if (isAuditor && task.model !== undefined && task.model !== "") {
+      if (oneShot && task.model !== undefined && task.model !== "") {
         args.push("--model", task.model);
+      }
+      const env: Record<string, string> = { ...(task.env ?? {}) };
+      if (opts?.resume) {
+        // Resume replays the transcript; the prompt bound at first
+        // spawn. Strip delivery so the CLI's resume shape stays pure
+        // (it refuses delivery+resume fail-closed regardless).
+        delete env["TRE_WORKER_PROMPT_PATH"];
+        delete env["TRE_WORKER_PROMPT_DIGEST"];
       }
       return {
         command,
         args,
         cwd: task.worktreePath,
-        env: { ...process.env, ...(task.env ?? {}), TRE_ATTEMPT_ID: attemptId, TRE_EPISODE_ID: task.episodeId, TRE_TASK_ID: task.taskId },
+        env: { ...process.env, ...env, TRE_ATTEMPT_ID: attemptId, TRE_EPISODE_ID: task.episodeId, TRE_TASK_ID: task.taskId },
       };
     },
   };
@@ -2229,11 +2245,21 @@ export class AttemptRunner {
     this.assertOpen();
     let child: ReturnType<typeof nodeSpawn>;
     try {
+      // Step A (review8 minor 2): on resume the worker-prompt delivery
+      // keys are stripped from the TASK env too — the spawner's strip
+      // alone was defeated by this merge ({...spec.env, ...task.env}
+      // re-applied them, handing the CLI --resume + delivery, which it
+      // refuses). Delivery binds once at first spawn, nowhere else.
+      const taskEnv: Record<string, string> = { ...(task.env ?? {}) };
+      if (resume) {
+        delete taskEnv["TRE_WORKER_PROMPT_PATH"];
+        delete taskEnv["TRE_WORKER_PROMPT_DIGEST"];
+      }
       child = nodeSpawn(spec.command, spec.args, {
         cwd: spec.cwd,
         // Task-bound delivery must reach every spawner implementation,
         // including custom host spawners that construct their own spec.
-        env: { ...(spec.env ?? {}), ...(task.env ?? {}) },
+        env: { ...(spec.env ?? {}), ...taskEnv },
         detached,
         stdio: "ignore",
       });
