@@ -350,6 +350,153 @@ test("driver-prepare-complete: prepared cycle completes without self-denial (sta
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("driver-r1: dispatch intent emitted during collection reads unknown at completion (evidence refreshed, never stale-clean)", async () => {
+  const root = tmpRoot();
+  try {
+    mkdirSync(path.join(root, "src"), { recursive: true });
+    mkdirSync(path.join(root, "docs"), { recursive: true });
+    writeFileSync(path.join(root, "src/code.ts"), "code\n");
+    writeFileSync(path.join(root, "docs/11.md"), "contract\n");
+    chmodSync(path.join(root, "src/code.ts"), 0o600);
+    chmodSync(path.join(root, "docs/11.md"), 0o600);
+    const euid = typeof process.geteuid === "function" ? process.geteuid() : 501;
+    provisionAttestation(root, { attestedDedicatedEuid: euid, contractVersion: "v38" });
+    installDeploymentEntry(root, 0, { contractVersion: "v38", writerBuild: "test" });
+    const log = new S5Log<never>({ path: path.join(root, "findings.jsonl") });
+    log.append({ schema: "tre-supervisor/1", id: "anchor0", ts: 1, episodeId: "ep-drv", kind: "audit-finding", cycle: 0, severity: "minor", verdictBasis: "runtime-observed", route: "code-fix", surface: "code", claim: "c", claimDigest: "sha256:" + "0".repeat(64), findingRef: "f/x.md", scopeRefs: [], affectedNorm: null, repro: { kind: "probe", command: "x", preFixObserved: "y", postFixExpected: "z" }, evidenceRefs: ["s1"], cureActRef: null, correctionOf: null, origin: "auditor", producer: { endpoint: null, model: null, sessionId: null }, ownerActRef: null, originRef: null } as never);
+    const graph: EpisodeGraph = {
+      schema: "tre-graph/1", episodeId: "ep-drv", goal: "r1 refresh",
+      tasks: [{ id: "t1", persona: "worker", promptRef: "prompts/t1.md", dependsOn: [], model: "impl", acceptance: { criteria: [], requiredChecks: [], artifacts: [] } }],
+      policy: {
+        baseCommit: "abc123",
+        cycleBudget: { maxCycles: 5, maxConfirmingCycles: 3, maxWallclockS: 14400, maxUsd: 20, maxUsdScope: "audit+implement-only" },
+        convergence: POLICY,
+      },
+    } as unknown as EpisodeGraph;
+    const inputs: GraphCycleInputs = {
+      taskId: "t1", implementerModel: "impl", implementerFamily: "fam-impl",
+      targetPath: "src/code.ts",
+      assignments: [
+        { assignmentId: "A1", model: "m-openai", endpoint: "e", sessionIdRef: "s1" },
+        { assignmentId: "A2", model: "m-anth", endpoint: "e", sessionIdRef: "s2" },
+      ],
+    };
+    const framed = JSON.stringify({ claim: "x" }) + "\n";
+    let spawns = 0;
+    // The runner emits a durable dispatch DURING collection (its own
+    // call-ledger door): intent + intent-open + an UNSETTLED
+    // call-started (the worker is mid-call when collection returns).
+    // No transport is wired, so the new dispatch can never be
+    // coverage-proven: completion must read unknown spend for it,
+    // never the stale empty pre-collection view.
+    const fakeRunner = {
+      run: async (task: { session: string }) => {
+        spawns++;
+        if (spawns === 1) {
+          log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 2, episodeId: "ep-drv", kind: "dispatch-intent", cycle: 1, dispatchId: "d-r1", taskId: "t1", taskAttemptNumber: 1, sessionId: "sess-r1" } as never);
+          log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 3, episodeId: "ep-drv", kind: "intent-phase", cycle: 1, dispatchId: "d-r1", providerAccountId: "local-supervisor", callId: "call-r1", attemptNumber: 1, phase: "intent-open", outcome: null, idempotencyKey: null, requestDigest: "d-r1-digest", recoveryClass: null, evidenceRef: "spawn:r1", retryOfCallId: null } as never);
+          log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 4, episodeId: "ep-drv", kind: "intent-phase", cycle: 1, dispatchId: "d-r1", providerAccountId: "local-supervisor", callId: "call-r1", attemptNumber: 1, phase: "call-started", outcome: null, idempotencyKey: null, requestDigest: "d-r1-digest", recoveryClass: "initial", evidenceRef: "spawn:r1", retryOfCallId: null } as never);
+        }
+        const { writeFileSync: wf } = await import("node:fs");
+        wf(task.session, JSON.stringify({ type: "header", version: 1, id: "s", createdAt: 1 }) + "\n" +
+          JSON.stringify({ type: "message", id: "m1", message: { role: "assistant", content: [{ type: "text", text: framed }], model: "m-openai", provider: "p", stopReason: "stop", timestamp: 2 } }) + "\n");
+        return { attemptId: "att-1", exited: Promise.resolve({ code: 0, signal: null }) };
+      },
+      stop: async () => ({ stopped: true, groupStatus: "gone" }),
+    } as never;
+    const lines: string[] = [];
+    const last = await driveGraphConvergence({
+      log: log as never, episodeRoot: root, episodeId: "ep-drv", graph, inputs,
+      authority: "tty:x", grantedBy: "test", runner: fakeRunner,
+      sessionsDir: path.join(root, "sessions"),
+      readQueueEntries: async () => [],
+      channel: { pendingStatus: async () => ({ open: [], complete: true }) } as never,
+      logLine: (l) => { lines.push(l); },
+    });
+    assert.ok(last !== null, JSON.stringify(lines));
+    assert.ok(spawns >= 1, "auditors spawned through the prepared door");
+    const records = readFileSync(path.join(root, "findings.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
+    assert.ok(records.some((r) => r.kind === "dispatch-intent" && r.dispatchId === "d-r1"), "intent landed during collection");
+    // Refreshed completion reads the new intent as uncovered unknown
+    // spend: the seam is unresolved and the verdict is needs-owner —
+    // never a clean continue/converged on the stale empty view.
+    // (The closed record's unknownSpendUsd stays 0 here by design:
+    // an unknown arm's held floor is its OBSERVED spend, which is
+    // zero for an unsettled call — the seam/verdict carry the truth.)
+    const closed = records.filter((r) => r.kind === "cycle" && r.phase === "closed");
+    assert.ok(closed.length >= 1, "cycle closed");
+    assert.ok(records.some((r) => r.kind === "cycle-boundary"), `cycle completed to a boundary: result=${JSON.stringify(last)} verdicts=${JSON.stringify(records.filter((r) => r.kind === "convergence-verdict"))}`);
+    const verdicts = records.filter((r) => r.kind === "convergence-verdict");
+    assert.ok(verdicts.every((v) => v.verdict !== "converged"), "no converged verdict on stale evidence");
+    assert.equal(last!.status, "needs-owner",
+      `refreshed evidence must surface unknown spend at completion, lines=${JSON.stringify(lines)} result=${JSON.stringify(last)}`);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("driver-r7: closed-cycle spend floors admission when no ledger facts represent history (asserted door, no double-count when derived)", async () => {
+  const root = tmpRoot();
+  try {
+    mkdirSync(path.join(root, "src"), { recursive: true });
+    mkdirSync(path.join(root, "docs"), { recursive: true });
+    writeFileSync(path.join(root, "src/code.ts"), "code\n");
+    writeFileSync(path.join(root, "docs/11.md"), "contract\n");
+    chmodSync(path.join(root, "src/code.ts"), 0o600);
+    chmodSync(path.join(root, "docs/11.md"), 0o600);
+    const euid = typeof process.geteuid === "function" ? process.geteuid() : 501;
+    provisionAttestation(root, { attestedDedicatedEuid: euid, contractVersion: "v38" });
+    installDeploymentEntry(root, 0, { contractVersion: "v38", writerBuild: "test" });
+    const log = new S5Log<never>({ path: path.join(root, "findings.jsonl") });
+    log.append({ schema: "tre-supervisor/1", id: "anchor0", ts: 1, episodeId: "ep-drv", kind: "audit-finding", cycle: 0, severity: "minor", verdictBasis: "runtime-observed", route: "code-fix", surface: "code", claim: "c", claimDigest: "sha256:" + "0".repeat(64), findingRef: "f/x.md", scopeRefs: [], affectedNorm: null, repro: { kind: "probe", command: "x", preFixObserved: "y", postFixExpected: "z" }, evidenceRefs: ["s1"], cureActRef: null, correctionOf: null, origin: "auditor", producer: { endpoint: null, model: null, sessionId: null }, ownerActRef: null, originRef: null } as never);
+    // Closed prior cycle observed $0.60 with NO dispatch ledger behind
+    // it (asserted-inputs history). Cap is $1: spent floor $0.60 +
+    // estimate (mean prior = $0.60) = $1.20 > cap ⇒ next admission
+    // MUST deny. Pre-R7 the projection alone charged 0 and admitted.
+    // The pair carries a proven boot + readable span so deriveElapsed
+    // stays RESOLVED — only the spend floor can deny (sol review:
+    // a closed-without-admit fixture was vacuous, elapsed-denied).
+    log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 1, episodeId: "ep-drv", kind: "cycle", cycle: 0, phase: "admit", admitted: true, reason: "within-budget", estimateUsd: 0, spentUsd: 0, unknownSpendUsd: 0, monoMsAtAdmit: 100, bootId: "boot-A", elapsedS: 0, confirming: false } as never);
+    log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 2, episodeId: "ep-drv", kind: "cycle", cycle: 0, phase: "closed", admitted: true, reason: "within-budget", estimateUsd: 0, spentUsd: 600_000, unknownSpendUsd: 0, bootId: "boot-A", monoMsAtClose: 200, elapsedS: 0, confirming: false } as never);
+    // A boundary closes cycle 0 in the driver's restart selection
+    // (admit-without-boundary = open cycle to complete, which would
+    // spawn). streakAfter 0 + confirmingUsed 0 is the honest unclean
+    // claim the streak fold recomputes for a non-clean legacy round.
+    log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 3, episodeId: "ep-drv", kind: "cycle-boundary", cycle: 0, policyRevision: 1, policyDigest: "sha256:" + "0".repeat(64), streakAfter: 0, confirmingUsed: 0, admissionEvidenceIds: [], partitionSnapshotId: "p0", bootIdAtBoundary: "boot-A", bootIdAtClosed: "boot-A", monoMsAtBoundary: 300, finalizationTailMs: 0 } as never);
+    const graph: EpisodeGraph = {
+      schema: "tre-graph/1", episodeId: "ep-drv", goal: "r7 floor",
+      tasks: [{ id: "t1", persona: "worker", promptRef: "prompts/t1.md", dependsOn: [], model: "impl", acceptance: { criteria: [], requiredChecks: [], artifacts: [] } }],
+      policy: {
+        baseCommit: "abc123",
+        cycleBudget: { maxCycles: 5, maxConfirmingCycles: 3, maxWallclockS: 14400, maxUsd: 1, maxUsdScope: "audit+implement-only" },
+        convergence: POLICY,
+      },
+    } as unknown as EpisodeGraph;
+    const inputs: GraphCycleInputs = {
+      taskId: "t1", implementerModel: "impl", implementerFamily: "fam-impl",
+      targetPath: "src/code.ts",
+      assignments: [{ assignmentId: "A1", model: "m-openai", endpoint: "e", sessionIdRef: "s1" }],
+    };
+    let spawns = 0;
+    const fakeRunner = {
+      run: async () => { spawns++; throw new Error("must not spawn"); },
+      stop: async () => { throw new Error("must not stop"); },
+    } as never;
+    const lines: string[] = [];
+    const last = await driveGraphConvergence({
+      log: log as never, episodeRoot: root, episodeId: "ep-drv", graph, inputs,
+      authority: "tty:x", grantedBy: "test", runner: fakeRunner,
+      sessionsDir: path.join(root, "sessions"),
+      readQueueEntries: async () => [],
+      channel: { pendingStatus: async () => ({ open: [], complete: true }) } as never,
+      logLine: (l) => { lines.push(l); },
+    });
+    assert.equal(last?.status, "budget-exhausted", JSON.stringify(lines));
+    assert.equal(spawns, 0, "floored admission denies before any spawn");
+    const records = log.replay().records as unknown as Record<string, unknown>[];
+    assert.equal(records.some((r) => r.kind === "auditor-manifest"), false, "denied admission mints no manifest");
+    assert.equal(records.some((r) => r.kind === "cycle" && r.phase === "admit" && r.admitted === false), true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("driver-timeout: unproven stop is fatal — attempt 2 never spawns", async () => {
   const root = tmpRoot();
   try {

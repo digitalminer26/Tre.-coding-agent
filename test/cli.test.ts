@@ -928,6 +928,53 @@ test("main one-shot: auditor env delivery binds the exact snapshot as prompt; mi
   }
 });
 
+test("main one-shot: auditor assignment endpoint != resolved model endpoint refuses (R4 provenance)", async (t) => {
+  const { dir, models } = await workspace(t);
+  const snapshot = "snapshot-bytes-for-audit\n";
+  const { createHash } = await import("node:crypto");
+  const digest = `sha256:${createHash("sha256").update(snapshot, "utf8").digest("hex")}`;
+  const snapshotPath = join(dir, "a.snapshot");
+  const metaPath = join(dir, "a.meta.json");
+  await writeFile(snapshotPath, snapshot, "utf8");
+  // Env and meta AGREE with each other (E1) but the catalog model
+  // fake-model actually calls E2 (MODEL.baseUrl). Provenance must
+  // bind the assignment to the resolved endpoint, not to itself.
+  const declaredEndpoint = "http://declared.invalid/v1";
+  await writeFile(metaPath, JSON.stringify({
+    assignmentId: "A1", endpoint: declaredEndpoint, model: "fake-model", targetDigest: digest, snapshotPath,
+  }), "utf8");
+  const keys = [
+    "TRE_AUDITOR_SNAPSHOT_PATH", "TRE_AUDITOR_META_PATH", "TRE_AUDITOR_TARGET_DIGEST",
+    "TRE_AUDITOR_ENDPOINT", "TRE_AUDITOR_ASSIGNMENT_ID",
+  ] as const;
+  const prior = new Map(keys.map((k) => [k, process.env[k]]));
+  const S = mkSinks();
+  try {
+    process.env["TRE_AUDITOR_SNAPSHOT_PATH"] = snapshotPath;
+    process.env["TRE_AUDITOR_META_PATH"] = metaPath;
+    process.env["TRE_AUDITOR_TARGET_DIGEST"] = digest;
+    process.env["TRE_AUDITOR_ENDPOINT"] = declaredEndpoint;
+    process.env["TRE_AUDITOR_ASSIGNMENT_ID"] = "A1";
+    let streamed = false;
+    const inner = fakeStream([{ type: "text", text: "must not run" }]);
+    const code = await main(["run", "--tools", "none", "--models", models, "--session", join(dir, "auditor.jsonl"), "--model", "fake-model"], {
+      streamFn: (model, ctx, opts) => { streamed = true; return inner(model, ctx, opts); },
+      sinks: S.sinks,
+      workerDir: join(dir, "workers"),
+    });
+    assert.equal(code, 2, S.err());
+    assert.match(S.err(), /auditor endpoint binding refused/);
+    assert.match(S.err(), /declared\.invalid/);
+    assert.equal(S.out(), "", "endpoint-mismatched delivery must not reach the model");
+    assert.equal(streamed, false, "no provider call on endpoint mismatch");
+  } finally {
+    for (const k of keys) {
+      const v = prior.get(k);
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  }
+});
+
 test("main one-shot: a HUNG background pricing fetch is aborted on exit (can't hold the process open)", async (t) => {
   const { dir, models } = await workspace(t);
   const home = await fakeHome(t); // isolated home → no pre-existing price cache → the fetch is attempted

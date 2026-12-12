@@ -230,8 +230,10 @@ export function deriveDispatchFacts(
     // Review R2: completeness is EVIDENCE, never inferred from an
     // empty array. Only an explicitly complete listing (or fence
     // window) proves a zero-call dispatch; legacy array callers get
-    // no proof — coverage then refuses fail-closed.
-    zeroCallProof: listingEvidence !== null && listingEvidence.complete === true
+    // no proof — coverage then refuses fail-closed. And complete
+    // must mean EMPTY here (sol review): a nonempty complete listing
+    // proves calls exist — it can never prove zero-call.
+    zeroCallProof: listingEvidence !== null && listingEvidence.complete === true && listingIds.length === 0
       ? { kind: "provider-listing", complete: true }
       : null,
   };

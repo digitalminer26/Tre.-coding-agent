@@ -19,6 +19,7 @@ import { runConvergenceCycle, type ConvergenceCycleDeps, type ConvergenceCycleRe
 import type { AuditorRoundCompletionRecord } from "../src/findings/records.js";
 import type { ConvergencePolicy } from "../src/findings/policy.js";
 import { mintUlid } from "../src/findings/ulid.js";
+import { UNPROVEN_BOOT_ID } from "../src/findings/cycle-budget.js";
 
 const sha = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
 const EUID = 501;
@@ -212,6 +213,37 @@ test("g36-a5: hostile carriers through the composed cycle refuse typed (getter c
     assert.equal(r2.status, "refused");
   } finally { s.cleanup(); }
 });
+
+test("g36-r5: clean rounds with unproven current-cycle boot never converge (elapsed blocks the verdict, not just the seam label)", () => {
+  const s = setup({ "src/code.ts": "code\n", "docs/11.md": "contract\n" });
+  try {
+    s.log.append({ schema: "tre-supervisor/1", id: "anchor0", ts: 1, episodeId: "ep", kind: "audit-finding", cycle: 0, severity: "minor", verdictBasis: "runtime-observed", route: "code-fix", surface: "code", claim: "c", claimDigest: "sha256:" + "0".repeat(64), findingRef: "f/x.md", scopeRefs: [], affectedNorm: null, repro: { kind: "probe", command: "x", preFixObserved: "y", postFixExpected: "z" }, evidenceRefs: ["s1"], cureActRef: null, correctionOf: null, origin: "auditor", producer: { endpoint: null, model: null, sessionId: null }, ownerActRef: null, originRef: null } as never);
+    const anchor = { partitionPrefix: s.log.replay().records as never, computedOverRecordId: "anchor0" };
+    // Cycle 1 with a PROVEN boot: admitted and clean (continue).
+    // Its closed record carries boot-A — the prior-cycle elapsed
+    // derivation stays resolved from here on.
+    const r1 = runConvergenceCycle(s.deps, cycleReq(s.root, 1, "src/code.ts", true, { ...anchor, partitionPrefix: s.log.replay().records as never }));
+    assert.equal(r1.status === "refused" ? r1.reason : r1.status, "continue", JSON.stringify(r1));
+    // Cycle 2: the boot sample during admission AND close is the
+    // UNPROVEN sentinel. The admit record therefore carries
+    // UNPROVEN_BOOT_ID, and the correct current-cycle posture is
+    // unknownElapsed — cleanliness must carry it as a needs-owner
+    // reason BEFORE cleanliness is fed to the verdict, so the
+    // second clean round cannot converge.
+    const unprovenDeps: ConvergenceCycleDeps = {
+      ...s.deps,
+      bootSample: () => ({ bootId: UNPROVEN_BOOT_ID, monoMs: 250 }),
+    };
+    const r2 = runConvergenceCycle(unprovenDeps, cycleReq(s.root, 2, "src/code.ts", true, { partitionPrefix: s.log.replay().records as never, computedOverRecordId: "anchor0" }));
+    const r2s = r2.status === "refused" ? `refused:${r2.reason}` : r2.status;
+    assert.notEqual(r2s, "converged", `unproven-boot cycle must not converge: ${JSON.stringify(r2)}`);
+    assert.ok(r2s === "needs-owner" || r2s === "continue" || r2.status === "refused", `expected a blocking verdict, got ${r2s}`);
+    const verdicts = s.log.replay().records as unknown as Record<string, unknown>[];
+    const v2 = verdicts.filter((r) => r.kind === "convergence-verdict" && r.cycle === 2);
+    assert.ok(v2.every((v) => v.verdict !== "converged"), "no converged verdict stands for the unproven cycle");
+  } finally { s.cleanup(); }
+});
+
 
 test("g36-owner: owner condition + admitted => needs-owner; + denied => budget-exhausted", () => {
   const ownerFinding = {

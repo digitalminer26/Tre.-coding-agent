@@ -68,6 +68,11 @@ test("ledger-facts: reconciliation chain tip; disputed derivation; zero-call clo
   const z = deriveDispatchFacts(zp, "d1", { requestIds: [], complete: true });
   assert.ok(z !== null && z.usage.hasZeroCallClosure === true);
   assert.equal(z.coverage.zeroCallProof?.complete, true, "complete-empty listing evidence + closure = complete proof input");
+  // Review R2 (sol): a NONEMPTY complete listing proves calls exist —
+  // it can never prove zero-call. Complete must mean complete AND empty.
+  const zNonempty = deriveDispatchFacts(zp, "d1", { requestIds: ["req-real"], complete: true });
+  assert.ok(zNonempty !== null);
+  assert.equal(zNonempty.coverage.zeroCallProof, null, "nonempty complete listing is not zero-call proof");
   // Review R2: a bare empty array is NOT completeness evidence.
   const zBare = deriveDispatchFacts(zp, "d1", []);
   assert.ok(zBare !== null);

@@ -162,10 +162,6 @@ export type PreparedConvergenceCycle =
 
 function shaHex(b: Buffer): string { return createHash("sha256").update(b).digest("hex"); }
 const num0 = (v: unknown): number => (typeof v === "number" && Number.isSafeInteger(v) ? v : 0);
-function admissionUnknownRefs(exposure: { perDispatch: readonly { arm: string; dispatchId: string }[] }): string[] {
-  return exposure.perDispatch.filter((d) => d.arm === "quarantined" || d.arm === "unknown").map((d) => d.dispatchId);
-}
-
 /** Resolve the durable convergence policy (bootstrap-publish if the
  *  log has no revision yet — desired input only, published BEFORE
  *  any manifest consumes it: "no governed boundary may append
@@ -407,10 +403,14 @@ function runConvergenceCycleInternal(
   // when ledger facts ARE derived, the projection is authoritative and
   // closed totals must not double-count against it.
   const closedSpendFloorUsdMicro = priorSpends.reduce((a, b) => a + b, 0);
-  const ledgerDerived = derivedAdmissionFacts.length > 0;
-  const currentCycleCapUsdMicro = ledgerDerived
-    ? (admissionExposure?.cycleProjectionUsdMicro ?? 0)
-    : Math.max(admissionExposure?.cycleProjectionUsdMicro ?? 0, closedSpendFloorUsdMicro);
+  // (sol review) The floor is per-history, not global: derived facts
+  // represent spend only for cycles whose closed totals they cover.
+  // Charge max(projection, closed totals) whenever ANY closed spend
+  // is unrepresented — a single derived dispatch must not launder
+  // older unledgered history. When facts fully represent history the
+  // projection dominates and no double-count occurs (projection >= closed).
+  const projectionUsdMicro = admissionExposure?.cycleProjectionUsdMicro ?? 0;
+  const currentCycleCapUsdMicro = Math.max(projectionUsdMicro, closedSpendFloorUsdMicro);
   const admissionUnknownSpend =
     reqIn.admitted === false ||
     !admissionExposureUsable ||
@@ -628,11 +628,13 @@ function runConvergenceCycleInternal(
   // seam label after the fact.
   const admitRecForElapsedEarly = (log.replay().records.find((r) => r.kind === "cycle" && (r as unknown as Record<string, unknown>).phase === "admit" && (r as unknown as Record<string, unknown>).cycle === reqIn.cycle) ?? null) as unknown as Record<string, unknown> | null;
   const closeSampleEarly = depsIn.bootSample();
+  const closingTsEarly = now();
   const admitBootIdEarly = typeof admitRecForElapsedEarly?.bootId === "string" ? admitRecForElapsedEarly.bootId : null;
   const admitMonoEarly = typeof admitRecForElapsedEarly?.monoMsAtAdmit === "number" ? admitRecForElapsedEarly.monoMsAtAdmit : null;
   const currentCycleElapsedUnknown =
     admitRecForElapsedEarly === null ||
     typeof admitRecForElapsedEarly.ts !== "number" ||
+    closingTsEarly < (admitRecForElapsedEarly.ts as number) ||
     admitBootIdEarly === null || admitBootIdEarly === "" || admitBootIdEarly === UNPROVEN_BOOT_ID ||
     closeSampleEarly.bootId === "" || closeSampleEarly.bootId === UNPROVEN_BOOT_ID ||
     (admitMonoEarly !== null && admitBootIdEarly === closeSampleEarly.bootId && closeSampleEarly.monoMs < admitMonoEarly);
@@ -760,7 +762,12 @@ function runConvergenceCycleInternal(
     admission: { decision: admission.admitted ? "admitted" : "denied", reasons: [admitRecordId, closedRec.id] },
     // resolved claims need >=1 resolving evidence ref (W1 vacuous rule):
     // the closed record itself anchors a fully-resolved exposure.
-    unknownSpend: { state: exposure.admissionUnknown ? "unresolved" : "resolved", evidenceRefs: exposure.admissionUnknown ? admissionUnknownRefs(exposure) : [closedRec.id] },
+    // Unresolved claims anchor on the closed record too — seam
+    // evidence refs must resolve to PREFIX RECORDS (verifySeam);
+    // dispatchIds are not record ids and refused every unknown-spend
+    // boundary (the R1 pin caught this: refreshed unknown spend
+    // could never land a needs-owner boundary).
+    unknownSpend: { state: exposure.admissionUnknown ? "unresolved" : "resolved", evidenceRefs: [closedRec.id] },
     // (audit-fix 3b) An unreadable span leaves elapsed unresolved —
     // never "resolved" on the admit id alone. A missing/unproven admit
     // boot id or an unproven close boot id likewise leaves it unresolved.
