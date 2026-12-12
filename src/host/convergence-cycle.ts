@@ -292,6 +292,26 @@ function runConvergenceCycleInternal(
   const cycleRecordsAtAdmit = prefixAtAdmit.filter((r) => r.kind === "cycle") as unknown as CycleRecord[];
   const priorCycles = cycleRecordsAtAdmit.filter((r) => r.phase === "closed" && r.cycle !== reqIn.cycle);
   const priorSpends = priorCycles.map((r) => num0(r.spentUsd));
+  // Per-cycle INCREMENTAL spends for the next-cycle estimate:
+  // closed spentUsd values are cumulative prefix snapshots, so
+  // their mean overstates a typical cycle (0.10/0.20/0.30 → mean
+  // 0.20 for constant $0.10 cycles). Latest total per cycle in
+  // ascending cycle order, successive clamped deltas — the same
+  // telescoping the admission floor uses. The estimate is
+  // advisory (fail-safe direction), but it must estimate a cycle,
+  // not a prefix (post-ember audit; pin g36-r7-estimate-incremental).
+  const priorIncrementalSpends: number[] = (() => {
+    const byCycle = new Map<number, number>();
+    for (const r of priorCycles) byCycle.set(num0(r.cycle), num0(r.spentUsd));
+    const out: number[] = [];
+    let prev = 0;
+    for (const cyc of [...byCycle.keys()].sort((a, b) => a - b)) {
+      const total = byCycle.get(cyc)!;
+      out.push(Math.max(0, total - prev));
+      prev = total;
+    }
+    return out;
+  })();
   const standingAdmitForCycle = cycleRecordsAtAdmit.find((r) => r.phase === "admit" && r.cycle === reqIn.cycle);
   const recordsForElapsed = cycleRecordsAtAdmit.filter((r) => r.cycle !== reqIn.cycle);
   const elapsedDeriv = deriveElapsed(recordsForElapsed);
@@ -410,10 +430,15 @@ function runConvergenceCycleInternal(
   // honest per-cycle increment is the DELTA between successive
   // closed totals (cycle-level at mint is the caller's constant
   // input; with a constant cycleLevel the deltas telescope to the
-  // latest total). Floor composition:
-  //   spent = cycleLevel + Σ_cyc max(delta_cyc, Σ projections of
-  //           dispatches attributed to cyc)
-  // where delta_cyc is closedTotal_cyc − closedTotal_prev. A cycle
+  // latest total). Floor composition (ledger branch):
+  //   spent = (no closed cycle ? cycleLevel : 0)
+  //         + unattributedProj
+  //         + Σ_cyc max(delta_cyc, Σ projections of dispatches
+  //                     attributed to cyc)
+  // where delta_cyc is closedTotal_cyc − closedTotal_prev clamped
+  // at 0. The cycleLevel term appears ONLY before the first
+  // close: afterwards delta_0 embeds it (see the single-entry
+  // note at the floor). A cycle
   // whose projections exceed its closed delta charges the larger
   // (late-arrived/reconciled spend the closed record understates);
   // an unrepresented cycle charges its delta. Unattributed dispatches
@@ -421,8 +446,10 @@ function runConvergenceCycleInternal(
   // their cycle is not closed — if their spend is already inside a
   // closed total, the delta covers it and charging again would
   // double-count. Without the ledger door there is no cycle
-  // attribution, so the floor falls back to max(projection, latest
-  // closed total).
+  // attribution, so the floor falls back to max(projection,
+  // clamped-delta sum of the cumulative closed totals) — the
+  // projection already carries cycleLevel, so the fallback
+  // charges it exactly once on every history shape.
   const projectionUsdMicro = admissionExposure?.cycleProjectionUsdMicro ?? 0;
   let currentCycleCapUsdMicro: number;
   if (admitClosed.ledgerPrefix !== undefined && admitClosed.providerListing !== undefined && admissionExposure !== null) {
@@ -459,18 +486,37 @@ function runConvergenceCycleInternal(
       for (const r of priorCycles) if (num0(r.cycle) === cyc) total = num0(r.spentUsd);
       return total;
     };
-    // NOTE: no separate cycleLevelUsdMicro addend — delta_0 (prev=0)
-    // already embeds the mint-time cycleLevel inside the first closed
-    // total (identity A adds it at every mint; constant, so later
-    // deltas cancel it). Adding it again would double-charge exactly
-    // cycleLevel (ember review, minor; latent while the production
-    // caller passes 0, supervise.ts).
-    let perCycleFloor = unattributedProj;
+    // cycleLevel single-entry, per-cycle max-aware (ember
+    // review6): identity A embeds cycleLevel in EVERY closed
+    // total (constant, so deltas after the first cancel it), and
+    // per-dispatch projections NEVER carry it. The plain per-cycle
+    // charge max(delta, proj) therefore drops cycleLevel whenever
+    // proj_0 evicts delta_0 (late-arrived spend the closed record
+    // understates) — and a shrunk first total (total_0 < cycleLevel,
+    // forged history) carries less than cycleLevel inside delta_0.
+    // Honest cycle-0 charge separates the embedded constant first:
+    //   charge_0 = cycleLevel + max(max(0, delta_0 - cycleLevel), proj_0)
+    // which is delta_0 when delta wins honestly, proj_0+cycleLevel
+    // when proj evicts, and cycleLevel+proj_0 when the first total
+    // shrank below cycleLevel. Before ANY close there is no
+    // delta_0, so the same constant enters from the caller's input
+    // (the `closedCycles.length === 0` term). Later cycles: deltas
+    // cancel the constant — plain max. Latent in production while
+    // the caller passes 0 (supervise.ts). Pins:
+    // g36-r7-cyclelevel (embedded), g36-r7-cyclelevel-first (no
+    // close yet), g36-r7-cyclelevel-evict (proj evicts delta_0).
+    const cycleLevel = admitClosed.cycleLevelUsdMicro;
+    let perCycleFloor = unattributedProj + (closedCycles.length === 0 ? cycleLevel : 0);
     let prevClosedTotal = 0;
     for (const cyc of closedCycles) {
       const total = closedTotalOf(cyc);
       const delta = Math.max(0, total - prevClosedTotal);
-      perCycleFloor += Math.max(delta, projByCycle.get(cyc) ?? 0);
+      const proj = projByCycle.get(cyc) ?? 0;
+      if (cyc === closedCycles[0]) {
+        perCycleFloor += cycleLevel + Math.max(Math.max(0, delta - cycleLevel), proj);
+      } else {
+        perCycleFloor += Math.max(delta, proj);
+      }
       prevClosedTotal = total;
     }
     // Unattributed projections for dispatches already inside closed
@@ -521,7 +567,7 @@ function runConvergenceCycleInternal(
       policy: budgetPolicy, nextCycle: reqIn.cycle,
       spentUsdMicro: currentCycleCapUsdMicro,
       elapsedS: priorElapsed,
-      priorCycleSpendsUsdMicro: priorSpends,
+      priorCycleSpendsUsdMicro: priorIncrementalSpends,
       unknownSpend: admissionUnknownSpend, unknownElapsed: elapsedDeriv.unknownElapsed, quarantineStanding: quarantineAtAdmit,
       confirmingUsed: priorState.confirmingUsed,
     });

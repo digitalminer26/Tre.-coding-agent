@@ -497,7 +497,7 @@ test("driver-r7: closed-cycle spend floors admission when no ledger facts repres
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("driver-r7-mixed: disjoint histories SUM per cycle (unledgered closed $0.30 + ledgered projected $0.40 denies under $1 cap)", async () => {
+test("driver-r7-mixed: disjoint histories SUM per cycle (unledgered closed $0.30 + ledgered projected $0.40 charged once each)", async () => {
   const root = tmpRoot();
   try {
     mkdirSync(path.join(root, "src"), { recursive: true });
@@ -532,7 +532,7 @@ test("driver-r7-mixed: disjoint histories SUM per cycle (unledgered closed $0.30
       tasks: [{ id: "t1", persona: "worker", promptRef: "prompts/t1.md", dependsOn: [], model: "impl", acceptance: { criteria: [], requiredChecks: [], artifacts: [] } }],
       policy: {
         baseCommit: "abc123",
-        cycleBudget: { maxCycles: 5, maxConfirmingCycles: 3, maxWallclockS: 14400, maxUsd: 1, maxUsdScope: "audit+implement-only" },
+        cycleBudget: { maxCycles: 5, maxConfirmingCycles: 3, maxWallclockS: 14400, maxUsd: 0.85, maxUsdScope: "audit+implement-only" },
         convergence: POLICY,
       },
     } as unknown as EpisodeGraph;
@@ -555,17 +555,27 @@ test("driver-r7-mixed: disjoint histories SUM per cycle (unledgered closed $0.30
       channel: { pendingStatus: async () => ({ open: [], complete: true }) } as never,
       logLine: (l) => { lines.push(l); },
     });
-    // Per-cycle floor: cycle0 max(0.30, 0) + cycle1 max(0.40, 0.40)
-    // = $0.70; estimate mean(0.30, 0.40) = $0.35; total $1.05 > $1
-    // cap ⇒ deny. A global max(projection 0.40, floor 0.70) = 0.70
-    // would also deny here, so this pin discriminates SUM vs
-    // projection-only (0.40 + 0.35 = 0.75 would ADMIT) — the
-    // pre-R7/derived-boolean failure mode.
+    // Per-cycle floor: cycle0 delta $0.30; cycle1 clamped delta
+    // max(0, 0.40-0.30) = $0.10 maxed against its $0.40 projection
+    // -> $0.40; disjoint histories SUM per cycle: $0.70. Estimate
+    // = mean of per-cycle INCREMENTS [0.30, 0.10] = $0.20.
+    // Cap $0.85: correct total 0.70 + 0.20 = $0.90 > $0.85 DENIES.
+    // Discrimination (review6): a floor that does NOT sum disjoint
+    // histories — global max(projection $0.40, deltaSum $0.40) =
+    // $0.40 — totals 0.40 + 0.20 = $0.60 <= $0.85 and would
+    // ADMIT with spawns > 0; the cumulative-mean estimate ($0.35)
+    // denies on the estimate alone. Both failure modes are
+    // excluded by asserting deny + spawns === 0 + no manifest +
+    // a denied admit record carrying estimateUsd $0.20.
+    // (An earlier revision asserted continue under a $1 cap,
+    // which admitted under every floor shape — review6 minor.)
     assert.equal(last?.status, "budget-exhausted", JSON.stringify(lines));
     assert.equal(spawns, 0, "summed per-cycle floor denies before any spawn");
     const records = log.replay().records as unknown as Record<string, unknown>[];
     assert.equal(records.some((r) => r.kind === "auditor-manifest"), false, "denied admission mints no manifest");
-    assert.equal(records.some((r) => r.kind === "cycle" && r.phase === "admit" && r.admitted === false), true);
+    const denied = records.find((r) => r.kind === "cycle" && r.phase === "admit" && r.admitted === false);
+    assert.ok(denied !== undefined, "a denied admit record stands");
+    assert.equal(denied.estimateUsd, 200_000, `denied admit carries the increment-mean estimate $0.20: ${JSON.stringify(denied)}`);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

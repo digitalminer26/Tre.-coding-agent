@@ -321,6 +321,145 @@ test("g36-r7-cyclelevel: mint-time cycleLevel embedded in the closed total is no
 });
 
 
+test("g36-r7-cyclelevel-first: first admission (ledger door, no closed total) charges nonzero cycleLevel exactly once", () => {
+  // The ledger branch builds its floor from per-dispatch charges
+  // + closed-total deltas. Before the first close, NO closed
+  // total embeds the mint-time cycleLevel — delta_0 does not
+  // exist yet — so the ledger branch must charge it once from
+  // the caller's input. (The asserted fallback already does,
+  // via cycleProjectionUsdMicro; this pin discriminates the
+  // ledger branch specifically.)
+  //   cap $0.50, cycleLevel $0.45, empty-history estimate
+  //   floor(0.50/5) = $0.10 → honest total $0.55 > $0.50 DENY.
+  //   Omitting cycleLevel: $0.10 admits (the defect).
+  //   Double-charging: $1.00 also denies — direction 2 below
+  //   (cycleLevel $0.30 → $0.40 ≤ $0.50 must ADMIT) guards it.
+  const mk = (cycleLevel: number) => {
+    const s = setup({ "src/code.ts": "code\n", "docs/11.md": "contract\n" });
+    s.log.append({ schema: "tre-supervisor/1", id: "anchor0", ts: 1, episodeId: "ep", kind: "audit-finding", cycle: 0, severity: "minor", verdictBasis: "runtime-observed", route: "code-fix", surface: "code", claim: "c", claimDigest: "sha256:" + "0".repeat(64), findingRef: "f/x.md", scopeRefs: [], affectedNorm: null, repro: { kind: "probe", command: "x", preFixObserved: "y", postFixExpected: "z" }, evidenceRefs: ["s1"], cureActRef: null, correctionOf: null, origin: "auditor", producer: { endpoint: null, model: null, sessionId: null }, ownerActRef: null, originRef: null } as never);
+    const ledgerPrefix = ledgerPrefixFromLog(s.log as never);
+    const deps: ConvergenceCycleDeps = {
+      ...s.deps,
+      admitClosed: {
+        budgetPolicy: { maxCycles: 5, maxConfirmingCycles: 3, maxWallclockS: 14400, maxUsdMicro: 500_000, maxUsdScope: "audit+implement-only" },
+        dispatchFacts: [],
+        cycleLevelUsdMicro: cycleLevel,
+        coverage: [],
+        ledgerPrefix,
+        providerListing: [],
+      },
+      bootSample: () => ({ bootId: "boot-A", monoMs: 250 }),
+      now: () => 10000,
+    };
+    return { s, deps };
+  };
+  // Direction 1 (omission): $0.45 + $0.10 = $0.55 > $0.50 must DENY.
+  {
+    const { s, deps } = mk(450_000);
+    try {
+      const r = runConvergenceCycle(deps, cycleReq(s.root, 1, "src/code.ts", true, { partitionPrefix: s.log.replay().records as never, computedOverRecordId: "anchor0" }));
+      const rs = r.status === "refused" ? `refused:${r.reason}` : r.status;
+      assert.equal(rs, "budget-exhausted", `first ledger admission must charge cycleLevel once and deny over cap: ${JSON.stringify(r)}`);
+    } finally { s.cleanup(); }
+  }
+  // Direction 2 (double-entry): $0.30 + $0.10 = $0.40 ≤ $0.50 must ADMIT.
+  {
+    const { s, deps } = mk(300_000);
+    try {
+      const r = runConvergenceCycle(deps, cycleReq(s.root, 1, "src/code.ts", true, { partitionPrefix: s.log.replay().records as never, computedOverRecordId: "anchor0" }));
+      const rs = r.status === "refused" ? `refused:${r.reason}` : r.status;
+      assert.equal(rs, "continue", `first ledger admission under cap must ADMIT (cycleLevel charged once): ${JSON.stringify(r)}`);
+    } finally { s.cleanup(); }
+  }
+});
+
+test("g36-r7-estimate-incremental: next-cycle estimate derives from per-cycle increments, not cumulative totals", () => {
+  const s = setup({ "src/code.ts": "code\n", "docs/11.md": "contract\n" });
+  try {
+    s.log.append({ schema: "tre-supervisor/1", id: "anchor0", ts: 1, episodeId: "ep", kind: "audit-finding", cycle: 0, severity: "minor", verdictBasis: "runtime-observed", route: "code-fix", surface: "code", claim: "c", claimDigest: "sha256:" + "0".repeat(64), findingRef: "f/x.md", scopeRefs: [], affectedNorm: null, repro: { kind: "probe", command: "x", preFixObserved: "y", postFixExpected: "z" }, evidenceRefs: ["s1"], cureActRef: null, correctionOf: null, origin: "auditor", producer: { endpoint: null, model: null, sessionId: null }, ownerActRef: null, originRef: null } as never);
+    // Three closed cycles, constant incremental spend $0.10 each:
+    // cumulative totals 0.10 / 0.20 / 0.30. Identical history shape
+    // to driver-r7-cumulative; here only the ESTIMATE is under test.
+    // Correct increment estimate = mean(0.10,0.10,0.10) = $0.10.
+    // Cumulative mean = mean(0.10,0.20,0.30) = $0.20.
+    // Cap $0.35, maxCycles 5: floor (latest cumulative $0.30)
+    // + estimate 0.10 = $0.40 > $0.35 DENIES either way — so the
+    // cap is set to discriminate admission: floor $0.30 +
+    // increment-estimate $0.10 = $0.40 needs cap ≥ $0.40 to admit;
+    // cumulative estimate gives $0.50. Cap $0.45: correct admits
+    // ($0.40 ≤ $0.45), cumulative-mean denies ($0.50 > $0.45).
+    const closes: Array<[number, number]> = [[0, 100_000], [1, 200_000], [2, 300_000]];
+    for (const [cyc, total] of closes) {
+      s.log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 1000 + cyc * 10, episodeId: "ep", kind: "cycle", cycle: cyc, phase: "admit", admitted: true, reason: "within-budget", estimateUsd: 0, spentUsd: 0, unknownSpendUsd: 0, monoMsAtAdmit: 100 + cyc * 100, bootId: "boot-A", elapsedS: 0, confirming: false } as never);
+      s.log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 1005 + cyc * 10, episodeId: "ep", kind: "cycle", cycle: cyc, phase: "closed", admitted: true, reason: "within-budget", estimateUsd: 0, spentUsd: total, unknownSpendUsd: 0, bootId: "boot-A", monoMsAtClose: 150 + cyc * 100, elapsedS: 5, confirming: false } as never);
+      s.log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 1006 + cyc * 10, episodeId: "ep", kind: "cycle-boundary", cycle: cyc, policyRevision: 1, policyDigest: "sha256:" + "0".repeat(64), streakAfter: 0, confirmingUsed: 0, admissionEvidenceIds: [], partitionSnapshotId: `p${cyc}`, bootIdAtBoundary: "boot-A", bootIdAtClosed: "boot-A", monoMsAtBoundary: 160 + cyc * 100, finalizationTailMs: 0 } as never);
+    }
+    const deps: ConvergenceCycleDeps = {
+      ...s.deps,
+      admitClosed: {
+        budgetPolicy: { maxCycles: 5, maxConfirmingCycles: 3, maxWallclockS: 14400, maxUsdMicro: 450_000, maxUsdScope: "audit+implement-only" },
+        dispatchFacts: [],
+        cycleLevelUsdMicro: 0,
+      },
+      bootSample: () => ({ bootId: "boot-A", monoMs: 250 }),
+      now: () => 10000,
+    };
+    const r = runConvergenceCycle(deps, cycleReq(s.root, 3, "src/code.ts", true, { partitionPrefix: s.log.replay().records as never, computedOverRecordId: "anchor0" }));
+    const rs = r.status === "refused" ? `refused:${r.reason}` : r.status;
+    assert.equal(rs, "continue", `cycle 3 must ADMIT: floor $0.30 + increment-estimate $0.10 = $0.40 ≤ $0.45 (cumulative mean $0.20 would deny at $0.50): ${JSON.stringify(r)}`);
+    const records = s.log.replay().records as unknown as Record<string, unknown>[];
+    const admit3 = records.find((x) => x.kind === "cycle" && x.phase === "admit" && x.cycle === 3);
+    assert.ok(admit3 !== undefined && admit3.admitted === true, `admit record stands admitted: ${JSON.stringify(admit3)}`);
+    assert.equal(admit3.estimateUsd, 100_000, `admit estimate is the increment mean $0.10, not the cumulative mean: ${JSON.stringify(admit3)}`);
+  } finally { s.cleanup(); }
+});
+
+test("g36-r7-cyclelevel-evict: proj_0 evicting delta_0 still charges cycleLevel exactly once (ledger branch)", () => {
+  // Review6 counterexample, verbatim arithmetic: cycleLevel
+  // $0.10; cycle 0 closed $0.40 (= observed $0.30 + cycleLevel
+  // at mint). At cycle-1 admission a late reconciliation lifts
+  // cycle 0's projection to $0.50 > delta_0 $0.40, so the plain
+  // per-cycle max EVICTS delta_0 — and with it the embedded
+  // cycleLevel (charged 0x pre-fix; per-dispatch projections
+  // never carry cycleLevel). Honest charge_0 separates the
+  // embedded constant: cl + max(max(0, delta0-cl), proj0)
+  // = 0.10 + max(0.30, 0.50) = $0.60. Cap $0.95, estimate =
+  // increment mean [$0.40] = $0.40:
+  //   correct: 0.60 + 0.40 = $1.00 > $0.95 DENY
+  //   evicted (pre-fix): 0.50 + 0.40 = $0.90 ADMIT (the defect)
+  const s = setup({ "src/code.ts": "code\n", "docs/11.md": "contract\n" });
+  try {
+    s.log.append({ schema: "tre-supervisor/1", id: "anchor0", ts: 1, episodeId: "ep", kind: "audit-finding", cycle: 0, severity: "minor", verdictBasis: "runtime-observed", route: "code-fix", surface: "code", claim: "c", claimDigest: "sha256:" + "0".repeat(64), findingRef: "f/x.md", scopeRefs: [], affectedNorm: null, repro: { kind: "probe", command: "x", preFixObserved: "y", postFixExpected: "z" }, evidenceRefs: ["s1"], cureActRef: null, correctionOf: null, origin: "auditor", producer: { endpoint: null, model: null, sessionId: null }, ownerActRef: null, originRef: null } as never);
+    s.log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 1, episodeId: "ep", kind: "cycle", cycle: 0, phase: "admit", admitted: true, reason: "within-budget", estimateUsd: 0, spentUsd: 0, unknownSpendUsd: 0, monoMsAtAdmit: 100, bootId: "boot-A", elapsedS: 0, confirming: false } as never);
+    s.log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 2, episodeId: "ep", kind: "dispatch-intent", cycle: 0, dispatchId: "d-ev", taskId: "t1", taskAttemptNumber: 1, sessionId: "sess-ev" } as never);
+    s.log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 3, episodeId: "ep", kind: "zero-call-closure", cycle: 0, dispatchId: "d-ev", evidenceRef: "ev-ev" } as never);
+    // Late reconciliation: accepted $0.50 (observed at close was
+    // $0.30) — proj_0 at admission is $0.50, evicting delta_0.
+    s.log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 4, episodeId: "ep", kind: "owner-act", op: "spend-reconciliation", payload: { targetId: "d-ev", component: "spend", acceptedUsdMicro: 500_000, classSplit: { initialUsdMicro: 500_000, recoveryUsdMicro: 0 } }, payloadDigest: "sha256:" + "0".repeat(64), channel: "tty:x", sessionRef: null, effectRecordIds: [] } as never);
+    s.log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 5, episodeId: "ep", kind: "cycle", cycle: 0, phase: "closed", admitted: true, reason: "within-budget", estimateUsd: 0, spentUsd: 400_000, unknownSpendUsd: 0, bootId: "boot-A", monoMsAtClose: 200, elapsedS: 0, confirming: false } as never);
+    s.log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 6, episodeId: "ep", kind: "cycle-boundary", cycle: 0, policyRevision: 1, policyDigest: "sha256:" + "0".repeat(64), streakAfter: 0, confirmingUsed: 0, admissionEvidenceIds: [], partitionSnapshotId: "p0", bootIdAtBoundary: "boot-A", bootIdAtClosed: "boot-A", monoMsAtBoundary: 300, finalizationTailMs: 0 } as never);
+    const transport = { fetchPage: () => ({ requestIds: [] as string[], declaredTotal: 0, isLastPage: true }) } as never;
+    const ledgerPrefix = ledgerPrefixFromLog(s.log as never);
+    const derived = deriveCoverageAndListing(s.log as never, transport, () => 0, 10000);
+    const deps: ConvergenceCycleDeps = {
+      ...s.deps,
+      admitClosed: {
+        budgetPolicy: { maxCycles: 5, maxConfirmingCycles: 3, maxWallclockS: 14400, maxUsdMicro: 950_000, maxUsdScope: "audit+implement-only" },
+        dispatchFacts: [],
+        cycleLevelUsdMicro: 100_000,
+        coverage: derived.coverage,
+        ledgerPrefix,
+        providerListing: derived.providerListing,
+      },
+      bootSample: () => ({ bootId: "boot-A", monoMs: 250 }),
+      now: () => 10000,
+    };
+    const r = runConvergenceCycle(deps, cycleReq(s.root, 1, "src/code.ts", true, { partitionPrefix: s.log.replay().records as never, computedOverRecordId: "anchor0" }));
+    const rs = r.status === "refused" ? `refused:${r.reason}` : r.status;
+    assert.equal(rs, "budget-exhausted", `eviction must not launder cycleLevel: floor $0.60 + estimate $0.40 = $1.00 > $0.95 cap: ${JSON.stringify(r)}`);
+  } finally { s.cleanup(); }
+});
+
 test("g36-owner: owner condition + admitted => needs-owner; + denied => budget-exhausted", () => {
   const ownerFinding = {
     schema: "tre-supervisor/1", id: "FH1", ts: 1, episodeId: "ep", kind: "audit-finding", cycle: 0,
