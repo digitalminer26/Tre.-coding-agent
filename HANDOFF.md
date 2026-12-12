@@ -6343,3 +6343,38 @@ Gate at HEAD: 4582 pass / 0 fail / 14 skipped. Remaining
 freshness posture: provider listing lag/eventual-consistency
 is provider semantics (door owns completeness accounting
 only); attestation age window clean by inspection.
+The formerly optional live Responses smoke is now done; see
+the audit-rec closeout entry below.
+
+## 2026-12-12 — Audit-rec closeout: Responses smoke + accepted residuals (HEAD b69a536)
+
+Owner approved the four-step closeout:
+
+1. **Remote reconciled:** local HEAD and `origin/main` both
+   `b69a536` before this note; the unrelated untracked
+   `models.json.bak-20261212-125054` was left untouched.
+2. **Live Responses smoke:** `gpt-6.1-terra` via
+   `openai-responses` at
+   `https://chatgpt.com/backend-api/codex` completed two
+   convergence cycles through the real AttemptRunner → CLI
+   path. Both auditor transcripts identify provider
+   `chatgpt` and model `gpt-6.1-terra`, with usage recorded;
+   two boundaries landed and one submission receipt landed.
+   A wrong-endpoint control produced no auditor transcripts
+   and no receipts, consistent with pre-call endpoint refusal;
+   the existing executable R4 CLI pin also passes.
+3. **Accepted residuals:** partition runtime isolation remains
+   dependency-policy acceptance, not capability isolation;
+   assembled/reflective loader names remain outside that
+   guarantee. Provider listing lag/eventual consistency remains
+   provider semantics. Linux sandbox LAN-allow mode, per-tool
+   `/etc` surfaces, and resource caps remain future candidates.
+4. **Renewals:** re-provision the tresvc attestation before
+   its 366-day expiry (~2027-12), and append a deployment
+   ledger entry at the current log tip before deploying any
+   new writer version.
+
+No production code changed for the smoke. Variant harness and
+logs are under the ignored `.tre/audits/orch6/responses-smoke/`
+directory. Per the standing recommendation, do not reopen a
+broad audit absent new verdict-relevant code.
