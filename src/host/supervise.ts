@@ -5579,22 +5579,22 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
         // posture, until a multi-implementer family rule exists.
         // Programmatic convergenceInputs may still supply a family.
         // disc2 m2: snapshot the carrier ONCE (guarded read) — a
-      // hostile getter on graph.policy must decline, never throw
-      // into host composition. Read failure counts as declared-
-      // malformed for disclosure (absence cannot be proven).
-      const cvSnapshot: { value: unknown; readFailed: boolean } = ((): { value: unknown; readFailed: boolean } => {
-        try { return { value: graph.policy?.convergence, readFailed: false }; }
-        catch { return { value: undefined, readFailed: true }; }
-      })();
-      const graphDeclared = graphCycleInputsFromConvergence(cvSnapshot.value);
-      if (graphDeclared === null && opts.convergenceInputs === undefined) {
-        // Step B audit1 minor: distinguish "inputs declared but
-        // declined as malformed" from "not declared" — the operator
-        // must not believe declared inputs were dropped silently.
-        if (cvSnapshot.readFailed || declaresCycleInputs(cvSnapshot.value)) {
-          log("convergence-cycle:declared inputs declined as malformed (targetPath/assignments) — open refuses fail-closed");
+        // hostile getter on graph.policy must decline, never throw
+        // into host composition. Read failure counts as declared-
+        // malformed for disclosure (absence cannot be proven).
+        const cvSnapshot: { value: unknown; readFailed: boolean } = ((): { value: unknown; readFailed: boolean } => {
+          try { return { value: graph.policy?.convergence, readFailed: false }; }
+          catch { return { value: undefined, readFailed: true }; }
+        })();
+        const graphDeclared = graphCycleInputsFromConvergence(cvSnapshot.value);
+        if (graphDeclared === null && opts.convergenceInputs === undefined) {
+          // Step B audit1 minor: distinguish "inputs declared but
+          // declined as malformed" from "not declared" — the operator
+          // must not believe declared inputs were dropped silently.
+          if (cvSnapshot.readFailed || declaresCycleInputs(cvSnapshot.value)) {
+            log("convergence-cycle:declared inputs declined as malformed (targetPath/assignments) — open refuses fail-closed");
+          }
         }
-      }
         const inputs = opts.convergenceInputs ?? {
           taskId: firstTask.id,
           implementerModel: firstTask.model ?? "unknown",
