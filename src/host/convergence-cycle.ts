@@ -459,7 +459,13 @@ function runConvergenceCycleInternal(
       for (const r of priorCycles) if (num0(r.cycle) === cyc) total = num0(r.spentUsd);
       return total;
     };
-    let perCycleFloor = admitClosed.cycleLevelUsdMicro + unattributedProj;
+    // NOTE: no separate cycleLevelUsdMicro addend — delta_0 (prev=0)
+    // already embeds the mint-time cycleLevel inside the first closed
+    // total (identity A adds it at every mint; constant, so later
+    // deltas cancel it). Adding it again would double-charge exactly
+    // cycleLevel (ember review, minor; latent while the production
+    // caller passes 0, supervise.ts).
+    let perCycleFloor = unattributedProj;
     let prevClosedTotal = 0;
     for (const cyc of closedCycles) {
       const total = closedTotalOf(cyc);
@@ -475,9 +481,20 @@ function runConvergenceCycleInternal(
     // launder spend).
     currentCycleCapUsdMicro = perCycleFloor;
   } else {
-    const latestClosedTotal = priorCycles.length > 0
-      ? num0(priorCycles[priorCycles.length - 1]!.spentUsd)
-      : closedSpendFloorUsdMicro;
+    // Asserted fallback (ember review): charge the clamped-delta sum
+    // Σ max(0, total_cyc − total_prev) of the cumulative closed
+    // totals — never weaker than the latest total, and honest for
+    // non-monotonic/forged histories (a shrunk total contributes 0,
+    // it cannot refund earlier charge).
+    let deltaSum = 0;
+    let prevTotal = 0;
+    for (const cyc of [...new Set(priorCycles.map((r) => num0(r.cycle)))].sort((a, b) => a - b)) {
+      let total = 0;
+      for (const r of priorCycles) if (num0(r.cycle) === cyc) total = num0(r.spentUsd);
+      deltaSum += Math.max(0, total - prevTotal);
+      prevTotal = total;
+    }
+    const latestClosedTotal = priorCycles.length > 0 ? deltaSum : closedSpendFloorUsdMicro;
     currentCycleCapUsdMicro = Math.max(projectionUsdMicro, latestClosedTotal);
   }
   const admissionUnknownSpend =
