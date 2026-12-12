@@ -99,3 +99,16 @@ test("prov-integration: openManifest refuses without attestation; opens with ver
   } finally { cleanup(); }
 });
 void symlinkSync;
+
+test("prov-audit: extra-field manifest refuses (closed shape — unsigned fields are smuggles)", () => {
+  const { root, cleanup } = ws();
+  try {
+    const now = 1_700_000_000_000;
+    provisionAttestation(root, { attestedDedicatedEuid: 501, contractVersion: "v38", now });
+    const mp = path.join(root, ".tre", "deployment-attestation.json");
+    const parsed = JSON.parse(readFileSync(mp, "utf8")) as Record<string, unknown>;
+    parsed.extra = "smuggled";
+    writeFileSync(mp, JSON.stringify(parsed));
+    assert.equal(verifyAttestation(root, 501, now + 1000).ok, false);
+  } finally { cleanup(); }
+});

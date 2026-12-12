@@ -176,6 +176,14 @@ export function verifyAttestation(
   const contractVersion = parsed.contractVersion;
   const workspaceDigest = parsed.workspaceDigest;
   const signature = parsed.signature;
+  // Closed shape: exactly the five signed members — an extra field
+  // is a smuggle attempt (a future reader must never interpret
+  // unsigned fields), refused here.
+  const KEYS = ["attestedDedicatedEuid", "provisionedAt", "contractVersion", "workspaceDigest", "signature"];
+  const ownKeys = Object.keys(parsed);
+  if (ownKeys.length !== KEYS.length || !KEYS.every((k) => Object.hasOwn(parsed, k))) {
+    return { ok: false, detail: "attestation manifest malformed (closed shape violated)" };
+  }
   if (typeof euid !== "number" || !Number.isSafeInteger(euid) || euid < 0 ||
       typeof provisionedAt !== "number" || !Number.isSafeInteger(provisionedAt) || provisionedAt < 0 ||
       typeof contractVersion !== "string" || contractVersion === "" ||
