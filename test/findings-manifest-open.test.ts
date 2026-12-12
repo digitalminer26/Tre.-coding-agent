@@ -287,3 +287,16 @@ test("g34-open: append-door failure PROPAGATES (never swallowed); lock failure r
     assert.equal(appended.length, 0);
   } finally { ws.cleanup(); }
 });
+
+test("g34-sweep: symlinked .tre dir refuses snapshot store (integrity fault, never followed)", () => {
+  const wsx = workspace({ "src/code.ts": "code\n", "docs/11.md": "contract\n" });
+  try {
+    const ext = mkdtempSync(path.join(os.tmpdir(), "tre-snapext-"));
+    symlinkSync(ext, path.join(wsx.root, ".tre"));
+    const { deps: d, appended } = deps(wsx);
+    const r = openManifest(req(wsx), d);
+    assert.equal(r.status, "integrity-fault");
+    assert.equal(appended.length, 0);
+    rmSync(ext, { recursive: true, force: true });
+  } finally { wsx.cleanup(); }
+});

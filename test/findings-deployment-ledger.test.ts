@@ -71,3 +71,16 @@ test("dep-ledger: symlinked ledger refuses append; version compare", () => {
   assert.equal(versionAtLeast("v100", "v36"), true);
   assert.equal(versionAtLeast("banana", "v36"), false);
 });
+
+test("dep-sweep: symlinked .tre dir refuses append (integrity fault, never followed)", () => {
+  const { root, cleanup } = ws();
+  try {
+    const ext = mkdtempSync(path.join(os.tmpdir(), "tre-depext-"));
+    symlinkSync(ext, path.join(root, ".tre"));
+    assert.throws(
+      () => appendDeploymentEntry(root, { deployedAt: 1, contractVersion: "v36", writerBuild: "b", logSeqAtDeploy: 0 }),
+      /symlink|integrity/,
+    );
+    rmSync(ext, { recursive: true, force: true });
+  } finally { cleanup(); }
+});
