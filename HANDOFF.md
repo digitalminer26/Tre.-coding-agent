@@ -1,12 +1,22 @@
-## 2026-12-12 — G3/G4 arc complete; provisioning DEFERRED by owner decision
+## 2026-12-12 — G3/G4 arc complete; host provisioning DONE (tresvc/502)
 
 The §14.12 (G3-0..G3-6) and §14.13 (G4) machines are landed, audited,
 conformance-run through the real loop, and pushed (HEAD cc408cd at
 this writing, gate 4524/0). Platform doors are real (namespace lock,
 ACL probe, deployment ledger, signed attestation provisioning).
 
-**DEFERRED (owner decision, 2026-12-12): host provisioning.** Enabling
-convergence-grade rounds on a real host requires, in order:
+**DONE (2026-12-12): host provisioning complete on this host.**
+Service account `tresvc` (uid 502, shell `/usr/bin/false`), episode
+root `/usr/local/share/tre-episodes` (.tre/ owned by tresvc, mode
+750). Attestation verified live: `verifyAttestation -> {ok:true,
+attestedDedicatedEuid:502}`; deployment ledger `legacy-eligible`
+(v38, writerBuild local-0fd9499, fence seq 0). Run the supervisor
+as tresvc with that root. Renew the attestation before the
+366-day freshness expiry (~2027-12); append a new deployment
+entry before any new writer version deploys. The original
+four-step requirement, for reference:
+
+Enabling convergence-grade rounds on a real host requires, in order:
   1. a dedicated service account (uid used by nothing else);
   2. `provisionAttestation` (generates `.tre/provisioning.secret`
      0600 + signed `.tre/deployment-attestation.json`);
@@ -6254,3 +6264,22 @@ stalled mid-turn like review5, relaunched bounded): FINDINGS
 confirmed clean. Both minors fixed and mutation-checked
 in the same commit. Loop stays closed; reopen only for new
 code in these doors.
+
+## 2026-12-12 — Host provisioning complete (tresvc/502)
+
+Owner deferred, then executed, host provisioning on this Mac:
+- `tresvc` service account created (sysadminctl; uid 502,
+  `/usr/bin/false` shell, home `/var/empty`).
+- Episode root `/usr/local/share/tre-episodes` (750, tresvc:staff);
+  `.tre/` holds `provisioning.secret` (0600, 32B),
+  `deployment-attestation.json` (signed, euid 502, v38), and
+  `deployment-ledger.jsonl` (fence seq 0, writerBuild
+  local-0fd9499) — all provisioned AS tresvc.
+- Verified live as tresvc: attestation `{ok:true,...502}`;
+  ledger `legacy-eligible`.
+Run the supervisor as tresvc
+(`sudo -u tresvc`, episodesRoot=/usr/local/share/tre-episodes)
+and convergence opens pass part (c). Renew attestation before
+~2027-12 (366-day window); append a deployment entry before
+deploying any new writer version. Step-9 runtime isolation
+remains guardrail-zone (human commits).
