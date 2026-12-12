@@ -22,7 +22,7 @@
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import { runHostEpisode, runScheduledHostEpisode } from "./supervise.js";
+import { runHostEpisode, runScheduledHostEpisode, makeCommandSessionTransport } from "./supervise.js";
 import { makeTelegramBridge } from "../telegram/bridge.js";
 import { makeTelegramDeliver } from "../telegram/escalation.js";
 
@@ -56,6 +56,15 @@ export interface ActivateArgs {
   maxIterations?: number;
   /** Wire the Telegram escalation delivery ACT (docs/19 §5/§6). */
   telegram: boolean;
+  /** Step B: operator command for the provider-session listing door.
+   *  The command is invoked per page as
+   *  `<cmd> <sessionId> <cursor|null>` (argv, never a shell) and must
+   *  print one JSON page `{requestIds, declaredTotal, isLastPage}` on
+   *  stdout. ABSENT = coverage fail-closed (no transport wired).
+   *  The door's exhaustiveness accounting is the proof — this flag
+   *  only names the operator's listing source, it never asserts
+   *  completeness itself. */
+  providerSessionCommand?: string[];
 }
 
 const USAGE = [
@@ -74,6 +83,7 @@ const USAGE = [
   "  --episode-branch <name>  integration branch for the P9 merge port (single branch-name element; absent = merge stays unwired)",
   "  --integration-seq-bump <n>  operator-raised integration seq (act-unknown recovery AFTER reconciling; docs/16 §2)",
   "  --max-iterations <n>    loop-structure cap (default: the loop's own)",
+  "  --provider-session-cmd <cmd...>  provider session listing command for coverage evidence (argv words; invoked per page as <cmd> <sessionId> <cursor|null>, must print one JSON page {requestIds,declaredTotal,isLastPage} on stdout; absent = coverage fail-closed). Repeat the flag to include spaces: --provider-session-cmd python3 --provider-session-cmd lister.py",
   "  --telegram              wire the Telegram escalation delivery (docs/19 §6)",
   "  --help                  this text",
 ].join("\n");
@@ -95,6 +105,7 @@ export function parseActivateArgs(argv: string[]): ActivateParse {
   let telegram = false;
   let schedule = false;
   let maxParallel: number | undefined;
+  let providerSessionCommand: string[] | undefined;
 
   const needValue = (flag: string, value: string | undefined): string | undefined =>
     value === undefined || value.startsWith("--") ? `${flag} requires a value` : undefined;
@@ -171,6 +182,13 @@ export function parseActivateArgs(argv: string[]): ActivateParse {
       i++;
     } else if (a === "--telegram") {
       telegram = true;
+    } else if (a === "--provider-session-cmd") {
+      // Step B: collect argv words; repeat the flag per word (no
+      // shell, no quoting surface). A value starting with "--" is a
+      // usage error, never a command word.
+      const err = needValue(a, argv[i + 1]);
+      if (err !== undefined) return { error: err };
+      (providerSessionCommand ??= []).push(argv[++i]!);
     } else {
       return { error: `unknown argument: ${a}` };
     }
@@ -198,6 +216,7 @@ export function parseActivateArgs(argv: string[]): ActivateParse {
     ...(episodeBranch !== undefined ? { episodeBranch } : {}),
     ...(integrationSeqBump !== undefined ? { integrationSeqBump } : {}),
     ...(maxIterations !== undefined ? { maxIterations } : {}),
+    ...(providerSessionCommand !== undefined && providerSessionCommand.length > 0 ? { providerSessionCommand } : {}),
     telegram,
   };
 }
@@ -324,9 +343,27 @@ export async function activate(argv: string[], logRaw: (line: string) => void = 
       return 1;
     }
 
+    // Step B: provider-session transport from the operator command.
+    // Construction failure is a setup failure (exit 1, same boundary
+    // as the Telegram factory) — never a silently absent transport.
+    let providerSessionTransport: ReturnType<typeof makeCommandSessionTransport> | undefined;
+    try {
+      if (args.providerSessionCommand !== undefined) {
+        providerSessionTransport = makeCommandSessionTransport(args.providerSessionCommand);
+      }
+    } catch (err) {
+      log(`setup failed: ${safeErrText(err)}`);
+      return 1;
+    }
+
     try {
       if (args.schedule) {
-        const res = await runScheduledHostEpisode({ ...args, escalationDeliver: deliver, log });
+        const res = await runScheduledHostEpisode({
+          ...args,
+          ...(deliver !== undefined ? { escalationDeliver: deliver } : {}),
+          ...(providerSessionTransport !== undefined ? { providerSessionTransport } : {}),
+          log,
+        });
         for (const [taskId, outcome] of Object.entries(res.taskOutcomes)) {
           log(`sched task ${taskId}: ${outcome.status}${outcome.stopped !== undefined ? ` stopped=${outcome.stopped}` : ""}`);
         }
@@ -344,6 +381,7 @@ export async function activate(argv: string[], logRaw: (line: string) => void = 
         ...(args.integrationSeqBump !== undefined ? { integrationSeqBump: args.integrationSeqBump } : {}),
         ...(args.maxIterations !== undefined ? { maxIterations: args.maxIterations } : {}),
         ...(deliver !== undefined ? { escalationDeliver: deliver } : {}),
+        ...(providerSessionTransport !== undefined ? { providerSessionTransport } : {}),
         log,
       });
       const r = res.result;

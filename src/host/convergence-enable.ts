@@ -74,6 +74,79 @@ export interface ConvergenceEnablement {
   readonly desiredConvergence: ConvergencePolicy;
 }
 
+/** Step B — graph-declared cycle inputs (additive): the operator's
+ *  `policy.convergence.targetPath` + `assignments`, validated as
+ *  plain strings/arrays (the graph file already passed the journal
+ *  schema; this derivation re-checks hostile-carrier-safely because
+ *  the graph object here may be any caller-supplied carrier).
+ *  Returns null when EITHER is absent/malformed — the caller keeps
+ *  the fail-closed empty derivation (open refuses), never a partial
+ *  default. An empty assignments array is malformed here (the open
+ *  would refuse anyway; declining earlier keeps the disclosure
+ *  honest). */
+export interface GraphDeclaredCycleInputs {
+  readonly targetPath: string;
+  readonly assignments: { assignmentId: string; model: string; endpoint: string; sessionIdRef: string }[];
+}
+
+const plainStr = (v: unknown): string | null => (typeof v === "string" && v !== "" ? v : null);
+
+export function graphCycleInputsFromConvergence(cvIn: unknown): GraphDeclaredCycleInputs | null {
+  if (cvIn === null || typeof cvIn !== "object") return null;
+  const snap = ((): Record<string, unknown> | null => {
+    try {
+      const o = cvIn as Record<string, unknown>;
+      const out: Record<string, unknown> = {};
+      for (const k of ["targetPath", "assignments"]) {
+        const d = Object.getOwnPropertyDescriptor(o, k);
+        if (d === undefined || !("value" in d)) return null;
+        out[k] = d.value;
+      }
+      if (Array.isArray(out.assignments)) {
+        const arr: unknown[] = [];
+        const a = out.assignments as unknown[];
+        for (let i = 0; i < a.length; i++) {
+          const d = Object.getOwnPropertyDescriptor(a, String(i));
+          if (d === undefined || !("value" in d)) return null;
+          arr.push(d.value);
+        }
+        out.assignments = arr;
+      }
+      return out;
+    } catch { return null; }
+  })();
+  if (snap === null) return null;
+  const targetPath = plainStr(snap.targetPath);
+  if (targetPath === null) return null;
+  if (!Array.isArray(snap.assignments) || snap.assignments.length === 0) return null;
+  const assignments: GraphDeclaredCycleInputs["assignments"] = [];
+  const seenIds = new Set<string>();
+  for (const raw of snap.assignments as unknown[]) {
+    if (raw === null || typeof raw !== "object") return null;
+    let ao: Record<string, unknown> | null = null;
+    try {
+      const o = raw as Record<string, unknown>;
+      const fields: Record<string, unknown> = {};
+      for (const k of ["assignmentId", "model", "endpoint", "sessionIdRef"]) {
+        const d = Object.getOwnPropertyDescriptor(o, k);
+        if (d === undefined || !("value" in d)) return null;
+        fields[k] = d.value;
+      }
+      ao = fields;
+    } catch { return null; }
+    if (ao === null) return null;
+    const assignmentId = plainStr(ao.assignmentId);
+    const model = plainStr(ao.model);
+    const endpoint = plainStr(ao.endpoint);
+    const sessionIdRef = plainStr(ao.sessionIdRef);
+    if (assignmentId === null || model === null || endpoint === null || sessionIdRef === null) return null;
+    if (seenIds.has(assignmentId)) return null; // duplicate assignmentId: refuse (never two attempt-1s)
+    seenIds.add(assignmentId);
+    assignments.push({ assignmentId, model, endpoint, sessionIdRef });
+  }
+  return { targetPath, assignments };
+}
+
 /** Validate the graph's desired blocks into durable-input shapes.
  *  Returns null when either block is absent/invalid (enablement
  *  off — pre-G3 behavior). Fail-closed: a malformed block never

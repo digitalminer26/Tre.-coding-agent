@@ -91,6 +91,34 @@ test("graph write rejects a foreign schema id and missing required fields", asyn
   await assert.rejects(() => readEpisodeGraph(path));
 });
 
+test("stepB-graphinputs: policy.convergence targetPath+assignments round-trip; malformed assignments reject", async () => {
+  const { dir } = await tmpEpisode();
+  const path = join(dir, "graph.json");
+  const withInputs = {
+    ...minimalGraph,
+    policy: {
+      cycleBudget: { maxCycles: 5, maxConfirmingCycles: 3, maxWallclockS: 14400, maxUsd: 20, maxUsdScope: "audit+implement-only" },
+      convergence: {
+        cleanRoundsRequired: 2, cleanRoundsRequiredProseContract: 3, minDistinctAuditorFamilies: 2,
+        families: { impl: "fam-impl" }, contractTextPaths: ["docs/11.md"], opinionBlockers: "owner-only",
+        targetPath: "src/code.ts",
+        assignments: [{ assignmentId: "A1", model: "m-openai", endpoint: "e1", sessionIdRef: "s1" }],
+      },
+    },
+  } as never;
+  await writeEpisodeGraph(path, withInputs);
+  const back = await readEpisodeGraph(path);
+  assert.deepEqual((back.policy?.convergence as never as { targetPath: string }).targetPath, "src/code.ts");
+  assert.deepEqual((back.policy?.convergence as never as { assignments: unknown[] }).assignments,
+    [{ assignmentId: "A1", model: "m-openai", endpoint: "e1", sessionIdRef: "s1" }]);
+  // malformed assignment (missing sessionIdRef) rejects at write AND read
+  const bad = JSON.parse(JSON.stringify(withInputs)) as { policy: { convergence: { assignments: object[] } } };
+  bad.policy.convergence.assignments = [{ assignmentId: "A1", model: "m", endpoint: "e" }];
+  await assert.rejects(() => writeEpisodeGraph(path, bad as never), /schema invalid/);
+  const text = await readFile(path, "utf8");
+  assert.match(text, /sessionIdRef/, "failed write left the prior valid file untouched");
+});
+
 test("graph read rejects corrupt JSON and mid-file schema violation", async () => {
   const { dir } = await tmpEpisode();
   await mkdir(dir, { recursive: true });

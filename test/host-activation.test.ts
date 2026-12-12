@@ -119,6 +119,60 @@ test("parse: usage errors — missing required, unknown flag, dangling value, ba
   assert.equal(errOf(["--graph", "g", "--task", "t", "--max-parallel", "2"]), "--max-parallel requires --schedule");
 });
 
+test("stepB-activate: --provider-session-cmd collects repeated words; dangling/flag values refuse", () => {
+  const p = parseActivateArgs([
+    "--graph", "g", "--task", "t",
+    "--provider-session-cmd", "python3", "--provider-session-cmd", "lister.py",
+  ]);
+  assert.ok(!("help" in p) && !("error" in p), JSON.stringify(p));
+  assert.deepEqual(("providerSessionCommand" in p ? p.providerSessionCommand : undefined), ["python3", "lister.py"], "repeated flag collects argv words in order");
+  const errOf = (argv: string[]): string => {
+    const q = parseActivateArgs(argv);
+    assert.ok("error" in q, `expected a usage error for ${JSON.stringify(argv)}`);
+    return q.error;
+  };
+  assert.equal(errOf(["--graph", "g", "--task", "t", "--provider-session-cmd"]), "--provider-session-cmd requires a value");
+  assert.equal(errOf(["--graph", "g", "--task", "t", "--provider-session-cmd", "--verbose"]), "--provider-session-cmd requires a value", "a --flag word is never swallowed as a command word");
+  const one = parseActivateArgs(["--graph", "g", "--task", "t", "--provider-session-cmd", "lister"]);
+  assert.ok(!("error" in one));
+  assert.deepEqual(("providerSessionCommand" in one ? one.providerSessionCommand : undefined), ["lister"]);
+  const none = parseActivateArgs(["--graph", "g", "--task", "t"]);
+  assert.ok(!("error" in none) && !("providerSessionCommand" in none), "absent flag stays ABSENT (coverage fail-closed)");
+});
+
+test("stepB-activate-transport: command transport reports pages; malformed output throws (door refuses)", async (t) => {
+  const { makeCommandSessionTransport } = await import("../src/host/supervise.js");
+  const { fetchCompleteSessionListing } = await import("../src/findings/provider-session.js");
+  const dir = await mkdtemp(join(tmpdir(), "tre-stepb-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const script = join(dir, "lister.mjs");
+  await writeFile(script, `
+const [sessionId, cursor] = process.argv.slice(2);
+if (sessionId !== "sess-1") { console.log(JSON.stringify({ requestIds: [], declaredTotal: 0, isLastPage: true })); }
+else if (cursor === "null") { console.log(JSON.stringify({ requestIds: ["r1"], declaredTotal: 2, isLastPage: false })); }
+else { console.log(JSON.stringify({ requestIds: ["r2"], declaredTotal: 2, isLastPage: true })); }
+`);
+  const transport = makeCommandSessionTransport([process.execPath, script]);
+  const ev = fetchCompleteSessionListing(transport, "sess-1", { sinceMs: 1000, acquiredAtMs: 2000 });
+  assert.deepEqual(ev, { complete: true, requestIds: ["r1", "r2"], detail: "complete listing: 2 requests" });
+  const empty = fetchCompleteSessionListing(transport, "sess-other", { sinceMs: 1000, acquiredAtMs: 2000 });
+  assert.equal(empty.complete, true);
+  assert.deepEqual(empty.requestIds, []);
+  // garbage stdout: door refuses complete:false (never throws outward)
+  const junk = join(dir, "junk.mjs");
+  await writeFile(junk, `console.log("not json");`);
+  const badTransport = makeCommandSessionTransport([process.execPath, junk]);
+  const refused = fetchCompleteSessionListing(badTransport, "sess-1", { sinceMs: 1000, acquiredAtMs: 2000 });
+  assert.equal(refused.complete, false);
+  assert.match(refused.detail, /transport failed/);
+  // exit-nonzero command also refuses through the door
+  const boom = join(dir, "boom.mjs");
+  await writeFile(boom, `process.exit(3);`);
+  const boomTransport = makeCommandSessionTransport([process.execPath, boom]);
+  assert.equal(fetchCompleteSessionListing(boomTransport, "sess-1", { sinceMs: 1000, acquiredAtMs: 2000 }).complete, false);
+  assert.throws(() => makeCommandSessionTransport([]), /empty/);
+});
+
 test("parse: --help is a request, not an error", () => {
   assert.deepEqual(parseActivateArgs(["--help"]), { help: true });
   assert.deepEqual(parseActivateArgs(["-h"]), { help: true });

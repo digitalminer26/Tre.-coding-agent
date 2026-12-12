@@ -181,6 +181,74 @@ test("hostcc-enable: graph-declared cycleBudget+convergence enables the cycle wi
   assert.equal(logs2.some((l) => l.startsWith("convergence-cycle:")), false, "absent blocks = pre-G3 behavior");
 });
 
+test("stepB-graphinputs-e2e: graph-declared inputs drive the cycle to admission with NO caller opt-in (manifest awaits coverage transport)", async (t) => {
+  const s = await setup(t, { policy: {
+    cycleBudget: { maxCycles: 5, maxConfirmingCycles: 3, maxWallclockS: 14400, maxUsd: 20, maxUsdScope: "audit+implement-only" },
+    convergence: {
+      ...POLICY,
+      targetPath: "src/code.ts",
+      assignments: [
+        { assignmentId: "A1", model: "m-openai", endpoint: "e", sessionIdRef: "s1" },
+        { assignmentId: "A2", model: "m-anth", endpoint: "e", sessionIdRef: "s2" },
+      ],
+    },
+  } });
+  // seed the durable anchor the cycle's partition computes over
+  // (same discipline as runOnce cycle 1)
+  const { appendFile } = await import("node:fs/promises");
+  await appendFile(join(s.epDir, "findings.jsonl"), JSON.stringify({
+    schema: "tre-supervisor/1", id: "anchor0", ts: 1, episodeId: "ep-hostcc", kind: "audit-finding", cycle: 0,
+    severity: "minor", verdictBasis: "runtime-observed", route: "code-fix", surface: "code",
+    claim: "c", claimDigest: "sha256:" + "0".repeat(64), findingRef: "f/x.md", scopeRefs: [], affectedNorm: null,
+    repro: { kind: "probe", command: "x", preFixObserved: "y", postFixExpected: "z" }, evidenceRefs: ["s1"],
+    cureActRef: null, correctionOf: null, origin: "auditor",
+    producer: { endpoint: null, model: null, sessionId: null }, ownerActRef: null, originRef: null,
+  }) + "\n", "utf8");
+  const logs: string[] = [];
+  await runHostEpisode({
+    episodesRoot: s.root, graph: s.graph as never, taskId: "t1", grantedBy: "test",
+    workerCommand: s.worker, maxIterations: 1, log: (l) => logs.push(l),
+  });
+  const recs = readFileSync(join(s.epDir, "findings.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  // The cycle bootstrap (durable policy) and admission now run
+  // through the CLI path with graph-declared inputs: admission
+  // denies (no coverage transport wired — fail-closed) BEFORE the
+  // manifest, so the proof is reaching admission at all, not a
+  // manifest. Pre-Step-B this line read
+  // refused:durable-policy-unresolvable (bare grantedBy authority).
+  const cc = logs.find((l) => l.startsWith("convergence-cycle:"));
+  assert.match(cc ?? "", /convergence-cycle:budget-exhausted/, logs.join(" | "));
+  const admit = recs.find((r: { kind: string; phase?: string }) => r.kind === "cycle" && r.phase === "admit");
+  assert.ok(admit !== undefined, "admit record landed (cycle reached admission with declared inputs)");
+  assert.ok(recs.some((r: { kind: string }) => r.kind === "policy-revision"), "durable policy bootstrapped");
+});
+
+test("stepB-graphinputs: derivation — valid block derives, absent/malformed/duplicate declines (never throws)", async () => {
+  const { graphCycleInputsFromConvergence } = await import("../src/host/convergence-enable.js");
+  const good = {
+    targetPath: "src/code.ts",
+    assignments: [
+      { assignmentId: "A1", model: "m-openai", endpoint: "e1", sessionIdRef: "s1" },
+      { assignmentId: "A2", model: "m-anth", endpoint: "e2", sessionIdRef: "s2" },
+    ],
+  };
+  assert.deepEqual(graphCycleInputsFromConvergence(good), good);
+  assert.equal(graphCycleInputsFromConvergence(undefined), null, "absent block declines");
+  assert.equal(graphCycleInputsFromConvergence(null), null);
+  assert.equal(graphCycleInputsFromConvergence({ assignments: good.assignments }), null, "no target declines");
+  assert.equal(graphCycleInputsFromConvergence({ targetPath: "src/code.ts" }), null, "no assignments declines");
+  assert.equal(graphCycleInputsFromConvergence({ targetPath: "src/code.ts", assignments: [] }), null, "empty assignments decline");
+  assert.equal(graphCycleInputsFromConvergence({ targetPath: "", assignments: good.assignments }), null, "empty target declines");
+  assert.equal(graphCycleInputsFromConvergence({ targetPath: "src/code.ts", assignments: [good.assignments[0], good.assignments[0]] }), null, "duplicate assignmentId declines");
+  assert.equal(graphCycleInputsFromConvergence({ targetPath: "src/code.ts", assignments: [{ assignmentId: "A1", model: "m" }] }), null, "partial assignment declines");
+  const hostile: Record<string, unknown> = {};
+  Object.defineProperty(hostile, "targetPath", { enumerable: true, get: () => { throw new Error("boom"); } });
+  assert.equal(graphCycleInputsFromConvergence(hostile), null, "hostile getter declines, never throws");
+  const hostileArr: unknown[] = [];
+  Object.defineProperty(hostileArr, "0", { enumerable: true, get: () => { throw new Error("boom"); } });
+  assert.equal(graphCycleInputsFromConvergence({ targetPath: "src/code.ts", assignments: hostileArr }), null, "hostile array element declines");
+});
+
 test("hostcc-enable-audit: hostile graph carrier refuses enablement (never throws); partial blocks never enable", async () => {
   const { convergenceFromGraph } = await import("../src/host/convergence-enable.js");
   const hostile: Record<string, unknown> = {};

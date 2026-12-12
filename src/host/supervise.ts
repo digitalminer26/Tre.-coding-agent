@@ -82,7 +82,7 @@ import { openManifest } from "../findings/manifest-open.js";
 import type { AuditorSpawner } from "../findings/auditor-dispatch.js";
 import { makeNamespaceLockDoor } from "../findings/namespace-lock.js";
 import { makePlatformAclProbe } from "../findings/acl-probe.js";
-import { convergenceFromGraph, canonicalUsdToMicro } from "./convergence-enable.js";
+import { convergenceFromGraph, canonicalUsdToMicro, graphCycleInputsFromConvergence } from "./convergence-enable.js";
 import { verifyAttestation } from "../findings/provisioning.js";
 import { makeCallEmissionDoor } from "../findings/call-emission.js";
 import { settleIssuedGate } from "../findings/ledger-facts.js";
@@ -114,6 +114,43 @@ export class AuditorTerminationUnprovenError extends Error {
 export const failClosedSessionTransport: SessionQueryTransport = {
   fetchPage() { throw new Error("provider session listing unavailable (no transport wired) — coverage unprovable"); },
 };
+
+/** Step B: build the provider-session transport from the operator's
+ *  listing command (host-owned IO — activate.ts stays authority-free
+ *  and passes only the command words). Per page:
+ *  `<cmd...> <sessionId> <cursor|null>` (argv, no shell), stdout must
+ *  be ONE JSON page `{requestIds, declaredTotal, isLastPage}`. Any
+ *  failure (spawn, timeout, non-JSON, wrong shape) throws here and
+ *  the door's completeness accounting refuses complete:false — the
+ *  transport never asserts completeness, it only REPORTS pages. */
+export function makeCommandSessionTransport(command: readonly string[]): SessionQueryTransport {
+  const [head, ...rest] = command;
+  if (head === undefined || head === "") throw new Error("provider session command is empty");
+  return {
+    fetchPage({ sessionId, cursor }) {
+      const out = execFileSync(head, [...rest, sessionId, cursor ?? "null"], {
+        encoding: "utf8",
+        timeout: 30_000,
+        maxBuffer: 4 * 1024 * 1024,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      let page: unknown;
+      try { page = JSON.parse(out); } catch { throw new Error("provider session listing command printed non-JSON"); }
+      if (page === null || typeof page !== "object" || Array.isArray(page)) {
+        throw new Error("provider session listing page malformed (not an object)");
+      }
+      const p = page as Record<string, unknown>;
+      if (!Array.isArray(p.requestIds) || typeof p.declaredTotal !== "number" || typeof p.isLastPage !== "boolean") {
+        throw new Error("provider session listing page malformed (shape)");
+      }
+      return {
+        requestIds: p.requestIds as string[],
+        declaredTotal: p.declaredTotal as number,
+        isLastPage: p.isLastPage as boolean,
+      };
+    },
+  };
+}
 
 /** (audit-fix 8) Real boot sample: boot identity from the OS
  *  (Linux /proc/sys/kernel/random/boot_id; macOS sysctl kern.uuid
@@ -5037,12 +5074,16 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
       // durable prefix. Absent convergenceInputs the open refuses
       // fail-closed (empty target/assignments) — disclosed, never
       // asserted as a clean round.
+      // Step B: programmatic inputs win; otherwise the graph-declared
+      // target+assignments (policy.convergence) derive them. Absent
+      // either, the empty derivation refuses the open fail-closed.
+      const graphDeclared = graphCycleInputsFromConvergence(graph.policy?.convergence);
       const inputs = opts.convergenceInputs ?? {
         taskId: opts.taskId,
         implementerModel: task.model ?? "unknown",
         implementerFamily: (graphEnablement.desiredConvergence.families as Record<string, string>)[task.model ?? ""] ?? null,
-        targetPath: "",
-        assignments: [],
+        targetPath: graphDeclared?.targetPath ?? "",
+        assignments: graphDeclared?.assignments ?? [],
       };
       const findingsLog = new S5Log<never>({ path: opts.normsLogPath ?? join(epPath, "findings.jsonl") });
       await driveGraphConvergence({
@@ -5051,7 +5092,7 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
         episodeId: graph.episodeId,
         graph,
         inputs,
-        authority: opts.grantedBy,
+        authority: opts.grantedBy.startsWith("tty:") ? opts.grantedBy : `tty:${opts.grantedBy}`, // Step B: policy door requires tty: (§14.12.3); grantedBy is a safe path component, never tty:-prefixed on its own
         grantedBy: opts.grantedBy,
         runner,
         sessionsDir: join(epPath, "sessions"),
@@ -5469,12 +5510,19 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
       if (convergenceFromGraph(graph) !== null) {
         const findingsLog = new S5Log<never>({ path: join(epPath, "findings.jsonl") });
         const firstTask = graph.tasks[0]!;
+        // Step B: graph-declared target+assignments (see single-task
+        // path); scheduled mode derives implementerFamily from the
+        // declared families table exactly as the single-task path.
+        const graphDeclared = graphCycleInputsFromConvergence(graph.policy?.convergence);
+        const schedEnablement = convergenceFromGraph(graph);
         const inputs = opts.convergenceInputs ?? {
           taskId: firstTask.id,
           implementerModel: firstTask.model ?? "unknown",
-          implementerFamily: null,
-          targetPath: "",
-          assignments: [],
+          implementerFamily: schedEnablement !== null
+            ? (schedEnablement.desiredConvergence.families as Record<string, string>)[firstTask.model ?? ""] ?? null
+            : null,
+          targetPath: graphDeclared?.targetPath ?? "",
+          assignments: graphDeclared?.assignments ?? [],
         };
         await driveGraphConvergence({
           log: findingsLog,
@@ -5482,7 +5530,7 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
           episodeId: graph.episodeId,
           graph,
           inputs,
-          authority: opts.grantedBy,
+          authority: opts.grantedBy.startsWith("tty:") ? opts.grantedBy : `tty:${opts.grantedBy}`, // Step B: policy door requires tty: (§14.12.3); grantedBy is a safe path component, never tty:-prefixed on its own
           grantedBy: opts.grantedBy,
           runner,
           sessionsDir: join(epPath, "sessions"),

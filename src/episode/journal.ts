@@ -241,7 +241,13 @@ export interface CycleBudgetInput {
 
 /** §14.12.1 desired convergence policy (graph input; durable
  *  authority is the policy-revision store). Money-free; families is
- *  the declared family table (never inferred from model strings). */
+ *  the declared family table (never inferred from model strings).
+ *  Step B (graph-declared cycle inputs): `targetPath` +
+ *  `assignments` are the operator's cycle inputs, consumed by the
+ *  host repeated driver when present. Both are OPTIONAL in the
+ *  shape (graphs predating Step B stay valid); a graph that declares
+ *  convergence WITHOUT them keeps the fail-closed empty derivation
+ *  (open refuses) — never a silently defaulted target. */
 export interface ConvergenceInput {
   cleanRoundsRequired: number;
   cleanRoundsRequiredProseContract: number;
@@ -249,6 +255,19 @@ export interface ConvergenceInput {
   families: Record<string, string>;
   contractTextPaths: string[];
   opinionBlockers: "owner-only";
+  /** Workspace-relative convergence target (manifest open validates
+   *  + digests it; unreadable/absent refuses the open). */
+  targetPath?: string;
+  /** Declared auditor assignments (assignmentId is supervisor-mint
+   *  namespace — operator-chosen stable ids; model+endpoint must
+   *  match models.json provenance at the CLI, or the spawn refuses
+   *  pre-call). */
+  assignments?: {
+    assignmentId: string;
+    model: string;
+    endpoint: string;
+    sessionIdRef: string;
+  }[];
 }
 
 export interface EpisodePolicy {
@@ -311,7 +330,7 @@ const GRAPH_JSON_SCHEMA: Shape = obj({
       diagnostics: obj({ maxToolCalls: count, maxUsd: num }, ["maxToolCalls", "maxUsd"]) }, ["paths", "notPaths"]),
     integration: obj({ autoMergeTested: bool, promoteToMain: choice("auto", "ask") }),
     cycleBudget: obj({ maxCycles: revision, maxConfirmingCycles: revision, maxWallclockS: num, maxUsd: num, maxUsdScope: choice("audit+implement-only") }, ["maxCycles", "maxConfirmingCycles", "maxWallclockS", "maxUsd", "maxUsdScope"]),
-    convergence: obj({ cleanRoundsRequired: revision, cleanRoundsRequiredProseContract: revision, minDistinctAuditorFamilies: revision, families: { type: "object", values: id }, contractTextPaths: strings, opinionBlockers: choice("owner-only") }, ["cleanRoundsRequired", "cleanRoundsRequiredProseContract", "minDistinctAuditorFamilies", "families", "contractTextPaths", "opinionBlockers"]),
+    convergence: obj({ cleanRoundsRequired: revision, cleanRoundsRequiredProseContract: revision, minDistinctAuditorFamilies: revision, families: { type: "object", values: id }, contractTextPaths: strings, opinionBlockers: choice("owner-only"), targetPath: id, assignments: { type: "array", items: obj({ assignmentId: id, model: id, endpoint: id, sessionIdRef: id }, ["assignmentId", "model", "endpoint", "sessionIdRef"]) } }, ["cleanRoundsRequired", "cleanRoundsRequiredProseContract", "minDistinctAuditorFamilies", "families", "contractTextPaths", "opinionBlockers"]),
   }),
 }, ["schema", "episodeId", "goal", "tasks"]);
 
