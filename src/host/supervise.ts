@@ -68,6 +68,7 @@ import { S5Log } from "../findings/s5log.js";
 import { runConvergenceCycle, type ConvergenceCycleDeps, type ConvergenceCycleRequest } from "./convergence-cycle.js";
 import { makeNamespaceLockDoor } from "../findings/namespace-lock.js";
 import { makePlatformAclProbe } from "../findings/acl-probe.js";
+import { verifyAttestation } from "../findings/provisioning.js";
 import { readFileSync } from "node:fs";
 import { FileSteeringQueue } from "../steer/file-queue.js";
 import { runSchedulerEpisode, type SchedulerDeps, type SchedulerResult } from "../supervisor/schedule.js";
@@ -3866,9 +3867,15 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
             ...opts.convergenceCycle.deps,
             manifestOpen: {
               // Real platform doors by default; caller overrides win.
+              // Attestation: verified from the provisioned manifest
+              // when the caller does not supply it (absent/invalid
+              // verification => null => every open refuses, fail closed).
               lock: makeNamespaceLockDoor(),
               aclProbe: makePlatformAclProbe(),
-              attestedDedicatedEuid: null,
+              attestedDedicatedEuid: (() => {
+                const v = verifyAttestation(epPath, typeof process.geteuid === "function" ? process.geteuid() : -1);
+                return v.ok ? v.attestedDedicatedEuid : null;
+              })(),
               ...opts.convergenceCycle.deps.manifestOpen,
             },
             log: findingsLog as never, episodeRoot: epPath, episodeId: graph.episodeId,
