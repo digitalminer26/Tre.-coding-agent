@@ -1642,9 +1642,12 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
   // snapshot/meta paths and target digest in the environment. The CLI
   // validates those bytes before any model work and uses exactly them
   // as the one-shot prompt. A missing/mismatched delivery fails closed.
-  const auditorSnapshotPath = process.env["TRE_AUDITOR_SNAPSHOT_PATH"];
-  const auditorMetaPath = process.env["TRE_AUDITOR_META_PATH"];
-  const auditorTargetDigest = process.env["TRE_AUDITOR_TARGET_DIGEST"];
+  // Auth subcommands (login/auth) are exempt: they never carry delivery
+  // semantics, and stray delivery env must not brick them (pressure
+  // cycle 2 minor — the dispatch below runs before model loading).
+  const auditorSnapshotPath = args.command !== undefined ? undefined : process.env["TRE_AUDITOR_SNAPSHOT_PATH"];
+  const auditorMetaPath = args.command !== undefined ? undefined : process.env["TRE_AUDITOR_META_PATH"];
+  const auditorTargetDigest = args.command !== undefined ? undefined : process.env["TRE_AUDITOR_TARGET_DIGEST"];
   const auditorEnvPresent =
     auditorSnapshotPath !== undefined || auditorMetaPath !== undefined || auditorTargetDigest !== undefined;
   let auditorMetaForEndpoint: string | null = null;
@@ -1692,8 +1695,8 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
   // precedence when both are present is impossible by construction
   // (the host sets exactly one contract per spawn) — both present
   // refuses rather than guessing.
-  const workerPromptPath = process.env["TRE_WORKER_PROMPT_PATH"];
-  const workerPromptDigest = process.env["TRE_WORKER_PROMPT_DIGEST"];
+  const workerPromptPath = args.command !== undefined ? undefined : process.env["TRE_WORKER_PROMPT_PATH"];
+  const workerPromptDigest = args.command !== undefined ? undefined : process.env["TRE_WORKER_PROMPT_DIGEST"];
   const workerEnvPresent = workerPromptPath !== undefined || workerPromptDigest !== undefined;
   if (auditorEnvPresent && workerEnvPresent) {
     sinks.err.write("error: worker prompt delivery conflicts with auditor delivery (both env contracts present)\n");

@@ -1022,6 +1022,12 @@ test("stepA-worker-delivery: worker prompt env binds the exact prompt-file bytes
     delete process.env["TRE_AUDITOR_TARGET_DIGEST"];
     delete process.env["TRE_AUDITOR_ENDPOINT"];
     delete process.env["TRE_AUDITOR_ASSIGNMENT_ID"];
+    // Pressure cycle 2 minor: auth subcommands are exempt from
+    // delivery validation — stray TRE_WORKER_* env must not brick
+    // `auth status` (which dispatches before model loading).
+    const S8 = mkSinks();
+    const authCode = await main(["auth", "status"], { sinks: S8.sinks, workerDir: join(dir, "workers8") });
+    assert.equal(authCode, 0, S8.err());
     // Pressure MAJOR-2: delivery against an already-bound session
     // (retry re-delivery onto a replayed transcript) refuses.
     const S6 = mkSinks();
