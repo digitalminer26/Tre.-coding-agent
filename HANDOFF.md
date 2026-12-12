@@ -6313,3 +6313,33 @@ REMAINING (human commit — guardrail zone):
 `--sandbox-net` through sandbox.ts/bash.ts/main.ts.
 Apply it and commit with `GUARDRAIL_BYPASS=1`. Further §8
 candidates after that: per-tool /etc surfaces, resource caps.
+
+## 2026-12-12 — Freshness adversarial audit, 3 cycles (HEAD 37d07bd)
+
+Owner-directed: 3 adversarial cycles scoped to freshness
+(dispatch pin gate §14.11.4, resume, provider-session window).
+Each cycle: probes, reproduce, fix+pin, full gate, commit.
+
+- **Cycle 1 (F1, `cd7e171`)**: TOCTOU — the unlocked gate
+  replayed findings.jsonl, released the S5 claim, then the
+  runner bound the intent in decisions.jsonl; a norm
+  transition in the window bound stale pins (reproduced).
+  Fix: `S5Log.withClaimHeld` + runner
+  `pinFreshnessGateLocked` (verdict+bind under one findings
+  claim); host gate wired at both runner sites. Pin
+  `fresh-audit F1`.
+- **Cycle 2 (F3, `6eef439`)**: resume revalidated pins
+  correctly (F2 clean, pinned) and empty pin sets fail
+  closed at intake (F4 clean, pinned); but resume silently
+  rebound a drifted promptDigest under frozen pins. Fixed:
+  digest drift refuses symmetrically to pin drift.
+- **Cycle 3 (F5/F7, `37d07bd`)**: provider-session door —
+  zero-width window [T,T] vacuously proved zero-call (now
+  requires acquiredAtMs > sinceMs); hostile window carriers
+  threw instead of refusing complete:false (now snapshotted
+  via descriptors). F8 hostile pages clean, pinned.
+
+Gate at HEAD: 4582 pass / 0 fail / 14 skipped. Remaining
+freshness posture: provider listing lag/eventual-consistency
+is provider semantics (door owns completeness accounting
+only); attestation age window clean by inspection.
