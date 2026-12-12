@@ -35,6 +35,7 @@ import {
   probeGroupLiveMembers,
   type AttemptTask,
   type PidStatus,
+  type WorkerSpawner,
 } from "../src/runner/attempt.js";
 import {
   createEpisodeLayout,
@@ -187,6 +188,26 @@ test("stepA-runner: promptDigest disagreeing with delivery env digest refuses ba
       env: { TRE_WORKER_PROMPT_PATH: "/x/p.md", TRE_WORKER_PROMPT_DIGEST: "ab".repeat(32) },
     }),
     /disagrees with TRE_WORKER_PROMPT_DIGEST/,
+  );
+});
+
+test("stepA-runner F2-residual: spawner-originated delivery digest disagreeing with intent promptDigest refuses spawn", async (t) => {
+  const { root } = await fixture();
+  const divergSpw: WorkerSpawner = {
+    kind: "test-diverge",
+    spawn: () => ({
+      command: "/bin/sleep", args: ["30"],
+      env: { TRE_WORKER_PROMPT_PATH: "/x/p2.md", TRE_WORKER_PROMPT_DIGEST: "ef".repeat(32) },
+    }),
+  };
+  const runner = await AttemptRunner.open({ root, episodeId: "ep-p7", spawner: divergSpw });
+  t.after(() => runner.close(true));
+  await assert.rejects(
+    runner.run({
+      episodeId: "ep-p7", taskId: "t1", session: join(root, "s2.jsonl"),
+      promptDigest: "cd".repeat(32),
+    }),
+    /disagreeing with the intent promptDigest/,
   );
 });
 

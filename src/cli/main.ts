@@ -1751,9 +1751,13 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
       sinks.err.write("error: worker prompt delivery needs an explicit --model (managed spawns name their model)\n");
       return 2;
     }
-    if (args.ui === "tui") {
-      // Pressure F3: `run tui` would validate-then-discard the
-      // delivered prompt (TUI branch ignores oneShot). Refuse.
+    // Pressure F3: any path that resolves to the TUI would
+    // validate-then-discard the delivered prompt (TUI branch ignores
+    // oneShot) — explicit `run tui`, or ui=auto on a TTY which
+    // resolves to tui later (main.ts ui computation). Refuse both;
+    // managed spawns (no TTY) never reach here via auto.
+    const wouldBeTui = args.ui === "tui" || (args.ui === "auto" && process.stdin.isTTY === true);
+    if (wouldBeTui) {
       sinks.err.write("error: worker prompt delivery with the TUI refused — delivery is a one-shot contract\n");
       return 2;
     }

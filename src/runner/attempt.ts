@@ -2247,6 +2247,15 @@ export class AttemptRunner {
       await this.appendRecord(resolveLike(intent, "failed", { spawnEvidence: true })).catch(() => { /* journal divergence surfaces below via records() */ });
       throw new RunnerError("spawn-failed", `spawner ${JSON.stringify(this.spawner.kind)} returned an invalid spawn spec: ${specError}`);
     }
+    // Pressure F2 residual: a spawner-originated delivery digest in
+    // spec.env must agree with the intent-bound promptDigest (when
+    // present) — otherwise the journal attests one prompt while the
+    // CLI runs another. Checked AFTER spec validation, BEFORE fork.
+    const specDeliveryDigest = spec.env?.["TRE_WORKER_PROMPT_DIGEST"];
+    if (task.promptDigest !== undefined && specDeliveryDigest !== undefined && specDeliveryDigest !== task.promptDigest) {
+      await this.appendRecord(resolveLike(intent, "failed", { spawnEvidence: true })).catch(() => { /* journal divergence surfaces below via records() */ });
+      throw new RunnerError("spawn-failed", `spawner ${JSON.stringify(this.spawner.kind)} returned a TRE_WORKER_PROMPT_DIGEST disagreeing with the intent promptDigest — spawn refused fail-closed`);
+    }
     const detached = spec.detached ?? true;
     // F3 (audit): closure recheck immediately before the process is
     // created (forced close may have landed during the awaits above).
