@@ -2251,15 +2251,21 @@ export class AttemptRunner {
       // re-applied them, handing the CLI --resume + delivery, which it
       // refuses). Delivery binds once at first spawn, nowhere else.
       const taskEnv: Record<string, string> = { ...(task.env ?? {}) };
+      const specEnv: Record<string, string> = { ...(spec.env ?? {}) };
       if (resume) {
+        // Pressure MINOR-1: strip from BOTH sources — spec.env keys
+        // survived the taskEnv-only strip because this merge re-applies
+        // task.env last and spec.env keys are never deleted by absence.
         delete taskEnv["TRE_WORKER_PROMPT_PATH"];
         delete taskEnv["TRE_WORKER_PROMPT_DIGEST"];
+        delete specEnv["TRE_WORKER_PROMPT_PATH"];
+        delete specEnv["TRE_WORKER_PROMPT_DIGEST"];
       }
       child = nodeSpawn(spec.command, spec.args, {
         cwd: spec.cwd,
         // Task-bound delivery must reach every spawner implementation,
         // including custom host spawners that construct their own spec.
-        env: { ...(spec.env ?? {}), ...taskEnv },
+        env: { ...specEnv, ...taskEnv },
         detached,
         stdio: "ignore",
       });

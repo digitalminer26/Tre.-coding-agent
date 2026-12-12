@@ -1016,11 +1016,35 @@ test("stepA-worker-delivery: worker prompt env binds the exact prompt-file bytes
     });
     assert.equal(both, 2);
     assert.match(S5.err(), /worker prompt delivery conflicts with auditor/);
+
     delete process.env["TRE_AUDITOR_SNAPSHOT_PATH"];
     delete process.env["TRE_AUDITOR_META_PATH"];
     delete process.env["TRE_AUDITOR_TARGET_DIGEST"];
     delete process.env["TRE_AUDITOR_ENDPOINT"];
     delete process.env["TRE_AUDITOR_ASSIGNMENT_ID"];
+    // Pressure MAJOR-2: delivery against an already-bound session
+    // (retry re-delivery onto a replayed transcript) refuses.
+    const S6 = mkSinks();
+    const redeliver = await main(["run", "--tools", "none", "--models", models, "--session", session, "--model", "fake-model"], {
+      streamFn: fakeStream([{ type: "text", text: "must not run" }]),
+      sinks: S6.sinks,
+      workerDir: join(dir, "workers6"),
+    });
+    assert.equal(redeliver, 2);
+    assert.match(S6.err(), /already bound a prompt/);
+    // Empty prompt file refuses (no vacuous first turn).
+    await writeFile(promptPath, "", "utf8");
+    const emptyDigest = createHash("sha256").update("", "utf8").digest("hex");
+    process.env["TRE_WORKER_PROMPT_DIGEST"] = emptyDigest;
+    const S7 = mkSinks();
+    const emptyRun = await main(["run", "--tools", "none", "--models", models, "--session", join(dir, "empty.jsonl"), "--model", "fake-model"], {
+      streamFn: fakeStream([{ type: "text", text: "must not run" }]),
+      sinks: S7.sinks,
+      workerDir: join(dir, "workers7"),
+    });
+    assert.equal(emptyRun, 2);
+    assert.match(S7.err(), /worker prompt delivery is empty/);
+    process.env["TRE_WORKER_PROMPT_DIGEST"] = digest;
   } finally {
     for (const k of keys) {
       const v = prior.get(k);

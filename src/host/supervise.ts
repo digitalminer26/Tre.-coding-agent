@@ -88,7 +88,7 @@ import { makeCallEmissionDoor } from "../findings/call-emission.js";
 import { settleIssuedGate } from "../findings/ledger-facts.js";
 import { UNPROVEN_BOOT_ID } from "../findings/cycle-budget.js";
 import { S5Log as FindingsS5Log } from "../findings/s5log.js";
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { FileSteeringQueue } from "../steer/file-queue.js";
 import { runSchedulerEpisode, type SchedulerDeps, type SchedulerResult } from "../supervisor/schedule.js";
 import { makeLedgerAdmissionCheck } from "./sched-gate.js";
@@ -3871,10 +3871,29 @@ export function workerPromptDeliveryEnv(
   task: { promptRef?: string },
 ): Readonly<Record<string, string>> | null {
   if (task.promptRef === undefined || task.promptRef === "") return null;
-  const promptPath = join(epPath, task.promptRef);
+  // Containment (pressure MAJOR-1): the prompt must resolve INSIDE
+  // the episode dir — `../` segments and symlinks escaping epPath
+  // refuse. Realpath both sides (prompt must exist to realpath; a
+  // missing file refuses as unreadable below).
+  let promptPath: string;
+  try {
+    const epReal = realpathSync(epPath);
+    promptPath = realpathSync(join(epReal, task.promptRef));
+    if (promptPath !== epReal && !promptPath.startsWith(epReal + "/")) {
+      throw new Error("escapes episode dir");
+    }
+  } catch (e) {
+    throw new Error(`worker prompt delivery unreadable: promptRef ${JSON.stringify(task.promptRef)} (${e instanceof Error ? e.message : String(e)})`);
+  }
+  // Bounded, regular-file-only read (pressure MINOR-2/4): stat first
+  // (FIFO/dir refuses instead of blocking the host event loop), size
+  // ceiling before allocating, strict UTF-8 decode.
   let text: string;
   try {
-    text = readFileSync(promptPath, "utf8");
+    const st = statSync(promptPath);
+    if (!st.isFile()) throw new Error("not a regular file");
+    if (st.size > 1024 * 1024) throw new Error(`prompt exceeds the 1 MiB intake ceiling (${st.size} bytes)`);
+    text = new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(promptPath));
   } catch (e) {
     throw new Error(`worker prompt delivery unreadable: promptRef ${JSON.stringify(task.promptRef)} (${e instanceof Error ? e.message : String(e)})`);
   }
@@ -4107,9 +4126,9 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
     // env (resolved under the episode dir); resume never re-delivers.
     run: async (t) => {
       let delivery: Readonly<Record<string, string>> | null = null;
-      try { delivery = workerPromptDeliveryEnv(epPath, (graph.tasks.find((x) => x.id === t.taskId) ?? task) as { promptRef?: string }); }
+      try { delivery = workerPromptDeliveryEnv(epPath, (graph.tasks.find((x) => x.id === t.taskId) ?? {}) as { promptRef?: string }); }
       catch (e) { log(`worker prompt delivery unavailable (${e instanceof Error ? e.message : String(e)}) — spawning without task prompt`); }
-      return runner.run({ episodeId: graph.episodeId, taskId: t.taskId, session: t.session || sessionFor(t), ...(t.attemptId ? { attemptId: t.attemptId } : {}), ...(t.model ? { model: t.model } : {}), ...((t.worktreePath ?? opts.worktreePath) ? { worktreePath: t.worktreePath ?? opts.worktreePath } : {}), ...(delivery ? { env: { ...(t.env ?? {}), ...delivery } } : {}) });
+      return runner.run({ episodeId: graph.episodeId, taskId: t.taskId, session: t.session || sessionFor(t), ...(t.attemptId ? { attemptId: t.attemptId } : {}), ...(t.model ? { model: t.model } : {}), ...((t.worktreePath ?? opts.worktreePath) ? { worktreePath: t.worktreePath ?? opts.worktreePath } : {}), ...(delivery ? { env: { ...(t.env ?? {}), ...delivery }, promptDigest: delivery["TRE_WORKER_PROMPT_DIGEST"] } : {}) });
     },
     reconcile: async (t) => runner.reconcile({ episodeId: graph.episodeId, taskId: (t as { taskId: string }).taskId, session: (t as { session?: string }).session ?? sessionFor(t as { taskId?: string }) }),
     resume: async (t, attemptId) => runner.resume({ episodeId: graph.episodeId, taskId: (t as { taskId: string }).taskId, session: (t as { session?: string }).session ?? sessionFor(t as { taskId?: string }) }, attemptId),
@@ -5377,7 +5396,7 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
               try { delivery = workerPromptDeliveryEnv(epPath, t as { promptRef?: string }); }
               catch (e) { log(`${t.id}: worker prompt delivery unavailable (${e instanceof Error ? e.message : String(e)}) — spawning without task prompt`); }
               const env = { ...((task as { env?: Record<string, string> }).env ?? {}), ...(delivery ?? {}) };
-              return runner.run({ ...task, episodeId: graph.episodeId, session, worktreePath: treeFor(t.id), ...(Object.keys(env).length > 0 ? { env } : {}) });
+              return runner.run({ ...task, episodeId: graph.episodeId, session, worktreePath: treeFor(t.id), ...(Object.keys(env).length > 0 ? { env } : {}), ...(delivery ? { promptDigest: delivery["TRE_WORKER_PROMPT_DIGEST"] } : {}) });
             },
             reconcile: () => runner.reconcile({ episodeId: graph.episodeId, taskId: t.id, session, worktreePath: treeFor(t.id) }),
             resume: async (task, attemptId) => {

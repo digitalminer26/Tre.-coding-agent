@@ -1466,7 +1466,7 @@ test("stepA-host: workerPromptDeliveryEnv resolves promptRef under the episode d
   await wf(join(root, "prompts", "t1.md"), text, "utf8");
   const env = workerPromptDeliveryEnv(root, { promptRef: "prompts/t1.md" });
   assert.ok(env !== null);
-  assert.equal(env["TRE_WORKER_PROMPT_PATH"], join(root, "prompts", "t1.md"));
+  assert.ok((env["TRE_WORKER_PROMPT_PATH"] ?? "").endsWith(join("prompts", "t1.md")), "delivery path is the realpath-resolved prompt under the episode dir");
   assert.equal(env["TRE_WORKER_PROMPT_DIGEST"], createHash("sha256").update(text, "utf8").digest("hex"));
   // No promptRef -> null (legacy REPL spawn unchanged).
   assert.equal(workerPromptDeliveryEnv(root, {}), null);
@@ -1476,4 +1476,10 @@ test("stepA-host: workerPromptDeliveryEnv resolves promptRef under the episode d
   // Oversize (>1 MiB intake ceiling) -> THROWS via promptDigestOf.
   await wf(join(root, "prompts", "big.md"), "x".repeat(1024 * 1024 + 1), "utf8");
   assert.throws(() => workerPromptDeliveryEnv(root, { promptRef: "prompts/big.md" }), /1 MiB/);
+  // Pressure MAJOR-1: ../ escape and symlink escape refuse (containment).
+  assert.throws(() => workerPromptDeliveryEnv(root, { promptRef: "../outside.md" }), /worker prompt delivery unreadable/);
+  const { symlink: sl } = await import("node:fs/promises");
+  await wf(join(root, "..", "outside-secret.md"), "secret\n", "utf8").catch(() => {});
+  await sl(join(root, "..", "outside-secret.md"), join(root, "prompts", "link.md")).catch(() => {});
+  assert.throws(() => workerPromptDeliveryEnv(root, { promptRef: "prompts/link.md" }), /worker prompt delivery unreadable/);
 });

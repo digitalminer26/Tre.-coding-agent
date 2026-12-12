@@ -1717,15 +1717,38 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
       sinks.err.write(`error: worker prompt delivery unreadable: ${String(err)}\n`);
       return 2;
     }
-    // Digest over the DECODED text (host mints via promptDigestOf over
-    // utf8 text): non-UTF8 bytes can never verify — fail-closed rather
-    // than lossy-decode prompt substitution (review8 minor 1).
-    const promptText = promptBytes.toString("utf8");
+    // Strict UTF-8 decode (pressure MINOR-4): lossy decoding would
+    // let non-UTF8 bytes verify against the digest of their U+FFFD
+    // substitution — a prompt string that is not the delivered bytes.
+    // Fatal decode refuses instead. Empty prompt refuses too (an
+    // empty first turn proves nothing and burns a model call).
+    let promptText: string;
+    try {
+      promptText = new TextDecoder("utf-8", { fatal: true }).decode(promptBytes);
+    } catch {
+      sinks.err.write("error: worker prompt delivery is not valid UTF-8\n");
+      return 2;
+    }
+    if (promptText === "") {
+      sinks.err.write("error: worker prompt delivery is empty\n");
+      return 2;
+    }
     const digest = createHash("sha256").update(promptText, "utf8").digest("hex");
     if (digest !== workerPromptDigest) {
       sinks.err.write("error: worker prompt delivery does not bind to its digest\n");
       return 2;
     }
+    // Pressure MAJOR-2 backstop: delivery binds once at FIRST spawn.
+    // A pre-existing session file with replayed context means this
+    // session already bound a prompt (retry/fresh-run on a used
+    // session path) — refuse rather than append a second prompt.
+    // The session open/replay below runs before any model call, so
+    // this check sits there (see workerDeliveryBoundPrompt).
+    if (args.modelId === undefined || args.modelId === "") {
+      sinks.err.write("error: worker prompt delivery needs an explicit --model (managed spawns name their model)\n");
+      return 2;
+    }
+    (args as { workerDeliveryBoundPrompt?: boolean }).workerDeliveryBoundPrompt = true;
     args.prompt = promptText;
   }
 
@@ -2133,6 +2156,14 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
     try {
       if (args.resumePath || existsSync(sessionFile)) {
         const replayed = await replaySession(sessionFile);
+        // Pressure MAJOR-2 backstop: worker delivery binds once, at
+        // first spawn. A pre-existing session with replayed context
+        // already bound its prompt — delivering again would append a
+        // second (possibly edited) prompt onto the transcript.
+        if ((args as { workerDeliveryBoundPrompt?: boolean }).workerDeliveryBoundPrompt === true && replayed.context.length > 0) {
+          sinks.err.write("error: worker prompt delivery refused — session already bound a prompt (delivery binds once at first spawn; use --resume)\n");
+          return 2;
+        }
         session = await Session.open(sessionFile);
         context = replayed.context;
         replayed.context.forEach((m, i) => entryIds.set(m, replayed.contextEntryIds[i]!));
