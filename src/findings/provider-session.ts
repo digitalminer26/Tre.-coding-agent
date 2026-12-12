@@ -67,21 +67,45 @@ export function fetchCompleteSessionListing(
     let p: SessionPage;
     try { p = transport.fetchPage({ sessionId, cursor }); }
     catch (e) { return bad(`transport failed at page ${page}: ${e instanceof Error ? e.message : String(e)}`); }
-    if (p === null || typeof p !== "object" || !Array.isArray(p.requestIds) ||
-        typeof p.declaredTotal !== "number" || !Number.isSafeInteger(p.declaredTotal) || p.declaredTotal < 0 ||
-        typeof p.isLastPage !== "boolean") {
+    // snapshot the page (own-data) — a hostile getter refuses typed
+    const po: Record<string, unknown> | null = ((): Record<string, unknown> | null => {
+      try {
+        if (p === null || typeof p !== "object") return null;
+        const o: Record<string, unknown> = {};
+        for (const k of ["requestIds", "declaredTotal", "isLastPage"]) {
+          const d = Object.getOwnPropertyDescriptor(p, k);
+          if (d === undefined || !("value" in d)) return null;
+          o[k] = d.value;
+        }
+        // requestIds elements snapshotted too (hostile array carrier)
+        if (Array.isArray(o.requestIds)) {
+          const arr: unknown[] = [];
+          for (let i = 0; i < (o.requestIds as unknown[]).length; i++) {
+            const d = Object.getOwnPropertyDescriptor(o.requestIds as object, String(i));
+            if (d === undefined || !("value" in d)) return null;
+            arr.push(d.value);
+          }
+          o.requestIds = arr;
+        }
+        return o;
+      } catch { return null; }
+    })();
+    if (po === null || !Array.isArray(po.requestIds) ||
+        typeof po.declaredTotal !== "number" || !Number.isSafeInteger(po.declaredTotal) || (po.declaredTotal as number) < 0 ||
+        typeof po.isLastPage !== "boolean") {
       return bad(`malformed page ${page}`);
     }
-    if (declared === null) declared = p.declaredTotal;
-    else if (p.declaredTotal !== declared) return bad(`declared total changed mid-listing (${declared} -> ${p.declaredTotal})`);
-    for (const id of p.requestIds) {
+    const pSnap = po as unknown as SessionPage;
+    if (declared === null) declared = pSnap.declaredTotal;
+    else if (pSnap.declaredTotal !== declared) return bad(`declared total changed mid-listing (${declared} -> ${pSnap.declaredTotal})`);
+    for (const id of pSnap.requestIds) {
       if (typeof id !== "string" || id === "") return bad(`malformed request id at page ${page}`);
       if (seen.has(id)) return bad(`duplicate request id ${id} in listing (provider anomaly)`);
       seen.add(id);
       ids.push(id);
       if (ids.length > MAX_REQUESTS) return bad("listing exceeds request bound");
     }
-    if (p.isLastPage) {
+    if (pSnap.isLastPage) {
       if (ids.length !== declared) return bad(`final page reached with ${ids.length}/${declared} requests (truncated listing)`);
       return { complete: true, requestIds: ids, detail: `complete listing: ${ids.length} requests` };
     }

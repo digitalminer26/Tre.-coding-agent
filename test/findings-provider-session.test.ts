@@ -63,6 +63,19 @@ test("prov-session: transport throw, malformed page, stale window all refuse (ne
   assert.equal(over.complete, false, "more ids than declared total");
 });
 
+test("prov-session-audit: hostile page getters refuse incomplete (never throw); never-final listings terminate refused", () => {
+  const evil: Record<string, unknown> = {};
+  Object.defineProperty(evil, "requestIds", { enumerable: true, get: () => { throw new Error("page boom"); } });
+  const r = fetchCompleteSessionListing({ fetchPage: () => evil as never }, "sess-1", W);
+  assert.equal(r.complete, false);
+  let n = 0;
+  const never = fetchCompleteSessionListing({
+    fetchPage: () => ({ requestIds: ["k" + (++n)], declaredTotal: 999999, isLastPage: false }),
+  }, "sess-1", W);
+  assert.equal(never.complete, false);
+  assert.match(never.detail, /did not terminate/);
+});
+
 test("prov-session-integration: listing feeds coverage set-equality (extra observed request refuses coverage)", () => {
   let seq = 0;
   const ph = (callId: string, phase: string, over: Partial<IntentPhaseRecord> = {}): IntentPhaseRecord => ({
