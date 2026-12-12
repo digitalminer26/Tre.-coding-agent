@@ -43,6 +43,14 @@ export interface ActivateArgs {
   worktreePath?: string;
   /** Worker spawn command override (default `tre.`). */
   workerCommand?: string;
+  /** Step B2: repeatable leading argv for the worker command (e.g. the
+   *  CLI entry path when --worker is node). The managed spawner prepends
+   *  these to every worker spawn. */
+  workerArgs?: string[];
+  /** Step B2: worker steer file — the host injects `--steer-file <path>`
+   *  into worker spawns (the worker drains it live; §14.2 transcript
+   *  dedup). */
+  workerSteerFile?: string;
   /** P9 merge port (docs/16 §0.6): integration branch the merge advances
    *  (a single git branch-name ELEMENT matching ^[A-Za-z0-9][A-Za-z0-9._-]*$
    *  — P12's SAFE_ID grammar; slash-containing names are refused at parse,
@@ -80,6 +88,8 @@ const USAGE = [
   "  --episodes-root <dir>   episodes root (default: $HOME/.tre/episodes)",
   "  --worktree <dir>        the task's working tree (worker cwd + identity)",
   "  --worker <cmd>          worker spawn command (default: tre.)",
+  "  --worker-arg <word>     leading worker argv word (repeatable; e.g. the CLI entry when --worker is node)",
+  "  --worker-steer-file <path>  worker steer file: injected as --steer-file (the worker drains it live)",
   "  --episode-branch <name>  integration branch for the P9 merge port (single branch-name element; absent = merge stays unwired)",
   "  --integration-seq-bump <n>  operator-raised integration seq (act-unknown recovery AFTER reconciling; docs/16 §2)",
   "  --max-iterations <n>    loop-structure cap (default: the loop's own)",
@@ -99,6 +109,8 @@ export function parseActivateArgs(argv: string[]): ActivateParse {
   let episodesRoot: string | undefined;
   let worktreePath: string | undefined;
   let workerCommand: string | undefined;
+  let workerArgs: string[] | undefined;
+  let workerSteerFile: string | undefined;
   let episodeBranch: string | undefined;
   let integrationSeqBump: number | undefined;
   let maxIterations: number | undefined;
@@ -137,6 +149,14 @@ export function parseActivateArgs(argv: string[]): ActivateParse {
       const err = needValue(a, argv[i + 1]);
       if (err !== undefined) return { error: err };
       workerCommand = argv[++i];
+    } else if (a === "--worker-arg") {
+      const err = needValue(a, argv[i + 1]);
+      if (err !== undefined) return { error: err };
+      (workerArgs ??= []).push(argv[++i]!);
+    } else if (a === "--worker-steer-file") {
+      const err = needValue(a, argv[i + 1]);
+      if (err !== undefined) return { error: err };
+      workerSteerFile = argv[++i];
     } else if (a === "--episode-branch") {
       const err = needValue(a, argv[i + 1]);
       if (err !== undefined) return { error: err };
@@ -204,6 +224,12 @@ export function parseActivateArgs(argv: string[]): ActivateParse {
   // Refuse it loudly instead: a usage error (exit 2), the same mechanism
   // as the mutual-exclusion error above.
   if (maxParallel !== undefined && !schedule) return { error: "--max-parallel requires --schedule" };
+  // --worker-arg prepends to the worker command; without --worker there is
+  // nothing to prepend to (a silently dropped prefix would spawn the wrong
+  // binary). Refuse loudly (exit 2), never silently ignore.
+  if (workerArgs !== undefined && workerArgs.length > 0 && workerCommand === undefined) {
+    return { error: "--worker-arg requires --worker" };
+  }
   return {
     graphPath,
     taskId: taskId ?? "",
@@ -213,6 +239,8 @@ export function parseActivateArgs(argv: string[]): ActivateParse {
     ...(episodesRoot !== undefined ? { episodesRoot } : {}),
     ...(worktreePath !== undefined ? { worktreePath } : {}),
     ...(workerCommand !== undefined ? { workerCommand } : {}),
+    ...(workerArgs !== undefined && workerArgs.length > 0 ? { workerArgs } : {}),
+    ...(workerSteerFile !== undefined ? { workerSteerFile } : {}),
     ...(episodeBranch !== undefined ? { episodeBranch } : {}),
     ...(integrationSeqBump !== undefined ? { integrationSeqBump } : {}),
     ...(maxIterations !== undefined ? { maxIterations } : {}),
@@ -399,6 +427,8 @@ export async function activate(argv: string[], logRaw: (line: string) => void = 
         ...(args.episodesRoot !== undefined ? { episodesRoot: args.episodesRoot } : {}),
         ...(args.worktreePath !== undefined ? { worktreePath: args.worktreePath } : {}),
         ...(args.workerCommand !== undefined ? { workerCommand: args.workerCommand } : {}),
+        ...(args.workerArgs !== undefined ? { workerArgs: args.workerArgs } : {}),
+        ...(args.workerSteerFile !== undefined ? { workerSteerFile: args.workerSteerFile } : {}),
         ...(args.episodeBranch !== undefined ? { episodeBranch: args.episodeBranch } : {}),
         ...(args.integrationSeqBump !== undefined ? { integrationSeqBump: args.integrationSeqBump } : {}),
         ...(args.maxIterations !== undefined ? { maxIterations: args.maxIterations } : {}),

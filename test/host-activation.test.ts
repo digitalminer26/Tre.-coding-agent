@@ -90,6 +90,25 @@ test("parse: the full happy path yields every field", () => {
   });
 });
 
+test("parse stepB2: --worker-arg repeats into workerArgs, --worker-steer-file threads; worker-arg without --worker is a usage error", () => {
+  const p = parseActivateArgs([
+    "--graph", "g.json", "--task", "t1",
+    "--worker", "/usr/bin/node",
+    "--worker-arg", "/repo/dist/src/cli/main.js", "--worker-arg", "plain-word",
+    "--worker-steer-file", "/eps/ep-1/worker-steer.jsonl",
+  ]);
+  assert.ok(!("error" in p) && !("help" in p));
+  if ("error" in p || "help" in p) return;
+  assert.equal(p.workerCommand, "/usr/bin/node");
+  assert.deepEqual(p.workerArgs, ["/repo/dist/src/cli/main.js", "plain-word"]);
+  assert.equal(p.workerSteerFile, "/eps/ep-1/worker-steer.jsonl");
+  const orphan = parseActivateArgs(["--graph", "g", "--task", "t", "--worker-arg", "/x.js"]);
+  assert.ok("error" in orphan, "--worker-arg without --worker refuses (never silently dropped)");
+  if ("error" in orphan) assert.match(orphan.error, /requires --worker/);
+  const bare = parseActivateArgs(["--graph", "g", "--task", "t"]);
+  assert.ok(!("error" in bare) && !("workerArgs" in bare) && !("workerSteerFile" in bare), "absent options stay absent keys");
+});
+
 test("parse: defaults are minimal — granted-by defaults, telegram defaults OFF", () => {
   const p = parseActivateArgs(["--graph", "g", "--task", "t"]);
   assert.ok(!("help" in p) && !("error" in p));

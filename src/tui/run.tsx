@@ -28,15 +28,15 @@
  * feedback lands as an info item, and the run continues untouched).
  */
 import React from "react";
-import { spawnSync } from "node:child_process";
-import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 const constantsO_RDONLY = constants.O_RDONLY;
 const constantsO_NONBLOCK = constants.O_NONBLOCK;
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { EpisodeController, episodeLaunchSpec, episodeLaunchRefusal, parseEpisodeControl, prepareLaunch, readGraphEpisodeId, type EpisodeControlAction } from "./episode-control.js";
-import { episodeDir } from "../episode/journal.js";
+import { EPISODE_SAFE_ID, EpisodeController, episodeLaunchSpec, episodeLaunchRefusal, episodeSteerLine, mintEpisodeId, oneShotGraphAndPrompt, parseEpisodeControl, prepareLaunch, readGraphEpisodeId, type EpisodeControlAction } from "./episode-control.js";
+import { createEpisodeLayout, episodeDir, type EpisodeGraph } from "../episode/journal.js";
 import { render } from "ink";
 import { App } from "./app.js";
 import { priceCachePath, resolveModelPrices } from "./model-prices.js";
@@ -614,6 +614,16 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
   // startup values; `model`/`systemPrompt` are the live ones runPrompt reads.
   let model: ModelConfig = opts.model;
   let systemPrompt: string = opts.systemPrompt;
+  // Step B2: the bound episode is MUTABLE — `/episode bind`/`start` rebind
+  // in-TUI (no relaunch, no --episode flag needed). Every episode surface
+  // reads this, never opts.episodeId (the startup value only seeds it).
+  let boundEpisodeId: string | undefined = opts.episodeId;
+  let episodeMintSeq = 0;
+  // Step B2: a scaffold-in-flight guard — `createEpisodeLayout` is async,
+  // so two rapid `/episode start` commands could interleave (double
+  // scaffold, double mint, or launch racing the prompt write). Synchronous
+  // set before the await; cleared on ANY settle.
+  let episodeStartInFlight = false;
   // The light catalog the TUI renders (/models list) — id + the fields the
   // context field uses. The full ModelConfigs stay in opts.modelsFile.
   const catalog: ModelOption[] = (opts.modelsFile?.models ?? []).map((m) => ({
@@ -837,8 +847,8 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
       return;
     }
     episodeReapInFlight = true;
-    if (opts.episodeId !== undefined) {
-      try { episodeController.requestStop(opts.episodesRoot ?? join(homedir(), ".tre", "episodes"), opts.episodeId); } catch { /* reap escalates anyway */ }
+    if (boundEpisodeId !== undefined) {
+      try { episodeController.requestStop(opts.episodesRoot ?? join(homedir(), ".tre", "episodes"), boundEpisodeId); } catch { /* reap escalates anyway */ }
     }
     void episodeController.reap().then((reaped) => {
       // disc1 m1: an unproven reap is disclosed, never silent —
@@ -895,7 +905,19 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
   // teardown.
   let restartFailed = false;
   const restartTui = async (): Promise<void> => {
-    const spec = restartCommand(opts.restartArgs ?? [], process.env);
+    // Step B2: the relaunch argv must carry the CURRENT episode binding
+    // (a `/episode bind`/`start` rebind is in-memory only — the inherited
+    // argv predates it). Strip any inherited --episode/--episodes-root
+    // pair and append the live ones so the replacement TUI rebinds.
+    const baseArgs = (opts.restartArgs ?? []).filter((a, i, arr) => {
+      if (a === "--episode" || a === "--episodes-root") return false;
+      const prev = arr[i - 1];
+      if (prev === "--episode" || prev === "--episodes-root") return false;
+      return true;
+    });
+    if (boundEpisodeId !== undefined) baseArgs.push("--episode", boundEpisodeId);
+    if (opts.episodesRoot !== undefined) baseArgs.push("--episodes-root", opts.episodesRoot);
+    const spec = restartCommand(baseArgs, process.env);
     if (spec === null) {
       setStateNow({ ...state, items: [...state.items, { kind: "info", text: "restart: no relaunch argv available — quit and run tre. again" }] });
       return;
@@ -922,8 +944,8 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
       // grace) — it must never outlive into the replacement TUI holding
       // the episode lease. Unproven reap aborts the restart (no spawn).
       teardown: async () => {
-        if (opts.episodeId !== undefined) {
-          try { episodeController.requestStop(opts.episodesRoot ?? join(homedir(), ".tre", "episodes"), opts.episodeId); } catch { /* reap escalates below */ }
+        if (boundEpisodeId !== undefined) {
+          try { episodeController.requestStop(opts.episodesRoot ?? join(homedir(), ".tre", "episodes"), boundEpisodeId); } catch { /* reap escalates below */ }
         }
         const reaped = await episodeController.reap();
         if (!reaped) throw new Error("episode supervisor did not exit (orphan risk) — restart aborted; quit to retry");
@@ -1095,57 +1117,185 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
       return fileURLToPath(new URL("../host/activate.js", import.meta.url));
     } catch { return ""; }
   })();
+  // Step B2: the ONLINE worker command — `node <this install's CLI>`
+  // (never a bare `tre.` — that resolves the sandbox-installed binary).
+  const workerEntry = (() => {
+    try {
+      return fileURLToPath(new URL("../cli/main.js", import.meta.url));
+    } catch { return ""; }
+  })();
+  const episodeRootNow = (): string => opts.episodesRoot ?? join(homedir(), ".tre", "episodes");
+  const episodeInfo = (text: string): void => {
+    setStateNow({ ...state, items: [...state.items, { kind: "info", text }] });
+  };
+  // Shared launch tail (legacy graph launch + one-shot start): stale-stop
+  // clearing is ordered BEFORE any spawn (prepareLaunch), the graph id is
+  // bound-checked (disc1 M2a), and the spec carries the ONLINE worker +
+  // worktree + grant + worker-steer file (Step B2).
+  const launchSupervisor = (graphPath: string, taskId: string, boundId: string): boolean => {
+    const root = episodeRootNow();
+    const graphEpisodeId = readGraphEpisodeId(graphPath);
+    if (graphEpisodeId !== null && graphEpisodeId !== boundId) {
+      episodeInfo(`episode: launch refused — graph episodeId '${graphEpisodeId}' ≠ bound '${boundId}' (stop marker would target the wrong episode)`);
+      return false;
+    }
+    const prep = prepareLaunch(episodeController.snapshot.kind, () => episodeController.clearStaleStopMarker(root, boundId));
+    if (prep.kind === "refuse") {
+      episodeInfo(`episode: launch refused — ${prep.reason}`);
+      return false;
+    }
+    if (prep.clearWarning) {
+      episodeInfo("episode: warning — stale stop surfaces could not be cleared (new supervisor may instant-stop)");
+    }
+    episodeLogShown = 0;
+    const spec = episodeLaunchSpec(process.execPath, episodeActivateEntry, graphPath, taskId, opts.episodesRoot, {
+      worktreePath: resolve(opts.cwd ?? process.cwd()),
+      workerNode: process.execPath,
+      workerEntry: workerEntry !== "" ? workerEntry : undefined,
+      grantedBy: "tui",
+      worktreeSteerPath: join(episodeDir(root, boundId), "worker-steer.jsonl"),
+    });
+    const res = episodeController.launch(spec);
+    if (!res.ok) {
+      episodeInfo(`episode: launch refused — ${res.reason}`);
+      return false;
+    }
+    return true;
+  };
   const handleEpisodeControl = (action: EpisodeControlAction): void => {
     if (action.kind === "stop") {
-      if (opts.episodeId === undefined) {
-        setStateNow({ ...state, items: [...state.items, { kind: "info", text: "episode: no episode bound — nothing to stop" }] });
+      if (boundEpisodeId === undefined) {
+        episodeInfo("episode: no episode bound — nothing to stop");
         return;
       }
-      const root = opts.episodesRoot ?? join(homedir(), ".tre", "episodes");
-      const ok = episodeController.requestStop(root, opts.episodeId);
+      const root = episodeRootNow();
+      const ok = episodeController.requestStop(root, boundEpisodeId);
       const alreadyStopping = episodeController.snapshot.kind === "stopping";
-      setStateNow({ ...state, items: [...state.items, { kind: "info", text: ok ? "episode: stop requested (shutdown marker written)" : alreadyStopping ? "episode: stop already in progress" : "episode: no supervisor running to stop" }] });
+      episodeInfo(ok ? "episode: stop requested (shutdown marker written)" : alreadyStopping ? "episode: stop already in progress" : "episode: no supervisor running to stop");
       return;
     }
-    // launch
-    const boundEpisodeId = opts.episodeId;
+    if (action.kind === "bind") {
+      if (!EPISODE_SAFE_ID.test(action.episodeId)) {
+        episodeInfo(`episode: bind refused — '${action.episodeId.replace(/[\u0000-\u001f\u007f-\u009f]/g, "␦")}' is not a safe episode id`);
+        return;
+      }
+      // Rebind is refused while a supervisor runs — stop must target the
+      // episode the running supervisor actually owns.
+      if (episodeController.snapshot.kind === "running" || episodeController.snapshot.kind === "stopping") {
+        episodeInfo("episode: bind refused — a supervisor is running; /episode stop first");
+        return;
+      }
+      boundEpisodeId = action.episodeId;
+      episodeInfo(`episode: bound to '${action.episodeId}' — /episode for status, /episode launch <graph> <task> or /episode start <task> <prompt…> to run`);
+      return;
+    }
+    if (action.kind === "steer") {
+      if (boundEpisodeId === undefined) {
+        episodeInfo("episode: steer refused — no episode bound (pass --episode <id> or /episode bind <id>)");
+        return;
+      }
+      // The WORKER steer file (--steer-file on the worker spawn; the
+      // running worker drains it live at its next turn, §14.2 deduped
+      // against its session transcript) is distinct from the
+      // supervisor's own steer.jsonl (shutdown/model: overrides). The
+      // line is appended — never claim instant delivery; it lands at
+      // the worker's next turn boundary.
+      const path = join(episodeDir(episodeRootNow(), boundEpisodeId), "worker-steer.jsonl");
+      try {
+        mkdirSync(join(episodeDir(episodeRootNow(), boundEpisodeId)), { recursive: true });
+        appendFileSync(path, episodeSteerLine(`tui-steer-${Date.now().toString(36)}-${episodeMintSeq++}`, action.text), "utf8");
+      } catch (e) {
+        episodeInfo(`episode: steer NOT delivered — append failed (${e instanceof Error ? e.message.slice(0, 120) : String(e)})`);
+        return;
+      }
+      episodeInfo("episode: steer queued for the worker (appended to the worker steer file — the running worker drains it at its next turn; never instant)");
+      return;
+    }
+    if (action.kind === "start") {
+      if (episodeStartInFlight) {
+        episodeInfo("episode: start refused — a previous /episode start is still scaffolding (wait for it to settle)");
+        return;
+      }
+      if (!EPISODE_SAFE_ID.test(action.taskId)) {
+        episodeInfo(`episode: start refused — taskId '${action.taskId.replace(/[\u0000-\u001f\u007f-\u009f]/g, "␦")}' is not a safe id`);
+        return;
+      }
+      if (episodeActivateEntry === "" || workerEntry === "") {
+        episodeInfo("episode: start refused — supervisor/worker entry unresolvable in this install");
+        return;
+      }
+      // Mint when unbound; bind when bound (the start JOINS the bound
+      // episode — one task per start command).
+      const episodeId = boundEpisodeId ?? mintEpisodeId(Date.now(), process.pid, episodeMintSeq++);
+      const worktreePath = resolve(opts.cwd ?? process.cwd());
+      let baseCommit = "";
+      try {
+        baseCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktreePath, encoding: "utf8", timeout: 5000 }).trim();
+      } catch { baseCommit = ""; }
+      if (!/^[0-9a-f]{40,64}$/i.test(baseCommit)) {
+        episodeInfo(`episode: start refused — '${worktreePath}' is not a git worktree (HEAD unobservable — a task needs a measured base)`);
+        return;
+      }
+      const { graph, promptRef, promptText } = oneShotGraphAndPrompt({
+        episodeId, taskId: action.taskId, goal: action.prompt.slice(0, 200), prompt: action.prompt,
+        model: model.id, worktreePath, baseCommit,
+      });
+      const root = episodeRootNow();
+      const dir = episodeDir(root, episodeId);
+      episodeStartInFlight = true;
+      // createEpisodeLayout is async (fs/promises) — the handler stays
+      // sync-shaped by firing it and launching on settle; the info line
+      // below is only appended on success.
+      void (async () => {
+        try {
+          // Prompt bytes FIRST: a re-start with a different prompt must
+          // hit the typed refusal below, not createEpisodeLayout's
+          // graph-identity throw (which would mask it as a generic
+          // scaffold failure). The prompt is written only if absent —
+          // graph/prompt are immutable once seeded, never replaced.
+          const promptsDir = join(dir, "prompts");
+          mkdirSync(promptsDir, { recursive: true });
+          const promptPath = join(dir, promptRef);
+          // wx (create-or-fail): two TUI processes racing the same task
+          // can never silently overwrite each other's prompt — EEXIST
+          // falls through to the byte-compare refusal below.
+          try {
+            writeFileSync(promptPath, promptText, { encoding: "utf8", flag: "wx" });
+          } catch (e) {
+            if ((e as NodeJS.ErrnoException)?.code !== "EEXIST") throw e;
+            const existing = readFileSync(promptPath, "utf8");
+            if (existing !== promptText) {
+              episodeInfo(`episode: start refused — task '${action.taskId}' was already scaffolded with a different prompt (graph/prompt are immutable once seeded)`);
+              return;
+            }
+          }
+          await createEpisodeLayout(root, episodeId, graph as EpisodeGraph);
+          const graphPath = join(dir, "graph.json");
+          boundEpisodeId = episodeId;
+          episodeInfo(`episode: scaffolded '${episodeId}' task '${action.taskId}' (model ${model.id}) — launching supervisor…`);
+          launchSupervisor(graphPath, action.taskId, episodeId);
+        } catch (e) {
+          // A prompt written before the layout publishes is an orphan
+          // (no graph.json = the episode never existed, S4 commit-marker
+          // rule). Name it: the retry compares against it, so the
+          // operator must know the bytes exist.
+          episodeInfo(`episode: start refused — scaffold failed (${e instanceof Error ? e.message.slice(0, 160) : String(e)}); any prompt bytes already written under '${dir}' remain (no graph.json published — remove the orphan prompt to retry clean)`);
+        } finally {
+          episodeStartInFlight = false;
+        }
+      })();
+      return;
+    }
+    // launch (legacy explicit-graph path)
     if (boundEpisodeId === undefined) {
-      setStateNow({ ...state, items: [...state.items, { kind: "info", text: "episode: no episode bound — pass --episode <id> to bind before launch" }] });
+      episodeInfo("episode: no episode bound — /episode bind <id> (or pass --episode <id>) before launch");
       return;
     }
     if (episodeActivateEntry === "") {
-      setStateNow({ ...state, items: [...state.items, { kind: "info", text: "episode: supervisor entry unresolvable in this install — cannot launch" }] });
+      episodeInfo("episode: supervisor entry unresolvable in this install — cannot launch");
       return;
     }
-    // disc1 M2a: the graph's episodeId must equal the bound id —
-    // otherwise /episode stop would write the WRONG episode's
-    // marker while claiming success. Read bounded (1 MiB), fail
-    // closed on any doubt EXCEPT unreadable graph (supervisor
-    // refuses it itself; launch proceeds and follow shows why).
-    {
-      const root = opts.episodesRoot ?? join(homedir(), ".tre", "episodes");
-      // disc4: descriptor-bounded graph read + ordered preparation,
-      // both extracted pure helpers (directly pinnable).
-      const graphEpisodeId = readGraphEpisodeId(action.graphPath);
-      if (graphEpisodeId !== null && graphEpisodeId !== boundEpisodeId) {
-        setStateNow({ ...state, items: [...state.items, { kind: "info", text: `episode: launch refused — graph episodeId '${graphEpisodeId}' ≠ bound '${opts.episodeId}' (stop marker would target the wrong episode)` }] });
-        return;
-      }
-      const prep = prepareLaunch(episodeController.snapshot.kind, () => episodeController.clearStaleStopMarker(root, boundEpisodeId));
-      if (prep.kind === "refuse") {
-        setStateNow({ ...state, items: [...state.items, { kind: "info", text: `episode: launch refused — ${prep.reason}` }] });
-        return;
-      }
-      if (prep.clearWarning) {
-        setStateNow({ ...state, items: [...state.items, { kind: "info", text: "episode: warning — stale stop surfaces could not be cleared (new supervisor may instant-stop)" }] });
-      }
-    }
-    episodeLogShown = 0;
-    const spec = episodeLaunchSpec(process.execPath, episodeActivateEntry, action.graphPath, action.taskId, opts.episodesRoot);
-    const res = episodeController.launch(spec);
-    if (!res.ok) {
-      setStateNow({ ...state, items: [...state.items, { kind: "info", text: `episode: launch refused — ${res.reason}` }] });
-    }
+    launchSupervisor(action.graphPath, action.taskId, boundEpisodeId);
   };
 
   const manualCompact = (s: TuiState): void => {
@@ -1346,7 +1496,7 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
             }
           }
           const prevBottom = state.bottom;
-          const slash = handleSlashCommand(slashBusy.state, slashBusy.line, sessionSizeBytes(opts.sessionPath), mcpStatusText(opts.mcpStatus), episodeStatusText(opts.episodesRoot, opts.episodeId));
+          const slash = handleSlashCommand(slashBusy.state, slashBusy.line, sessionSizeBytes(opts.sessionPath), mcpStatusText(opts.mcpStatus), episodeStatusText(opts.episodesRoot, boundEpisodeId));
           setStateNow(slash.handled ? slash.state : slashBusy.state);
           // The picker transitioned null→open (bare /display-bottom while
           // busy): snapshot the selection it opened with — esc restores it,
@@ -1436,7 +1586,7 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
       // driver measures the session file (I/O) for /stats and the MCP
       // handles for /mcp.
       const prevBottom = state.bottom;
-      const slash = handleSlashCommand(r.state, prompt, sessionSizeBytes(opts.sessionPath), mcpStatusText(opts.mcpStatus), episodeStatusText(opts.episodesRoot, opts.episodeId));
+      const slash = handleSlashCommand(r.state, prompt, sessionSizeBytes(opts.sessionPath), mcpStatusText(opts.mcpStatus), episodeStatusText(opts.episodesRoot, boundEpisodeId));
       if (slash.handled) {
         setStateNow({ ...slash.state, busy: false });
         // The picker transitioned null→open (bare /display-bottom): snapshot

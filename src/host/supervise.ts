@@ -1150,6 +1150,12 @@ export interface HostEpisodeOptions {
   steerPath?: string;
   /** Worker spawn command override (default `tre.`). */
   workerCommand?: string;
+  /** Step B2: leading argv prepended to every worker spawn (e.g. the CLI
+   *  entry path when workerCommand is node). */
+  workerArgs?: string[];
+  /** Step B2: worker steer file — injected as `--steer-file <path>` into
+   *  worker spawns (the worker drains it live; §14.2 transcript dedup). */
+  workerSteerFile?: string;
   /** W1-C1 (audit cycle W1): the task's WORKING TREE. The worker spawns
    *  with this cwd and the acceptance evidence (identity, gate run,
    *  artifact digests) is measured HERE — never in the episode dir.
@@ -4062,7 +4068,10 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
       const isAuditor = t.env?.["TRE_AUDITOR_SNAPSHOT_PATH"] !== undefined;
       const hasWorkerDelivery = t.env?.["TRE_WORKER_PROMPT_PATH"] !== undefined && t.env?.["TRE_WORKER_PROMPT_DIGEST"] !== undefined;
       const oneShot = isAuditor || (hasWorkerDelivery && !o?.resume);
-      const args: string[] = [];
+      // Step B2: leading worker argv + `--steer-file` (the worker drains
+      // the file live with §14.2 transcript dedup — no host-side copy).
+      const args: string[] = [...(opts.workerArgs ?? [])];
+      if (opts.workerSteerFile !== undefined) args.push("--steer-file", opts.workerSteerFile);
       if (oneShot) args.push("run");
       args.push(o?.resume ? "--resume" : "--session", t.session);
       if (oneShot && t.model !== undefined && t.model !== "") args.push("--model", t.model);
@@ -5371,7 +5380,8 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
         const isAuditor = t.env?.["TRE_AUDITOR_SNAPSHOT_PATH"] !== undefined;
         const hasWorkerDelivery = t.env?.["TRE_WORKER_PROMPT_PATH"] !== undefined && t.env?.["TRE_WORKER_PROMPT_DIGEST"] !== undefined;
         const oneShot = isAuditor || (hasWorkerDelivery && !o?.resume);
-        const args: string[] = [];
+        const args: string[] = [...(opts.workerArgs ?? [])];
+        if (opts.workerSteerFile !== undefined) args.push("--steer-file", opts.workerSteerFile);
         if (oneShot) args.push("run");
         args.push(o?.resume ? "--resume" : "--session", t.session);
         if (oneShot && t.model !== undefined && t.model !== "") args.push("--model", t.model);

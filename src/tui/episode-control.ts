@@ -31,6 +31,22 @@ export interface EpisodeLaunchSpec {
   readonly detached: false;
 }
 
+/** Everything the TUI-launched supervisor needs beyond graph+task:
+ *  the working tree (worker cwd + evidence identity), the ONLINE worker
+ *  command (node + absPath(dist/src/cli/main.js) — a bare `tre.` would
+ *  resolve the sandbox-installed CLI), the grant identity for gate
+ *  requests, and the worker steer file the supervisor drains into the
+ *  delivered prompt (Step B2: live steering of the worker, not just the
+ *  supervisor's own poll). All optional on the spec builder so the
+ *  legacy launch shape stays byte-identical when unset. */
+export interface EpisodeLaunchOpts {
+  readonly worktreePath?: string;
+  readonly workerNode?: string;
+  readonly workerEntry?: string;
+  readonly grantedBy?: string;
+  readonly worktreeSteerPath?: string;
+}
+
 /** Build the supervisor spawn spec. `treEpisodeBin` is the resolved
  *  tre.-episode entry (dist/src/host/activate.js); spawned via the
  *  current node binary so PATH shadowing cannot substitute it.
@@ -41,36 +57,167 @@ export function episodeLaunchSpec(
   graphPath: string,
   taskId: string,
   episodesRoot: string | undefined,
+  opts: EpisodeLaunchOpts = {},
 ): EpisodeLaunchSpec {
   const args = [treEpisodeEntry, "--graph", graphPath, "--task", taskId];
   if (episodesRoot !== undefined) args.push("--episodes-root", episodesRoot);
+  if (opts.worktreePath !== undefined) args.push("--worktree", opts.worktreePath);
+  if (opts.workerNode !== undefined && opts.workerEntry !== undefined) {
+    args.push("--worker", opts.workerNode, "--worker-arg", opts.workerEntry);
+  }
+  if (opts.grantedBy !== undefined) args.push("--granted-by", opts.grantedBy);
+  if (opts.worktreeSteerPath !== undefined) args.push("--worker-steer-file", opts.worktreeSteerPath);
   return { command: nodePath, args, detached: false as const };
 }
 
+/** The one-shot task the TUI scaffolds for `/episode start <taskId>
+/// <prompt…>`: graph + prompt bytes are pure values so the driver can
+ *  pin them without touching disk. */
+export interface OneShotTaskSpec {
+  readonly episodeId: string;
+  readonly taskId: string;
+  readonly goal: string;
+  /** The task prompt text (the operator's words after the ids). */
+  readonly prompt: string;
+  /** Worker model id (the TUI's CURRENT model — the supervisor spawns
+   *  workers with `--model <id>`, so the task names it explicitly). */
+  readonly model: string;
+  /** Absolute working tree (worker cwd + evidence identity). */
+  readonly worktreePath: string;
+  /** HEAD sha at scaffold time — honesty marker for acceptance
+   *  identity (disclosed, never claimed "clean"). */
+  readonly baseCommit: string;
+}
+
+/** Episode/task id grammar: host assertId + the journal's safe path
+ *  component — one grammar for every id the TUI mints or binds. */
+export const EPISODE_SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/** Mint a fresh episode id for `/episode start` when the TUI is
+ *  unbound: wall-clock + pid + counter (never collides within a
+ *  process; the host layout's no-overwrite rule refuses reuse). */
+export function mintEpisodeId(now: number, pid: number, seq: number): string {
+  return `tui-${now.toString(36)}-${pid.toString(36)}-${seq.toString(36)}`;
+}
+
+/** The one-shot graph + prompt the TUI writes for `/episode start`.
+ *  Pure: the driver persists the prompt under `<episodeDir>/prompts/`
+ *  and seeds the layout via `createEpisodeLayout` (schema-validated,
+ *  no-overwrite). Authority mirrors the live TUI's own posture:
+ *  paths = the working tree itself, models = the current model only;
+ *  baseCommit = the measured HEAD (honesty marker, never clean-claim).
+ *  DISCLOSED (Step B2 audit cycle 1): the host pins `authority.root`
+ *  to the EPISODE dir (gatePolicyFromGraph) and the ledger rejects
+ *  paths escaping it — so `paths: [worktree]` is inert intent, fail-
+ *  closed for any future paths-bearing gate action (the executor today
+ *  sends none: spawns carry model/strategyId only). Never widened
+ *  silently to compensate. */
+export function oneShotGraphAndPrompt(spec: OneShotTaskSpec): {
+  readonly graph: {
+    schema: "tre-graph/1";
+    episodeId: string;
+    goal: string;
+    tasks: readonly {
+      id: string;
+      persona: string;
+      promptRef: string;
+      dependsOn: readonly string[];
+      model: string;
+      acceptance: { criteria: readonly string[]; requiredChecks: readonly string[]; artifacts: readonly string[] };
+    }[];
+    policy: {
+      baseCommit: string;
+      authority: { paths: readonly string[]; notPaths: readonly string[]; models: readonly string[] };
+    };
+  };
+  readonly promptRef: string;
+  readonly promptText: string;
+} {
+  const promptRef = `prompts/${spec.taskId}.md`;
+  return {
+    graph: {
+      schema: "tre-graph/1",
+      episodeId: spec.episodeId,
+      goal: spec.prompt.slice(0, 200),
+      tasks: [
+        {
+          id: spec.taskId,
+          persona: "implementer",
+          promptRef,
+          dependsOn: [],
+          model: spec.model,
+          acceptance: { criteria: [], requiredChecks: [], artifacts: [] },
+        },
+      ],
+      policy: {
+        baseCommit: spec.baseCommit,
+        authority: {
+          paths: [spec.worktreePath],
+          notPaths: [],
+          models: [spec.model],
+        },
+      },
+    },
+    promptRef,
+    promptText: spec.prompt,
+  };
+}
+
 /** Parse a TUI input line into an episode-control action.
- *  `/episode launch <graphPath> <taskId>` / `/episode stop`.
+ *  `/episode launch <graphPath> <taskId>` / `/episode stop` /
+ *  `/episode bind <id>` / `/episode start <taskId> <prompt…>` /
+ *  `/episode steer <text…>`.
  *  Pure; returns null for anything else (incl. bare /episode,
  *  which the status handler owns). */
 export type EpisodeControlAction =
   | { readonly kind: "launch"; readonly graphPath: string; readonly taskId: string }
-  | { readonly kind: "stop" };
+  | { readonly kind: "stop" }
+  | { readonly kind: "bind"; readonly episodeId: string }
+  | { readonly kind: "start"; readonly taskId: string; readonly prompt: string }
+  | { readonly kind: "steer"; readonly text: string };
 
 export function parseEpisodeControl(line: string): EpisodeControlAction | null {
   const t = line.trim();
   if (t === "/episode stop") return { kind: "stop" };
   const m = /^\/episode\s+launch\s+(\S+)\s+(\S+)$/.exec(t);
-  if (m === null) return null;
-  return { kind: "launch", graphPath: m[1]!, taskId: m[2]! };
+  if (m !== null) return { kind: "launch", graphPath: m[1]!, taskId: m[2]! };
+  const b = /^\/episode\s+bind\s+(\S+)$/.exec(t);
+  if (b !== null) return { kind: "bind", episodeId: b[1]! };
+  const s = /^\/episode\s+start\s+(\S+)\s+([\s\S]+)$/.exec(t);
+  if (s !== null) return { kind: "start", taskId: s[1]!, prompt: s[2]!.trim() };
+  const st = /^\/episode\s+steer\s+([\s\S]+)$/.exec(t);
+  if (st !== null) return { kind: "steer", text: st[1]!.trim() };
+  return null;
 }
 
-/** disc1 m4: a malformed launch attempt gets refusal feedback
- *  (not silent fallthrough to status). Returns the refusal line
- *  or null when the line is not a launch attempt at all. */
+/** disc1 m4: a malformed launch/start/bind/steer attempt gets refusal
+ *  feedback (not silent fallthrough to status). Returns the refusal
+ *  line or null when the line is not an episode-control attempt. */
 export function episodeLaunchRefusal(line: string): string | null {
   const t = line.trim();
-  if (!/^\/episode\s+launch\b/.test(t)) return null;
   if (parseEpisodeControl(t) !== null) return null;
-  return "episode: launch refused — usage: /episode launch <graphPath> <taskId>";
+  if (/^\/episode\s+launch\b/.test(t)) {
+    return "episode: launch refused — usage: /episode launch <graphPath> <taskId>";
+  }
+  if (/^\/episode\s+start\b/.test(t)) {
+    return "episode: start refused — usage: /episode start <taskId> <prompt…>";
+  }
+  if (/^\/episode\s+bind\b/.test(t)) {
+    return "episode: bind refused — usage: /episode bind <episodeId>";
+  }
+  if (/^\/episode\s+steer\b/.test(t)) {
+    return "episode: steer refused — usage: /episode steer <text…>";
+  }
+  return null;
+}
+
+/** One TUI → worker-supervisor steer line (docs/11 §3 schema: id + text
+ *  required; source labels provenance). Pure: the caller appends the
+ *  JSONL line to <episode>/steer.jsonl. The supervisor polls it every
+ *  loop iteration and, Step B2, drains non-model texts into the next
+ *  worker spawn's delivered prompt (see supervise.ts). */
+export function episodeSteerLine(id: string, text: string): string {
+  return JSON.stringify({ id, text, source: "tui" }) + "\n";
 }
 
 /** disc4 m1/m2 (extracted for direct pinning): read a graph file's

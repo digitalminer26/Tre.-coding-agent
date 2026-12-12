@@ -1483,3 +1483,36 @@ test("stepA-host: workerPromptDeliveryEnv resolves promptRef under the episode d
   await sl(join(root, "..", "outside-secret.md"), join(root, "prompts", "link.md")).catch(() => {});
   assert.throws(() => workerPromptDeliveryEnv(root, { promptRef: "prompts/link.md" }), /worker prompt delivery unreadable/);
 });
+
+test("stepB2-host: workerArgs prepend + --steer-file thread into EVERY worker spawn (fresh one-shot and resume)", async (t) => {
+  // The recording worker logs "$@" per invocation; the supervisor decides
+  // fresh-vs-resume — assert BOTH shapes carry the prefix and steer flag.
+  const { writeFile: wf, readFile: rf } = await import("node:fs/promises");
+  const { root, graph } = await freshEpisode(t, { policy: { baseCommit: "abc123", gate: { cmd: "true" } } });
+  const logPath = join(root, "argv.log");
+  const worker = join(root, "recorder.sh");
+  await wf(worker, `#!/bin/sh\nprintf '%s\\n' "$@" >> ${logPath}\nprintf -- '---\\n' >> ${logPath}\nexit 0\n`, "utf8");
+  await chmod(worker, 0o755);
+  const { mkdir: mkDir } = await import("node:fs/promises");
+  await mkDir(join(root, graph.episodeId, "prompts"), { recursive: true });
+  await wf(join(root, graph.episodeId, "prompts", "t1.md"), "task prompt bytes\n", "utf8");
+  const steerFile = join(root, graph.episodeId, "worker-steer.jsonl");
+  await runHostEpisode({
+    episodesRoot: root, graph, taskId: "t1", grantedBy: "test-harness",
+    workerCommand: worker, workerArgs: ["/repo/dist/src/cli/main.js"],
+    workerSteerFile: steerFile, maxIterations: 2,
+    log: (l) => t.diagnostic(l),
+  });
+  const calls = (await rf(logPath, "utf8")).trim().split("\n---\n").filter((s) => s.trim() !== "").map((s) => s.split("\n"));
+  assert.ok(calls.length >= 1, "the worker was spawned at least once");
+  for (const argv of calls) {
+    assert.equal(argv[0], "/repo/dist/src/cli/main.js", "workerArgs[0] leads every spawn (entry path under node)");
+    const sf = argv.indexOf("--steer-file");
+    assert.ok(sf > 0 && argv[sf + 1] === steerFile, `every spawn carries --steer-file <path> (got: ${argv.join(" ")})`);
+    assert.ok(!(argv.includes("--resume") && argv.includes("--session")), "XOR argv discipline holds (runner contract)");
+    assert.ok(!argv.includes("--attempt-id"), "attempt identity rides env, never argv");
+  }
+  const fresh = calls.find((a) => a.includes("--session"));
+  assert.ok(fresh !== undefined, `a fresh one-shot spawn happened (got: ${JSON.stringify(calls)})`);
+  assert.ok(fresh!.includes("run"), "fresh spawn with prompt delivery is one-shot (`run`)");
+});
