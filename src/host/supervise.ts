@@ -5082,8 +5082,21 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
         // Step B audit1 minor: distinguish "inputs declared but
         // declined as malformed" from "not declared" — the operator
         // must not believe declared inputs were dropped silently.
-        const cv = graph.policy?.convergence as { targetPath?: unknown; assignments?: unknown } | undefined;
-        if (cv !== undefined && (cv.targetPath !== undefined || cv.assignments !== undefined)) {
+        // Descriptor snapshot only (hostile-carrier discipline):
+        // a throwing getter here must never propagate into host
+        // composition — the disclosure is best-effort logging.
+        const declared = ((): boolean => {
+          try {
+            const cv = graph.policy?.convergence as Record<string, unknown> | undefined;
+            if (cv === undefined || cv === null || typeof cv !== "object") return false;
+            for (const k of ["targetPath", "assignments"]) {
+              const d = Object.getOwnPropertyDescriptor(cv, k);
+              if (d !== undefined && "value" in d && d.value !== undefined) return true;
+            }
+            return false;
+          } catch { return false; }
+        })();
+        if (declared) {
           log("convergence-cycle:declared inputs declined as malformed (targetPath/assignments) — open refuses fail-closed");
         }
       }
@@ -5532,8 +5545,21 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
         // Step B audit1 minor: distinguish "inputs declared but
         // declined as malformed" from "not declared" — the operator
         // must not believe declared inputs were dropped silently.
-        const cv = graph.policy?.convergence as { targetPath?: unknown; assignments?: unknown } | undefined;
-        if (cv !== undefined && (cv.targetPath !== undefined || cv.assignments !== undefined)) {
+        // Descriptor snapshot only (hostile-carrier discipline):
+        // a throwing getter here must never propagate into host
+        // composition — the disclosure is best-effort logging.
+        const declared = ((): boolean => {
+          try {
+            const cv = graph.policy?.convergence as Record<string, unknown> | undefined;
+            if (cv === undefined || cv === null || typeof cv !== "object") return false;
+            for (const k of ["targetPath", "assignments"]) {
+              const d = Object.getOwnPropertyDescriptor(cv, k);
+              if (d !== undefined && "value" in d && d.value !== undefined) return true;
+            }
+            return false;
+          } catch { return false; }
+        })();
+        if (declared) {
           log("convergence-cycle:declared inputs declined as malformed (targetPath/assignments) — open refuses fail-closed");
         }
       }

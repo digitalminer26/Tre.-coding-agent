@@ -306,6 +306,40 @@ test("stepB-graphinputs: derivation — valid block derives, absent/malformed/du
   assert.equal(graphCycleInputsFromConvergence({ targetPath: "src/code.ts", assignments: hostileArr }), null, "hostile array element declines");
 });
 
+test("stepB-audit2-minor: hostile-getter convergence block refuses at the boundary — raw getter error never propagates (disclosure snapshot-only)", async (t) => {
+  const s = await setup(t, { policy: {
+    cycleBudget: { maxCycles: 5, maxConfirmingCycles: 3, maxWallclockS: 14400, maxUsd: 20, maxUsdScope: "audit+implement-only" },
+    convergence: POLICY,
+  } });
+  // hostile carrier: targetPath getter throws. The decline-
+  // disclosure read is descriptor-snapshot-only (never a live read),
+  // and derivation/enablement refuse typed. At the host boundary a
+  // getter-carrying graph cannot even canonicalize at layout —
+  // the refusal must be typed, never a raw getter boom, and no
+  // cycle may run.
+  const cv: Record<string, unknown> = { ...(POLICY as unknown as Record<string, unknown>) };
+  Object.defineProperty(cv, "targetPath", { enumerable: true, get: () => { throw new Error("getter boom"); } });
+  (s.graph.policy as Record<string, unknown>).convergence = cv;
+  const logs: string[] = [];
+  let thrown: unknown;
+  try {
+    await runHostEpisode({
+      episodesRoot: s.root, graph: s.graph as never, taskId: "t1", grantedBy: "test",
+      workerCommand: s.worker, maxIterations: 1, log: (l) => logs.push(l),
+    });
+  } catch (e) { thrown = e; }
+  assert.ok(thrown !== undefined, "hostile graph refuses (typed) instead of running: " + logs.join(" | "));
+  assert.doesNotMatch(String((thrown as Error)?.message ?? thrown), /^Error: getter boom$/, "raw getter error must not propagate verbatim");
+  assert.equal(logs.some((l) => l.startsWith("convergence-cycle:")), false, "no cycle ran under a hostile carrier");
+  // derivation/enablement themselves never throw on the same carrier:
+  // derivation declines (throwing targetPath getter); enablement is
+  // unaffected (it reads only its six durable keys — the hostile
+  // extra key is inert, per audit1's clean smuggle verdict).
+  const { convergenceFromGraph, graphCycleInputsFromConvergence } = await import("../src/host/convergence-enable.js");
+  assert.equal(graphCycleInputsFromConvergence(cv), null);
+  assert.ok(convergenceFromGraph({ policy: { cycleBudget: { maxCycles: 5, maxConfirmingCycles: 3, maxWallclockS: 14400, maxUsd: 20, maxUsdScope: "audit+implement-only" }, convergence: cv } }) !== null, "enablement reads only its six keys; hostile extra key is inert");
+});
+
 test("hostcc-enable-audit: hostile graph carrier refuses enablement (never throws); partial blocks never enable", async () => {
   const { convergenceFromGraph } = await import("../src/host/convergence-enable.js");
   const hostile: Record<string, unknown> = {};
