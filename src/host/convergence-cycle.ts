@@ -40,6 +40,7 @@ import { runBoundaryTransaction, BoundaryTxRefusedError, type BoundaryTxRecord }
 import { admitNextCycle, mintAdmitRecord, mintClosedRecord, validateCycleBudgetPolicy, type CycleBudgetPolicy } from "../findings/cycle-budget.js";
 import { exposureLedger, type DispatchUsageFacts } from "../findings/cycle-projection.js";
 import { evaluateCoverage, type CoverageFacts, type ProviderSessionQuery } from "../findings/coverage.js";
+import { dispatchAuditors, type AuditorDispatchDeps } from "../findings/auditor-dispatch.js";
 import { deriveElapsed, deriveNormRatification, derivePendingQueue, deriveRefusalFiling } from "../findings/seam-derivations.js";
 import { derivedFindingIdFor } from "../findings/records.js";
 import { deriveDispatchFacts, settleIssuedGate, type LedgerPrefix } from "../findings/ledger-facts.js";
@@ -76,6 +77,11 @@ export interface AdmitClosedDeps {
 }
 
 export interface ConvergenceCycleDeps {
+  /** Step 4 (optional): when supplied, auditors are DISPATCHED
+   *  against the snapshot bytes and completions/retries settle from
+   *  real sessions — caller-supplied completions/submissions in the
+   *  request are then ignored. Absent = asserted-inputs wiring. */
+  readonly auditorDispatch?: Omit<AuditorDispatchDeps, "appendReceipt" | "existingFramed" | "takenIds" | "appendCompletion" | "appendRetry" | "episodeRoot">;
   readonly log: S5Log<BoundaryTxRecord>;
   /** episode root (policy blob store lives under it: policies/) */
   readonly episodeRoot: string;
@@ -312,9 +318,28 @@ export function runConvergenceCycle(
   if (shaHex(opened.snapshotBytes) !== opened.targetDigest.slice(7)) {
     return { status: "refused", reason: "snapshot-delivery-mismatch" };
   }
-  // (receipts — G3-0 producer over auditor submissions)
-  const receiptOutcomes: ReceiptOutcome[] = [];
-  for (const sub of reqIn.auditorSubmissions) {
+  // (auditor dispatch — step 4: real sessions when wired; the
+  //  dispatched completions/retries REPLACE asserted inputs below)
+  let dispatchedCompletions: AuditorRoundCompletionRecord[] | null = null;
+  let dispatchedRetries: AuditorRoundRetryRecord[] = [];
+  if (depsIn.auditorDispatch !== undefined) {
+    const dispatched = dispatchAuditors(opened.manifest, opened.snapshotBytes, {
+      ...depsIn.auditorDispatch,
+      appendReceipt: (rec) => { log.append(rec as unknown as BoundaryTxRecord); },
+      existingFramed: () => (log.replay().records.filter((r) => r.kind === "submission-receipt") as never),
+      takenIds: () => new Set((log.replay().records.filter((r) => r.kind === "submission-receipt").map((r) => r.id))),
+      appendCompletion: (rec) => { log.append(rec as unknown as BoundaryTxRecord); },
+      appendRetry: (rec) => { log.append(rec as unknown as BoundaryTxRecord); },
+      episodeRoot: depsIn.episodeRoot,
+    });
+    if ("refused" in dispatched) return { status: "refused", reason: `auditor-dispatch:${dispatched.refused}` };
+    dispatchedCompletions = [...dispatched.completions];
+    dispatchedRetries = [...dispatched.retries];
+  }
+  // (receipts — G3-0 producer over auditor submissions; skipped when
+  //  dispatch already receipted every submission)
+  const receiptOutcomes: ReceiptOutcome[] = dispatchedCompletions !== null ? [] : [];
+  for (const sub of dispatchedCompletions !== null ? [] : reqIn.auditorSubmissions) {
     try {
       receiptOutcomes.push(produceReceipt({
         appendReceipt: (rec) => { log.append(rec as unknown as BoundaryTxRecord); },
@@ -375,7 +400,7 @@ export function runConvergenceCycle(
     : exposure0;
   const cleanliness = evaluateRoundCleanliness({
     manifest: manifestRec,
-    completions: reqIn.completions, retries: reqIn.retries ?? [],
+    completions: dispatchedCompletions ?? reqIn.completions, retries: dispatchedCompletions !== null ? dispatchedRetries : (reqIn.retries ?? []),
     findings, updates,
     reproRuns: byKind("repro-run") as unknown as ReproRun[],
     ownerActs: byKind("owner-act") as unknown as OwnerAct[],
