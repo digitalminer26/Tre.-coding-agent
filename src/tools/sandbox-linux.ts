@@ -57,6 +57,25 @@ export interface SandboxSpawn {
   dispose: () => Promise<void>;
 }
 
+/** Network posture of the sandboxed child (Step-9 v2 candidate,
+ *  docs/09 §8). "shared" (default) keeps the host network namespace
+ *  — the agent's own tools (git push, provider fetches, Telegram)
+ *  need it on lab hosts. "none" adds --unshare-net: the child gets
+ *  an empty network namespace (loopback down by default in bwrap)
+ *  and cannot reach anything off-box. Opt-in only; widening an
+ *  unknown mode silently would defeat the point, so resolution
+ *  refuses typed (resolveSandboxNetMode). */
+export type SandboxNetMode = "shared" | "none";
+
+/** Resolve an untrusted net-mode value. undefined → "shared" (the
+ *  v1 default, byte-identical argv). "shared"/"none" pass through.
+ *  ANYTHING else refuses typed — never silently widen to shared. */
+export function resolveSandboxNetMode(v: unknown): SandboxNetMode {
+  if (v === undefined || v === "shared") return "shared";
+  if (v === "none") return "none";
+  throw new Error(`unknown sandbox net mode: ${JSON.stringify(v)} (expected "shared" | "none" | undefined)`);
+}
+
 export interface BwrapArgsOptions {
   /** The shell command to run (executed as `<shell> -c <command>`). */
   command: string;
@@ -69,6 +88,9 @@ export interface BwrapArgsOptions {
   emptyRoot: string;
   /** Shell for the child. Default "/bin/bash". */
   shell?: string;
+  /** Network posture. Default "shared" (v1 argv, byte-identical);
+   *  "none" inserts --unshare-net in the unshare block. */
+  netMode?: SandboxNetMode;
 }
 
 /** Build bwrap argv, without the executable path. Pure and deterministic. */
@@ -98,6 +120,9 @@ export function buildBwrapArgs(opts: BwrapArgsOptions): string[] {
   args.push(
     "--chdir", opts.cwd,
     "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
+    // Opt-in network isolation (Step-9 v2, docs/09 §8): only in
+    // "none" mode. Default argv stays byte-identical to v1.
+    ...(resolveSandboxNetMode(opts.netMode) === "none" ? ["--unshare-net"] : []),
     "--die-with-parent",
     "--", opts.shell ?? "/bin/bash", "-c", opts.command,
   );
@@ -235,7 +260,7 @@ export function buildBwrapChildEnv(callerEnv: NodeJS.ProcessEnv): NodeJS.Process
 /** Spawn a command under the Linux Bubblewrap workspace policy. */
 export async function spawnLinuxSandboxedBash(
   command: string,
-  opts: { cwd?: string; env: NodeJS.ProcessEnv; detached?: boolean; extraRoots?: string[] },
+  opts: { cwd?: string; env: NodeJS.ProcessEnv; detached?: boolean; extraRoots?: string[]; netMode?: SandboxNetMode },
 ): Promise<SandboxSpawn> {
   const cwd = opts.cwd ?? process.cwd();
   // Allowlisted child env (no ...opts.env spread) — the three markers are
@@ -257,7 +282,7 @@ export async function spawnLinuxSandboxedBash(
   try {
     createEmptyRootSkeleton(emptyRoot, cwd, opts.extraRoots ?? []);
     return {
-      child: spawn(binary, buildBwrapArgs({ command, cwd, extraRoots: opts.extraRoots, emptyRoot, shell }), {
+      child: spawn(binary, buildBwrapArgs({ command, cwd, extraRoots: opts.extraRoots, emptyRoot, shell, netMode: opts.netMode }), {
         cwd, env, stdio: ["ignore", "pipe", "pipe"], detached: opts.detached,
       }),
       dispose,

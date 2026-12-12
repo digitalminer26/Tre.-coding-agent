@@ -33,6 +33,7 @@ import { randomBytes } from "node:crypto";
 import {
   __resetLinuxSandboxAvailability,
   BWRAP_DEFAULT_PATH,
+  resolveSandboxNetMode,
   BWRAP_ENV_ALLOWLIST,
   bwrapDestDirs,
   bwrapDestFiles,
@@ -160,14 +161,62 @@ test("buildBwrapArgs: the empty root is --ro-bind (not --bind) and the FIRST bin
   assert.ok(wsIdx > emptyIdx, "the workspace bind follows the empty-root ro-bind");
 });
 
-test("buildBwrapArgs: unshare flags are exactly user/pid/ipc/uts (no --unshare-net)", () => {
+test("buildBwrapArgs: default net mode keeps network shared (unshare set is user/pid/ipc/uts, NO --unshare-net)", () => {
+  // Step-9 v2 candidate (docs/09 §8): network isolation is OPT-IN.
+  // The default MUST stay byte-identical to v1 — shared network —
+  // because the agent's own tools (git push, fetches) run inside
+  // this sandbox on lab hosts. Opt-in is pinned separately below.
   const args = buildBwrapArgs({ command: "ls", cwd: "/home/u/proj", emptyRoot: "/home/u/empty" });
   const unshares = args.filter((a) => a.startsWith("--unshare-"));
   assert.deepEqual(unshares, ["--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts"]);
   assert.ok(
     !args.includes("--unshare-net"),
-    "v1 keeps the network shared — --unshare-net must be ABSENT",
+    "default mode keeps the network shared — --unshare-net must be ABSENT",
   );
+  const explicit = buildBwrapArgs({ command: "ls", cwd: "/home/u/proj", emptyRoot: "/home/u/empty", netMode: "shared" });
+  assert.deepEqual(explicit, args, "explicit shared === default (byte-identical argv)");
+});
+
+test("buildBwrapArgs: netMode none inserts --unshare-net in the unshare block (order pinned)", () => {
+  const args = buildBwrapArgs({ command: "ls", cwd: "/home/u/proj", emptyRoot: "/home/u/empty", netMode: "none" });
+  const unshares = args.filter((a) => a.startsWith("--unshare-"));
+  assert.deepEqual(unshares, ["--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-net"]);
+  const netIdx = args.indexOf("--unshare-net");
+  const dieIdx = args.indexOf("--die-with-parent");
+  const dashdashIdx = args.indexOf("--");
+  assert.ok(netIdx > 0 && dieIdx > netIdx && dashdashIdx > dieIdx,
+    `--unshare-net sits in the unshare block before --die-with-parent and --: ${args.join(" ")}`);
+  // Everything else identical to the shared argv.
+  const shared = buildBwrapArgs({ command: "ls", cwd: "/home/u/proj", emptyRoot: "/home/u/empty" });
+  assert.deepEqual(args, [...shared.slice(0, netIdx), "--unshare-net", ...shared.slice(netIdx)]);
+});
+
+test("buildBwrapArgs: bogus netMode refuses typed at the call site (never silently widens to shared argv)", () => {
+  // Review7 minor: the resolver pin alone does not prove the
+  // CALL SITE resolves — a trust-the-type mutant
+  // (opts.netMode === "none") passes the mode pins while a
+  // bogus value via buildBwrapArgs silently widens. Pin the
+  // argv builder itself.
+  for (const bad of ["NONE", "bogus", "", "off"]) {
+    assert.throws(
+      () => buildBwrapArgs({ command: "ls", cwd: "/home/u/proj", emptyRoot: "/home/u/empty", netMode: bad as never }),
+      /sandbox net mode/,
+      `buildBwrapArgs netMode=${JSON.stringify(bad)} must refuse`,
+    );
+  }
+});
+
+test("resolveSandboxNetMode: undefined→shared, shared/none pass, anything else refuses typed", () => {
+  assert.equal(resolveSandboxNetMode(undefined), "shared");
+  assert.equal(resolveSandboxNetMode("shared"), "shared");
+  assert.equal(resolveSandboxNetMode("none"), "none");
+  for (const bad of ["", "off", "NONE", "Shared", "isolated", 0, null, true, {}]) {
+    assert.throws(
+      () => resolveSandboxNetMode(bad as never),
+      /sandbox net mode/,
+      `mode ${JSON.stringify(bad)} must refuse, never silently widen`,
+    );
+  }
 });
 
 test("bwrapDestDirs: exact array for cwd + two extra roots; dedup when a root equals cwd", () => {

@@ -87,6 +87,6 @@ The change was split into three increments: (1) new `src/tools/sandbox-linux.ts`
 
 ## 8. v1 known boundaries / v2 candidates
 
-- **Shared network:** v1 has no network namespace. A v2 candidate is `--unshare-net`, with a LAN-allow mode for lab endpoints.
+- **Shared network:** v1 has no network namespace. **v2 increment (landed agent-side):** opt-in `--unshare-net` via `netMode: "none"` in `sandbox-linux.ts` (`buildBwrapArgs` inserts `--unshare-net` in the unshare block; default `"shared"` keeps the v1 argv byte-identical; `resolveSandboxNetMode` refuses unknown modes typed). Remaining: CLI flag threading through guardrail-zone `sandbox.ts`/`bash.ts` plus `src/cli/main.ts` (flag + startup validation) — human-commit patch at `.tre/step9/guardrail-threading.patch` (generated from real edits; `git apply --check` clean). A LAN-allow mode for lab endpoints remains a further candidate.
 - **Limited `/etc` runtime config:** only SSL and resolver configuration are mounted. A v2 candidate is a per-tool allowlist of additional read-only surfaces.
 - **No resource caps:** v1 does not configure resource limits. A v2 candidate is rlimits and/or cgroups.
