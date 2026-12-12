@@ -968,6 +968,11 @@ test("stepC-episode: /episode handler — bound, unbound, task selection, unknow
   assert.match((beyond.state.items.at(-1) as { text: string }).text, /beyond the shown cap/);
   const noTrunc = handleSlashCommand(s, "/episode t99", undefined, undefined, status);
   assert.match((noTrunc.state.items.at(-1) as { text: string }).text, /unknown task/);
+  // disc7 m2: operator arg echo is sanitized (control chars never raw)
+  const echo = handleSlashCommand(s, "/episode a\u0001b\u001b[31mRED", undefined, undefined, status);
+  const echoText = (echo.state.items.at(-1) as { text: string }).text;
+  assert.match(echoText, /unknown task 'a␦b␦\[31mRED'/);
+  assert.doesNotMatch(echoText, /\u0001|\u001b/);
   // disc3 m1: colon ids select by RAW arg (handler escapes identically
   // to the renderer); distinct colon/control ids never collide.
   const colonStatus = "episode ep-1 (supervisor pid 1)\n  a␚␦b: running\n  a␦␦b: done\n  a␦␚01b: queued";

@@ -468,6 +468,33 @@ test("stepC-episode-flags: --episode refused outside interactive surfaces (parse
   assert.deepEqual(parseArgs(["--episodes-root", "/tmp/eps", "--episode", "ep-1"]).errors, [], "both flags accepted interactively");
 });
 
+test("stepC-disc7-m1: delivery-bound one-shot refuses --episode at runtime (both contracts)", async (t) => {
+  const { dir, models } = await workspace(t);
+  const { createHash } = await import("node:crypto");
+  const promptText = "worker task\n";
+  const digest = createHash("sha256").update(promptText, "utf8").digest("hex");
+  const promptPath = join(dir, "prompts-t1.md");
+  await writeFile(promptPath, promptText, "utf8");
+  const wkeys = ["TRE_WORKER_PROMPT_PATH", "TRE_WORKER_PROMPT_DIGEST"] as const;
+  const prior = new Map(wkeys.map((k) => [k, process.env[k]]));
+  try {
+    process.env["TRE_WORKER_PROMPT_PATH"] = promptPath;
+    process.env["TRE_WORKER_PROMPT_DIGEST"] = digest;
+    let streamed = false;
+    const S = mkSinks();
+    const code = await main(["run", "--tools", "none", "--models", models, "--session", join(dir, "w.jsonl"), "--model", "fake-model", "--episode", "ep-9"], {
+      streamFn: (m: unknown, c: unknown, o: unknown) => { streamed = true; return fakeStream([{ type: "text", text: "must not run" }])(m as never, c as never, o as never); },
+      sinks: S.sinks,
+      workerDir: join(dir, "workers-disc7"),
+    });
+    assert.equal(code, 2, S.err());
+    assert.match(S.err(), /--episode\/--episodes-root apply only/);
+    assert.equal(streamed, false, "no model call on refused delivery+episode");
+  } finally {
+    for (const k of wkeys) { const v = prior.get(k); if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+});
+
 test("stepC-episode-repl: /episode in the plain REPL renders bound state / honest unbound", async (t) => {
   if (process.stdin.isTTY) {
     t.skip("stdin is a TTY");
@@ -486,12 +513,14 @@ test("stepC-episode-repl: /episode in the plain REPL renders bound state / hones
   const code = await main(["--tools", "none", "--models", models, "--cwd", dir, "--episode", "ep-9", "--episodes-root", root], {
     streamFn: fakeStream([{ type: "text", text: "unreachable" }]),
     sinks: S.sinks,
-    stdin: pipedStdin(["/episode\n", "/episode t1\n", "/episode nope\n"]),
+    stdin: pipedStdin(["/episode\n", "/episode t1\n", "/episode nope\n", "/episode a\u0001b\n"]),
   });
   assert.equal(code, 0, S.err());
   assert.match(S.err(), /episode ep-9 \(supervisor pid 7\)/);
   assert.match(S.err(), /\n  t1: running attempt t1-a1\n/);
   assert.match(S.err(), /unknown task 'nope'/);
+  assert.match(S.err(), /unknown task 'a␦b'/, "REPL arg echo sanitized (disc7 m2)");
+  assert.doesNotMatch(S.err(), /unknown task 'a\u0001b'/);
   // unbound: honest line, no crash
   // disc5 B coupling (REPL twin): truncated listing + beyond-cap arg
   const many: Record<string, { status: string }> = {};

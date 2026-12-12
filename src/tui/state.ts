@@ -3550,16 +3550,15 @@ export const startupInfoItem = (text: string): { kind: "info"; text: string; sta
  * file size in bytes, measured by the CALLER (the driver does the I/O —
  * this stays pure); undefined → the size renders as "?" (unknown).
  */
-/** Step C disc3 m1 / disc4 A / disc5 A: the injective rendered
- *  form of a task id for `/episode` lines (driver renders with
- *  this; handlers escape the operator arg with this). Fully
- *  decodable two-char codes (verified exhaustive over short
- *  strings by the disc5 reviewer):
- *    literal ␦→␦␦   literal ␚→␚␚   literal ␤→␤␤
- *    control→␦␚     newline→␦␤     ':'→␚␦
- *  Encoding order matters: literal markers double FIRST, then
- *  class escapes apply (their marker chars are already doubled,
- *  so class codes never re-match). Ordinary ids unchanged. */
+/** Step C disc3 m1 / disc4 A / disc5 A / disc6 A: the char-exact
+ *  injective rendered form of a task id for `/episode` lines
+ *  (driver renders with this; handlers escape the operator arg
+ *  with this). Per-char codes (marker-doubling first, then class
+ *  escapes; verified exhaustive over short strings):
+ *    literal ␦→␦␦, ␚→␚␚, ␤→␤␤
+ *    control→␦␚hh (hh = 2-digit lowercase hex of the code point)
+ *    newline→␦␤, ':'→␚␦
+ *  Ordinary ids unchanged. */
 export function episodeTaskIdRendered(id: string): string {
   // disc6 A: char-exact — each control char encodes its own hex
   // pair (␦␚cx where cx = two lowercase hex digits of the code
