@@ -1125,21 +1125,39 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
       const root = opts.episodesRoot ?? join(homedir(), ".tre", "episodes");
       let graphEpisodeId: string | null = null;
       try {
-        // disc2 M3: size-check BEFORE reading (never load an
-        // unbounded/special file into the TUI event loop).
-        if (statSync(action.graphPath).size <= 1024 * 1024) {
-          const raw = readFileSync(action.graphPath, "utf8");
-          const parsed = JSON.parse(raw) as { episodeId?: unknown };
-          if (parsed !== null && typeof parsed === "object" && typeof parsed.episodeId === "string") graphEpisodeId = parsed.episodeId;
-        }
+        // disc3 m1: descriptor-bounded read (same pattern as the
+        // Step C state reader): O_NONBLOCK open + fstat regular-file
+        // and size gates + capped readSync — a special file can
+        // never hang the TUI loop here.
+        const fd = openSync(action.graphPath, constants.O_RDONLY | constants.O_NONBLOCK);
+        try {
+          const st = fstatSync(fd);
+          if (st.isFile() && st.size <= 1024 * 1024) {
+            const buf = Buffer.alloc(1024 * 1024 + 1);
+            const n = readSync(fd, buf, 0, 1024 * 1024 + 1, 0);
+            if (n <= 1024 * 1024) {
+              const parsed = JSON.parse(buf.subarray(0, n).toString("utf8")) as { episodeId?: unknown };
+              if (parsed !== null && typeof parsed === "object" && typeof parsed.episodeId === "string") graphEpisodeId = parsed.episodeId;
+            }
+          }
+        } finally { try { closeSync(fd); } catch { /* best-effort */ } }
       } catch { /* unreadable graph: supervisor refuses; launch proceeds */ }
       if (graphEpisodeId !== null && graphEpisodeId !== opts.episodeId) {
         setStateNow({ ...state, items: [...state.items, { kind: "info", text: `episode: launch refused — graph episodeId '${graphEpisodeId}' ≠ bound '${opts.episodeId}' (stop marker would target the wrong episode)` }] });
         return;
       }
-      // disc1 m5: clear a stale stop marker so the new supervisor
-      // does not instant-stop (scheduled poll reads it at start).
-      episodeController.clearStaleStopMarker(root, opts.episodeId);
+      // disc3 m2: refuse BEFORE clearing (a refused launch must
+      // not wipe a running supervisor's stop surfaces), then clear
+      // checked — failure disclosed, launch still proceeds (the
+      // supervisor may instant-stop; follow lines show why).
+      const snap = episodeController.snapshot;
+      if (snap.kind === "running" || snap.kind === "stopping") {
+        setStateNow({ ...state, items: [...state.items, { kind: "info", text: `episode: launch refused — supervisor already ${snap.kind}` }] });
+        return;
+      }
+      if (!episodeController.clearStaleStopMarker(root, opts.episodeId)) {
+        setStateNow({ ...state, items: [...state.items, { kind: "info", text: "episode: warning — stale stop surfaces could not be cleared (new supervisor may instant-stop)" }] });
+      }
     }
     episodeLogShown = 0;
     const spec = episodeLaunchSpec(process.execPath, episodeActivateEntry, action.graphPath, action.taskId, opts.episodesRoot);
