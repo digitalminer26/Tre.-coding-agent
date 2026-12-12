@@ -903,16 +903,18 @@ export function enabledButNoCycleOutcome(): ConvergenceCycleResult {
 
 /** Step B disc4 m1 (extracted for direct pinning): run the
  *  enabled driver at a call site. A throw reads refused (never
- *  propagates to API callers); a null return (zero cycles ran)
- *  synthesizes the refusal. The caller logs throws itself if it
- *  wants the message — this helper only settles the outcome. */
+ *  propagates to API callers) AND is disclosed via `logThrow`
+ *  (disc5 minor: disclosure must not be silently dropped);
+ *  a null return (zero cycles ran) synthesizes the refusal. */
 export async function runEnabledConvergence(
   drive: () => Promise<ConvergenceCycleResult | null>,
+  logThrow?: (message: string) => void,
 ): Promise<ConvergenceCycleResult> {
   try {
     const out = await drive();
     return out ?? enabledButNoCycleOutcome();
-  } catch {
+  } catch (e) {
+    try { logThrow?.(`convergence-cycle:threw:${e instanceof Error ? e.message.slice(0, 120) : String(e)}`); } catch { /* disclosure is best-effort */ }
     return { status: "refused", reason: "convergence driver threw" };
   }
 }
@@ -5160,7 +5162,7 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
           });
         },
         logLine: log,
-      }));
+      }), log);
     }
     return {
       result,
@@ -5630,7 +5632,7 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
             return raw.split("\n").filter(Boolean).map((line) => { try { return JSON.parse(line) as unknown; } catch { return line; } });
           },
           logLine: log,
-        }));
+        }), log);
       }
       // runSchedulerEpisode returns ONLY after draining its live map. Thus
       // the terminal live projection is empty, including shutdown. Never

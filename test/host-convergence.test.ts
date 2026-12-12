@@ -379,6 +379,14 @@ test("stepB-disc5-m1: runEnabledConvergence — throw refuses, null synthesizes,
   assert.deepEqual(ok, { status: "converged", verdictId: "v1", boundaryId: "b1" });
   const cont = await runEnabledConvergence(async () => ({ status: "continue" as const, verdictId: "v2", boundaryId: "b2" }));
   assert.equal(cont.status, "continue");
+  // disc5 minor: throw disclosure reaches the log callback
+  const disclosed: string[] = [];
+  const withLog = await runEnabledConvergence(async () => { throw new Error("outer boom"); }, (m) => disclosed.push(m));
+  assert.equal(withLog.status, "refused");
+  assert.deepEqual(disclosed, ["convergence-cycle:threw:outer boom"]);
+  // a throwing log callback never propagates either
+  const logBoom = await runEnabledConvergence(async () => { throw new Error("x"); }, () => { throw new Error("log boom"); });
+  assert.equal(logBoom.status, "refused");
 });
 
 test("stepB-disc4-m2: scheduled convergenceCycle opt-in refuses disclosed (never silently dropped)", async (t) => {
