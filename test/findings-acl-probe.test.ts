@@ -43,6 +43,15 @@ test("acl-parse: macOS ls -le ACEs — allow write reported, deny ignored, every
   assert.equal(parseMacLsAcl(clean + " 0: something unparseable here\n"), null, "unparseable ACE line => unenumerable");
 });
 
+test("acl-probe: macOS runner is invoked as ls -lde (object ACLs, not a children listing)", () => {
+  let seen: readonly string[] = [];
+  const probe = makePlatformAclProbe((argv) => { seen = argv; return "-rw-r--r-- 1 a b 0 Jan 1 00:00 /x\n"; });
+  if (process.platform === "darwin") {
+    probe.principalsWithModifyAuthority("/some/dir");
+    assert.deepEqual(seen, ["ls", "-lde", "/some/dir"]);
+  }
+});
+
 test("acl-probe: runner failure / oversized output / unsupported platform all yield null (unenumerable)", () => {
   const boom = makePlatformAclProbe(() => { throw new Error("no tool"); });
   assert.equal(boom.principalsWithModifyAuthority("/ws/src"), null);

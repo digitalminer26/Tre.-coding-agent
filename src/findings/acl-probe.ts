@@ -123,7 +123,7 @@ export function makePlatformAclProbe(runner?: (argv: readonly string[]) => strin
         }
         if (process.platform === "darwin") {
           let out: string;
-          try { out = run(["ls", "-le", absPath]); }
+          try { out = run(["ls", "-lde", absPath]); } // -d: the OBJECT's own ACLs, not its children's listing
           catch { return null; }
           if (typeof out !== "string" || out.length === 0 || out.length > 256 * 1024) return null;
           return parseMacLsAcl(out);
