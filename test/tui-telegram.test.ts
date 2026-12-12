@@ -28,7 +28,7 @@ import {
   TELEGRAM_POLL_MS,
 } from "../src/tui/telegram.js";
 import { steerTelegramBatch, steerTelegramBusy, episodeStatusText } from "../src/tui/run.js";
-import { mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, writeFileSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { makeInitialState } from "../src/tui/state.js";
@@ -291,6 +291,31 @@ test("stepC-episode-reader: episodeStatusText renders state.json honestly (absen
     // disc1 m1: oversize state refuses before read
     writeFileSync(join(dir, "state.json"), " ".repeat(5 * 1024 * 1024));
     assert.match(episodeStatusText(root, "ep-1") ?? "", /state oversize/);
+    // disc2 M1: symlink to /dev/zero (stat size 0) refuses as
+    // non-regular — must return promptly, never hang the read.
+    unlinkSync(join(dir, "state.json"));
+    symlinkSync("/dev/zero", join(dir, "state.json"));
+    assert.match(episodeStatusText(root, "ep-1") ?? "", /not a regular file/);
+    // disc2 m2: foreign schema/id binding refuses
+    unlinkSync(join(dir, "state.json"));
+    writeFileSync(join(dir, "state.json"), JSON.stringify({ schema: "bogus/9", episodeId: "OTHER", tasks: {} }));
+    assert.match(episodeStatusText(root, "ep-1") ?? "", /does not belong to this episode/);
+    // disc2 M2: newline/colon/ANSI forging is sanitized; colon in id
+    // is escaped so selection stays injective
+    writeFileSync(join(dir, "state.json"), JSON.stringify({
+      schema: "tre-episode-state/1", episodeId: "ep-1", supervisorPid: 1e999,
+      tasks: {
+        "evil\n  fake: done": { status: "running\n  t2: done FAKE", attemptId: "a[31mRED[0m" },
+        "a:b": { status: "running", pid: 3.7 },
+        t2: { status: "done" },
+      },
+    }));
+    const forged = episodeStatusText(root, "ep-1") ?? "";
+    assert.equal(forged.split("\n").length, 4, "header + 3 sanitized task lines, no forged lines: " + forged);
+    assert.doesNotMatch(forged, /FAKE\n/, "status newline cannot forge a line");
+    assert.doesNotMatch(forged, /\u001b/, "no ANSI reaches the terminal render");
+    assert.match(forged, /a␦b: running pid 3/);
+    assert.match(forged, /pid unknown|supervisor pid unknown/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

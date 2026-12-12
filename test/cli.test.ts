@@ -453,6 +453,18 @@ test("main: bare launch on piped stdin → plain REPL (ui auto), exits 0 on EOF"
   assert.match(S.out(), /hi there/); // the scripted turn's text was streamed
 });
 
+test("stepC-episode-flags: --episode refused outside interactive surfaces (parse)", () => {
+  // interactive contexts: accepted
+  assert.deepEqual(parseArgs(["--episode", "ep-1"]).errors, []);
+  assert.deepEqual(parseArgs(["tui", "--episode", "ep-1"]).errors, []);
+  // one-shot prompt context: refused loudly (never silently ignored)
+  const oneShot = parseArgs(["run", "say hi", "--episode", "ep-1"]);
+  assert.ok(oneShot.errors.some((e) => /--episode applies only/.test(e)), JSON.stringify(oneShot.errors));
+  // auth subcommand context: refused loudly
+  const auth = parseArgs(["auth", "status", "--episode", "ep-1"]);
+  assert.ok(auth.errors.some((e) => /--episode applies only/.test(e)), JSON.stringify(auth.errors));
+});
+
 test("stepC-episode-repl: /episode in the plain REPL renders bound state / honest unbound", async (t) => {
   if (process.stdin.isTTY) {
     t.skip("stdin is a TTY");

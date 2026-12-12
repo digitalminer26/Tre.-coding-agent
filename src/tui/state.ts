@@ -3585,7 +3585,15 @@ export function handleSlashCommand(
       const lines = episodeStatus.split("\n");
       const hit = lines.find((l) => l.startsWith(`  ${arg}:`));
       if (hit === undefined) {
-        return { state: withInfo(s, `episode: unknown task '${arg}' (try /episode)`) , handled: true };
+        // disc2 m1: a truncated listing must not call an existing
+        // task "unknown" — the trailer proves more tasks exist.
+        const truncated = lines.some((l) => l.startsWith("  … (") && l.includes("more tasks not shown"));
+        return {
+          state: withInfo(s, truncated
+            ? `episode: task '${arg}' is beyond the shown cap (listing truncated — try /episode for the shown set)`
+            : `episode: unknown task '${arg}' (try /episode)`),
+          handled: true,
+        };
       }
       return { state: withInfo(s, `${lines[0] ?? "episode"}\n${hit}`), handled: true };
     }

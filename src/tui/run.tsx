@@ -29,7 +29,7 @@
  */
 import React from "react";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { episodeDir } from "../episode/journal.js";
@@ -149,31 +149,46 @@ export function episodeStatusText(episodesRoot: string | undefined, episodeId: s
     return `episode: invalid episode id '${episodeId}'`;
   }
   const statePath = join(dir, "state.json");
-  // disc1 m1 bound: refuse oversize state before reading (a torn
-  // multi-GB cache must not freeze the TUI on /episode).
+  // disc2 M1 bound (descriptor-level, no path re-lookup): open once,
+  // fstat the descriptor (regular-file + size), then read at most
+  // MAX_STATE_BYTES from it. A symlink to /dev/zero or a FIFO is
+  // refused as non-regular — never a hanging whole-file read.
   const MAX_STATE_BYTES = 4 * 1024 * 1024;
-  try {
-    if (statSync(statePath).size > MAX_STATE_BYTES) {
-      return `episode ${episodeId}: state oversize (>${MAX_STATE_BYTES} bytes — cannot render; journal remains authority)`;
-    }
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException)?.code;
-    return code === "ENOENT"
-      ? `episode ${episodeId}: no state yet (episode not started or wrong id; root ${root})`
-      : `episode ${episodeId}: state unreadable (${code ?? "read-failed"})`;
-  }
   let raw: string;
-  try {
-    raw = readFileSync(statePath, "utf8");
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException)?.code;
-    // ISO: ENOENT = episode dir never scaffolded (not an error),
-    // anything else is disclosed as unreadable.
-    return code === "ENOENT"
-      ? `episode ${episodeId}: no state yet (episode not started or wrong id; root ${root})`
-      : `episode ${episodeId}: state unreadable (${code ?? "read-failed"})`;
+  {
+    let fd: number;
+    try {
+      fd = openSync(statePath, "r");
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException)?.code;
+      // ISO: ENOENT = episode dir never scaffolded (not an error),
+      // anything else is disclosed as unreadable.
+      return code === "ENOENT"
+        ? `episode ${episodeId}: no state yet (episode not started or wrong id; root ${root})`
+        : `episode ${episodeId}: state unreadable (${code ?? "open-failed"})`;
+    }
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile()) {
+        return `episode ${episodeId}: state is not a regular file (cannot render; journal remains authority)`;
+      }
+      if (st.size > MAX_STATE_BYTES) {
+        return `episode ${episodeId}: state oversize (>${MAX_STATE_BYTES} bytes — cannot render; journal remains authority)`;
+      }
+      const buf = Buffer.alloc(MAX_STATE_BYTES + 1);
+      const n = readSync(fd, buf, 0, MAX_STATE_BYTES + 1, 0);
+      if (n > MAX_STATE_BYTES) {
+        return `episode ${episodeId}: state oversize (>${MAX_STATE_BYTES} bytes — cannot render; journal remains authority)`;
+      }
+      raw = buf.subarray(0, n).toString("utf8");
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException)?.code;
+      return `episode ${episodeId}: state unreadable (${code ?? "read-failed"})`;
+    } finally {
+      try { closeSync(fd); } catch { /* best-effort */ }
+    }
   }
-  let state: { supervisorPid?: unknown; tasks?: Record<string, { status?: unknown; attemptId?: unknown; pid?: unknown; modelsTried?: unknown }> };
+  let state: { schema?: unknown; episodeId?: unknown; supervisorPid?: unknown; tasks?: Record<string, { status?: unknown; attemptId?: unknown; pid?: unknown; modelsTried?: unknown }> };
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("shape");
@@ -182,25 +197,41 @@ export function episodeStatusText(episodesRoot: string | undefined, episodeId: s
   } catch {
     return `episode ${episodeId}: state malformed (cannot render — journal remains authority)`;
   }
-  const pid = typeof state.supervisorPid === "number" ? state.supervisorPid : "unknown";
+  // disc2 m2 binding: schema + identity must match the bound episode
+  // (a foreign/corrupt cache file must not render as this episode).
+  if (state.schema !== "tre-episode-state/1" || state.episodeId !== episodeId) {
+    return `episode ${episodeId}: state does not belong to this episode (schema/id mismatch — journal remains authority)`;
+  }
+  const pid = typeof state.supervisorPid === "number" && Number.isFinite(state.supervisorPid) ? Math.trunc(state.supervisorPid) : "unknown";
   const header = `episode ${episodeId} (supervisor pid ${pid}) — state.json cache, journal is authority`;
   const taskIds = Object.keys(state.tasks).sort((a, b) => a.localeCompare(b));
   if (taskIds.length === 0) return `${header}\n  (no tasks recorded)`;
   // disc1 m1 bounds: cap rendered tasks (honest truncation line).
   const MAX_TASK_LINES = 200;
   const shown = taskIds.slice(0, MAX_TASK_LINES);
+  // disc2 M2: every interpolated field is single-line sanitized —
+  // control chars (incl. ANSI/OSC/BEL) and newlines can never forge
+  // a task line or inject terminal sequences. Non-injective ids
+  // (containing ':' or newline) are rendered escaped so selection
+  // by exact arg still works on the escaped form... see handler:
+  // selection needs the RENDERED id; sanitize preserves printable
+  // ids byte-for-byte, so ordinary ids are unaffected.
+  const clean = (v: string): string => v.replace(/[\u0000-\u001f\u007f-\u009f]/g, "␦").replace(/\n/g, "␦");
+  // ids additionally escape ':' so line-prefix selection stays
+  // injective (arg `a` can never match rendered `a␦b:`).
+  const cleanId = (v: string): string => clean(v).replace(/:/g, "␦");
   const lines = shown.map((id) => {
     const raw = state.tasks![id];
     // disc1 M1: a null/non-object task entry renders honestly —
     // NEVER throws (the reader's contract).
     const t = raw !== null && typeof raw === "object" ? raw : null;
-    const status = t !== null && typeof t.status === "string" && t.status !== "" ? t.status : "unknown";
-    let line = `  ${id}: ${status}`;
+    const status = t !== null && typeof t.status === "string" && t.status !== "" ? clean(t.status) : "unknown";
+    let line = `  ${cleanId(id)}: ${status}`;
     if (t !== null) {
-      if (typeof t.attemptId === "string" && t.attemptId !== "") line += ` attempt ${t.attemptId}`;
-      if (typeof t.pid === "number") line += ` pid ${t.pid}`;
+      if (typeof t.attemptId === "string" && t.attemptId !== "") line += ` attempt ${clean(t.attemptId)}`;
+      if (typeof t.pid === "number" && Number.isFinite(t.pid)) line += ` pid ${Math.trunc(t.pid)}`;
       if (Array.isArray(t.modelsTried)) {
-        const models = t.modelsTried.filter((m): m is string => typeof m === "string" && m !== "");
+        const models = t.modelsTried.filter((m): m is string => typeof m === "string" && m !== "").map(clean);
         // disc1 m2: label only when something survives the filter.
         if (models.length > 0) line += ` models: ${models.slice(0, 8).join(", ")}${models.length > 8 ? ` (+${models.length - 8} more)` : ""}`;
       }

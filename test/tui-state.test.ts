@@ -962,6 +962,12 @@ test("stepC-episode: /episode handler — bound, unbound, task selection, unknow
   assert.match((unknown.state.items.at(-1) as { text: string }).text, /unknown task 'nope'/);
   // a merely-prefixed command is not /episode
   assert.equal(handleSlashCommand(s, "/episodes", undefined, undefined, status).handled, false);
+  // disc2 m1: truncated listing — existing-but-unshown task is not "unknown"
+  const truncatedStatus = "episode ep-1 (supervisor pid 1)\n  t1: running\n  … (5 more tasks not shown)";
+  const beyond = handleSlashCommand(s, "/episode t99", undefined, undefined, truncatedStatus);
+  assert.match((beyond.state.items.at(-1) as { text: string }).text, /beyond the shown cap/);
+  const noTrunc = handleSlashCommand(s, "/episode t99", undefined, undefined, status);
+  assert.match((noTrunc.state.items.at(-1) as { text: string }).text, /unknown task/);
 });
 
 test("bottomLineColors: the context line is tinted by urgency, the rest dim", () => {
