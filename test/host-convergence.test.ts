@@ -364,6 +364,23 @@ test("stepB-disc3-n2: scheduled twin — prior log at maxCycles synthesizes refu
   assert.match(res.convergence?.status === "refused" ? res.convergence.reason : "", /no cycle ran/);
 });
 
+test("stepB-disc5-m1: runEnabledConvergence — throw refuses, null synthesizes, value passes through", async () => {
+  const { runEnabledConvergence } = await import("../src/host/supervise.js");
+  // throwing driver: refused, never propagates (disc4 m1 closure)
+  const threw = await runEnabledConvergence(async () => { throw new Error("driver boom"); });
+  assert.equal(threw.status, "refused");
+  assert.match(threw.status === "refused" ? threw.reason : "", /driver threw/);
+  // null (zero cycles): synthesized refusal (disc1 M1)
+  const nulled = await runEnabledConvergence(async () => null);
+  assert.equal(nulled.status, "refused");
+  assert.match(nulled.status === "refused" ? nulled.reason : "", /no cycle ran/);
+  // real outcome passes through untouched
+  const ok = await runEnabledConvergence(async () => ({ status: "converged" as const, verdictId: "v1", boundaryId: "b1" }));
+  assert.deepEqual(ok, { status: "converged", verdictId: "v1", boundaryId: "b1" });
+  const cont = await runEnabledConvergence(async () => ({ status: "continue" as const, verdictId: "v2", boundaryId: "b2" }));
+  assert.equal(cont.status, "continue");
+});
+
 test("stepB-disc4-m2: scheduled convergenceCycle opt-in refuses disclosed (never silently dropped)", async (t) => {
   const s = await setup(t);
   const { runScheduledHostEpisode } = await import("../src/host/supervise.js");

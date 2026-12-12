@@ -901,6 +901,22 @@ export function enabledButNoCycleOutcome(): ConvergenceCycleResult {
   return { status: "refused", reason: "convergence enabled but no cycle ran (prior log already at maxCycles)" };
 }
 
+/** Step B disc4 m1 (extracted for direct pinning): run the
+ *  enabled driver at a call site. A throw reads refused (never
+ *  propagates to API callers); a null return (zero cycles ran)
+ *  synthesizes the refusal. The caller logs throws itself if it
+ *  wants the message — this helper only settles the outcome. */
+export async function runEnabledConvergence(
+  drive: () => Promise<ConvergenceCycleResult | null>,
+): Promise<ConvergenceCycleResult> {
+  try {
+    const out = await drive();
+    return out ?? enabledButNoCycleOutcome();
+  } catch {
+    return { status: "refused", reason: "convergence driver threw" };
+  }
+}
+
 export async function driveGraphConvergence(args: DriveConvergenceArgs): Promise<ConvergenceCycleResult | null> {
   const enablement = convergenceFromGraph(args.graph);
   if (enablement === null) return null;
@@ -5121,8 +5137,7 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
         assignments: graphDeclared?.assignments ?? [],
       };
       const findingsLog = new S5Log<never>({ path: opts.normsLogPath ?? join(epPath, "findings.jsonl") });
-      try {
-        convergenceOutcome = await driveGraphConvergence({
+      convergenceOutcome = await runEnabledConvergence(() => driveGraphConvergence({
         log: findingsLog,
         episodeRoot: epPath,
         episodeId: graph.episodeId,
@@ -5145,18 +5160,7 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
           });
         },
         logLine: log,
-        });
-      } catch (e) {
-        // disc3 N1: symmetric with the programmatic branch — a
-        // throwing driver reads refused for API callers (the CLI
-        // boundary fails closed either way).
-        convergenceOutcome = { status: "refused", reason: "convergence driver threw" };
-        log(`convergence-cycle:threw:${e instanceof Error ? e.message.slice(0, 120) : String(e)}`);
-      }
-      // disc1 M1: enabled here (graphEnablement non-null) — a null
-      // driver return means zero cycles ran (maxCycles reached on
-      // a prior log), which is a refusal, never absence.
-      if (convergenceOutcome === null) convergenceOutcome = enabledButNoCycleOutcome();
+      }));
     }
     return {
       result,
@@ -5605,8 +5609,7 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
           targetPath: graphDeclared?.targetPath ?? "",
           assignments: graphDeclared?.assignments ?? [],
         };
-        try {
-          convergenceOutcome = await driveGraphConvergence({
+        convergenceOutcome = await runEnabledConvergence(() => driveGraphConvergence({
           log: findingsLog,
           episodeRoot: epPath,
           episodeId: graph.episodeId,
@@ -5627,15 +5630,7 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
             return raw.split("\n").filter(Boolean).map((line) => { try { return JSON.parse(line) as unknown; } catch { return line; } });
           },
           logLine: log,
-        });
-        } catch (e) {
-          convergenceOutcome = { status: "refused", reason: "convergence driver threw" };
-          log(`convergence-cycle:threw:${e instanceof Error ? e.message.slice(0, 120) : String(e)}`);
-        }
-
-        // disc1 M1 (scheduled): enabled here (gate above) — null
-        // means zero cycles ran; synthesize the refusal.
-        if (convergenceOutcome === null) convergenceOutcome = enabledButNoCycleOutcome();
+        }));
       }
       // runSchedulerEpisode returns ONLY after draining its live map. Thus
       // the terminal live projection is empty, including shutdown. Never
