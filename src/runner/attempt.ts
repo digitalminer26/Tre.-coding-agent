@@ -1027,6 +1027,14 @@ export class AttemptRunner {
       const latestTuple = tuple[tuple.length - 1] as AttemptRecord;
       const frozenPins = latestTuple.normPins;
       const frozenDigest = latestTuple.promptDigest;
+      // Freshness audit F3: the prompt digest is bound ATOMICALLY
+      // with the pins (§14.11.4). A supplied digest differing from
+      // the frozen tuple's — including appearing where the frozen
+      // tuple carries none while pinned — would bind new prompt
+      // bytes under old pins. Refuse symmetrically to pin drift.
+      if (frozenPins !== undefined && t.promptDigest !== undefined && t.promptDigest !== frozenDigest) {
+        throw new RunnerError("bad-input", `resume of ${attemptId} supplies a promptDigest that differs from the attempt's frozen promptDigest — pins+prompt regenerate atomically (§14.11.4); start a fresh run() to regenerate`, { attemptId });
+      }
       if (frozenPins !== undefined) {
         if (t.normPins === undefined) {
           t.normPins = frozenPins.map((p) => ({ normId: p.normId, revision: p.revision, sha256: p.sha256, doc: p.doc, anchor: p.anchor, pinnedState: p.pinnedState as NormPinWire["pinnedState"] }));

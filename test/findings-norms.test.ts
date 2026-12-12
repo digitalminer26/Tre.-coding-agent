@@ -743,6 +743,101 @@ test("g2-audit C1: resume inherits frozen pins; differing pins refuse; gate muta
   }
 });
 
+test("fresh-audit F2 (cycle 2): resume revalidates inherited pins — superseded norm refuses prompt-drift", async () => {
+  // Resume inherits the frozen pin set and spawnAttempt gates it.
+  // If the norm was superseded between spawn and resume, the
+  // inherited pins are stale and resume MUST refuse — riding the
+  // original dispatch verdict forever would run a resumed worker
+  // on superseded norms under a fresh-looking intent.
+  const { S5Log } = await import("../src/findings/s5log.js");
+  const { makeHostPinFreshnessGate } = await import("../src/host/supervise.js");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tre-fresh-f2-"));
+  let runner: AttemptRunner | undefined;
+  try {
+    const slogPath = path.join(dir, "findings.jsonl");
+    const slog = new S5Log({ path: slogPath });
+    slog.appendUnit(() => [created("N-1"), transition("N-1")]);
+    const gate = makeHostPinFreshnessGate(slogPath);
+    assert.ok(gate !== null);
+    const f = await runnerFixture(gate);
+    runner = f.runner;
+    const h = await f.runner.run({
+      episodeId: "ep-pins", taskId: "t1", session: path.join(f.dir, "sessions", "t1.jsonl"),
+      normPins: [PINWIRE], promptDigest: DIGEST,
+    });
+    await f.runner.stop(h);
+    // Supersede N-1 between spawn and resume.
+    const D2 = sha("text v2");
+    slog.appendUnit(() => [
+      created("N-2", { supersedes: "N-1" }),
+      transition("N-2", { sha256: D2, anchorTextRef: `norms/sha256/${D2}.txt` }),
+      transition("N-1", { from: "ratified", to: "superseded", expectedRevision: 2, dispositionBy: "orchestrator", authority: null, sha256: null, anchorTextRef: null, supersedes: "N-2" }),
+    ].map((r, i) => ({ ...r, id: "04" + String(50 + i).padStart(24, "0") })));
+    const before = (await f.runner.records()).filter((r) => r.kind === "attempt").length;
+    await assert.rejects(
+      f.runner.resume({ episodeId: "ep-pins", taskId: "t1", session: path.join(f.dir, "sessions", "t1.jsonl") }, h.attemptId),
+      (e: unknown) => e instanceof Error && (e as { code?: string }).code === "prompt-drift",
+      "resume on superseded pins must refuse prompt-drift",
+    );
+    const after = (await f.runner.records()).filter((r) => r.kind === "attempt").length;
+    assert.equal(after, before, "refused resume appends no intent");
+  } finally { runner?.close(true); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("fresh-audit F3 (cycle 2): resume must not rebind a different promptDigest under frozen pins", async () => {
+  // Pins are frozen at spawn (§14.11.4); the digest is bound
+  // atomically with them ("pins+prompt regenerated atomically").
+  // Resume inheriting frozen pins but supplying a DIFFERENT
+  // promptDigest would bind new prompt bytes under old pins —
+  // the exact incoherence the atomic-regeneration rule forbids.
+  // Resume must refuse a digest differing from the frozen tuple.
+  const { session, runner } = await runnerFixture(() => ({ pass: true }));
+  try {
+    const h = await runner.run({
+      episodeId: "ep-pins", taskId: "t1", session, normPins: [PINWIRE], promptDigest: DIGEST,
+    });
+    await runner.stop(h);
+    const before = (await runner.records()).filter((r) => r.kind === "attempt").length;
+    await assert.rejects(
+      runner.resume({ episodeId: "ep-pins", taskId: "t1", session, promptDigest: sha("different prompt bytes") }, h.attemptId),
+      /promptDigest|frozen/,
+      "resume with a drifted promptDigest must refuse (atomic pins+prompt)",
+    );
+    const after = (await runner.records()).filter((r) => r.kind === "attempt").length;
+    assert.equal(after, before, "refused resume appends nothing");
+  } finally { runner.close(true); }
+});
+
+test("fresh-audit F4 (cycle 2): empty pin set binds nothing and intake refuses cited norms norm-unpinned", async () => {
+  // Vacuity probe: normPins: [] is PRESENT (not undefined), so the
+  // gate is consulted and every() over [] passes vacuously. The
+  // dispatch binds an empty set. Composition must still fail
+  // closed: intake sources pins from the dispatch record
+  // (latestAttemptPins) and resolveAgainstPins([]) refuses
+  // norm-unpinned for any cited norm — never falls back to head
+  // state (§14.11.4: identity is the dispatch snapshot).
+  const { session, runner } = await runnerFixture(() => ({ pass: true }));
+  try {
+    const h = await runner.run({ episodeId: "ep-pins", taskId: "t1", session, normPins: [] });
+    const recs = (await runner.records()).filter((r) => r.kind === "attempt");
+    assert.deepEqual(recs[0]!.normPins, [], "empty set binds as empty (present, not absent)");
+    await runner.stop(h);
+    const attemptRecs = recs.map((r) => r as unknown as { kind: string; taskId?: unknown; episodeId?: unknown; normPins?: unknown });
+    const sourced = latestAttemptPins(attemptRecs as never, "t1", "ep-pins");
+    assert.deepEqual(sourced, [], "intake sources the frozen empty set (not null)");
+    assert.deepEqual(
+      resolveAgainstPins({ doc: "docs/11", anchor: "§14.11" }, sourced as never),
+      { pass: false, code: "norm-unpinned" },
+      "cited norm against an empty frozen set refuses norm-unpinned — no head-state fallback",
+    );
+    // Pure-code findings (no cited norm) still pass unstamped.
+    assert.deepEqual(
+      resolveAgainstPins(null, sourced as never),
+      { pass: true, stamped: null },
+    );
+  } finally { runner.close(true); }
+});
+
 test("g2-audit C2: in-flight pin survives supersession at intake (v5 one-policy), stale at dispatch", () => {
   const supSeq = [
     created("N-1"), transition("N-1"),
