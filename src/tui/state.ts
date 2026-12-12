@@ -2053,6 +2053,7 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   { name: "compact", summary: "manually compact the context now (summarize older messages)" },
   { name: "context", summary: "context breakdown: system/summary/messages + compaction trigger" },
   { name: "display-bottom", summary: "pick the bottom display fields (↑/↓ + space + enter) / /display-bottom f1 f2 … sets" },
+  { name: "episode", summary: "bound episode status (state.json cache; /episode <taskId> for one task)" },
   { name: "exit", summary: "end the session (alias of /quit)" },
   { name: "models", summary: "pick the active model (↑/↓ + enter) / /models <id> switches" },
   { name: "mcp", summary: "MCP server status: one line per server (ready/starting/failed/disabled)" },
@@ -3554,6 +3555,7 @@ export function handleSlashCommand(
   line: string,
   sessionBytes?: number,
   mcpStatus?: string,
+  episodeStatus?: string,
 ): { state: TuiState; handled: boolean } {
   const withInfo = (st: TuiState, text: string): TuiState => ({
     ...st,
@@ -3561,6 +3563,32 @@ export function handleSlashCommand(
   });
   if (line.trim() === "/stats") {
     return { state: withInfo(s, statsLine(s, sessionBytes)), handled: true };
+  }
+  // Step C: /episode (and /episode <taskId>) — operator view of the
+  // supervised episode this TUI is bound to. Driver-side read, like
+  // /stats and /mcp: the driver supplies a pre-rendered status string
+  // (state.ts stays pure; durable reads live in the driver). Bare
+  // /episode shows the episode summary; an arg selects one task.
+  // No episode bound (driver supplied undefined) reports that plainly.
+  {
+    const em = /^\/episode(?:\s+(.*))?$/.exec(line.trim());
+    if (em !== null) {
+      if (episodeStatus === undefined) {
+        return { state: withInfo(s, "episode: no episode bound to this session (pass --episode <id> to bind one)"), handled: true };
+      }
+      const arg = (em[1] ?? "").trim();
+      if (arg === "") {
+        return { state: withInfo(s, episodeStatus), handled: true };
+      }
+      // task selection happens on the pre-rendered lines (driver format:
+      // header line first, then one "  <taskId>: ..." line per task).
+      const lines = episodeStatus.split("\n");
+      const hit = lines.find((l) => l.startsWith(`  ${arg}:`));
+      if (hit === undefined) {
+        return { state: withInfo(s, `episode: unknown task '${arg}' (try /episode)`) , handled: true };
+      }
+      return { state: withInfo(s, `${lines[0] ?? "episode"}\n${hit}`), handled: true };
+    }
   }
   if (line.trim() === "/mcp") {
     // WS12 (scope §7): one line per configured MCP server, reflecting its

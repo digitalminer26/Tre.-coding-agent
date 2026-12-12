@@ -204,6 +204,10 @@ export interface CliOptions {
   cwd: string;
   sessionPath?: string;
   resumePath?: string;
+  /** Step C: episode bound for the TUI `/episode` surface. */
+  episodeId?: string;
+  /** Episodes root for `/episode` (default ~/.tre/episodes). */
+  episodesRoot?: string;
   /** D20: fresh session under ~/.tre/sessions/ (outside any repository). */
   sessionAuto: boolean;
   skillDirs: string[];
@@ -319,7 +323,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
     } else if (a === "--model" || a === "--models" || a === "--tools" || a === "--cwd" ||
                a === "--session" || a === "--resume" || a === "--skills" || a === "--max-turns" ||
                a === "--max-continuations" || a === "--compact-keep" || a === "--extra-root" ||
-               a === "--steer-file" || a === "--mcp") {
+               a === "--steer-file" || a === "--mcp" || a === "--episode" || a === "--episodes-root") {
       const v = argv[i + 1];
       if (v === undefined) {
         opts.errors.push(`${a} needs a value`);
@@ -336,6 +340,8 @@ export function parseArgs(argv: string[]): ParsedArgs {
       else if (a === "--extra-root") opts.extraRoots.push(v);
       else if (a === "--steer-file") opts.steerFile = v;
       else if (a === "--mcp") opts.mcp = v;
+      else if (a === "--episode") opts.episodeId = v;
+      else if (a === "--episodes-root") opts.episodesRoot = v;
       else if (a === "--max-turns") {
         const n = Number(v);
         if (!Number.isInteger(n) || n <= 0) opts.errors.push("--max-turns must be a positive integer");
@@ -2347,6 +2353,8 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
       noCompact: args.noCompact,
       compactKeepTokens: args.compactKeepTokens,
       noTelegram: args.noTelegram,
+      ...(args.episodeId !== undefined ? { episodeId: args.episodeId } : {}),
+      ...(args.episodesRoot !== undefined ? { episodesRoot: args.episodesRoot } : {}),
       // C34: the full catalog + a prompt rebuild for /models switches (the
       // system prompt embeds the model name, so a switch must rebuild it).
       modelsFile,
@@ -2883,6 +2891,26 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
           sinks.err.write("mcp: no servers configured\n");
         } else {
           for (const h of mcpRef.current.handles) sinks.err.write(mcpStatusLine(h) + "\n");
+        }
+        continue;
+      }
+      // Step C: /episode — same driver-side reader as the TUI surface
+      // (state.ts pure handler serves the TUI; the REPL prints the
+      // pre-rendered status directly, with per-task selection here).
+      if (prompt === "/episode" || prompt.startsWith("/episode ")) {
+        const { episodeStatusText } = await import("../tui/run.js");
+        const status = episodeStatusText(args.episodesRoot, args.episodeId);
+        if (status === undefined) {
+          sinks.err.write("episode: no episode bound to this session (pass --episode <id> to bind one)\n");
+        } else {
+          const arg = prompt.slice("/episode".length).trim();
+          if (arg === "") {
+            sinks.err.write(status + "\n");
+          } else {
+            const lines = status.split("\n");
+            const hit = lines.find((l) => l.startsWith(`  ${arg}:`));
+            sinks.err.write(hit !== undefined ? `${lines[0] ?? "episode"}\n${hit}\n` : `episode: unknown task '${arg}' (try /episode)\n`);
+          }
         }
         continue;
       }

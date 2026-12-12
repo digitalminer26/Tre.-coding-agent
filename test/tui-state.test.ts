@@ -935,6 +935,32 @@ test("handleSlashCommand: /context appends the breakdown as an info item", () =>
   assert.equal(handleSlashCommand(s, "/context now").handled, false);
 });
 
+test("stepC-episode: /episode handler — bound, unbound, task selection, unknown task", () => {
+  const s = makeInitialState("m", {}, 131072, 32768, [], 5000);
+  // unbound: driver supplies undefined
+  const unbound = handleSlashCommand(s, "/episode");
+  assert.equal(unbound.handled, true);
+  assert.match((unbound.state.items.at(-1) as { text: string }).text, /no episode bound/);
+  // bound: driver-supplied pre-rendered status
+  const status = "episode ep-1 (supervisor pid 42) — state.json cache, journal is authority\n  t1: running attempt t1-a1 pid 100\n  t2: done";
+  const bound = handleSlashCommand(s, "/episode", undefined, undefined, status);
+  assert.equal(bound.handled, true);
+  assert.equal((bound.state.items.at(-1) as { text: string }).text, status);
+  // per-task selection: header + that task's line only
+  const one = handleSlashCommand(s, "/episode t2", undefined, undefined, status);
+  assert.equal((one.state.items.at(-1) as { text: string }).text, status.split("\n")[0] + "\n  t2: done");
+  // prefix collision must NOT select (t1 vs t10): exact "  t1:" match
+  const collision = handleSlashCommand(s, "/episode t1", undefined, undefined, status.replace("  t2: done", "  t10: done"));
+  assert.match((collision.state.items.at(-1) as { text: string }).text, /t1: running/);
+  assert.doesNotMatch((collision.state.items.at(-1) as { text: string }).text, /t10/);
+  // unknown task reports, still handled
+  const unknown = handleSlashCommand(s, "/episode nope", undefined, undefined, status);
+  assert.equal(unknown.handled, true);
+  assert.match((unknown.state.items.at(-1) as { text: string }).text, /unknown task 'nope'/);
+  // a merely-prefixed command is not /episode
+  assert.equal(handleSlashCommand(s, "/episodes", undefined, undefined, status).handled, false);
+});
+
 test("bottomLineColors: the context line is tinted by urgency, the rest dim", () => {
   const s = {
     ...makeInitialState("m", {}, 131072, 32768, ["model", "context", "turn"]),

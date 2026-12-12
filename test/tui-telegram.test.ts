@@ -27,7 +27,10 @@ import {
   TELEGRAM_TIMEOUT_MS,
   TELEGRAM_POLL_MS,
 } from "../src/tui/telegram.js";
-import { steerTelegramBatch, steerTelegramBusy } from "../src/tui/run.js";
+import { steerTelegramBatch, steerTelegramBusy, episodeStatusText } from "../src/tui/run.js";
+import { mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { makeInitialState } from "../src/tui/state.js";
 import type { TuiState } from "../src/tui/state.js";
 import type { SteerEntry } from "../src/types.js";
@@ -241,4 +244,41 @@ test("steerTelegramBusy: is pure w.r.t. the state (returns a NEW state; the inpu
   assert.notEqual(next, state, "returns a distinct state object");
   assert.equal(state.items.length, before, "the input state's items are not mutated");
   assert.equal(next!.items.length, before + 2, "the new state has the appended items");
+});
+
+test("stepC-episode-reader: episodeStatusText renders state.json honestly (absent/malformed/valid/invalid-id)", () => {
+  const root = join(tmpdir(), `tre-stepc-${process.pid}`);
+  try {
+    // unbound
+    assert.equal(episodeStatusText(root, undefined), undefined);
+    assert.equal(episodeStatusText(root, "  "), undefined);
+    // invalid id (path component rule)
+    assert.match(episodeStatusText(root, "../escape") ?? "", /invalid episode id/);
+    // absent episode
+    assert.match(episodeStatusText(root, "ep-absent") ?? "", /no state yet/);
+    // valid state
+    const dir = join(root, "ep-1");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "state.json"), JSON.stringify({
+      schema: "tre-episode-state/1", episodeId: "ep-1", supervisorPid: 42,
+      tasks: {
+        t2: { status: "done" },
+        t1: { status: "running", attemptId: "t1-a1", pid: 100, modelsTried: ["m1", "m2"] },
+      },
+    }));
+    const text = episodeStatusText(root, "ep-1") ?? "";
+    assert.match(text, /^episode ep-1 \(supervisor pid 42\)/);
+    assert.match(text, /\n  t1: running attempt t1-a1 pid 100 models: m1, m2\n/);
+    assert.match(text, /\n  t2: done$/);
+    // malformed state (not JSON / wrong shape) — honest line, never throws
+    writeFileSync(join(dir, "state.json"), "{ not json");
+    assert.match(episodeStatusText(root, "ep-1") ?? "", /state malformed/);
+    writeFileSync(join(dir, "state.json"), JSON.stringify({ schema: "x", tasks: [] }));
+    assert.match(episodeStatusText(root, "ep-1") ?? "", /state malformed/);
+    // empty tasks
+    writeFileSync(join(dir, "state.json"), JSON.stringify({ schema: "tre-episode-state/1", episodeId: "ep-1", tasks: {} }));
+    assert.match(episodeStatusText(root, "ep-1") ?? "", /\(no tasks recorded\)/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

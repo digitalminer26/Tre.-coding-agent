@@ -29,9 +29,10 @@
  */
 import React from "react";
 import { spawnSync } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
+import { episodeDir } from "../episode/journal.js";
 import { render } from "ink";
 import { App } from "./app.js";
 import { priceCachePath, resolveModelPrices } from "./model-prices.js";
@@ -128,6 +129,64 @@ function sessionSizeBytes(sessionPath: string | undefined): number | undefined {
  * when no servers were configured this launch (the handler then reports
  * "no servers configured"). state.ts stays pure — it receives this string.
  */
+/**
+ * Step C — the driver side of `/episode`. Reads the bound episode's
+ * durable state.json (S6 restart-resume anchor — a cache, never
+ * authority: the line says so) and renders:
+ *   episode <id> (supervisor pid N|unknown) — state.json is a cache, journal is authority
+ *     <taskId>: <status>[ attempt <id>][ pid <n>][ models: a, b]
+ * Sync + bounded + never throws: absent/unreadable/malformed state
+ * renders an honest line. The pure handler (state.ts) selects task
+ * lines by the `  <taskId>:` prefix — keep this format stable.
+ */
+export function episodeStatusText(episodesRoot: string | undefined, episodeId: string | undefined): string | undefined {
+  if (episodeId === undefined || episodeId.trim() === "") return undefined;
+  const root = episodesRoot ?? join(homedir(), ".tre", "episodes");
+  let dir: string;
+  try {
+    dir = episodeDir(root, episodeId);
+  } catch {
+    return `episode: invalid episode id '${episodeId}'`;
+  }
+  const statePath = join(dir, "state.json");
+  let raw: string;
+  try {
+    raw = readFileSync(statePath, "utf8");
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    // ISO: ENOENT = episode dir never scaffolded (not an error),
+    // anything else is disclosed as unreadable.
+    return code === "ENOENT"
+      ? `episode ${episodeId}: no state yet (episode not started or wrong id; root ${root})`
+      : `episode ${episodeId}: state unreadable (${code ?? "read-failed"})`;
+  }
+  let state: { supervisorPid?: unknown; tasks?: Record<string, { status?: unknown; attemptId?: unknown; pid?: unknown; modelsTried?: unknown }> };
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("shape");
+    state = parsed as typeof state;
+    if (state.tasks === null || typeof state.tasks !== "object" || Array.isArray(state.tasks)) throw new Error("shape");
+  } catch {
+    return `episode ${episodeId}: state malformed (cannot render — journal remains authority)`;
+  }
+  const pid = typeof state.supervisorPid === "number" ? state.supervisorPid : "unknown";
+  const header = `episode ${episodeId} (supervisor pid ${pid}) — state.json cache, journal is authority`;
+  const taskIds = Object.keys(state.tasks).sort((a, b) => a.localeCompare(b));
+  if (taskIds.length === 0) return `${header}\n  (no tasks recorded)`;
+  const lines = taskIds.map((id) => {
+    const t = state.tasks![id]!;
+    const status = typeof t.status === "string" && t.status !== "" ? t.status : "unknown";
+    let line = `  ${id}: ${status}`;
+    if (typeof t.attemptId === "string" && t.attemptId !== "") line += ` attempt ${t.attemptId}`;
+    if (typeof t.pid === "number") line += ` pid ${t.pid}`;
+    if (Array.isArray(t.modelsTried) && t.modelsTried.length > 0) {
+      line += ` models: ${t.modelsTried.filter((m): m is string => typeof m === "string").join(", ")}`;
+    }
+    return line;
+  });
+  return [header, ...lines].join("\n");
+}
+
 function mcpStatusText(handles: McpServerHandle[] | undefined): string | undefined {
   if (!handles || handles.length === 0) return undefined;
   return handles.map((h) => mcpStatusLine(h)).join("\n");
@@ -357,6 +416,11 @@ export interface TuiRunOptions {
   noTelegram?: boolean;
   cwd?: string;
   sessionPath?: string;
+  /** Step C: episode bound to this TUI session for `/episode`.
+   *  Absent → `/episode` reports "no episode bound". */
+  episodeId?: string;
+  /** Episodes root for `/episode` (default ~/.tre/episodes). */
+  episodesRoot?: string;
   /** Historical model totals loaded from all local session logs. */
   historicalModelUsage?: ModelTokenTotals;
   /**
@@ -1073,7 +1137,7 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
             return;
           }
           const prevBottom = state.bottom;
-          const slash = handleSlashCommand(slashBusy.state, slashBusy.line, sessionSizeBytes(opts.sessionPath), mcpStatusText(opts.mcpStatus));
+          const slash = handleSlashCommand(slashBusy.state, slashBusy.line, sessionSizeBytes(opts.sessionPath), mcpStatusText(opts.mcpStatus), episodeStatusText(opts.episodesRoot, opts.episodeId));
           setStateNow(slash.handled ? slash.state : slashBusy.state);
           // The picker transitioned null→open (bare /display-bottom while
           // busy): snapshot the selection it opened with — esc restores it,
@@ -1149,7 +1213,7 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
       // driver measures the session file (I/O) for /stats and the MCP
       // handles for /mcp.
       const prevBottom = state.bottom;
-      const slash = handleSlashCommand(r.state, prompt, sessionSizeBytes(opts.sessionPath), mcpStatusText(opts.mcpStatus));
+      const slash = handleSlashCommand(r.state, prompt, sessionSizeBytes(opts.sessionPath), mcpStatusText(opts.mcpStatus), episodeStatusText(opts.episodesRoot, opts.episodeId));
       if (slash.handled) {
         setStateNow({ ...slash.state, busy: false });
         // The picker transitioned null→open (bare /display-bottom): snapshot
