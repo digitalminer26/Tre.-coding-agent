@@ -101,6 +101,7 @@ import { buildSystemPrompt, systemPromptSectionChars } from "../prompt/system-pr
 import { loadSkillsIndex, type SkillIndexEntry } from "../prompt/skills.js";
 import { DEFAULT_TOOLS, canonicalSessionPath, createBashTool, createSubtaskTool, makeToolExecutor } from "../tools/index.js";
 import { bashSandboxAvailable } from "../tools/sandbox.js";
+import { resolveSandboxNetMode } from "../tools/sandbox-linux.js";
 import {
   startMcpServers,
   teardownAll,
@@ -233,6 +234,10 @@ export interface CliOptions {
    *  Bubblewrap on linux; elsewhere there is no backend, so bash runs
    *  unsandboxed with or without the flag). */
   noSandbox: boolean;
+  /** --sandbox-net=shared|none (linux bwrap only): opt-in network
+   *  isolation for the bash sandbox child. Default shared (v1
+   *  argv). Unknown values refuse at startup (exit 2), never widen. */
+  sandboxNet: string | undefined;
   /** --no-telegram: never start the Telegram poller (this process only).
    *  Lets `telegram.py chatids`/`poll` run on the same bot config without a
    *  competing session consumer. */
@@ -280,6 +285,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
     noCompact: false,
     compactKeepTokens: 8192,
     noSandbox: false,
+    sandboxNet: undefined,
     noTelegram: false,
     extraRoots: [],
     errors: [],
@@ -346,7 +352,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
       }
       i += 2;
     } else if (a === "--yes" || a === "--no-approve" || a === "--ask" ||
-               a === "--no-compact" || a === "--no-sandbox" || a === "--no-telegram" ||
+               a === "--no-compact" || a === "--no-sandbox" || a === "--no-telegram" || a === "--sandbox-net" ||
                a === "--session-auto" ||
                a === "--plain") {
       if (a === "--yes") opts.yes = true;
@@ -356,6 +362,8 @@ export function parseArgs(argv: string[]): ParsedArgs {
       else if (a === "--session-auto") opts.sessionAuto = true;
       else if (a === "--plain") plainFlag = true;
       else if (a === "--no-telegram") opts.noTelegram = true;
+      else if (a === "--sandbox-net") { opts.sandboxNet = argv[++i]; }
+      else if (a.startsWith("--sandbox-net=")) { opts.sandboxNet = a.slice("--sandbox-net=".length); }
       else opts.noSandbox = true;
       i++;
     } else if (a === "--help" || a === "-h") {
@@ -1303,6 +1311,7 @@ Options:
   --compact-keep <n> estimated tokens to keep after a compaction (default
                      8192)
   --no-sandbox       run bash without the kernel file-access sandbox (on by
+                     default; shared network unless --sandbox-net=none)
                      default where a backend exists: Seatbelt on macOS,
                      Bubblewrap on Linux; an honest banner when unavailable)
   --plain            interactive plain REPL (one prompt per line) instead of
@@ -1813,6 +1822,15 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
     }
     oneShotRoots.push(path.resolve(resolved));
   }
+  // Step-9 v2: validate the sandbox net mode at startup — an
+  // unknown value refuses here (exit 2), never widening silently
+  // to shared inside the sandbox.
+  try {
+    resolveSandboxNetMode(args.sandboxNet);
+  } catch (e) {
+    sinks.err.write(`error: --sandbox-net: ${e instanceof Error ? e.message : String(e)}\n`);
+    return 2;
+  }
   // Implicit root: ~/.tre is tre.'s own state dir (sessions, chatgpt-auth.json,
   // the model catalog). It is part of the boundary BY CONSTRUCTION — every
   // machine, no config — so the bash child and the write/edit tools can reach
@@ -1992,7 +2010,7 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
   // a no-op on the clean path.
   const builtInWired = tools.map((t) => {
     if (t.name === "bash") {
-      return createBashTool(root, { sandbox: !args.noSandbox, extraRoots });
+      return createBashTool(root, { sandbox: !args.noSandbox, extraRoots, netMode: resolveSandboxNetMode(args.sandboxNet) });
     }
     if (t.name === "subtask") {
       // Bound to the session file's PATH so the subtask list is scoped per

@@ -68,6 +68,10 @@ export interface BashToolOptions {
   /** C35: explicitly assigned additional read/write regions (CLI
    *  --extra-root) re-allowed in the per-call kernel policy. */
   extraRoots?: string[];
+  /** Step-9 v2 (linux bwrap): "none" adds --unshare-net to the
+   *  sandboxed child. Default "shared" (v1 argv byte-identical).
+   *  Darwin Seatbelt has no network knob in v1 — ignored there. */
+  netMode?: "shared" | "none";
 }
 
 export function createBashTool(cwd?: string, opts: BashToolOptions = {}): Tool {
@@ -110,6 +114,7 @@ export function createBashTool(cwd?: string, opts: BashToolOptions = {}): Tool {
           detached: true,
           // C35: explicitly assigned extra roots (validated by the CLI).
           extraRoots: opts.extraRoots,
+          netMode: opts.netMode,
         });
         child = s.child;
         disposePolicy = s.dispose;

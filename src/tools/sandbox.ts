@@ -112,6 +112,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   linuxSandboxAvailable,
+  type SandboxNetMode,
   spawnLinuxSandboxedBash,
 } from "./sandbox-linux.js";
 
@@ -332,7 +333,7 @@ export interface SandboxSpawn {
  */
 export async function spawnSandboxedBash(
   command: string,
-  opts: { cwd?: string; env: NodeJS.ProcessEnv; detached?: boolean; extraRoots?: string[] },
+  opts: { cwd?: string; env: NodeJS.ProcessEnv; detached?: boolean; extraRoots?: string[]; netMode?: SandboxNetMode },
 ): Promise<SandboxSpawn> {
   // linux: the Bubblewrap backend — same SandboxSpawn contract (child +
   // dispose), same env/nesting semantics, empty-root boundary (see
