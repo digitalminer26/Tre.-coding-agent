@@ -89,7 +89,7 @@ export interface GraphDeclaredCycleInputs {
   readonly assignments: { assignmentId: string; model: string; endpoint: string; sessionIdRef: string }[];
 }
 
-const plainStr = (v: unknown): string | null => (typeof v === "string" && v !== "" ? v : null);
+const plainStr = (v: unknown): string | null => (typeof v === "string" && v.trim() !== "" ? v : null);
 
 export function graphCycleInputsFromConvergence(cvIn: unknown): GraphDeclaredCycleInputs | null {
   if (cvIn === null || typeof cvIn !== "object") return null;

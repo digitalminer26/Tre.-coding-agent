@@ -223,6 +223,61 @@ test("stepB-graphinputs-e2e: graph-declared inputs drive the cycle to admission 
   assert.ok(recs.some((r: { kind: string }) => r.kind === "policy-revision"), "durable policy bootstrapped");
 });
 
+test("stepB-audit1-major: scheduled mode never names tasks[0]'s family as the implementer's (diversity stays undecidable)", async (t) => {
+  // tasks[0] is an openai-family NON-implementer; the actual
+  // implementer is anthropic. Pre-fix, scheduled derivation named
+  // tasks[0]'s family (openai) as implementerFamily, letting
+  // anthropic auditors satisfy diversity against the real
+  // implementer — a false clean. Post-fix family stays null and
+  // the cycle refuses fail-closed (admission/budget-exhausted
+  // here, diversity-undecidable downstream), never a manifest.
+  const s = await setup(t, { policy: {
+    cycleBudget: { maxCycles: 5, maxConfirmingCycles: 3, maxWallclockS: 14400, maxUsd: 20, maxUsdScope: "audit+implement-only" },
+    convergence: {
+      ...POLICY,
+      targetPath: "src/code.ts",
+      assignments: [
+        { assignmentId: "A1", model: "m-anth", endpoint: "e", sessionIdRef: "s1" },
+        { assignmentId: "A2", model: "m-anth", endpoint: "e", sessionIdRef: "s2" },
+      ],
+    },
+  } });
+  (s.graph as { tasks: { model?: string }[] }).tasks = [
+    { id: "t1", persona: "worker", promptRef: "prompts/t1.md", dependsOn: [], model: "m-openai", acceptance: { criteria: [], requiredChecks: [], artifacts: [] } } as never,
+    { id: "t2", persona: "worker", promptRef: "prompts/t2.md", dependsOn: [], model: "m-anth", acceptance: { criteria: [], requiredChecks: [], artifacts: [] } } as never,
+  ];
+  // keep the on-disk desired state identical to the passed graph (P18-A3)
+  writeFileSync(join(s.epDir, "graph.json"), JSON.stringify(s.graph));
+  const { appendFile } = await import("node:fs/promises");
+  await appendFile(join(s.epDir, "findings.jsonl"), JSON.stringify({
+    schema: "tre-supervisor/1", id: "anchor0", ts: 1, episodeId: "ep-hostcc", kind: "audit-finding", cycle: 0,
+    severity: "minor", verdictBasis: "runtime-observed", route: "code-fix", surface: "code",
+    claim: "c", claimDigest: "sha256:" + "0".repeat(64), findingRef: "f/x.md", scopeRefs: [], affectedNorm: null,
+    repro: { kind: "probe", command: "x", preFixObserved: "y", postFixExpected: "z" }, evidenceRefs: ["s1"],
+    cureActRef: null, correctionOf: null, origin: "auditor",
+    producer: { endpoint: null, model: null, sessionId: null }, ownerActRef: null, originRef: null,
+  }) + "\n", "utf8");
+  const { runScheduledHostEpisode } = await import("../src/host/supervise.js");
+  const logs: string[] = [];
+  await runScheduledHostEpisode({
+    episodesRoot: s.root, graph: s.graph as never, grantedBy: "test",
+    log: (l: string) => logs.push(l),
+    loop: async (cfg: { taskId: string; episodeId: string }, ports: { journal: { append(r: unknown): Promise<unknown> } }) => {
+      await ports.journal.append({ kind: "acceptance", schema: "tre-supervisor/1", id: `d-${cfg.taskId}-acc`,
+        episodeId: cfg.episodeId, taskId: cfg.taskId, ts: Date.now(), taskRevision: 1, verdict: "complete", criteria: [] });
+      return { stopped: "accepted-finish", iterations: [], investigationCount: 0 };
+    },
+  });
+  const cc = logs.find((l) => l.includes("convergence-cycle:"));
+  assert.ok(cc !== undefined, logs.join(" | "));
+  assert.match(cc, /convergence-cycle:(budget-exhausted|needs-owner|refused)/, "scheduled cycle refuses fail-closed, never converges: " + cc);
+  const recs = readFileSync(join(s.epDir, "findings.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  // Manifest may open (diversity is judged at completion), but no
+  // converged verdict may ever land while the implementer family
+  // is undecidable — the pre-fix bug's false-clean path.
+  assert.equal(recs.some((r: { kind: string; verdict?: string }) => r.kind === "convergence-verdict" && r.verdict === "converged"), false, "never a false converged verdict");
+});
+
 test("stepB-graphinputs: derivation — valid block derives, absent/malformed/duplicate declines (never throws)", async () => {
   const { graphCycleInputsFromConvergence } = await import("../src/host/convergence-enable.js");
   const good = {
@@ -239,6 +294,8 @@ test("stepB-graphinputs: derivation — valid block derives, absent/malformed/du
   assert.equal(graphCycleInputsFromConvergence({ targetPath: "src/code.ts" }), null, "no assignments declines");
   assert.equal(graphCycleInputsFromConvergence({ targetPath: "src/code.ts", assignments: [] }), null, "empty assignments decline");
   assert.equal(graphCycleInputsFromConvergence({ targetPath: "", assignments: good.assignments }), null, "empty target declines");
+  assert.equal(graphCycleInputsFromConvergence({ targetPath: "  ", assignments: good.assignments }), null, "whitespace-only target declines (audit1 minor)");
+  assert.equal(graphCycleInputsFromConvergence({ targetPath: "src/code.ts", assignments: [{ assignmentId: "A1", model: " ", endpoint: "e", sessionIdRef: "s" }] }), null, "whitespace-only model declines (audit1 minor)");
   assert.equal(graphCycleInputsFromConvergence({ targetPath: "src/code.ts", assignments: [good.assignments[0], good.assignments[0]] }), null, "duplicate assignmentId declines");
   assert.equal(graphCycleInputsFromConvergence({ targetPath: "src/code.ts", assignments: [{ assignmentId: "A1", model: "m" }] }), null, "partial assignment declines");
   const hostile: Record<string, unknown> = {};

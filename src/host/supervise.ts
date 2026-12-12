@@ -125,7 +125,7 @@ export const failClosedSessionTransport: SessionQueryTransport = {
  *  transport never asserts completeness, it only REPORTS pages. */
 export function makeCommandSessionTransport(command: readonly string[]): SessionQueryTransport {
   const [head, ...rest] = command;
-  if (head === undefined || head === "") throw new Error("provider session command is empty");
+  if (head === undefined || head.trim() === "") throw new Error("provider session command is empty");
   return {
     fetchPage({ sessionId, cursor }) {
       const out = execFileSync(head, [...rest, sessionId, cursor ?? "null"], {
@@ -5078,6 +5078,15 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
       // target+assignments (policy.convergence) derive them. Absent
       // either, the empty derivation refuses the open fail-closed.
       const graphDeclared = graphCycleInputsFromConvergence(graph.policy?.convergence);
+      if (graphDeclared === null && opts.convergenceInputs === undefined) {
+        // Step B audit1 minor: distinguish "inputs declared but
+        // declined as malformed" from "not declared" — the operator
+        // must not believe declared inputs were dropped silently.
+        const cv = graph.policy?.convergence as { targetPath?: unknown; assignments?: unknown } | undefined;
+        if (cv !== undefined && (cv.targetPath !== undefined || cv.assignments !== undefined)) {
+          log("convergence-cycle:declared inputs declined as malformed (targetPath/assignments) — open refuses fail-closed");
+        }
+      }
       const inputs = opts.convergenceInputs ?? {
         taskId: opts.taskId,
         implementerModel: task.model ?? "unknown",
@@ -5510,17 +5519,28 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
       if (convergenceFromGraph(graph) !== null) {
         const findingsLog = new S5Log<never>({ path: join(epPath, "findings.jsonl") });
         const firstTask = graph.tasks[0]!;
-        // Step B: graph-declared target+assignments (see single-task
-        // path); scheduled mode derives implementerFamily from the
-        // declared families table exactly as the single-task path.
+        // Step B (audit1 MAJOR): graph-declared target+assignments
+        // derive here, but implementerFamily stays null — scheduled
+        // mode drives ALL ready tasks, so tasks[0] is NOT necessarily
+        // the implementer; naming its family would let same-family-
+        // as-implementer auditors satisfy diversity (false clean).
+        // null ⇒ diversity-undecidable ⇒ refuse, the pre-Step-B
+        // posture, until a multi-implementer family rule exists.
+        // Programmatic convergenceInputs may still supply a family.
         const graphDeclared = graphCycleInputsFromConvergence(graph.policy?.convergence);
-        const schedEnablement = convergenceFromGraph(graph);
+      if (graphDeclared === null && opts.convergenceInputs === undefined) {
+        // Step B audit1 minor: distinguish "inputs declared but
+        // declined as malformed" from "not declared" — the operator
+        // must not believe declared inputs were dropped silently.
+        const cv = graph.policy?.convergence as { targetPath?: unknown; assignments?: unknown } | undefined;
+        if (cv !== undefined && (cv.targetPath !== undefined || cv.assignments !== undefined)) {
+          log("convergence-cycle:declared inputs declined as malformed (targetPath/assignments) — open refuses fail-closed");
+        }
+      }
         const inputs = opts.convergenceInputs ?? {
           taskId: firstTask.id,
           implementerModel: firstTask.model ?? "unknown",
-          implementerFamily: schedEnablement !== null
-            ? (schedEnablement.desiredConvergence.families as Record<string, string>)[firstTask.model ?? ""] ?? null
-            : null,
+          implementerFamily: null,
           targetPath: graphDeclared?.targetPath ?? "",
           assignments: graphDeclared?.assignments ?? [],
         };

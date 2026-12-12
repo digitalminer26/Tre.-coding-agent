@@ -171,6 +171,7 @@ else { console.log(JSON.stringify({ requestIds: ["r2"], declaredTotal: 2, isLast
   const boomTransport = makeCommandSessionTransport([process.execPath, boom]);
   assert.equal(fetchCompleteSessionListing(boomTransport, "sess-1", { sinceMs: 1000, acquiredAtMs: 2000 }).complete, false);
   assert.throws(() => makeCommandSessionTransport([]), /empty/);
+  assert.throws(() => makeCommandSessionTransport(["   "]), /empty/, "whitespace-only head refuses at construction (audit1 minor)");
 });
 
 test("parse: --help is a request, not an error", () => {
