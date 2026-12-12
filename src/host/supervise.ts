@@ -892,6 +892,15 @@ export interface DriveConvergenceArgs {
  *  max standing cycle + 1) until a terminal verdict
  *  (converged/needs-owner/budget-exhausted) or a refusal. Each
  *  cycle's inputs are derived fresh from the durable prefix. */
+/** Step B disc1 M1: an ENABLED driver that ran zero cycles (prior
+ *  log already at maxCycles) returns null from driveGraphConvergence
+ *  — indistinguishable from "disabled" unless the call site, which
+ *  already knows enablement is non-null, synthesizes the refusal.
+ *  Exported for direct pinning. */
+export function enabledButNoCycleOutcome(): ConvergenceCycleResult {
+  return { status: "refused", reason: "convergence enabled but no cycle ran (prior log already at maxCycles)" };
+}
+
 export async function driveGraphConvergence(args: DriveConvergenceArgs): Promise<ConvergenceCycleResult | null> {
   const enablement = convergenceFromGraph(args.graph);
   if (enablement === null) return null;
@@ -5070,8 +5079,12 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
           },
           { ...opts.convergenceCycle.request, cycle: opts.convergenceCycle.cycle },
         );
+        // disc1 m1: programmatic opt-in outcome threads to the
+        // result too (API consumers must not read absence as 0).
+        convergenceOutcome = cc;
         log(`convergence-cycle:${cc.status === "refused" ? `refused:${cc.reason}` : cc.status}`);
       } catch (e) {
+        convergenceOutcome = { status: "refused", reason: "convergence-cycle threw" };
         log(`convergence-cycle:threw:${e instanceof Error ? e.message.slice(0, 120) : String(e)}`);
       }
     } else if (graphEnablement !== null) {
@@ -5124,6 +5137,10 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
         },
         logLine: log,
       });
+      // disc1 M1: enabled here (graphEnablement non-null) — a null
+      // driver return means zero cycles ran (maxCycles reached on
+      // a prior log), which is a refusal, never absence.
+      if (convergenceOutcome === null) convergenceOutcome = enabledButNoCycleOutcome();
     }
     return {
       result,
@@ -5574,6 +5591,9 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
           },
           logLine: log,
         });
+        // disc1 M1 (scheduled): enabled here (gate above) — null
+        // means zero cycles ran; synthesize the refusal.
+        if (convergenceOutcome === null) convergenceOutcome = enabledButNoCycleOutcome();
       }
       // runSchedulerEpisode returns ONLY after draining its live map. Thus
       // the terminal live projection is empty, including shutdown. Never

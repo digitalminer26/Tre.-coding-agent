@@ -76,11 +76,14 @@ export interface ConvergenceEnablement {
 
 /** Step B audit2 (extracted for direct pinning): does this
  *  convergence block DECLARE targetPath/assignments at all?
- *  Descriptor-snapshot only — a throwing getter reads as
- *  "declared" never propagates (hostile-carrier discipline);
- *  never throws. The host disclosure logs when this is true but
- *  graphCycleInputsFromConvergence declined (declared-but-
- *  malformed), distinguishing it from "not declared". */
+ *  Descriptor-snapshot only — a throwing getter (or any snapshot
+ *  failure) reads as NOT declared-data and never propagates
+ *  (hostile-carrier discipline); never throws. The host disclosure
+ *  logs when this is true but graphCycleInputsFromConvergence
+ *  declined (declared-but-malformed), distinguishing it from
+ *  "not declared". Note an accessor-only declaration therefore
+ *  declines WITHOUT disclosure — acceptable: JSON-loaded graphs
+ *  (the CLI path) carry plain data descriptors only. */
 export function declaresCycleInputs(cvIn: unknown): boolean {
   try {
     if (cvIn === null || typeof cvIn !== "object") return false;

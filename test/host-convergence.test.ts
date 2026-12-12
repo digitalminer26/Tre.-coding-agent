@@ -284,6 +284,68 @@ test("stepB-audit1-major: scheduled mode never names tasks[0]'s family as the im
   assert.equal(recs.some((r: { kind: string; verdict?: string }) => r.kind === "convergence-verdict" && r.verdict === "converged"), false, "never a false converged verdict");
 });
 
+test("stepB-disc1-m1: enabled-but-no-cycle outcome is a refusal (never absent) and degrades exit 0", async () => {
+  const { enabledButNoCycleOutcome } = await import("../src/host/supervise.js");
+  const { exitCodeForOutcome } = await import("../src/host/activate.js");
+  const out = enabledButNoCycleOutcome();
+  assert.equal(out.status, "refused");
+  assert.match(out.status === "refused" ? out.reason : "", /no cycle ran/);
+  assert.equal(exitCodeForOutcome("accepted-finish", out), 5, "enabled-but-exhausted must not read as success");
+});
+
+test("stepB-disc1-m1b: prior log at maxCycles — driver null synthesizes refused outcome at the call site", async (t) => {
+  // Seed cycle records through cycle 5 (= maxCycles) with
+  // boundaries, so the driver breaks before cycle 1 of THIS run
+  // (nextCycle 6 > maxCycles 5) and returns null. The call site
+  // must synthesize the refusal — never absent (exit must not
+  // read as success). Mutant-verified: removing the synthesis
+  // fails this pin.
+  const s = await setup(t, { policy: {
+    cycleBudget: { maxCycles: 5, maxConfirmingCycles: 3, maxWallclockS: 14400, maxUsd: 20, maxUsdScope: "audit+implement-only" },
+    convergence: {
+      ...POLICY,
+      targetPath: "src/code.ts",
+      assignments: [
+        { assignmentId: "A1", model: "m-openai", endpoint: "e", sessionIdRef: "s1" },
+        { assignmentId: "A2", model: "m-anth", endpoint: "e", sessionIdRef: "s2" },
+      ],
+    },
+  } });
+  const { appendFile } = await import("node:fs/promises");
+  const lines: string[] = [];
+  for (let c = 1; c <= 5; c++) {
+    lines.push(JSON.stringify({
+      schema: "tre-supervisor/1", id: `cyc-${c}`, ts: c, episodeId: "ep-hostcc", kind: "cycle", cycle: c, phase: "admit",
+    }));
+    lines.push(JSON.stringify({
+      schema: "tre-supervisor/1", id: `bnd-${c}`, ts: c, episodeId: "ep-hostcc", kind: "cycle-boundary", cycle: c,
+    }));
+  }
+  await appendFile(join(s.epDir, "findings.jsonl"), lines.join("\n") + "\n", "utf8");
+  const logs: string[] = [];
+  const res = await runHostEpisode({
+    episodesRoot: s.root, graph: s.graph as never, taskId: "t1", grantedBy: "test",
+    workerCommand: s.worker, maxIterations: 1, log: (l) => logs.push(l),
+  });
+  assert.equal(res.convergence?.status, "refused", "zero-cycle enabled run synthesizes refusal: " + logs.join(" | "));
+  assert.match(res.convergence?.status === "refused" ? res.convergence.reason : "", /no cycle ran/);
+});
+
+test("stepB-disc1-m4: declared-but-malformed inputs disclose on the host log (reachable pin)", async (t) => {
+  // JSON-loaded graph (plain data): targetPath declared, assignments
+  // absent ⇒ derivation declines ⇒ disclosure line must appear.
+  const s = await setup(t, { policy: {
+    cycleBudget: { maxCycles: 5, maxConfirmingCycles: 3, maxWallclockS: 14400, maxUsd: 20, maxUsdScope: "audit+implement-only" },
+    convergence: { ...POLICY, targetPath: "src/code.ts" },
+  } });
+  const logs: string[] = [];
+  await runHostEpisode({
+    episodesRoot: s.root, graph: s.graph as never, taskId: "t1", grantedBy: "test",
+    workerCommand: s.worker, maxIterations: 1, log: (l) => logs.push(l),
+  });
+  assert.ok(logs.some((l) => l.includes("declared inputs declined as malformed")), "disclosure logged: " + logs.join(" | "));
+});
+
 test("stepB-audit3-pins: declaresCycleInputs + scheduledImplementerFamily direct pins (mutation-sensitive)", async () => {
   const { declaresCycleInputs, scheduledImplementerFamily } = await import("../src/host/convergence-enable.js");
   // scheduled family: undecidable by construction (audit1 MAJOR).

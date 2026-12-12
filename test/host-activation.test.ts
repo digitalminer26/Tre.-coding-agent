@@ -246,6 +246,29 @@ async function freshEpisode(t: { diagnostic: (m: string) => void; after: (fn: ()
   return { root, graphPath: join(dir, "graph.json"), graph, worker, wt };
 }
 
+test("stepB-disc1-m2: activate composition — accepted episode + enabled-but-unconverged convergence exits 5, never 0", async (t) => {
+  const { root, graphPath, worker, wt } = await freshEpisode(t);
+  // enable graph convergence (unprovisioned attestation ⇒ the
+  // cycle refuses — outcome present, status refused). The episode
+  // itself accepts; the CLI must NOT report success.
+  const graphObj = JSON.parse(await readFile(graphPath, "utf8")) as Record<string, unknown>;
+  (graphObj.policy as Record<string, unknown>).cycleBudget = { maxCycles: 2, maxConfirmingCycles: 1, maxWallclockS: 600, maxUsd: 1, maxUsdScope: "audit+implement-only" };
+  (graphObj.policy as Record<string, unknown>).convergence = {
+    cleanRoundsRequired: 2, cleanRoundsRequiredProseContract: 3, minDistinctAuditorFamilies: 1,
+    families: { impl: "fam-impl" }, contractTextPaths: ["docs/11.md"], opinionBlockers: "owner-only",
+    targetPath: "src/code.ts",
+    assignments: [{ assignmentId: "A1", model: "m1", endpoint: "e", sessionIdRef: "s1" }],
+  };
+  await writeFile(graphPath, JSON.stringify(graphObj));
+  const lines: string[] = [];
+  const code = await activate(
+    ["--graph", graphPath, "--task", "t1", "--episodes-root", root, "--worktree", wt, "--worker", worker, "--max-iterations", "3"],
+    (l) => lines.push(l),
+  );
+  assert.equal(code, 5, `unconverged convergence must degrade exit 0 → 5 (log: ${lines.join(" | ")})`);
+  assert.ok(lines.some((l) => /convergence: (refused|needs-owner|budget-exhausted)/.test(l)), "convergence outcome disclosed: " + lines.join(" | "));
+});
+
 test("activate e2e: a real exit-0 episode over the REAL modules exits 0 with the stop summary", async (t) => {
   const { root, graphPath, worker, wt } = await freshEpisode(t);
   const lines: string[] = [];
