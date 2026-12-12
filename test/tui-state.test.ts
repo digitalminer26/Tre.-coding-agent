@@ -966,6 +966,11 @@ test("stepC-episode: /episode handler — bound, unbound, task selection, unknow
   const truncatedStatus = "episode ep-1 (supervisor pid 1)\n  t1: running\n  … (5 more tasks not shown)";
   const beyond = handleSlashCommand(s, "/episode t99", undefined, undefined, truncatedStatus);
   assert.match((beyond.state.items.at(-1) as { text: string }).text, /beyond the shown cap/);
+  // disc8 R2: beyond-cap echo also sanitized
+  const beyondEcho = handleSlashCommand(s, "/episode a\u0001b", undefined, undefined, truncatedStatus);
+  const beText = (beyondEcho.state.items.at(-1) as { text: string }).text;
+  assert.match(beText, /task 'a␦b' is beyond the shown cap/);
+  assert.doesNotMatch(beText, /\u0001/);
   const noTrunc = handleSlashCommand(s, "/episode t99", undefined, undefined, status);
   assert.match((noTrunc.state.items.at(-1) as { text: string }).text, /unknown task/);
   // disc7 m2: operator arg echo is sanitized (control chars never raw)

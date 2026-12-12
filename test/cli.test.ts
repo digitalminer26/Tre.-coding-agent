@@ -531,10 +531,12 @@ test("stepC-episode-repl: /episode in the plain REPL renders bound state / hones
   const code3 = await main(["--tools", "none", "--models", models, "--cwd", dir, "--episode", "ep-9", "--episodes-root", root], {
     streamFn: fakeStream([{ type: "text", text: "unreachable" }]),
     sinks: S3.sinks,
-    stdin: pipedStdin(["/episode t205\n", "/episode t001\n"]),
+    stdin: pipedStdin(["/episode t205\n", "/episode t001\n", "/episode a\u0001b\n"]),
   });
   assert.equal(code3, 0, S3.err());
   assert.match(S3.err(), /beyond the shown cap/, "REPL trailer detection couples to renderer: " + S3.err());
+  assert.match(S3.err(), /task 'a␦b' is beyond the shown cap/, "REPL beyond-cap echo sanitized (disc8 R2)");
+  assert.doesNotMatch(S3.err(), /task 'a\u0001b'/);
   assert.match(S3.err(), /t001: running/);
   const S2 = mkSinks();
   const code2 = await main(["--tools", "none", "--models", models, "--cwd", dir], {
@@ -966,6 +968,43 @@ test("main one-shot: prompt → streamed text → exit 0, session persisted, fin
   }
   assert.equal(replayed.context[1]!.role, "assistant");
   assert.deepEqual(replayed.model, { id: MODEL.id, provider: "fake" });
+});
+
+test("stepC-disc8-r1: auditor-delivery one-shot refuses --episode at runtime (twin pin)", async (t) => {
+  const { dir, models } = await workspace(t);
+  const snapshot = "snapshot-bytes-for-audit\n";
+  const { createHash } = await import("node:crypto");
+  const digest = `sha256:${createHash("sha256").update(snapshot, "utf8").digest("hex")}`;
+  const snapshotPath = join(dir, "a.snapshot");
+  const metaPath = join(dir, "a.meta.json");
+  await writeFile(snapshotPath, snapshot, "utf8");
+  await writeFile(metaPath, JSON.stringify({
+    assignmentId: "A1", endpoint: "http://fake.invalid/v1", model: "fake-model", targetDigest: digest, snapshotPath,
+  }), "utf8");
+  const keys = [
+    "TRE_AUDITOR_SNAPSHOT_PATH", "TRE_AUDITOR_META_PATH", "TRE_AUDITOR_TARGET_DIGEST",
+    "TRE_AUDITOR_ENDPOINT", "TRE_AUDITOR_ASSIGNMENT_ID",
+  ] as const;
+  const prior = new Map(keys.map((k) => [k, process.env[k]]));
+  try {
+    process.env["TRE_AUDITOR_SNAPSHOT_PATH"] = snapshotPath;
+    process.env["TRE_AUDITOR_META_PATH"] = metaPath;
+    process.env["TRE_AUDITOR_TARGET_DIGEST"] = digest;
+    process.env["TRE_AUDITOR_ENDPOINT"] = "http://fake.invalid/v1";
+    process.env["TRE_AUDITOR_ASSIGNMENT_ID"] = "A1";
+    let streamed = false;
+    const S = mkSinks();
+    const code = await main(["run", "--tools", "none", "--models", models, "--session", join(dir, "aud-ep.jsonl"), "--model", "fake-model", "--episode", "ep-9"], {
+      streamFn: (m: unknown, c: unknown, o: unknown) => { streamed = true; return fakeStream([{ type: "text", text: "must not run" }])(m as never, c as never, o as never); },
+      sinks: S.sinks,
+      workerDir: join(dir, "workers-disc8"),
+    });
+    assert.equal(code, 2, S.err());
+    assert.match(S.err(), /--episode\/--episodes-root apply only/);
+    assert.equal(streamed, false, "no model call on refused auditor delivery+episode");
+  } finally {
+    for (const k of keys) { const v = prior.get(k); if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
 });
 
 test("main one-shot: auditor env delivery binds the exact snapshot as prompt; mismatch refuses", async (t) => {
