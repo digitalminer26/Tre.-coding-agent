@@ -69,6 +69,21 @@ test("emit-spawn: dispatch-intent + intent-open + call-started minted after spaw
   } finally { s.runner.close(true); }
 });
 
+test("emit-resume: resume does NOT re-emit (one dispatch-intent per dispatch, ever); door is idempotent on rerun", async (t) => {
+  const s = await setup(t);
+  try {
+    const task = { episodeId: "ep-emit", taskId: "t1", session: join(s.epDir, "sessions", "t1.jsonl") };
+    const h1 = await s.runner.run(task);
+    await h1.exited;
+    await new Promise((r) => setTimeout(r, 30));
+    await s.runner.resume(task, "t1-a1").catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 30));
+    const recs = s.findingsLog.replay().records as unknown as Record<string, unknown>[];
+    assert.equal(recs.filter((r) => r.kind === "dispatch-intent").length, 1, "resume must not mint a second intent");
+    assert.equal(recs.filter((r) => r.phase === "call-started").length, 1);
+  } finally { s.runner.close(true); }
+});
+
 test("emit-fault: door failure discloses but never blocks the spawn", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "tre-emitf-"));
   t.after?.(() => rm(root, { recursive: true, force: true }));

@@ -2220,7 +2220,10 @@ export class AttemptRunner {
     // §14.13.4a emission (door-supplied; faults disclosed, never block):
     // dispatch-intent -> intent-open -> call-started, in contract order,
     // AFTER the spawn observation (session established) is durable.
-    if (this.callLedger !== undefined) {
+    // Fresh runs only: resume continues the SAME attempt identity —
+    // its dispatch-intent/phases already stand (re-emission would mint
+    // a conflicting second intent with a new spawnGen session).
+    if (this.callLedger !== undefined && !resume) {
       const dispatchId = `dispatch-${task.taskId}-a${attemptNumber(attemptId)}`;
       const callId = canonicalCallId(dispatchId, 1);
       const requestDigest = canonicalRequestDigest(task);

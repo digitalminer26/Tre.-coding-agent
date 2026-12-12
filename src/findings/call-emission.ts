@@ -99,6 +99,10 @@ export function makeCallEmissionDoor(
           return fail("args malformed");
         }
         const cycle = typeof a.cycle === "number" && Number.isSafeInteger(a.cycle) && a.cycle >= 0 ? a.cycle : 0;
+        // idempotent per dispatchId: a standing intent (crash rerun)
+        // is reused, never re-minted (one intent per dispatch, ever)
+        const standing = readPrefix().find((r) => r.kind === "dispatch-intent" && r.dispatchId === dispatchId);
+        if (standing !== undefined) return { ok: true };
         const intent: DispatchIntentRecord = {
           schema: "tre-supervisor/1", id: mintUlid(), ts: now(), episodeId,
           kind: "dispatch-intent", cycle, dispatchId,
