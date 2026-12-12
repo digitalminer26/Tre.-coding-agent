@@ -968,6 +968,12 @@ test("stepC-episode: /episode handler — bound, unbound, task selection, unknow
   assert.match((beyond.state.items.at(-1) as { text: string }).text, /beyond the shown cap/);
   const noTrunc = handleSlashCommand(s, "/episode t99", undefined, undefined, status);
   assert.match((noTrunc.state.items.at(-1) as { text: string }).text, /unknown task/);
+  // disc3 m1: colon ids select by RAW arg (handler escapes identically
+  // to the renderer); distinct colon/control ids never collide.
+  const colonStatus = "episode ep-1 (supervisor pid 1)\n  a␦b: running\n  a␦␦b: done";
+  const colonHit = handleSlashCommand(s, "/episode a:b", undefined, undefined, colonStatus);
+  assert.match((colonHit.state.items.at(-1) as { text: string }).text, /a␦b: running/);
+  assert.doesNotMatch((colonHit.state.items.at(-1) as { text: string }).text, /done/);
 });
 
 test("bottomLineColors: the context line is tinted by urgency, the rest dim", () => {

@@ -29,7 +29,9 @@
  */
 import React from "react";
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readSync, statSync } from "node:fs";
+const constantsO_RDONLY = constants.O_RDONLY;
+const constantsO_NONBLOCK = constants.O_NONBLOCK;
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { episodeDir } from "../episode/journal.js";
@@ -49,6 +51,7 @@ import {
   bottomFieldsConfirm,
   bottomFieldsNav,
   bottomFieldsToggle,
+  episodeTaskIdRendered,
   handleSlashCommand,
   inputBackspace,
   inputChar,
@@ -146,7 +149,8 @@ export function episodeStatusText(episodesRoot: string | undefined, episodeId: s
   try {
     dir = episodeDir(root, episodeId);
   } catch {
-    return `episode: invalid episode id '${episodeId}'`;
+    // disc3 m2: operator-supplied echo is sanitized (control/ANSI).
+    return `episode: invalid episode id '${episodeId.replace(/[\u0000-\u001f\u007f-\u009f]/g, "␦")}'`;
   }
   const statePath = join(dir, "state.json");
   // disc2 M1 bound (descriptor-level, no path re-lookup): open once,
@@ -158,13 +162,15 @@ export function episodeStatusText(episodesRoot: string | undefined, episodeId: s
   {
     let fd: number;
     try {
-      fd = openSync(statePath, "r");
+      // disc3 M1: O_NONBLOCK so a FIFO open cannot hang before the
+      // fstat below refuses it (regular files are unaffected).
+      fd = openSync(statePath, constantsO_RDONLY | constantsO_NONBLOCK);
     } catch (e) {
       const code = (e as NodeJS.ErrnoException)?.code;
       // ISO: ENOENT = episode dir never scaffolded (not an error),
       // anything else is disclosed as unreadable.
       return code === "ENOENT"
-        ? `episode ${episodeId}: no state yet (episode not started or wrong id; root ${root})`
+        ? `episode ${episodeId}: no state yet (episode not started or wrong id; root ${root.replace(/[\u0000-\u001f\u007f-\u009f]/g, "␦")})`
         : `episode ${episodeId}: state unreadable (${code ?? "open-failed"})`;
     }
     try {
@@ -219,7 +225,7 @@ export function episodeStatusText(episodesRoot: string | undefined, episodeId: s
   const clean = (v: string): string => v.replace(/[\u0000-\u001f\u007f-\u009f]/g, "␦").replace(/\n/g, "␦");
   // ids additionally escape ':' so line-prefix selection stays
   // injective (arg `a` can never match rendered `a␦b:`).
-  const cleanId = (v: string): string => clean(v).replace(/:/g, "␦");
+  const cleanId = episodeTaskIdRendered;
   const lines = shown.map((id) => {
     const raw = state.tasks![id];
     // disc1 M1: a null/non-object task entry renders honestly —

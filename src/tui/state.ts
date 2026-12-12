@@ -3550,6 +3550,15 @@ export const startupInfoItem = (text: string): { kind: "info"; text: string; sta
  * file size in bytes, measured by the CALLER (the driver does the I/O —
  * this stays pure); undefined → the size renders as "?" (unknown).
  */
+/** Step C disc3 m1: the injective rendered form of a task id for
+ *  `/episode` lines (driver renders with this; handlers escape the
+ *  operator arg with this). Literal marker doubles FIRST, then
+ *  control chars and ':' map to the single marker — distinct raw
+ *  ids never collide rendered, and ordinary ids are unchanged. */
+export function episodeTaskIdRendered(id: string): string {
+  return id.replace(/␦/g, "␦␦").replace(/[\u0000-\u001f\u007f-\u009f:]/g, "␦");
+}
+
 export function handleSlashCommand(
   s: TuiState,
   line: string,
@@ -3583,7 +3592,7 @@ export function handleSlashCommand(
       // task selection happens on the pre-rendered lines (driver format:
       // header line first, then one "  <taskId>: ..." line per task).
       const lines = episodeStatus.split("\n");
-      const hit = lines.find((l) => l.startsWith(`  ${arg}:`));
+      const hit = lines.find((l) => l.startsWith(`  ${episodeTaskIdRendered(arg)}:`));
       if (hit === undefined) {
         // disc2 m1: a truncated listing must not call an existing
         // task "unknown" — the trailer proves more tasks exist.

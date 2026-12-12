@@ -246,7 +246,7 @@ test("steerTelegramBusy: is pure w.r.t. the state (returns a NEW state; the inpu
   assert.equal(next!.items.length, before + 2, "the new state has the appended items");
 });
 
-test("stepC-episode-reader: episodeStatusText renders state.json honestly (absent/malformed/valid/invalid-id)", () => {
+test("stepC-episode-reader: episodeStatusText renders state.json honestly (absent/malformed/valid/invalid-id)", async () => {
   const root = join(tmpdir(), `tre-stepc-${process.pid}`);
   try {
     // unbound
@@ -296,10 +296,29 @@ test("stepC-episode-reader: episodeStatusText renders state.json honestly (absen
     unlinkSync(join(dir, "state.json"));
     symlinkSync("/dev/zero", join(dir, "state.json"));
     assert.match(episodeStatusText(root, "ep-1") ?? "", /not a regular file/);
-    // disc2 m2: foreign schema/id binding refuses
+    // disc2 m2: foreign schema/id binding refuses — each conjunct
+    // independently (disc3 m4: schema-only-wrong and id-only-wrong)
     unlinkSync(join(dir, "state.json"));
     writeFileSync(join(dir, "state.json"), JSON.stringify({ schema: "bogus/9", episodeId: "OTHER", tasks: {} }));
     assert.match(episodeStatusText(root, "ep-1") ?? "", /does not belong to this episode/);
+    writeFileSync(join(dir, "state.json"), JSON.stringify({ schema: "bogus/9", episodeId: "ep-1", tasks: {} }));
+    assert.match(episodeStatusText(root, "ep-1") ?? "", /does not belong to this episode/, "wrong schema alone refuses");
+    writeFileSync(join(dir, "state.json"), JSON.stringify({ schema: "tre-episode-state/1", episodeId: "OTHER", tasks: {} }));
+    assert.match(episodeStatusText(root, "ep-1") ?? "", /does not belong to this episode/, "wrong id alone refuses");
+    // disc3 M1: FIFO state refuses promptly (O_NONBLOCK open + fstat)
+    const { execFileSync } = await import("node:child_process");
+    unlinkSync(join(dir, "state.json"));
+    try {
+      execFileSync("mkfifo", [join(dir, "state.json")]);
+      const started = Date.now();
+      assert.match(episodeStatusText(root, "ep-1") ?? "", /not a regular file/);
+      assert.ok(Date.now() - started < 5000, "FIFO refusal is prompt, never a hang");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") throw e;
+      // mkfifo unavailable on this platform — /dev/zero arm above
+      // already pins the non-regular refusal class.
+    }
+    unlinkSync(join(dir, "state.json"));
     // disc2 M2: newline/colon/ANSI forging is sanitized; colon in id
     // is escaped so selection stays injective
     writeFileSync(join(dir, "state.json"), JSON.stringify({

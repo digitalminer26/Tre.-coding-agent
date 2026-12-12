@@ -1773,6 +1773,12 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
       sinks.err.write("error: worker prompt delivery with the TUI refused — delivery is a one-shot contract\n");
       return 2;
     }
+    // Step C disc3 m3: a delivery-bound one-shot can never surface
+    // /episode — refuse loudly instead of silently ignoring it.
+    if (args.episodeId !== undefined) {
+      sinks.err.write("error: --episode applies only to the interactive TUI/REPL session (not one-shot runs)\n");
+      return 2;
+    }
     (args as { workerDeliveryBoundPrompt?: boolean }).workerDeliveryBoundPrompt = true;
     args.prompt = promptText;
     // Pressure F4: scrub the delivery keys from THIS process env so
@@ -2914,7 +2920,8 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
             sinks.err.write(status + "\n");
           } else {
             const lines = status.split("\n");
-            const hit = lines.find((l) => l.startsWith(`  ${arg}:`));
+            const { episodeTaskIdRendered } = await import("../tui/state.js");
+            const hit = lines.find((l) => l.startsWith(`  ${episodeTaskIdRendered(arg)}:`));
             const truncated = hit === undefined && lines.some((l) => l.startsWith("  … (") && l.includes("more tasks not shown"));
             sinks.err.write(hit !== undefined
               ? `${lines[0] ?? "episode"}\n${hit}\n`
