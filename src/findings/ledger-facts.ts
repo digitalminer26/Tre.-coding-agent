@@ -63,6 +63,7 @@ function snapArr(v: unknown): unknown[] | null {
   } catch { return null; }
 }
 const str = (v: unknown): string | null => (typeof v === "string" && v !== "" ? v : null);
+const num = (v: unknown): number | null => (typeof v === "number" && Number.isSafeInteger(v) ? v : null);
 
 export interface LedgerPrefix {
   readonly intents: readonly DispatchIntentRecord[];
@@ -95,14 +96,31 @@ export function deriveDispatchFacts(
   if (prefix === null) return null;
   const dispatchId = str(dispatchIdIn);
   if (dispatchId === null) return null;
-  const intents = (snapArr(prefix.intents) ?? []) as unknown as DispatchIntentRecord[];
-  const phases = (snapArr(prefix.phases) ?? []) as unknown as IntentPhaseRecord[];
-  const statements = (snapArr(prefix.statements) ?? []) as unknown as UsageStatementRecord[];
+  // Hostile carriers refuse derivation (null) — never silently dropped
+  // evidence (a getter element would otherwise vanish a phase record).
+  const intentsArr = snapArr(prefix.intents);
+  const phasesArr = snapArr(prefix.phases);
+  const statementsArr = snapArr(prefix.statements);
+  if (intentsArr === null || phasesArr === null || statementsArr === null) return null;
+  const intents = intentsArr as unknown as DispatchIntentRecord[];
+  const phases = phasesArr as unknown as IntentPhaseRecord[];
+  const statements = statementsArr as unknown as UsageStatementRecord[];
   const closures = (snapArr(prefix.zeroCallClosures) ?? []) as unknown as ZeroCallClosureRecord[];
   const disputedRaw = snapArr([...(prefix.disputedCallIds as Iterable<string> ?? [])]);
   const disputedSet = new Set<string>((disputedRaw ?? []).filter((x): x is string => typeof x === "string"));
 
   const mine = intents.filter((i) => snapObj(i)?.dispatchId === dispatchId);
+  // Ownership-tuple conflict (same dispatchId, divergent tuples) refuses
+  // derivation — the mint join's rule, mirrored at derivation time.
+  {
+    const tuples = new Set<string>();
+    for (const i of mine) {
+      const o = snapObj(i);
+      if (o === null) return null;
+      tuples.add(JSON.stringify([String(o.taskId ?? ""), num(o.taskAttemptNumber) ?? -1, String(o.sessionId ?? "")]));
+    }
+    if (tuples.size > 1) return null;
+  }
   const sessionId = mine.length > 0 ? String(snapObj(mine[0]!)?.sessionId ?? "") : "";
   const myPhases = phases.filter((p) => snapObj(p)?.dispatchId === dispatchId);
 

@@ -75,3 +75,14 @@ test("settle-gate: issued requires listing membership; hostile listing refuses t
   assert.equal(settleIssuedGate("c1", "nope" as never).ok, false);
   assert.equal(settleIssuedGate("", ["c1"]).ok, false);
 });
+
+test("ledger-audit: divergent intent tuples refuse derivation; hostile phase carrier refuses (never silently dropped)", () => {
+  const divergent = deriveDispatchFacts(prefix({
+    intents: [intent("d1"), intent("d1", { id: "di-other", sessionId: "sess-2" })],
+  }), "d1", ["k1"]);
+  assert.equal(divergent, null, "ownership-tuple conflict refuses");
+  const phases: unknown[] = [ph("c1", "call-started")];
+  Object.defineProperty(phases, "0", { enumerable: true, get: () => { throw new Error("phase boom"); } });
+  const hostile = deriveDispatchFacts({ ...prefix(), phases: phases as never }, "d1", ["k1"]);
+  assert.equal(hostile, null, "hostile phases carrier refuses derivation");
+});
