@@ -240,3 +240,53 @@ test("g4-fold-conformance: extended contract vectors (xiii)(xv)(xvi)(xix)(xx)(xx
   assert.equal(foldStream([S(0, "cumulative", 0, { baseline: true, providerStatementId: "B0" }), S(1, "delta", 2, { providerStatementId: "D" }), S(2, "cumulative", 0, { baseline: true, providerStatementId: "B2" }), S(3, "delta", 4, { correctionOf: "D" })]).state, "unknown", "(xxi)");
   assert.equal(foldStream([S(1, "delta", 2, { providerStatementId: "A", correctionOf: "B" }), S(2, "delta", 2, { providerStatementId: "B", correctionOf: "A" })]).state, "unknown", "(xxiv)");
 });
+
+test("g4-fold-xi: pre-baseline delta is unanchored (unknown); later cover resolves same raw set to value", () => {
+  const base = { providerAccountId: "pa", dispatchId: "d1" };
+  const mk = (seq: number, mode: "cumulative" | "delta", usd: number, over: Partial<RawStatement> = {}): RawStatement =>
+    ({ ...base, providerRequestRef: "r" + seq, providerStatementId: "S" + seq, statementSeq: seq, correctionOf: null, mode, amountUsdMicro: U(usd), ...over });
+  const pre = [mk(1, "delta", 2), mk(2, "cumulative", 0, { baseline: true, providerStatementId: "B2" })];
+  assert.equal(foldStream(pre).state, "unknown", "(xi) pre-baseline delta unanchored");
+  const covered = [...pre, mk(3, "cumulative", 12)];
+  const r = foldStream(covered);
+  assert.equal(r.state, "known");
+  if (r.state === "known") assert.equal(r.valueUsdMicro, U(12), "(xi) later cover replays the same raw set to 12");
+  // (x) baseline collision both orders => unknown
+  const bFirst = [mk(2, "cumulative", 0, { baseline: true, providerStatementId: "B2" }), mk(2, "cumulative", 9, { providerStatementId: "S1" })];
+  assert.equal(foldStream(bFirst).state, "unknown", "(x) baseline-first collision");
+  assert.equal(foldStream([...bFirst].reverse()).state, "unknown", "(x) statement-first identical");
+  // (xii) restated cover disagreeing (COMP=15 != 14) stays unknown
+  const xii = [mk(1, "cumulative", 10), mk(2, "delta", 2), mk(3, "cumulative", 12), mk(4, "delta", 5, { correctionOf: "S2" }), mk(5, "cumulative", 14, { correctionOf: "S3" })];
+  assert.equal(foldStream(xii).state, "unknown", "(xii)");
+  // (xxii) same-value corrections keep their node (chain not deduplicated)
+  const xxii = [mk(0, "cumulative", 0, { baseline: true, providerStatementId: "B0" }), mk(1, "delta", 2, { providerStatementId: "D" }), mk(2, "delta", 2, { correctionOf: "D", providerStatementId: "C" }), mk(3, "delta", 5, { correctionOf: "C", providerStatementId: "E" })];
+  const rx = foldStream(xxii);
+  assert.equal(rx.state, "known");
+  if (rx.state === "known") assert.equal(rx.valueUsdMicro, U(5), "(xxii)");
+});
+
+test("g4-replay: identity A/B + lifecycle verification over standing cycle records", async () => {
+  const { verifyCycleReplay } = await import("../src/findings/cycle-replay.js");
+  const cyc = (id: string, cycle: number, phase: "admit" | "closed", over: Record<string, unknown> = {}) => ({
+    schema: "tre-supervisor/1", id, ts: 1, episodeId: "ep", kind: "cycle", cycle, phase,
+    admitted: true, reason: "within-budget", estimateUsd: 0, spentUsd: 0, unknownSpendUsd: 0,
+    elapsedS: 0, confirming: false, ...over,
+  }) as never;
+  const factsArr = [facts({})];
+  // honest closed: spent == observed (4.0)
+  const ok = verifyCycleReplay([cyc("a1", 1, "admit"), cyc("c1", 1, "closed", { spentUsd: U(4) })], factsArr);
+  assert.equal(ok.faults.length, 0, JSON.stringify(ok.faults));
+  // forged closed understating observed spend => identity A fault
+  const forged = verifyCycleReplay([cyc("a1", 1, "admit"), cyc("c1", 1, "closed", { spentUsd: U(1) })], factsArr);
+  assert.ok(forged.faults.some((f) => f.fault === "record-identity-A"));
+  // duplicate admit => fault
+  const dup = verifyCycleReplay([cyc("a1", 1, "admit"), cyc("a2", 1, "admit"), cyc("c1", 1, "closed", { spentUsd: U(4) })], factsArr);
+  assert.ok(dup.faults.some((f) => f.fault === "duplicate-admit"));
+  // admit without close => spend-unknown, admission blocked
+  const open = verifyCycleReplay([cyc("a1", 1, "admit")], factsArr);
+  assert.deepEqual(open.spendUnknownCycles, [1]);
+  assert.ok(open.faults.some((f) => f.fault === "admit-without-close-spend-unknown"));
+  // closed without admit => malformed
+  const orphan = verifyCycleReplay([cyc("c1", 1, "closed", { spentUsd: 0 })], factsArr);
+  assert.ok(orphan.faults.some((f) => f.fault === "closed-without-admit"));
+});

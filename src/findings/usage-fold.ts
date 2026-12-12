@@ -352,14 +352,14 @@ export function foldStream(
     // (Raw deltas under covers are inside CAND — no unknown.)
   }
 
-  // F2 anchoring: every delta must be anchored by a cumulative/baseline
-  // at seq < delta.seq, or covered by a real cumulative above it.
+  // F2 anchoring (xi): a delta is anchored by a cumulative/baseline
+  // STRICTLY BELOW it, or covered by a REAL cumulative STRICTLY ABOVE
+  // it. A baseline ABOVE the delta anchors nothing (baselines cover
+  // nothing) — pre-baseline deltas are unanchored addends => unknown.
   for (const d of syntheticDeltas) {
-    const anchored = effCums.some((c) => c.seq < d.seq || c.seq > d.seq);
-    if (!anchored) return unknown();
     const belowAnchor = effCums.some((c) => c.seq < d.seq);
     const realAbove = realCums.some((c) => c.seq > d.seq);
-    void belowAnchor; void realAbove;
+    if (!belowAnchor && !realAbove) return unknown();
   }
   if (effCums.length === 0) {
     // delta-only stream without baseline: unanchored => unknown (F2),
