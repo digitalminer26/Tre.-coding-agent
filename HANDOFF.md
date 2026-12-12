@@ -1,3 +1,18 @@
+## 2026-12-12 — Fleet observability design (docs/23) — Phase A via supervised episode
+
+Owner-decided strategy (fleet view, TUI-first, configurable scope,
+on-demand surface): see `docs/23-fleet-observability.md`. The P5 engine in
+`src/fleet/tail.ts` (`JsonlTailer`, evidence fold, §14.8
+`classifyWorkerState`, `FleetObserver`, live markers) ships but is imported
+only by tests — observability is a wiring problem, not a building problem.
+**Phase A** (reader-only on-demand `/fleet` TUI view with scope
+`live|all|<id>`, supervisor-derived classification, `tre.json`
+`fleet.scope`/`fleet.staleAfterS`) is being implemented under the episode
+orchestrator itself (episode `fleet-phase-a`); retention rule decided:
+cap derived projections only, never durable sources — Phase A writes
+nothing. Phases B (`fleet.jsonl` persistence + tail cap) and C (worker
+liveness markers) are deferred behind evidence triggers in docs/23 §5–6.
+
 ## 2026-12-12 — G3/G4 arc complete; host provisioning DONE (tresvc/502)
 
 The §14.12 (G3-0..G3-6) and §14.13 (G4) machines are landed, audited,
