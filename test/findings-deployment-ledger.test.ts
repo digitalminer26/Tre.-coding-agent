@@ -10,7 +10,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import os from "node:os";
 import path from "node:path";
 import {
-  appendDeploymentEntry, deploymentLedgerPath, readDeploymentLedger, versionAtLeast,
+  appendDeploymentEntry, deploymentLedgerPath, installDeploymentEntry, readDeploymentLedger, versionAtLeast,
 } from "../src/findings/deployment-ledger.js";
 
 function ws() {
@@ -55,6 +55,18 @@ test("dep-ledger: non-monotonic fence / unparseable / workspace-mismatch all ind
       assert.equal(readDeploymentLedger(w2.root, 1).status, "indeterminate", "workspace binding unverifiable");
     } finally { other.cleanup(); }
   } finally { w2.cleanup(); }
+});
+
+test("dep-installer: fence read at install time; invalid fence refuses; written entry reads back eligible", () => {
+  const { root, cleanup } = ws();
+  try {
+    const e = installDeploymentEntry(root, 42, { contractVersion: "v36", writerBuild: "b9", now: 777 });
+    assert.equal(e.logSeqAtDeploy, 42);
+    assert.equal(readDeploymentLedger(root, 42).status, "legacy-eligible", "tip at fence: writer produced nothing yet");
+    assert.equal(readDeploymentLedger(root, 43).status, "bootstrap-violation", "tip past fence with no A_class");
+    assert.throws(() => installDeploymentEntry(root, -1, { contractVersion: "v36", writerBuild: "b" }), /fence/);
+    assert.throws(() => installDeploymentEntry(root, 1.5, { contractVersion: "v36", writerBuild: "b" }), /fence/);
+  } finally { cleanup(); }
 });
 
 test("dep-ledger: symlinked ledger refuses append; version compare", () => {

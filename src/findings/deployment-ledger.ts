@@ -168,6 +168,30 @@ export function readDeploymentLedger(
   return { status: "legacy-eligible", entries: clean };
 }
 
+/** Installer hook (§14.13.3 R2): read the log tip (durable append
+ *  sequence = complete-record count at install time) and append the
+ *  deployment entry fenced at that tip. MUST be called before any
+ *  writer of the new contract version appends — every record that
+ *  writer produces then has seq > logSeqAtDeploy. Synchronous:
+ *  the fence read and the fsynced append are one install act. */
+export function installDeploymentEntry(
+  workspaceRoot: string,
+  logTipSeq: number,
+  args: { readonly contractVersion: string; readonly writerBuild: string; readonly now?: number },
+): DeploymentLedgerEntry {
+  if (typeof logTipSeq !== "number" || !Number.isSafeInteger(logTipSeq) || logTipSeq < 0) {
+    throw new Error("installer fence invalid (logSeqAtDeploy must be a non-negative safe integer read from the log tip)");
+  }
+  const entry: DeploymentLedgerEntry = {
+    deployedAt: args.now ?? Date.now(),
+    contractVersion: args.contractVersion,
+    writerBuild: args.writerBuild,
+    logSeqAtDeploy: logTipSeq,
+  };
+  appendDeploymentEntry(workspaceRoot, entry);
+  return entry;
+}
+
 /** Version compare on the contract's own ordering: "vNN" numeric
  *  suffix compare; unrecognized shapes compare as not-at-least. */
 export function versionAtLeast(version: string, floor: string): boolean {

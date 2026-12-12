@@ -66,6 +66,8 @@ import {
 } from "../findings/norms.js";
 import { S5Log } from "../findings/s5log.js";
 import { runConvergenceCycle, type ConvergenceCycleDeps, type ConvergenceCycleRequest } from "./convergence-cycle.js";
+import { makeNamespaceLockDoor } from "../findings/namespace-lock.js";
+import { makePlatformAclProbe } from "../findings/acl-probe.js";
 import { readFileSync } from "node:fs";
 import { FileSteeringQueue } from "../steer/file-queue.js";
 import { runSchedulerEpisode, type SchedulerDeps, type SchedulerResult } from "../supervisor/schedule.js";
@@ -159,7 +161,14 @@ export interface HostEpisodeOptions {
    *  Admit/closed are G4-real producers (G4d) —
    *  see convergence-cycle.ts header. */
   convergenceCycle?: {
-    readonly deps: Omit<ConvergenceCycleDeps, "log" | "episodeRoot" | "episodeId">;
+    /** Doors; manifestOpen.lock/aclProbe DEFAULT to the real platform
+     *  doors (makeNamespaceLockDoor / makePlatformAclProbe) when
+     *  omitted — callers may still inject test doubles. attestedDedicatedEuid
+     *  comes from provisioning (provisioning.ts); absent attestation
+     *  refuses every open (fail closed, by contract). */
+    readonly deps: Omit<ConvergenceCycleDeps, "log" | "episodeRoot" | "episodeId" | "manifestOpen"> & {
+      readonly manifestOpen?: Partial<ConvergenceCycleDeps["manifestOpen"]>;
+    };
     readonly request: Omit<ConvergenceCycleRequest, "cycle">;
     readonly cycle: number;
   };
@@ -3853,7 +3862,17 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
       try {
         const findingsLog = new S5Log<never>({ path: opts.normsLogPath ?? join(epPath, "findings.jsonl") });
         const cc = runConvergenceCycle(
-          { ...opts.convergenceCycle.deps, log: findingsLog as never, episodeRoot: epPath, episodeId: graph.episodeId },
+          {
+            ...opts.convergenceCycle.deps,
+            manifestOpen: {
+              // Real platform doors by default; caller overrides win.
+              lock: makeNamespaceLockDoor(),
+              aclProbe: makePlatformAclProbe(),
+              attestedDedicatedEuid: null,
+              ...opts.convergenceCycle.deps.manifestOpen,
+            },
+            log: findingsLog as never, episodeRoot: epPath, episodeId: graph.episodeId,
+          },
           { ...opts.convergenceCycle.request, cycle: opts.convergenceCycle.cycle },
         );
         log(`convergence-cycle:${cc.status === "refused" ? `refused:${cc.reason}` : cc.status}`);
