@@ -150,21 +150,42 @@ test("g36-a2: framed-without-submissionId refuses typed (never throws mid-cycle)
     }));
     assert.equal(noId.status, "refused");
     if (noId.status === "refused") assert.ok(noId.reason.startsWith("receipt-producer:"), noId.reason);
-    const framed = { assignmentId: "A1", submissionId: "sub-1", bytes: Buffer.from('{"claim":"x"}\n') };
-    const ok = runConvergenceCycle(s.deps, cycleReq(s.root, 2, "src/code.ts", true, {
-      partitionPrefix: s.log.replay().records as never, computedOverRecordId: "anchor0",
-      auditorSubmissions: [framed, framed],
-    }));
-    assert.equal(ok.status === "refused" ? ok.reason : ok.status, "continue", JSON.stringify(ok));
-    const receipts = (s.log.replay().records as unknown as { kind: string }[]).filter((r) => r.kind === "submission-receipt");
-    assert.equal(receipts.length, 1, "identical redelivery dedups to the existing receipt");
-    const conflict = runConvergenceCycle(s.deps, cycleReq(s.root, 3, "src/code.ts", true, {
-      partitionPrefix: s.log.replay().records as never, computedOverRecordId: "anchor0",
-      auditorSubmissions: [{ assignmentId: "A1", submissionId: "sub-1", bytes: Buffer.from('{"claim":"DIFFERENT"}\n') }],
-    }));
-    assert.equal(conflict.status, "refused");
-    if (conflict.status === "refused") assert.ok(conflict.reason.includes("submission-conflict"));
   } finally { s.cleanup(); }
+  // Fresh logs per sub-case: a refused cycle leaves its admit standing
+  // (admit-without-close => spend-unknown blocks later admission —
+  // correct §14.13.4 semantics, now derived).
+  {
+    const s2 = setup({ "src/code.ts": "code\n", "docs/11.md": "contract\n" });
+    try {
+      s2.log.append({ schema: "tre-supervisor/1", id: "anchor0", ts: 1, episodeId: "ep", kind: "audit-finding", cycle: 0, severity: "minor", verdictBasis: "runtime-observed", route: "code-fix", surface: "code", claim: "c", claimDigest: "sha256:" + "0".repeat(64), findingRef: "f/x.md", scopeRefs: [], affectedNorm: null, repro: { kind: "probe", command: "x", preFixObserved: "y", postFixExpected: "z" }, evidenceRefs: ["s1"], cureActRef: null, correctionOf: null, origin: "auditor", producer: { endpoint: null, model: null, sessionId: null }, ownerActRef: null, originRef: null } as never);
+      const framed = { assignmentId: "A1", submissionId: "sub-1", bytes: Buffer.from('{"claim":"x"}\n') };
+      const ok = runConvergenceCycle(s2.deps, cycleReq(s2.root, 2, "src/code.ts", true, {
+        partitionPrefix: s2.log.replay().records as never, computedOverRecordId: "anchor0",
+        auditorSubmissions: [framed, framed],
+      }));
+      assert.equal(ok.status === "refused" ? ok.reason : ok.status, "continue", JSON.stringify(ok));
+      const receipts = (s2.log.replay().records as unknown as { kind: string }[]).filter((r) => r.kind === "submission-receipt");
+      assert.equal(receipts.length, 1, "identical redelivery dedups to the existing receipt");
+    } finally { s2.cleanup(); }
+  }
+  {
+    const s3 = setup({ "src/code.ts": "code\n", "docs/11.md": "contract\n" });
+    try {
+      s3.log.append({ schema: "tre-supervisor/1", id: "anchor0", ts: 1, episodeId: "ep", kind: "audit-finding", cycle: 0, severity: "minor", verdictBasis: "runtime-observed", route: "code-fix", surface: "code", claim: "c", claimDigest: "sha256:" + "0".repeat(64), findingRef: "f/x.md", scopeRefs: [], affectedNorm: null, repro: { kind: "probe", command: "x", preFixObserved: "y", postFixExpected: "z" }, evidenceRefs: ["s1"], cureActRef: null, correctionOf: null, origin: "auditor", producer: { endpoint: null, model: null, sessionId: null }, ownerActRef: null, originRef: null } as never);
+      const framed = { assignmentId: "A1", submissionId: "sub-1", bytes: Buffer.from('{"claim":"x"}\n') };
+      const first = runConvergenceCycle(s3.deps, cycleReq(s3.root, 1, "src/code.ts", true, {
+        partitionPrefix: s3.log.replay().records as never, computedOverRecordId: "anchor0",
+        auditorSubmissions: [framed],
+      }));
+      assert.equal(first.status === "refused" ? first.reason : first.status, "continue");
+      const conflict = runConvergenceCycle(s3.deps, cycleReq(s3.root, 2, "src/code.ts", true, {
+        partitionPrefix: s3.log.replay().records as never, computedOverRecordId: "anchor0",
+        auditorSubmissions: [{ assignmentId: "A1", submissionId: "sub-1", bytes: Buffer.from('{"claim":"DIFFERENT"}\n') }],
+      }));
+      assert.equal(conflict.status, "refused");
+      if (conflict.status === "refused") assert.ok(conflict.reason.includes("submission-conflict"));
+    } finally { s3.cleanup(); }
+  }
 });
 
 test("g36-a4: fixture seam kinds stay out of the closed set until G4 registers them (no false conformance)", async () => {

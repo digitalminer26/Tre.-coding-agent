@@ -40,12 +40,14 @@ import { runBoundaryTransaction, BoundaryTxRefusedError, type BoundaryTxRecord }
 import { admitNextCycle, mintAdmitRecord, mintClosedRecord, validateCycleBudgetPolicy, type CycleBudgetPolicy } from "../findings/cycle-budget.js";
 import { exposureLedger, type DispatchUsageFacts } from "../findings/cycle-projection.js";
 import { evaluateCoverage, type CoverageFacts, type ProviderSessionQuery } from "../findings/coverage.js";
+import { deriveElapsed, deriveNormRatification, derivePendingQueue, deriveRefusalFiling } from "../findings/seam-derivations.js";
+import { derivedFindingIdFor } from "../findings/records.js";
 import { deriveDispatchFacts, settleIssuedGate, type LedgerPrefix } from "../findings/ledger-facts.js";
 import { mintUlid } from "../findings/ulid.js";
 import type {
   AuditorManifestRecord, AuditorRoundCompletionRecord, AuditorRoundRetryRecord,
   AuditFinding, AuditFindingUpdate, FindingHoldRecord, FindingHoldLiftRecord,
-  OwnerAct, PartitionRecord, PolicyRevisionRecord, ReproRun, ResidualCureSettlement,
+  CycleRecord, OwnerAct, PartitionRecord, PolicyRevisionRecord, ReproRun, ResidualCureSettlement,
 } from "../findings/records.js";
 
 /** @deprecated G4d removed the fixture seam; kept as a tombstone so
@@ -107,6 +109,12 @@ export interface ConvergenceCycleRequest {
   readonly computedOverRecordId: string;
   readonly quiesceWaitMaxMs?: number;
   readonly admitted?: boolean;
+  /** Step 3 fold views: pending-act queue entries (fold-derived
+   *  drained/voided flags), norm states (norms fold), unanswered
+   *  P13 blocker ids. Absent => fail-closed OPEN posture per row. */
+  readonly queueEntries?: readonly { readonly seq: number; readonly drained: boolean; readonly voided: boolean }[];
+  readonly normStates?: Readonly<Record<string, string>>;
+  readonly openP13Blockers?: readonly string[];
 }
 
 export type ConvergenceCycleResult =
@@ -217,7 +225,8 @@ export function runConvergenceCycle(
   const priorCycles = (log.replay().records as unknown as Record<string, unknown>[])
     .filter((r) => r.kind === "cycle" && r.phase === "closed");
   const priorSpends = priorCycles.map((r) => num0(r.spentUsd));
-  const priorElapsed = priorCycles.reduce((a, r) => a + num0(r.elapsedS), 0);
+  const elapsedDeriv = deriveElapsed((log.replay().records as unknown as CycleRecord[]).filter((r) => (r as unknown as Record<string, unknown>).kind === "cycle"));
+  const priorElapsed = elapsedDeriv.elapsedS;
   const standingAdmits = new Set((log.replay().records as unknown as Record<string, unknown>[])
     .filter((r) => r.kind === "cycle" && r.phase === "admit")
     .map((r) => num0(r.cycle)));
@@ -232,7 +241,7 @@ export function runConvergenceCycle(
     spentUsdMicro: priorSpends.reduce((a, b) => a + b, 0),
     elapsedS: priorElapsed,
     priorCycleSpendsUsdMicro: priorSpends,
-    unknownSpend: reqIn.admitted === false, unknownElapsed: false, quarantineStanding: false,
+    unknownSpend: reqIn.admitted === false, unknownElapsed: elapsedDeriv.unknownElapsed, quarantineStanding: false,
     confirmingUsed: 0,
   });
   const standingAdmit = (log.replay().records as unknown as Record<string, unknown>[])
@@ -340,6 +349,30 @@ export function runConvergenceCycle(
       if (!evaluateCoverage(c.facts, c.provider).covered) coverageUnknownEarly = true;
     }
   }
+  // Step 2 derivation + exposure fold (before cleanliness: the seam
+  // consumes quarantine/unknown from it).
+  if (admitClosed.coverage !== undefined && admitClosed.coverage !== null && !Array.isArray(admitClosed.coverage)) {
+    return { status: "refused", reason: "coverage-facts-malformed" };
+  }
+  const coverageUnknown = coverageUnknownEarly;
+  let effectiveFacts = admitClosed.dispatchFacts;
+  if (admitClosed.ledgerPrefix !== undefined && admitClosed.providerListing !== undefined) {
+    const derived: DispatchUsageFacts[] = [];
+    const seenDispatch = new Set<string>();
+    for (const intent of admitClosed.ledgerPrefix.intents) {
+      const did = String((intent as unknown as Record<string, unknown>).dispatchId ?? "");
+      if (did === "" || seenDispatch.has(did)) continue;
+      seenDispatch.add(did);
+      const d = deriveDispatchFacts(admitClosed.ledgerPrefix, did, admitClosed.providerListing);
+      if (d !== null) derived.push(d.usage);
+    }
+    if (derived.length > 0) effectiveFacts = derived;
+  }
+  const exposure0 = exposureLedger(effectiveFacts, admitClosed.cycleLevelUsdMicro);
+  if (exposure0 === null) return { status: "refused", reason: "exposure-fold-refused (hostile/overflow)" };
+  const exposure = coverageUnknown
+    ? { ...exposure0, admissionUnknown: true, heldExposureUsdMicro: exposure0.heldExposureUsdMicro }
+    : exposure0;
   const cleanliness = evaluateRoundCleanliness({
     manifest: manifestRec,
     completions: reqIn.completions, retries: reqIn.retries ?? [],
@@ -353,7 +386,15 @@ export function runConvergenceCycle(
     implementerModel: reqIn.implementerModel, implementerFamily: reqIn.implementerFamily,
     boundaryPosition: Number.MAX_SAFE_INTEGER, restartReconciled: [],
     escapesOpen: [], faultsOpen: [], artifactTie: () => false,
-    seam: { unknownSpend: coverageUnknownEarly, unknownElapsed: false, quarantineStanding: false, remoteTerminalUnproven: coverageUnknownEarly, pendingQueueNonempty: false, refusalFilingMissing: false, normRatificationOpen: false },
+    seam: {
+      unknownSpend: coverageUnknownEarly,
+      unknownElapsed: elapsedDeriv.unknownElapsed,
+      quarantineStanding: exposure.perDispatch.some((d) => d.arm === "quarantined"),
+      remoteTerminalUnproven: coverageUnknownEarly,
+      pendingQueueNonempty: derivePendingQueue((reqIn.queueEntries ?? []) as never).nonempty,
+      refusalFilingMissing: deriveRefusalFiling(prefixNow as never, derivedFindingIdFor).refusalFilingMissing,
+      normRatificationOpen: deriveNormRatification(findings, reqIn.normStates ?? {}, reqIn.openP13Blockers ?? []).normRatificationOpen,
+    },
   });
   const priorBoundaries = byKind("cycle-boundary");
   const abandoned = byKind("round-abandoned");
@@ -380,30 +421,6 @@ export function runConvergenceCycle(
   // identity A), and build the seam from the exposure ledger —
   // consumed and VERIFIED by the transaction's verifySeam.
   // Coverage gate: a dispatch whose provider coverage is unproven
-  // contributes unknown exposure regardless of its ledger claims.
-  if (admitClosed.coverage !== undefined && admitClosed.coverage !== null && !Array.isArray(admitClosed.coverage)) {
-    return { status: "refused", reason: "coverage-facts-malformed" };
-  }
-  const coverageUnknown = coverageUnknownEarly;
-  // Step 2 derivation: facts from the durable prefix when wired.
-  let effectiveFacts = admitClosed.dispatchFacts;
-  if (admitClosed.ledgerPrefix !== undefined && admitClosed.providerListing !== undefined) {
-    const derived: DispatchUsageFacts[] = [];
-    const seenDispatch = new Set<string>();
-    for (const intent of admitClosed.ledgerPrefix.intents) {
-      const did = String((intent as unknown as Record<string, unknown>).dispatchId ?? "");
-      if (did === "" || seenDispatch.has(did)) continue;
-      seenDispatch.add(did);
-      const d = deriveDispatchFacts(admitClosed.ledgerPrefix, did, admitClosed.providerListing);
-      if (d !== null) derived.push(d.usage);
-    }
-    if (derived.length > 0) effectiveFacts = derived;
-  }
-  const exposure0 = exposureLedger(effectiveFacts, admitClosed.cycleLevelUsdMicro);
-  if (exposure0 === null) return { status: "refused", reason: "exposure-fold-refused (hostile/overflow)" };
-  const exposure = coverageUnknown
-    ? { ...exposure0, admissionUnknown: true, heldExposureUsdMicro: exposure0.heldExposureUsdMicro }
-    : exposure0;
   const closedRec = mintClosedRecord({
     ts: now(), episodeId: depsIn.episodeId, cycle: reqIn.cycle,
     admitted: admission.admitted,
