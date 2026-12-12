@@ -28,6 +28,72 @@ into evidence), then P13 norm-ratification minting (16 exchanges in
 docs/audits/o-decisions-ratification-v36.md, never minted).
 Step-9 runtime isolation remains guardrail-zone (human commits).
 
+## 2026-12-12 — Provider-session door + Steps 1-5 + P13 minting landed (HEAD 34d8c1c)
+
+Supersedes the NEXT line above: both buildable items landed the same
+day, each as an implementation commit followed by its own audit
+commit. Full gate at HEAD: **4547 pass / 0 fail / 14 skipped (live-only)**
+(4561 tests; `npm test` green incl. quality-check 130-file structural
+scan, contract-check v38, NDR register, G5 partition checks).
+
+- **Provider session evidence door** (`e7d335c` + audit `f079655`):
+  `src/findings/provider-session.ts` fetches a session's request
+  listing through an injected transport and proves EXHAUSTIVENESS
+  (every page acknowledged, provider-declared total matched exactly,
+  no gaps; truncated/partial/overflowing listing proves nothing,
+  `complete:false` => coverage refuses downstream) bound to a
+  `[sinceMs, nowMs]` freshness window. Audit: hostile page getters
+  snapshot-refuse incomplete, never throw.
+- **Step 1 — dispatch-lane call-ledger emission** (`6be02c3` + audit
+  `07cc5f8`): `src/findings/call-emission.ts` behind AttemptRunner's
+  structural `callLedger` door — spawn-minted `sessionId`,
+  intent/open/call-started via the mint-rule door (declines are
+  disclosed by the runner, never spawn blocks), settlement on exit
+  (`call-settled{issued}` only with provider evidence refs). Audit:
+  resume never re-emits call-ledger records; door idempotent per
+  `dispatchId`.
+- **Step 2 — ledger-facts derivation** (`897a3e2` + audit `fa2f465`):
+  `src/findings/ledger-facts.ts` derives `DispatchUsageFacts` +
+  `CoverageFacts` from the durable prefix (call ledger + usage
+  statements + zero-call closures) replacing caller-asserted facts;
+  settlement issued-gated on provider-listing membership. Audit:
+  derivation refuses on intent-tuple conflicts and hostile carriers —
+  evidence is never silently dropped.
+- **Step 3 — seam derivations** (`2542539` + audit `372d3ed`):
+  `src/findings/seam-derivations.ts` replaces the hardcoded cycle
+  seam with values derived from the durable prefix (elapsed spans,
+  pending queue, refusal-filing, norm-ratification, quarantine).
+  Audit: duplicate cycle records + hostile queue entries fail closed.
+- **Step 4 — auditor dispatch + collection** (`4cc1347` + audit
+  `5107664`): `src/findings/auditor-dispatch.ts` — snapshot-bound
+  sessions (digest-bound bytes, never the live path), receipted
+  framed submissions (durable-before-ack), one-retry settle. Audit:
+  duplicate `assignmentId`s refuse dispatch (never two attempt-1
+  completions).
+- **Step 5 — graph enablement** (`ecc4229` + audit `fb65fb7`):
+  `policy.cycleBudget` + `policy.convergence` in the episode schema;
+  `src/host/convergence-enable.ts` turns the graph blocks into the
+  durable-policy inputs `runConvergenceCycle` consumes, with EXACT
+  decimal money conversion (string -> micro-USD, floats never enter
+  the money path). `supervise` constructs the opt-in from the graph;
+  absent either block = pre-G3 behavior. Audit: hostile graph
+  carrier refuses enablement typed (never throws); partial blocks
+  never enable.
+- **P13 minting** (`34d8c1c`, HEAD): `src/findings/norm-ratification-mint.ts`
+  mints the sixteen O-* norm-ratification exchanges recorded in
+  `docs/audits/o-decisions-ratification-v36.md` through the REAL P13
+  channel — distinct `escalationId`s per exchange, typed request
+  lines, owner's recorded answers resolved CAS-matched; channel
+  import via injection (INV-8). The "never minted" gap noted above
+  is closed.
+
+**REMAINING (unchanged):** host provisioning (DEFERRED above — the
+convergence open still refuses at the attestation conjunct on an
+unprovisioned host); Step-9 runtime isolation remains guardrail-zone
+(human commits). The buildable orchestrator wiring (Steps 1-5,
+provider-session door, P13 minting) is complete; what's left is the
+owner uid/provisioning decision, not code.
+
 ## 2026-12-10 — G3-0 audit T1 (freshness-first, clean)
 
 Fresh classes: stream buffer mutation/pooling (capture copies at
