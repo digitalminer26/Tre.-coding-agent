@@ -341,7 +341,7 @@ test("stepC-episode-reader: episodeStatusText renders state.json honestly (absen
     assert.equal(forged.split("\n").length, 4, "header + 3 sanitized task lines, no forged lines: " + forged);
     assert.doesNotMatch(forged, /FAKE\n/, "status newline cannot forge a line");
     assert.doesNotMatch(forged, /\u001b/, "no ANSI reaches the terminal render");
-    assert.match(forged, /a␚b: running pid 3/);
+    assert.match(forged, /a␚␦b: running pid 3/);
     assert.match(forged, /pid unknown|supervisor pid unknown/);
   } finally {
     rmSync(root, { recursive: true, force: true });

@@ -490,6 +490,20 @@ test("stepC-episode-repl: /episode in the plain REPL renders bound state / hones
   assert.match(S.err(), /\n  t1: running attempt t1-a1\n/);
   assert.match(S.err(), /unknown task 'nope'/);
   // unbound: honest line, no crash
+  // disc5 B coupling (REPL twin): truncated listing + beyond-cap arg
+  const many: Record<string, { status: string }> = {};
+  for (let i = 1; i <= 205; i++) many[`t${String(i).padStart(3, "0")}`] = { status: "running" };
+  const { writeFileSync: wf2 } = await import("node:fs");
+  wf2(join(root, "ep-9", "state.json"), JSON.stringify({ schema: "tre-episode-state/1", episodeId: "ep-9", supervisorPid: 7, tasks: many }));
+  const S3 = mkSinks();
+  const code3 = await main(["--tools", "none", "--models", models, "--cwd", dir, "--episode", "ep-9", "--episodes-root", root], {
+    streamFn: fakeStream([{ type: "text", text: "unreachable" }]),
+    sinks: S3.sinks,
+    stdin: pipedStdin(["/episode t205\n", "/episode t001\n"]),
+  });
+  assert.equal(code3, 0, S3.err());
+  assert.match(S3.err(), /beyond the shown cap/, "REPL trailer detection couples to renderer: " + S3.err());
+  assert.match(S3.err(), /t001: running/);
   const S2 = mkSinks();
   const code2 = await main(["--tools", "none", "--models", models, "--cwd", dir], {
     streamFn: fakeStream([{ type: "text", text: "unreachable" }]),
