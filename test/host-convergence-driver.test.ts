@@ -641,6 +641,81 @@ test("driver-r7-nodouble: represented cycle charges max(closed, projection) once
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("driver-r7-cumulative: successive closed totals are cumulative snapshots — deltas telescope, overlap not double-charged", async () => {
+  const root = tmpRoot();
+  try {
+    mkdirSync(path.join(root, "src"), { recursive: true });
+    mkdirSync(path.join(root, "docs"), { recursive: true });
+    writeFileSync(path.join(root, "src/code.ts"), "code\n");
+    writeFileSync(path.join(root, "docs/11.md"), "contract\n");
+    chmodSync(path.join(root, "src/code.ts"), 0o600);
+    chmodSync(path.join(root, "docs/11.md"), 0o600);
+    const euid = typeof process.geteuid === "function" ? process.geteuid() : 501;
+    provisionAttestation(root, { attestedDedicatedEuid: euid, contractVersion: "v38" });
+    installDeploymentEntry(root, 0, { contractVersion: "v38", writerBuild: "test" });
+    const log = new S5Log<never>({ path: path.join(root, "findings.jsonl") });
+    log.append({ schema: "tre-supervisor/1", id: "anchor0", ts: 1, episodeId: "ep-drv", kind: "audit-finding", cycle: 0, severity: "minor", verdictBasis: "runtime-observed", route: "code-fix", surface: "code", claim: "c", claimDigest: "sha256:" + "0".repeat(64), findingRef: "f/x.md", scopeRefs: [], affectedNorm: null, repro: { kind: "probe", command: "x", preFixObserved: "y", postFixExpected: "z" }, evidenceRefs: ["s1"], cureActRef: null, correctionOf: null, origin: "auditor", producer: { endpoint: null, model: null, sessionId: null }, ownerActRef: null, originRef: null } as never);
+    // REAL cumulative mint semantics (§14.13.3 identity A): cycle 0
+    // closes at $0.30 (its dispatch d-old observed $0.30). Cycle 1
+    // closes at $0.70 = $0.30 (prior prefix) + $0.40 (its dispatch).
+    // Summing closed totals charges $1.00 — the $0.30 twice. Delta
+    // telescoping charges 0.30 + max(0.40, proj 0.40) = $0.70.
+    log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 1, episodeId: "ep-drv", kind: "cycle", cycle: 0, phase: "admit", admitted: true, reason: "within-budget", estimateUsd: 0, spentUsd: 0, unknownSpendUsd: 0, monoMsAtAdmit: 100, bootId: "boot-A", elapsedS: 0, confirming: false } as never);
+    log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 2, episodeId: "ep-drv", kind: "dispatch-intent", cycle: 0, dispatchId: "d-old", taskId: "t1", taskAttemptNumber: 1, sessionId: "sess-old" } as never);
+    log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 3, episodeId: "ep-drv", kind: "zero-call-closure", cycle: 0, dispatchId: "d-old", evidenceRef: "ev-old" } as never);
+    log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 4, episodeId: "ep-drv", kind: "owner-act", op: "spend-reconciliation", targetId: "d-old", payload: { targetId: "d-old", component: "spend", acceptedUsdMicro: 300_000, classSplit: { initialUsdMicro: 300_000, recoveryUsdMicro: 0 } }, payloadDigest: "sha256:" + "0".repeat(64), channel: "tty:x", sessionRef: null, effectRecordIds: [] } as never);
+    log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 5, episodeId: "ep-drv", kind: "cycle", cycle: 0, phase: "closed", admitted: true, reason: "within-budget", estimateUsd: 0, spentUsd: 300_000, unknownSpendUsd: 0, bootId: "boot-A", monoMsAtClose: 200, elapsedS: 0, confirming: false } as never);
+    log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 6, episodeId: "ep-drv", kind: "cycle-boundary", cycle: 0, policyRevision: 1, policyDigest: "sha256:" + "0".repeat(64), streakAfter: 0, confirmingUsed: 0, admissionEvidenceIds: [], partitionSnapshotId: "p0", bootIdAtBoundary: "boot-A", bootIdAtClosed: "boot-A", monoMsAtBoundary: 300, finalizationTailMs: 0 } as never);
+    log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 7, episodeId: "ep-drv", kind: "cycle", cycle: 1, phase: "admit", admitted: true, reason: "within-budget", estimateUsd: 0, spentUsd: 0, unknownSpendUsd: 0, monoMsAtAdmit: 400, bootId: "boot-A", elapsedS: 0, confirming: false } as never);
+    log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 8, episodeId: "ep-drv", kind: "dispatch-intent", cycle: 1, dispatchId: "d-new", taskId: "t1", taskAttemptNumber: 1, sessionId: "sess-new" } as never);
+    log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 9, episodeId: "ep-drv", kind: "zero-call-closure", cycle: 1, dispatchId: "d-new", evidenceRef: "ev-new" } as never);
+    log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 10, episodeId: "ep-drv", kind: "owner-act", op: "spend-reconciliation", targetId: "d-new", payload: { targetId: "d-new", component: "spend", acceptedUsdMicro: 400_000, classSplit: { initialUsdMicro: 400_000, recoveryUsdMicro: 0 } }, payloadDigest: "sha256:" + "0".repeat(64), channel: "tty:x", sessionRef: null, effectRecordIds: [] } as never);
+    log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 11, episodeId: "ep-drv", kind: "cycle", cycle: 1, phase: "closed", admitted: true, reason: "within-budget", estimateUsd: 0, spentUsd: 700_000, unknownSpendUsd: 0, bootId: "boot-A", monoMsAtClose: 500, elapsedS: 0, confirming: false } as never);
+    log.append({ schema: "tre-supervisor/1", id: mintUlid(), ts: 12, episodeId: "ep-drv", kind: "cycle-boundary", cycle: 1, policyRevision: 1, policyDigest: "sha256:" + "0".repeat(64), streakAfter: 0, confirmingUsed: 0, admissionEvidenceIds: [], partitionSnapshotId: "p1", bootIdAtBoundary: "boot-A", bootIdAtClosed: "boot-A", monoMsAtBoundary: 600, finalizationTailMs: 0 } as never);
+    const transport = { fetchPage: () => ({ requestIds: [] as string[], declaredTotal: 0, isLastPage: true }) };
+    const graph: EpisodeGraph = {
+      schema: "tre-graph/1", episodeId: "ep-drv", goal: "r7 cumulative",
+      tasks: [{ id: "t1", persona: "worker", promptRef: "prompts/t1.md", dependsOn: [], model: "impl", acceptance: { criteria: [], requiredChecks: [], artifacts: [] } }],
+      policy: {
+        baseCommit: "abc123",
+        // Cap $1.40: delta floor $0.70 + estimate mean(0.30,0.70)=$0.50
+        // = $1.20 admits. Summed-closed floor $1.00 + $0.50 = $1.50
+        // would DENY — this pin discriminates cumulative semantics.
+        cycleBudget: { maxCycles: 5, maxConfirmingCycles: 3, maxWallclockS: 14400, maxUsd: 1.4, maxUsdScope: "audit+implement-only" },
+        convergence: POLICY,
+      },
+    } as unknown as EpisodeGraph;
+    const inputs: GraphCycleInputs = {
+      taskId: "t1", implementerModel: "impl", implementerFamily: "fam-impl",
+      targetPath: "src/code.ts",
+      assignments: [{ assignmentId: "A1", model: "m-openai", endpoint: "e", sessionIdRef: "s1" }],
+    };
+    const framed = JSON.stringify({ claim: "x" }) + "\n";
+    const fakeRunner = {
+      run: async (task: { session: string }) => {
+        const { writeFileSync: wf } = await import("node:fs");
+        wf(task.session, JSON.stringify({ type: "header", version: 1, id: "s", createdAt: 1 }) + "\n" +
+          JSON.stringify({ type: "message", id: "m1", message: { role: "assistant", content: [{ type: "text", text: framed }], model: "m-openai", provider: "p", stopReason: "stop", timestamp: 2 } }) + "\n");
+        return { attemptId: "att-1", exited: Promise.resolve({ code: 0, signal: null }) };
+      },
+      stop: async () => ({ stopped: true, groupStatus: "gone" }),
+    } as never;
+    const lines: string[] = [];
+    const last = await driveGraphConvergence({
+      log: log as never, episodeRoot: root, episodeId: "ep-drv", graph, inputs,
+      authority: "tty:x", grantedBy: "test", runner: fakeRunner,
+      sessionsDir: path.join(root, "sessions"), transport,
+      readQueueEntries: async () => [],
+      channel: { pendingStatus: async () => ({ open: [], complete: true }) } as never,
+      logLine: (l) => { lines.push(l); },
+    });
+    const records = log.replay().records as unknown as Record<string, unknown>[];
+    const admit2 = records.find((r) => r.kind === "cycle" && r.phase === "admit" && r.cycle === 2);
+    assert.ok(admit2 !== undefined && admit2.admitted === true,
+      `cycle 2 must ADMIT under delta telescoping (summed closed totals would deny): admit=${JSON.stringify(admit2)} lines=${JSON.stringify(lines)} last=${JSON.stringify(last)}`);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("driver-timeout: unproven stop is fatal — attempt 2 never spawns", async () => {
   const root = tmpRoot();
   try {

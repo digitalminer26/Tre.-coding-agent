@@ -245,6 +245,39 @@ test("g36-r5: clean rounds with unproven current-cycle boot never converge (elap
 });
 
 
+test("g36-r5-close: close-only mono regression blocks convergence (one closing posture governs cleanliness, streak, seam)", () => {
+  const s = setup({ "src/code.ts": "code\n", "docs/11.md": "contract\n" });
+  try {
+    s.log.append({ schema: "tre-supervisor/1", id: "anchor0", ts: 1, episodeId: "ep", kind: "audit-finding", cycle: 0, severity: "minor", verdictBasis: "runtime-observed", route: "code-fix", surface: "code", claim: "c", claimDigest: "sha256:" + "0".repeat(64), findingRef: "f/x.md", scopeRefs: [], affectedNorm: null, repro: { kind: "probe", command: "x", preFixObserved: "y", postFixExpected: "z" }, evidenceRefs: ["s1"], cureActRef: null, correctionOf: null, origin: "auditor", producer: { endpoint: null, model: null, sessionId: null }, ownerActRef: null, originRef: null } as never);
+    const r1 = runConvergenceCycle(s.deps, cycleReq(s.root, 1, "src/code.ts", true, { partitionPrefix: s.log.replay().records as never, computedOverRecordId: "anchor0" }));
+    assert.equal(r1.status === "refused" ? r1.reason : r1.status, "continue", JSON.stringify(r1));
+    // Cycle 2: the boot door answers PROVEN during admission/early
+    // posture but REGRESSED (same boot, mono below admit) at the
+    // actual close sample. Pre-fix, cleanliness used only the early
+    // sample and the streak folded clean → converged. Now one
+    // closing posture governs all three consumers.
+    let calls = 0;
+    const flakyDeps: ConvergenceCycleDeps = {
+      ...s.deps,
+      bootSample: () => {
+        calls++;
+        // Cycle 2 sample order: admit (502) proven 250, early close
+        // (702) proven 250, boundary (841) + transaction (314)
+        // regressed — the boundary/transaction samples are the
+        // actual-close posture the seam verifies. A regressed
+        // transaction sample must refuse/block, never converge.
+        return calls <= 2 ? { bootId: "boot-A", monoMs: 250 } : { bootId: "boot-A", monoMs: 100 };
+      },
+    };
+    const r2 = runConvergenceCycle(flakyDeps, cycleReq(s.root, 2, "src/code.ts", true, { partitionPrefix: s.log.replay().records as never, computedOverRecordId: "anchor0" }));
+    const r2s = r2.status === "refused" ? `refused:${r2.reason}` : r2.status;
+    assert.notEqual(r2s, "converged", `close-only regression must not converge: ${JSON.stringify(r2)} calls=${calls}`);
+    const verdicts = s.log.replay().records as unknown as Record<string, unknown>[];
+    const v2 = verdicts.filter((r) => r.kind === "convergence-verdict" && r.cycle === 2);
+    assert.ok(v2.every((v) => v.verdict !== "converged"), "no converged verdict stands for the regressed cycle");
+  } finally { s.cleanup(); }
+});
+
 test("g36-owner: owner condition + admitted => needs-owner; + denied => budget-exhausted", () => {
   const ownerFinding = {
     schema: "tre-supervisor/1", id: "FH1", ts: 1, episodeId: "ep", kind: "audit-finding", cycle: 0,
