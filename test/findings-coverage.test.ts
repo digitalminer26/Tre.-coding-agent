@@ -113,3 +113,36 @@ test("cov-setequality: observed request not in issuedSet refuses; incomplete que
   assert.equal(evaluateCoverage(f, null).covered, false, "no provider door: unprovable");
   assert.equal(evaluateCoverage(f, provider(["k1"])).covered, true);
 });
+
+test("cov-audit: two genuine no-call closing attestations refuse (ambiguous); branch/cycle/digest-divergence refuse; ledgered-loser refuses", () => {
+  const twoNoCall = facts({
+    phases: [started("c1"), settledP("c1", "no-call"), started("c2", { retryOfCallId: "c1" }), settledP("c2", "no-call")],
+    independentNegative: new Set(["c1", "c2"]),
+  });
+  assert.equal(evaluateCoverage(twoNoCall, provider([])).covered, false, "two closing attestations are ambiguous");
+  const branch = facts({
+    phases: [
+      started("c0"), settledP("c0", "superseded-attempt"),
+      started("c1", { retryOfCallId: "c0" }), settledP("c1", "issued"),
+      started("c2", { retryOfCallId: "c0" }), settledP("c2", "issued"),
+    ],
+    ledgeredCallIds: new Set(["c1", "c2"]),
+  });
+  assert.equal(evaluateCoverage(branch, provider(["k1"])).covered, false, "branched lineage is malformed");
+  const digestDiverge = facts({
+    phases: [
+      started("c1"), settledP("c1", "proven-not-issued"),
+      started("c2", { retryOfCallId: "c1", requestDigest: "OTHER" }), settledP("c2", "issued"),
+    ],
+    ledgeredCallIds: new Set(["c2"]), independentNegative: new Set(["c1"]),
+  });
+  assert.equal(evaluateCoverage(digestDiverge, provider(["k1"])).covered, false, "lineage digest divergence refuses");
+  const ledgeredLoser = facts({
+    phases: [
+      started("c1"), settledP("c1", "superseded-attempt"),
+      started("c2", { retryOfCallId: "c1" }), settledP("c2", "issued"),
+    ],
+    ledgeredCallIds: new Set(["c1"]),
+  });
+  assert.equal(evaluateCoverage(ledgeredLoser, provider(["k1"])).covered, false, "winner issued without its own ledgered request refuses");
+});
