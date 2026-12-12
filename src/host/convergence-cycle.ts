@@ -39,6 +39,7 @@ import { foldStreakStream, type StreakEvent } from "../findings/verdict.js";
 import { runBoundaryTransaction, BoundaryTxRefusedError, type BoundaryTxRecord } from "../findings/boundary-transaction.js";
 import { admitNextCycle, mintAdmitRecord, mintClosedRecord, validateCycleBudgetPolicy, type CycleBudgetPolicy } from "../findings/cycle-budget.js";
 import { exposureLedger, type DispatchUsageFacts } from "../findings/cycle-projection.js";
+import { evaluateCoverage, type CoverageFacts, type ProviderSessionQuery } from "../findings/coverage.js";
 import { mintUlid } from "../findings/ulid.js";
 import type {
   AuditorManifestRecord, AuditorRoundCompletionRecord, AuditorRoundRetryRecord,
@@ -58,6 +59,11 @@ export interface AdmitClosedDeps {
   readonly budgetPolicy: CycleBudgetPolicy;
   readonly dispatchFacts: readonly DispatchUsageFacts[];
   readonly cycleLevelUsdMicro: number;
+  /** §14.13.4a coverage evidence per dispatch (optional): when
+   *  supplied, uncovered dispatches force the unknown-spend arm —
+   *  coverage is EVIDENCE, never an assertion. Absent door = the
+   *  dispatchFacts' own completeness claims stand (test wiring). */
+  readonly coverage?: readonly { readonly facts: CoverageFacts; readonly provider: ProviderSessionQuery }[];
 }
 
 export interface ConvergenceCycleDeps {
@@ -319,6 +325,14 @@ export function runConvergenceCycle(
   const updates = byKind("audit-finding-update") as unknown as AuditFindingUpdate[];
   const manifestRec = opened.manifest;
   const ledger = buildReceiptLedger(prefixNow as never);
+  // Coverage evaluated BEFORE cleanliness so unproven dispatches
+  // surface as unknown-spend in the needs-owner projection too.
+  let coverageUnknownEarly = false;
+  if (admitClosed.coverage !== undefined && admitClosed.coverage !== null && Array.isArray(admitClosed.coverage)) {
+    for (const c of admitClosed.coverage) {
+      if (!evaluateCoverage(c.facts, c.provider).covered) coverageUnknownEarly = true;
+    }
+  }
   const cleanliness = evaluateRoundCleanliness({
     manifest: manifestRec,
     completions: reqIn.completions, retries: reqIn.retries ?? [],
@@ -332,7 +346,7 @@ export function runConvergenceCycle(
     implementerModel: reqIn.implementerModel, implementerFamily: reqIn.implementerFamily,
     boundaryPosition: Number.MAX_SAFE_INTEGER, restartReconciled: [],
     escapesOpen: [], faultsOpen: [], artifactTie: () => false,
-    seam: { unknownSpend: false, unknownElapsed: false, quarantineStanding: false, remoteTerminalUnproven: false, pendingQueueNonempty: false, refusalFilingMissing: false, normRatificationOpen: false },
+    seam: { unknownSpend: coverageUnknownEarly, unknownElapsed: false, quarantineStanding: false, remoteTerminalUnproven: coverageUnknownEarly, pendingQueueNonempty: false, refusalFilingMissing: false, normRatificationOpen: false },
   });
   const priorBoundaries = byKind("cycle-boundary");
   const abandoned = byKind("round-abandoned");
@@ -358,8 +372,17 @@ export function runConvergenceCycle(
   // mint the closed record (spent = FULL observed, §14.13.3 record
   // identity A), and build the seam from the exposure ledger —
   // consumed and VERIFIED by the transaction's verifySeam.
-  const exposure = exposureLedger(admitClosed.dispatchFacts, admitClosed.cycleLevelUsdMicro);
-  if (exposure === null) return { status: "refused", reason: "exposure-fold-refused (hostile/overflow)" };
+  // Coverage gate: a dispatch whose provider coverage is unproven
+  // contributes unknown exposure regardless of its ledger claims.
+  if (admitClosed.coverage !== undefined && admitClosed.coverage !== null && !Array.isArray(admitClosed.coverage)) {
+    return { status: "refused", reason: "coverage-facts-malformed" };
+  }
+  const coverageUnknown = coverageUnknownEarly;
+  const exposure0 = exposureLedger(admitClosed.dispatchFacts, admitClosed.cycleLevelUsdMicro);
+  if (exposure0 === null) return { status: "refused", reason: "exposure-fold-refused (hostile/overflow)" };
+  const exposure = coverageUnknown
+    ? { ...exposure0, admissionUnknown: true, heldExposureUsdMicro: exposure0.heldExposureUsdMicro }
+    : exposure0;
   const closedRec = mintClosedRecord({
     ts: now(), episodeId: depsIn.episodeId, cycle: reqIn.cycle,
     admitted: admission.admitted,
