@@ -6283,3 +6283,33 @@ and convergence opens pass part (c). Renew attestation before
 ~2027-12 (366-day window); append a deployment entry before
 deploying any new writer version. Step-9 runtime isolation
 remains guardrail-zone (human commits).
+
+## 2026-12-12 — Step-9 v2 core: opt-in --unshare-net (linux bwrap), human patch ready (HEAD 5ab9057)
+
+Owner directed proceeding to the next step (Step-9 runtime
+isolation) with the same narrow audit discipline. Scope
+finding: "Step-9" names two threads — the partition
+dependency-policy (closed 2026-12-10 as accepted) and the
+linux bwrap sandbox v1 (docs/09 §8 v2 candidates). The
+guardrail note refers to the latter's cage files
+(sandbox.ts/bash.ts/safety.ts). Increment chosen: the §8
+opt-in network namespace, implemented OUTSIDE the zone.
+
+Landed (`5ab9057`, gate 4575/0):
+- `netMode: "shared"|"none"` in sandbox-linux.ts; default
+  byte-identical v1 argv (exact-argv pin + shared==default
+  deepEqual); "none" inserts --unshare-net once in the
+  unshare block (order pinned).
+- `resolveSandboxNetMode` refuses typed on unknown values;
+  argv builder resolves at the call site (bogus-mode pin).
+  Two mutations checked (always-unshare; widen-unknown).
+- Ember review7: INV1–INV3 clean in code; 2 majors in the
+  human-patch artifact + 2 minors — all fixed (patch
+  regenerated from real scratch-worktree edits,
+  `git apply --check` clean, tsc-clean end-to-end).
+
+REMAINING (human commit — guardrail zone):
+`.tre/step9/guardrail-threading.patch` threads
+`--sandbox-net` through sandbox.ts/bash.ts/main.ts.
+Apply it and commit with `GUARDRAIL_BYPASS=1`. Further §8
+candidates after that: per-tool /etc surfaces, resource caps.
