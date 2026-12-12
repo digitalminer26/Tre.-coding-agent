@@ -82,7 +82,7 @@ import { openManifest } from "../findings/manifest-open.js";
 import type { AuditorSpawner } from "../findings/auditor-dispatch.js";
 import { makeNamespaceLockDoor } from "../findings/namespace-lock.js";
 import { makePlatformAclProbe } from "../findings/acl-probe.js";
-import { convergenceFromGraph, canonicalUsdToMicro, graphCycleInputsFromConvergence } from "./convergence-enable.js";
+import { convergenceFromGraph, canonicalUsdToMicro, graphCycleInputsFromConvergence, declaresCycleInputs, scheduledImplementerFamily } from "./convergence-enable.js";
 import { verifyAttestation } from "../findings/provisioning.js";
 import { makeCallEmissionDoor } from "../findings/call-emission.js";
 import { settleIssuedGate } from "../findings/ledger-facts.js";
@@ -1212,6 +1212,11 @@ export interface HostEpisodeOptions {
 export interface HostEpisodeResult {
   result: SupervisorResult;
   episodePath: string;
+  /** Step B audit3 MAJOR: graph-enabled convergence outcome when
+   *  the repeated driver ran (null = driver not run / disabled).
+   *  Callers MUST NOT report success unless this is "converged"
+   *  when convergence was enabled. */
+  convergence?: ConvergenceCycleResult | null;
   /** Cumulative steer stats (host-reported, never authority). */
   steerStats: { linesRead: number; injected: number; malformed: number };
   /** P16 (audit cycle, docs/19 §6): the park ACT as the loop dispatched it
@@ -5040,6 +5045,7 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
     // enable ONE convergence cycle with real doors. Absent blocks =
     // pre-G3 behavior (no cycle appended).
     const graphEnablement = opts.convergenceCycle === undefined ? convergenceFromGraph(graph) : null;
+    let convergenceOutcome: ConvergenceCycleResult | null | undefined;
     if (opts.convergenceCycle !== undefined) {
       try {
         const findingsLog = new S5Log<never>({ path: opts.normsLogPath ?? join(epPath, "findings.jsonl") });
@@ -5082,21 +5088,7 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
         // Step B audit1 minor: distinguish "inputs declared but
         // declined as malformed" from "not declared" — the operator
         // must not believe declared inputs were dropped silently.
-        // Descriptor snapshot only (hostile-carrier discipline):
-        // a throwing getter here must never propagate into host
-        // composition — the disclosure is best-effort logging.
-        const declared = ((): boolean => {
-          try {
-            const cv = graph.policy?.convergence as Record<string, unknown> | undefined;
-            if (cv === undefined || cv === null || typeof cv !== "object") return false;
-            for (const k of ["targetPath", "assignments"]) {
-              const d = Object.getOwnPropertyDescriptor(cv, k);
-              if (d !== undefined && "value" in d && d.value !== undefined) return true;
-            }
-            return false;
-          } catch { return false; }
-        })();
-        if (declared) {
+        if (declaresCycleInputs(graph.policy?.convergence)) {
           log("convergence-cycle:declared inputs declined as malformed (targetPath/assignments) — open refuses fail-closed");
         }
       }
@@ -5108,7 +5100,7 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
         assignments: graphDeclared?.assignments ?? [],
       };
       const findingsLog = new S5Log<never>({ path: opts.normsLogPath ?? join(epPath, "findings.jsonl") });
-      await driveGraphConvergence({
+      convergenceOutcome = await driveGraphConvergence({
         log: findingsLog,
         episodeRoot: epPath,
         episodeId: graph.episodeId,
@@ -5136,6 +5128,7 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
     return {
       result,
       episodePath: epPath,
+      ...(convergenceOutcome !== undefined ? { convergence: convergenceOutcome } : {}),
       steerStats: { linesRead: steerQueue.getStats().linesRead, injected: steerQueue.getStats().injected, malformed: steerQueue.getStats().malformed },
       // c5d BUG-1 (Sol audit): the OLD seam returned the raw `runPark`
       // closure — callable after this lease was released, so a STALE
@@ -5211,6 +5204,8 @@ export interface HostScheduleEpisodeOptions extends Omit<HostEpisodeOptions, "ta
 export interface HostScheduleEpisodeResult {
   result: SupervisorResult;
   episodePath: string;
+  /** Step B audit3 MAJOR: see HostEpisodeResult.convergence. */
+  convergence?: ConvergenceCycleResult | null;
   taskOutcomes: SchedulerResult["tasks"];
   admissions: number;
   denials: SchedulerResult["denials"];
@@ -5525,6 +5520,7 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
         },
         shutdown, clock: { now }, log,
       };
+      let convergenceOutcome: ConvergenceCycleResult | null | undefined;
       const res = await runSchedulerEpisode({ episodeId: graph.episodeId }, deps);
       // Graph-enabled convergence (scheduled mode): same repeated
       // driver as the single-task path, under the lease, after the
@@ -5545,32 +5541,18 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
         // Step B audit1 minor: distinguish "inputs declared but
         // declined as malformed" from "not declared" — the operator
         // must not believe declared inputs were dropped silently.
-        // Descriptor snapshot only (hostile-carrier discipline):
-        // a throwing getter here must never propagate into host
-        // composition — the disclosure is best-effort logging.
-        const declared = ((): boolean => {
-          try {
-            const cv = graph.policy?.convergence as Record<string, unknown> | undefined;
-            if (cv === undefined || cv === null || typeof cv !== "object") return false;
-            for (const k of ["targetPath", "assignments"]) {
-              const d = Object.getOwnPropertyDescriptor(cv, k);
-              if (d !== undefined && "value" in d && d.value !== undefined) return true;
-            }
-            return false;
-          } catch { return false; }
-        })();
-        if (declared) {
+        if (declaresCycleInputs(graph.policy?.convergence)) {
           log("convergence-cycle:declared inputs declined as malformed (targetPath/assignments) — open refuses fail-closed");
         }
       }
         const inputs = opts.convergenceInputs ?? {
           taskId: firstTask.id,
           implementerModel: firstTask.model ?? "unknown",
-          implementerFamily: null,
+          implementerFamily: scheduledImplementerFamily(),
           targetPath: graphDeclared?.targetPath ?? "",
           assignments: graphDeclared?.assignments ?? [],
         };
-        await driveGraphConvergence({
+        convergenceOutcome = await driveGraphConvergence({
           log: findingsLog,
           episodeRoot: epPath,
           episodeId: graph.episodeId,
@@ -5637,6 +5619,7 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
       return {
         result: { stopped: res.stopped === "quiesced-complete" ? "completed" : res.stopped === "shutdown" ? "shutdown" : "halt", detail: res.detail ?? res.stopped, iterations: [], investigationCount: res.observerGrants },
         episodePath: epPath, taskOutcomes: res.tasks, admissions: res.admissions, denials: res.denials,
+        ...(convergenceOutcome !== undefined ? { convergence: convergenceOutcome } : {}),
         disclosures: [...disclosures, ...res.disclosures],
       };
     } finally { try { runner.close(true); } catch { log("runner-close failed"); } }

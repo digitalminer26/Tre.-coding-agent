@@ -205,10 +205,12 @@ test("stepB-graphinputs-e2e: graph-declared inputs drive the cycle to admission 
     producer: { endpoint: null, model: null, sessionId: null }, ownerActRef: null, originRef: null,
   }) + "\n", "utf8");
   const logs: string[] = [];
-  await runHostEpisode({
+  const hostRes = await runHostEpisode({
     episodesRoot: s.root, graph: s.graph as never, taskId: "t1", grantedBy: "test",
     workerCommand: s.worker, maxIterations: 1, log: (l) => logs.push(l),
   });
+  // audit3 MAJOR threading: outcome reaches the caller (CLI exit).
+  assert.equal(hostRes.convergence?.status, "budget-exhausted", "single-task result carries the convergence outcome: " + logs.join(" | "));
   const recs = readFileSync(join(s.epDir, "findings.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
   // The cycle bootstrap (durable policy) and admission now run
   // through the CLI path with graph-declared inputs: admission
@@ -259,7 +261,7 @@ test("stepB-audit1-major: scheduled mode never names tasks[0]'s family as the im
   }) + "\n", "utf8");
   const { runScheduledHostEpisode } = await import("../src/host/supervise.js");
   const logs: string[] = [];
-  await runScheduledHostEpisode({
+  const schedRes = await runScheduledHostEpisode({
     episodesRoot: s.root, graph: s.graph as never, grantedBy: "test",
     log: (l: string) => logs.push(l),
     loop: async (cfg: { taskId: string; episodeId: string }, ports: { journal: { append(r: unknown): Promise<unknown> } }) => {
@@ -268,6 +270,10 @@ test("stepB-audit1-major: scheduled mode never names tasks[0]'s family as the im
       return { stopped: "accepted-finish", iterations: [], investigationCount: 0 };
     },
   });
+  // audit3 MAJOR threading: the outcome reaches the caller (and
+  // thereby the CLI exit mapping), never discarded.
+  assert.ok(schedRes.convergence != null, "scheduled result carries the convergence outcome");
+  assert.notEqual(schedRes.convergence?.status, "converged", "undecidable family never converges");
   const cc = logs.find((l) => l.includes("convergence-cycle:"));
   assert.ok(cc !== undefined, logs.join(" | "));
   assert.match(cc, /convergence-cycle:(budget-exhausted|needs-owner|refused)/, "scheduled cycle refuses fail-closed, never converges: " + cc);
@@ -276,6 +282,29 @@ test("stepB-audit1-major: scheduled mode never names tasks[0]'s family as the im
   // converged verdict may ever land while the implementer family
   // is undecidable — the pre-fix bug's false-clean path.
   assert.equal(recs.some((r: { kind: string; verdict?: string }) => r.kind === "convergence-verdict" && r.verdict === "converged"), false, "never a false converged verdict");
+});
+
+test("stepB-audit3-pins: declaresCycleInputs + scheduledImplementerFamily direct pins (mutation-sensitive)", async () => {
+  const { declaresCycleInputs, scheduledImplementerFamily } = await import("../src/host/convergence-enable.js");
+  // scheduled family: undecidable by construction (audit1 MAJOR).
+  // Direct pin — mutating this to any family string fails here.
+  assert.equal(scheduledImplementerFamily(), null);
+  // disclosure predicate (audit2 minor): descriptor-snapshot only.
+  assert.equal(declaresCycleInputs({ targetPath: "src/x.ts" }), true);
+  assert.equal(declaresCycleInputs({ assignments: [] }), true, "declared-but-empty still counts as declared");
+  assert.equal(declaresCycleInputs({}), false);
+  assert.equal(declaresCycleInputs(undefined), false);
+  assert.equal(declaresCycleInputs(null), false);
+  assert.equal(declaresCycleInputs({ targetPath: undefined }), false);
+  const hostile: Record<string, unknown> = {};
+  Object.defineProperty(hostile, "targetPath", { enumerable: true, get: () => { throw new Error("boom"); } });
+  assert.equal(declaresCycleInputs(hostile), false, "throwing getter reads as not-declared-data, never throws");
+  // inherited (prototype) targetPath is NOT declared data — a live
+  // read would see it; the descriptor snapshot must not (this is
+  // the discriminating case vs the pre-fix live-read shape).
+  const proto = { targetPath: "src/inherited.ts" };
+  const inherited = Object.create(proto) as Record<string, unknown>;
+  assert.equal(declaresCycleInputs(inherited), false, "inherited targetPath is not declared (own-data only)");
 });
 
 test("stepB-graphinputs: derivation — valid block derives, absent/malformed/duplicate declines (never throws)", async () => {

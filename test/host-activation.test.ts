@@ -18,7 +18,7 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { parseActivateArgs, exitCodeForStop, activate } from "../src/host/activate.js";
+import { parseActivateArgs, exitCodeForStop, exitCodeForOutcome, activate } from "../src/host/activate.js";
 import { STOP_REASONS } from "../src/supervisor/compose.js";
 import { createEpisodeLayout, type EpisodeGraph } from "../src/episode/journal.js";
 
@@ -117,6 +117,25 @@ test("parse: usage errors — missing required, unknown flag, dangling value, ba
   // M2 audit cycle 2 (R1): --max-parallel is a --schedule-only ceiling.
   // On the M1 --task path it was accepted and silently dropped.
   assert.equal(errOf(["--graph", "g", "--task", "t", "--max-parallel", "2"]), "--max-parallel requires --schedule");
+});
+
+test("stepB-audit3-major: exitCodeForOutcome — convergence failure degrades exit 0 to 5 (never false success)", () => {
+  const conv = (status: string) => ({ status });
+  // converged + success stop → 0 (unchanged)
+  assert.equal(exitCodeForOutcome("accepted-finish", conv("converged")), 0);
+  assert.equal(exitCodeForOutcome("completed", conv("converged")), 0);
+  // ran but did NOT converge → 5 (bounded non-completion), never 0
+  assert.equal(exitCodeForOutcome("accepted-finish", conv("needs-owner")), 5);
+  assert.equal(exitCodeForOutcome("completed", conv("budget-exhausted")), 5);
+  assert.equal(exitCodeForOutcome("accepted-finish", conv("continue")), 5);
+  assert.equal(exitCodeForOutcome("completed", conv("refused")), 5);
+  // absent outcome (convergence not enabled/ran) → stop mapping untouched
+  assert.equal(exitCodeForOutcome("accepted-finish", undefined), 0);
+  assert.equal(exitCodeForOutcome("accepted-finish", null), 0);
+  // non-zero bases are never upgraded by a converged outcome
+  assert.equal(exitCodeForOutcome("loop-error", conv("converged")), 3);
+  assert.equal(exitCodeForOutcome("initial-run-denied", conv("converged")), 4);
+  assert.equal(exitCodeForOutcome("halt", conv("needs-owner")), 5);
 });
 
 test("stepB-activate: --provider-session-cmd collects repeated words; dangling/flag values refuse", () => {

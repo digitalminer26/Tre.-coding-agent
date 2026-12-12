@@ -74,6 +74,37 @@ export interface ConvergenceEnablement {
   readonly desiredConvergence: ConvergencePolicy;
 }
 
+/** Step B audit2 (extracted for direct pinning): does this
+ *  convergence block DECLARE targetPath/assignments at all?
+ *  Descriptor-snapshot only — a throwing getter reads as
+ *  "declared" never propagates (hostile-carrier discipline);
+ *  never throws. The host disclosure logs when this is true but
+ *  graphCycleInputsFromConvergence declined (declared-but-
+ *  malformed), distinguishing it from "not declared". */
+export function declaresCycleInputs(cvIn: unknown): boolean {
+  try {
+    if (cvIn === null || typeof cvIn !== "object") return false;
+    const cv = cvIn as Record<string, unknown>;
+    for (const k of ["targetPath", "assignments"]) {
+      const d = Object.getOwnPropertyDescriptor(cv, k);
+      if (d !== undefined && "value" in d && d.value !== undefined) return true;
+    }
+    return false;
+  } catch { return false; }
+}
+
+/** Step B audit1 MAJOR (extracted for direct pinning): scheduled
+ *  mode drives ALL ready tasks, so no single task is "the"
+ *  implementer — its family is UNDECIDABLE from the graph alone.
+ *  Returns null (diversity-undecidable ⇒ refuse) until a deliberate
+ *  multi-implementer family rule exists. Naming tasks[0]'s family
+ *  would let same-family-as-implementer auditors satisfy diversity
+ *  (false clean). Programmatic convergenceInputs may still supply
+ *  an explicit family. */
+export function scheduledImplementerFamily(): string | null {
+  return null;
+}
+
 /** Step B — graph-declared cycle inputs (additive): the operator's
  *  `policy.convergence.targetPath` + `assignments`, validated as
  *  plain strings/arrays (the graph file already passed the journal

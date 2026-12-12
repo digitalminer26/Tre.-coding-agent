@@ -250,6 +250,21 @@ export function exitCodeForStop(stopped: string): number {
   }
 }
 
+/** Step B audit3 MAJOR: the CLI outcome must truthfully reflect
+ *  graph-enabled convergence. When convergence ran (outcome
+ *  present) and did not converge, a would-be success exit (0)
+ *  degrades to 5 (bounded non-completion) — exit 0 is reserved
+ *  for end-state + converged. Absent outcome (convergence not
+ *  enabled/ran) leaves the stop mapping untouched. */
+export function exitCodeForOutcome(
+  stopped: string,
+  convergence: { readonly status: string } | null | undefined,
+): number {
+  const base = exitCodeForStop(stopped);
+  if (base === 0 && convergence != null && convergence.status !== "converged") return 5;
+  return base;
+}
+
 // ─── Log hardening (P18-A2) ───────────────────────────────────────────────
 
 /** P18-A2 (sol audit cycle 1): every operator-visible line this binary
@@ -368,7 +383,10 @@ export async function activate(argv: string[], logRaw: (line: string) => void = 
           log(`sched task ${taskId}: ${outcome.status}${outcome.stopped !== undefined ? ` stopped=${outcome.stopped}` : ""}`);
         }
         log(`episode ${res.episodePath} stopped: ${res.result.stopped} admissions=${res.admissions} denials=${res.denials.length}`);
-        return exitCodeForStop(res.result.stopped);
+        if (res.convergence != null) {
+          log(`convergence: ${res.convergence.status}${res.convergence.status === "refused" ? ` (${res.convergence.reason})` : ""}`);
+        }
+        return exitCodeForOutcome(res.result.stopped, res.convergence);
       }
       const res = await runHostEpisode({
         graphPath: args.graphPath,
@@ -389,7 +407,10 @@ export async function activate(argv: string[], logRaw: (line: string) => void = 
       if (r.error !== undefined) {
         log(`loop error: ${safeErrText(r.error)}`);
       }
-      return exitCodeForStop(r.stopped);
+      if (res.convergence != null) {
+        log(`convergence: ${res.convergence.status}${res.convergence.status === "refused" ? ` (${res.convergence.reason})` : ""}`);
+      }
+      return exitCodeForOutcome(r.stopped, res.convergence);
     } catch (err) {
       // Host setup failure (before any loop state existed): honest exit 1.
       log(`setup failed: ${safeErrText(err)}`);
