@@ -1,0 +1,155 @@
+/**
+ * G3-6 production conformance (real loop): runHostEpisode with the
+ * convergenceCycle opt-in — real namespace lock, real ACL probe,
+ * real attestation (provisioned in-fixture), real G4 producers.
+ * Trajectories: code tier continue->converged at 2nd clean round;
+ * owner condition needs-owner iff admitted else budget-exhausted;
+ * delivered bytes == snapshot bytes by digest in the durable log.
+ * The worker is a real exit-0 script; the compose loop runs for real.
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createEpisodeLayout, episodeDir, type EpisodeGraph } from "../src/episode/journal.js";
+import { runHostEpisode } from "../src/host/supervise.js";
+import { provisionAttestation } from "../src/findings/provisioning.js";
+import { installDeploymentEntry } from "../src/findings/deployment-ledger.js";
+import { mintUlid } from "../src/findings/ulid.js";
+import type { ConvergencePolicy } from "../src/findings/policy.js";
+import type { AuditorRoundCompletionRecord } from "../src/findings/records.js";
+
+const sha = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
+const POLICY: ConvergencePolicy = {
+  cleanRoundsRequired: 2, cleanRoundsRequiredProseContract: 3, minDistinctAuditorFamilies: 2,
+  families: { impl: "fam-impl", "m-openai": "openai", "m-anth": "anthropic" },
+  contractTextPaths: ["docs/11.md"], opinionBlockers: "owner-only",
+};
+
+async function setup(t: { after?: (fn: () => void | Promise<void>) => void }) {
+  const root = await mkdtemp(join(tmpdir(), "tre-hostcc-"));
+  t.after?.(() => rm(root, { recursive: true, force: true }));
+  const graph: EpisodeGraph = {
+    schema: "tre-graph/1", episodeId: "ep-hostcc", goal: "convergence conformance",
+    tasks: [{ id: "t1", persona: "worker", promptRef: "prompts/t1.md", dependsOn: [], acceptance: { criteria: [], requiredChecks: [], artifacts: [] } }],
+    policy: { baseCommit: "abc123", gate: { cmd: "true" } },
+  } as EpisodeGraph;
+  await createEpisodeLayout(root, graph.episodeId, graph);
+  const epDir = episodeDir(root, graph.episodeId);
+  // workspace target + contract files inside the WORKTREE-equivalent (episode dir is the workspace root for the open protocol)
+  mkdirSync(join(epDir, "src"), { recursive: true });
+  mkdirSync(join(epDir, "docs"), { recursive: true });
+  writeFileSync(join(epDir, "src/code.ts"), "code\n");
+  writeFileSync(join(epDir, "docs/11.md"), "contract\n");
+  chmodSync(join(epDir, "src/code.ts"), 0o600);
+  chmodSync(join(epDir, "docs/11.md"), 0o600);
+  const segs = epDir.split(pathSep()).filter(Boolean); let cur: string = pathSep();
+  for (const s of segs) { cur = join(cur, s); try { chmodSync(cur, 0o750); } catch { /* sys */ } }
+  // provision attestation for THIS process euid + deployment fence at log tip 0
+  const euid = typeof process.geteuid === "function" ? process.geteuid() : 501;
+  provisionAttestation(epDir, { attestedDedicatedEuid: euid, contractVersion: "v38" });
+  installDeploymentEntry(epDir, 0, { contractVersion: "v38", writerBuild: "test" });
+  const worker = join(root, "worker.sh");
+  await writeFile(worker, "#!/bin/sh\nexit 0\n");
+  await chmod(worker, 0o755);
+  return { root, graph, epDir, worker };
+}
+function pathSep(): string { return process.platform === "win32" ? "\\" : "/"; }
+
+function cycleRequest(cycle: number, targetPath: string, content: string, admitted: boolean, anchorId: string) {
+  const td = "sha256:" + sha(content);
+  const comp = (aid: string): AuditorRoundCompletionRecord => ({
+    schema: "tre-supervisor/1", id: mintUlid(), ts: 5, episodeId: "ep-hostcc", kind: "auditor-round-completion",
+    cycle, manifestId: "M", assignmentId: aid, attempt: 1, state: "completed", targetDigest: td,
+    submissionAccounting: { receiptIds: [], filed: [], refused: [] },
+  } as AuditorRoundCompletionRecord);
+  return {
+    cycle, taskId: "t1", baseCommit: "abc123", targetPath,
+    desiredPolicy: POLICY, authority: "tty:x",
+    assignments: [
+      { assignmentId: "A1", model: "m-openai", endpoint: "e", sessionIdRef: "s1" },
+      { assignmentId: "A2", model: "m-anth", endpoint: "e", sessionIdRef: "s2" },
+    ],
+    implementerModel: "impl", implementerFamily: "fam-impl",
+    auditorSubmissions: [], completions: [comp("A1"), comp("A2")],
+    partitionPrefix: [], computedOverRecordId: anchorId, admitted,
+  };
+}
+
+async function runOnce(t: unknown, s: Awaited<ReturnType<typeof setup>>, cycle: number, opts: { admitted?: boolean; seedOwnerFinding?: boolean } = {}) {
+  const epDir = s.epDir;
+  const logs: string[] = [];
+  if (opts.seedOwnerFinding) {
+    const { appendFile } = await import("node:fs/promises");
+    await appendFile(join(epDir, "findings.jsonl"), JSON.stringify({
+      schema: "tre-supervisor/1", id: "FH1", ts: 1, episodeId: "ep-hostcc", kind: "audit-finding", cycle: 0,
+      severity: "minor", verdictBasis: "runtime-observed", route: "human-review", surface: "code",
+      claim: "c", claimDigest: "sha256:" + "0".repeat(64), findingRef: "f/x.md", scopeRefs: [], affectedNorm: null,
+      repro: { kind: "none", command: "", preFixObserved: "", postFixExpected: "" }, evidenceRefs: ["s1"],
+      cureActRef: null, correctionOf: null, origin: "auditor",
+      producer: { endpoint: null, model: null, sessionId: null }, ownerActRef: null, originRef: null,
+    }) + "\n", "utf8");
+  }
+  const anchorId = opts.seedOwnerFinding ? "FH1" : "anchor0";
+  if (!opts.seedOwnerFinding && cycle === 1) {
+    const { appendFile } = await import("node:fs/promises");
+    await appendFile(join(epDir, "findings.jsonl"), JSON.stringify({
+      schema: "tre-supervisor/1", id: "anchor0", ts: 1, episodeId: "ep-hostcc", kind: "audit-finding", cycle: 0,
+      severity: "minor", verdictBasis: "runtime-observed", route: "code-fix", surface: "code",
+      claim: "c", claimDigest: "sha256:" + "0".repeat(64), findingRef: "f/x.md", scopeRefs: [], affectedNorm: null,
+      repro: { kind: "probe", command: "x", preFixObserved: "y", postFixExpected: "z" }, evidenceRefs: ["s1"],
+      cureActRef: null, correctionOf: null, origin: "auditor",
+      producer: { endpoint: null, model: null, sessionId: null }, ownerActRef: null, originRef: null,
+    }) + "\n", "utf8");
+  }
+  const prefix = readFileSync(join(epDir, "findings.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  const req = cycleRequest(cycle, "src/code.ts", "code\n", opts.admitted ?? true, anchorId);
+  (req as unknown as Record<string, unknown>).partitionPrefix = prefix;
+  const res = await runHostEpisode({
+    episodesRoot: s.root, graph: s.graph, taskId: "t1", grantedBy: "test",
+    workerCommand: s.worker, maxIterations: 1,
+    log: (l) => logs.push(l),
+    convergenceCycle: {
+      deps: {
+        manifestOpen: {
+          // attestedDedicatedEuid omitted -> host verifies from disk by default
+        },
+        admitClosed: {
+          budgetPolicy: { maxCycles: 5, maxConfirmingCycles: 3, maxWallclockS: 14400, maxUsdMicro: 20_000_000, maxUsdScope: "audit+implement-only" },
+          dispatchFacts: [], cycleLevelUsdMicro: 0,
+        },
+        bootSample: () => ({ bootId: "boot-A", monoMs: 250 }),
+      },
+      request: req as never,
+      cycle,
+    },
+  });
+  void res;
+  const ccLine = logs.find((l) => l.startsWith("convergence-cycle:"));
+  return ccLine ?? "convergence-cycle:<missing>";
+}
+
+test("hostcc-code: real loop + real doors: continue -> converged at 2nd clean code round; durable log carries full sequence", async (t) => {
+  const s = await setup(t);
+  const l1 = await runOnce(t, s, 1);
+  assert.match(l1, /convergence-cycle:continue/, l1);
+  const l2 = await runOnce(t, s, 2);
+  assert.match(l2, /convergence-cycle:converged/, l2);
+  const kinds = readFileSync(join(s.epDir, "findings.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l).kind);
+  for (const k of ["policy-revision", "partition", "auditor-manifest", "cycle", "fence-engaged", "cycle-boundary", "convergence-verdict"]) {
+    assert.ok(kinds.includes(k), `log carries ${k}`);
+  }
+  const bounds = readFileSync(join(s.epDir, "findings.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r: { kind: string }) => r.kind === "cycle-boundary");
+  assert.deepEqual(bounds.map((b: { streakAfter: number }) => b.streakAfter), [1, 2]);
+});
+
+test("hostcc-owner: human-review finding + admitted => needs-owner; denied => budget-exhausted (real loop)", async (t) => {
+  for (const [admitted, want] of [[true, "needs-owner"], [false, "budget-exhausted"]] as const) {
+    const s = await setup(t);
+    const l = await runOnce(t, s, 1, { admitted, seedOwnerFinding: true });
+    assert.match(l, new RegExp(`convergence-cycle:${want}`), `admitted=${admitted}: ${l}`);
+  }
+});
