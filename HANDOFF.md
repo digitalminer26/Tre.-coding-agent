@@ -1,3 +1,33 @@
+## 2026-12-12 — G3/G4 arc complete; provisioning DEFERRED by owner decision
+
+The §14.12 (G3-0..G3-6) and §14.13 (G4) machines are landed, audited,
+conformance-run through the real loop, and pushed (HEAD cc408cd at
+this writing, gate 4524/0). Platform doors are real (namespace lock,
+ACL probe, deployment ledger, signed attestation provisioning).
+
+**DEFERRED (owner decision, 2026-12-12): host provisioning.** Enabling
+convergence-grade rounds on a real host requires, in order:
+  1. a dedicated service account (uid used by nothing else);
+  2. `provisionAttestation` (generates `.tre/provisioning.secret`
+     0600 + signed `.tre/deployment-attestation.json`);
+  3. `installDeploymentEntry` at the log tip (fence before any
+     writer of the new contract version appends);
+  4. the supervisor running as that uid.
+Until then every convergence open REFUSES at the attestation conjunct
+(`attestedDedicatedEuid: null` default in supervise.ts when absent)
+and the R2 legacy arm stays indeterminate — both fail-closed by
+design, nothing silently defaults. The pre-G3 supervisor is fully
+unaffected. Enabling later is two files + a uid decision; attesting
+the owner's own shared uid with eyes open is a legitimate posture
+(the mechanism verifies equality honestly; dedication is the
+deployment's recorded assertion).
+
+**NEXT (buildable):** provider coverage evidence fetching (§14.13.4a
+session queries behind the coverage door — turns seam assertions
+into evidence), then P13 norm-ratification minting (16 exchanges in
+docs/audits/o-decisions-ratification-v36.md, never minted).
+Step-9 runtime isolation remains guardrail-zone (human commits).
+
 ## 2026-12-10 — G3-0 audit T1 (freshness-first, clean)
 
 Fresh classes: stream buffer mutation/pooling (capture copies at

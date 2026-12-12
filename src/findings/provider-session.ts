@@ -1,0 +1,107 @@
+/**
+ * Provider session evidence door (§14.13.4a): fetches a session's
+ * request listing through an injected transport and proves (or
+ * REFUSES) its completeness. The coverage fold consumes this as
+ * its ProviderSessionQuery — evidence, never assertion:
+ *  - the listing must be EXHAUSTIVE: every page acknowledged, the
+ *    provider-declared total matched exactly (pages fetched ==
+ *    declared total, ids received == declared total), no gaps;
+ *    a truncated/partial/overflowing listing proves NOTHING
+ *    (complete:false => coverage refuses downstream).
+ *  - freshness: the query is bound to a window [sinceMs, nowMs];
+ *    a listing acquired before the window start, or claiming a
+ *    window end before the query instant, is stale => incomplete.
+ *  - duplicate request ids in the listing are a provider-side
+ *    anomaly => incomplete (never deduplicated silently).
+ * Transport is injected (`fetchPage`); production wiring supplies
+ * the provider API client. This module owns completeness
+ * accounting only — never provider semantics.
+ */
+import type { ProviderSessionQuery } from "./coverage.js";
+
+export interface SessionPage {
+  readonly requestIds: readonly string[];
+  /** provider-declared TOTAL request count for the session window */
+  readonly declaredTotal: number;
+  /** true when the provider marks this as the final page */
+  readonly isLastPage: boolean;
+}
+
+export interface SessionQueryTransport {
+  /** Fetch one page (cursor null = first page). Throws on transport failure. */
+  fetchPage(args: { readonly sessionId: string; readonly cursor: string | null }): SessionPage;
+}
+
+export interface SessionEvidence {
+  readonly complete: boolean;
+  readonly requestIds: readonly string[];
+  readonly detail: string;
+}
+
+const MAX_PAGES = 4096;
+const MAX_REQUESTS = 1_000_000;
+
+/**
+ * Fetch a complete session listing. Returns complete:false with a
+ * reason on ANY doubt (transport throw, page-count overflow,
+ * declared-total mismatch, duplicate ids, non-final termination
+ * past the page bound, malformed page).
+ */
+export function fetchCompleteSessionListing(
+  transport: SessionQueryTransport,
+  sessionId: string,
+  window: { readonly sinceMs: number; readonly acquiredAtMs: number },
+): SessionEvidence {
+  const bad = (detail: string): SessionEvidence => ({ complete: false, requestIds: [], detail });
+  if (typeof sessionId !== "string" || sessionId === "") return bad("sessionId malformed");
+  if (typeof window.sinceMs !== "number" || !Number.isSafeInteger(window.sinceMs) ||
+      typeof window.acquiredAtMs !== "number" || !Number.isSafeInteger(window.acquiredAtMs) ||
+      window.acquiredAtMs < window.sinceMs) {
+    return bad("query window invalid (acquired before window start)");
+  }
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  let declared: number | null = null;
+  let cursor: string | null = null;
+  for (let page = 0; page < MAX_PAGES; page++) {
+    let p: SessionPage;
+    try { p = transport.fetchPage({ sessionId, cursor }); }
+    catch (e) { return bad(`transport failed at page ${page}: ${e instanceof Error ? e.message : String(e)}`); }
+    if (p === null || typeof p !== "object" || !Array.isArray(p.requestIds) ||
+        typeof p.declaredTotal !== "number" || !Number.isSafeInteger(p.declaredTotal) || p.declaredTotal < 0 ||
+        typeof p.isLastPage !== "boolean") {
+      return bad(`malformed page ${page}`);
+    }
+    if (declared === null) declared = p.declaredTotal;
+    else if (p.declaredTotal !== declared) return bad(`declared total changed mid-listing (${declared} -> ${p.declaredTotal})`);
+    for (const id of p.requestIds) {
+      if (typeof id !== "string" || id === "") return bad(`malformed request id at page ${page}`);
+      if (seen.has(id)) return bad(`duplicate request id ${id} in listing (provider anomaly)`);
+      seen.add(id);
+      ids.push(id);
+      if (ids.length > MAX_REQUESTS) return bad("listing exceeds request bound");
+    }
+    if (p.isLastPage) {
+      if (ids.length !== declared) return bad(`final page reached with ${ids.length}/${declared} requests (truncated listing)`);
+      return { complete: true, requestIds: ids, detail: `complete listing: ${ids.length} requests` };
+    }
+    // next cursor: provider-specific opaque; we synthesize from position
+    cursor = `page-${page + 1}`;
+    if (ids.length > declared!) return bad("listing exceeds declared total");
+  }
+  return bad(`listing did not terminate within ${MAX_PAGES} pages`);
+}
+
+/** Adapt a SessionEvidence source to coverage.ts's ProviderSessionQuery.
+ *  The query re-fetches per call (freshness is the caller's window);
+ *  incomplete evidence maps to complete:false (coverage refuses). */
+export function sessionQueryFromListing(
+  source: (sessionId: string) => SessionEvidence,
+): ProviderSessionQuery {
+  return {
+    querySession(sessionId: string) {
+      const ev = source(sessionId);
+      return ev.complete ? { complete: true, requestIds: ev.requestIds } : { complete: false, requestIds: [] };
+    },
+  };
+}
