@@ -331,6 +331,39 @@ test("stepB-disc1-m1b: prior log at maxCycles — driver null synthesizes refuse
   assert.match(res.convergence?.status === "refused" ? res.convergence.reason : "", /no cycle ran/);
 });
 
+test("stepB-disc3-n2: scheduled twin — prior log at maxCycles synthesizes refused outcome (scheduled pin)", async (t) => {
+  const s = await setup(t, { policy: {
+    cycleBudget: { maxCycles: 5, maxConfirmingCycles: 3, maxWallclockS: 14400, maxUsd: 20, maxUsdScope: "audit+implement-only" },
+    convergence: {
+      ...POLICY,
+      targetPath: "src/code.ts",
+      assignments: [
+        { assignmentId: "A1", model: "m-openai", endpoint: "e", sessionIdRef: "s1" },
+        { assignmentId: "A2", model: "m-anth", endpoint: "e", sessionIdRef: "s2" },
+      ],
+    },
+  } });
+  const { appendFile } = await import("node:fs/promises");
+  const lines: string[] = [];
+  for (let c = 1; c <= 5; c++) {
+    lines.push(JSON.stringify({ schema: "tre-supervisor/1", id: `cyc-${c}`, ts: c, episodeId: "ep-hostcc", kind: "cycle", cycle: c, phase: "admit" }));
+    lines.push(JSON.stringify({ schema: "tre-supervisor/1", id: `bnd-${c}`, ts: c, episodeId: "ep-hostcc", kind: "cycle-boundary", cycle: c }));
+  }
+  await appendFile(join(s.epDir, "findings.jsonl"), lines.join("\n") + "\n", "utf8");
+  const { runScheduledHostEpisode } = await import("../src/host/supervise.js");
+  const res = await runScheduledHostEpisode({
+    episodesRoot: s.root, graph: s.graph as never, grantedBy: "test",
+    log: () => {},
+    loop: async (cfg: { taskId: string; episodeId: string }, ports: { journal: { append(r: unknown): Promise<unknown> } }) => {
+      await ports.journal.append({ kind: "acceptance", schema: "tre-supervisor/1", id: `d-${cfg.taskId}-acc`,
+        episodeId: cfg.episodeId, taskId: cfg.taskId, ts: Date.now(), taskRevision: 1, verdict: "complete", criteria: [] });
+      return { stopped: "accepted-finish", iterations: [], investigationCount: 0 };
+    },
+  });
+  assert.equal(res.convergence?.status, "refused", "scheduled zero-cycle run synthesizes refusal");
+  assert.match(res.convergence?.status === "refused" ? res.convergence.reason : "", /no cycle ran/);
+});
+
 test("stepB-disc1-m4: declared-but-malformed inputs disclose on the host log (reachable pin)", async (t) => {
   // JSON-loaded graph (plain data): targetPath declared, assignments
   // absent ⇒ derivation declines ⇒ disclosure line must appear.

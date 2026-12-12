@@ -5121,7 +5121,8 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
         assignments: graphDeclared?.assignments ?? [],
       };
       const findingsLog = new S5Log<never>({ path: opts.normsLogPath ?? join(epPath, "findings.jsonl") });
-      convergenceOutcome = await driveGraphConvergence({
+      try {
+        convergenceOutcome = await driveGraphConvergence({
         log: findingsLog,
         episodeRoot: epPath,
         episodeId: graph.episodeId,
@@ -5144,7 +5145,14 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
           });
         },
         logLine: log,
-      });
+        });
+      } catch (e) {
+        // disc3 N1: symmetric with the programmatic branch — a
+        // throwing driver reads refused for API callers (the CLI
+        // boundary fails closed either way).
+        convergenceOutcome = { status: "refused", reason: "convergence driver threw" };
+        log(`convergence-cycle:threw:${e instanceof Error ? e.message.slice(0, 120) : String(e)}`);
+      }
       // disc1 M1: enabled here (graphEnablement non-null) — a null
       // driver return means zero cycles ran (maxCycles reached on
       // a prior log), which is a refusal, never absence.
@@ -5594,7 +5602,8 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
           targetPath: graphDeclared?.targetPath ?? "",
           assignments: graphDeclared?.assignments ?? [],
         };
-        convergenceOutcome = await driveGraphConvergence({
+        try {
+          convergenceOutcome = await driveGraphConvergence({
           log: findingsLog,
           episodeRoot: epPath,
           episodeId: graph.episodeId,
@@ -5616,6 +5625,11 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
           },
           logLine: log,
         });
+        } catch (e) {
+          convergenceOutcome = { status: "refused", reason: "convergence driver threw" };
+          log(`convergence-cycle:threw:${e instanceof Error ? e.message.slice(0, 120) : String(e)}`);
+        }
+
         // disc1 M1 (scheduled): enabled here (gate above) — null
         // means zero cycles ran; synthesize the refusal.
         if (convergenceOutcome === null) convergenceOutcome = enabledButNoCycleOutcome();
