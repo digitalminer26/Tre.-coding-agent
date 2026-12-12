@@ -885,7 +885,7 @@ test("main one-shot: auditor env delivery binds the exact snapshot as prompt; mi
   const metaPath = join(dir, "a.meta.json");
   await writeFile(snapshotPath, snapshot, "utf8");
   await writeFile(metaPath, JSON.stringify({
-    assignmentId: "A1", endpoint: "e", model: "fake-model", targetDigest: digest, snapshotPath,
+    assignmentId: "A1", endpoint: "http://fake.invalid/v1", model: "fake-model", targetDigest: digest, snapshotPath,
   }), "utf8");
   const keys = [
     "TRE_AUDITOR_SNAPSHOT_PATH", "TRE_AUDITOR_META_PATH", "TRE_AUDITOR_TARGET_DIGEST",
@@ -897,7 +897,7 @@ test("main one-shot: auditor env delivery binds the exact snapshot as prompt; mi
     process.env["TRE_AUDITOR_SNAPSHOT_PATH"] = snapshotPath;
     process.env["TRE_AUDITOR_META_PATH"] = metaPath;
     process.env["TRE_AUDITOR_TARGET_DIGEST"] = digest;
-    process.env["TRE_AUDITOR_ENDPOINT"] = "e";
+    process.env["TRE_AUDITOR_ENDPOINT"] = "http://fake.invalid/v1";
     process.env["TRE_AUDITOR_ASSIGNMENT_ID"] = "A1";
     const code = await main(["run", "--tools", "none", "--models", models, "--session", session, "--model", "fake-model"], {
       streamFn: fakeStream([{ type: "text", text: "reviewed" }]),

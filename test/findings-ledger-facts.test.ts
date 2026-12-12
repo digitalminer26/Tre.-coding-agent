@@ -64,9 +64,14 @@ test("ledger-facts: reconciliation chain tip; disputed derivation; zero-call clo
   assert.ok(d !== null);
   assert.equal(d.usage.reconciliation?.acceptedUsdMicro, U(10), "chain tip wins");
   assert.equal(d.usage.disputed, true);
-  const z = deriveDispatchFacts(prefix({ phases: [], statements: [], zeroCallClosures: [{ schema: "tre-supervisor/1", id: "zc1", ts: 1, episodeId: "ep", kind: "zero-call-closure", cycle: 1, dispatchId: "d1", evidenceRef: "ev" }] }), "d1", []);
+  const zp = prefix({ phases: [], statements: [], zeroCallClosures: [{ schema: "tre-supervisor/1", id: "zc1", ts: 1, episodeId: "ep", kind: "zero-call-closure", cycle: 1, dispatchId: "d1", evidenceRef: "ev" }] });
+  const z = deriveDispatchFacts(zp, "d1", { requestIds: [], complete: true });
   assert.ok(z !== null && z.usage.hasZeroCallClosure === true);
-  assert.equal(z.coverage.zeroCallProof?.complete, true, "empty listing + closure = complete proof input");
+  assert.equal(z.coverage.zeroCallProof?.complete, true, "complete-empty listing evidence + closure = complete proof input");
+  // Review R2: a bare empty array is NOT completeness evidence.
+  const zBare = deriveDispatchFacts(zp, "d1", []);
+  assert.ok(zBare !== null);
+  assert.equal(zBare.coverage.zeroCallProof, null, "bare [] proves nothing (completeness is evidence, never inferred)");
 });
 
 test("settle-gate: issued requires listing membership; hostile listing refuses typed", () => {

@@ -1635,6 +1635,7 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
   const auditorTargetDigest = process.env["TRE_AUDITOR_TARGET_DIGEST"];
   const auditorEnvPresent =
     auditorSnapshotPath !== undefined || auditorMetaPath !== undefined || auditorTargetDigest !== undefined;
+  let auditorMetaForEndpoint: string | null = null;
   if (auditorEnvPresent) {
     if (!args.oneShot || args.prompt !== undefined ||
         auditorSnapshotPath === undefined || auditorMetaPath === undefined ||
@@ -1665,6 +1666,7 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
       return 2;
     }
     args.prompt = snapshotBytes.toString("utf8");
+    auditorMetaForEndpoint = typeof m?.endpoint === "string" ? m.endpoint : null;
   }
 
   // D15: one-shot auth subcommands run BEFORE any model loading — they do
@@ -1728,6 +1730,16 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
   } catch (err) {
     sinks.err.write(`error: cannot load ${modelsPath}: ${String(err)}\n`);
     return 2;
+  }
+  // Review R4: endpoint provenance — the assignment's declared endpoint
+  // must be the endpoint the resolved model actually calls. Env/meta
+  // agreeing with each other proves nothing about the model catalog.
+  if (auditorEnvPresent && auditorMetaForEndpoint !== null && auditorMetaForEndpoint !== undefined) {
+    const expected = String(auditorMetaForEndpoint);
+    if (expected === "" || model.baseUrl !== expected) {
+      sinks.err.write(`error: auditor endpoint binding refused: assignment endpoint ${JSON.stringify(expected)} != resolved model endpoint ${JSON.stringify(model.baseUrl)}\n`);
+      return 2;
+    }
   }
 
   // tools

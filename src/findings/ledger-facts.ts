@@ -87,11 +87,27 @@ export interface DerivedDispatchFacts {
  * from provider-session.ts — its membership gates `issued`:
  * calls not in the listing are NOT ledgered (unledgered set).
  */
+export interface ProviderListingEvidence {
+  /** The COMPLETE listing for this dispatch's session (request ids). */
+  readonly requestIds: readonly string[];
+  /** True only when the listing was fetched completely (all pages,
+   *  declared total matched) for the window covering this dispatch.
+   *  An empty array is evidence ONLY when complete is true. */
+  readonly complete: boolean;
+}
+
 export function deriveDispatchFacts(
   prefixIn: LedgerPrefix,
   dispatchIdIn: string,
-  providerListing: readonly string[],
+  providerListing: readonly string[] | ProviderListingEvidence,
 ): DerivedDispatchFacts | null {
+  const listingEvidence: ProviderListingEvidence | null =
+    providerListing !== null && typeof providerListing === "object" && !Array.isArray(providerListing)
+      ? (providerListing as ProviderListingEvidence)
+      : null;
+  const listingIds: readonly string[] = listingEvidence !== null
+    ? (Array.isArray(listingEvidence.requestIds) ? listingEvidence.requestIds : [])
+    : (providerListing as readonly string[]);
   const prefix = snapObj(prefixIn);
   if (prefix === null) return null;
   const dispatchId = str(dispatchIdIn);
@@ -211,7 +227,13 @@ export function deriveDispatchFacts(
       });
     })),
     zeroCallClosures: closures.filter((c) => snapObj(c)?.dispatchId === dispatchId),
-    zeroCallProof: providerListing.length === 0 ? { kind: "provider-listing", complete: true } : null,
+    // Review R2: completeness is EVIDENCE, never inferred from an
+    // empty array. Only an explicitly complete listing (or fence
+    // window) proves a zero-call dispatch; legacy array callers get
+    // no proof — coverage then refuses fail-closed.
+    zeroCallProof: listingEvidence !== null && listingEvidence.complete === true
+      ? { kind: "provider-listing", complete: true }
+      : null,
   };
   return { usage, coverage };
 }

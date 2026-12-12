@@ -225,8 +225,16 @@ export async function readOwnerQueueEntries(queuePath: string): Promise<import("
       }
     } catch { throw new Error("owner queue entry unreadable"); }
     const seq = entry.seq;
-    const drained = entry.drained === true;
-    const voided = entry.voided === true;
+    // Review R6: durable drained/voided fields are assertions, never
+    // authority. Voiding requires a history-integrity disposition and
+    // draining requires an owner-act receipt — both derived elsewhere.
+    // A row claiming either flag in the queue file is malformed here;
+    // the reader always surfaces both false (fold views default false).
+    if (entry.drained !== undefined || entry.voided !== undefined) {
+      throw new Error("owner queue entry carries fold-view flags (drained/voided are derived, never durable)");
+    }
+    const drained = false;
+    const voided = false;
     if (
       typeof entry.channelOpenRecordId !== "string" || entry.channelOpenRecordId === "" ||
       typeof entry.channelId !== "string" || entry.channelId === "" ||
@@ -349,23 +357,30 @@ export function deriveCoverageAndListing(
   const intents = recordsOf(log).filter((r) => r.kind === "dispatch-intent");
   const coverage: { facts: CoverageFacts; provider: typeof query }[] = [];
   const allIds: string[] = [];
-  const seenSessions = new Set<string>();
+  // Review R2: fetch each session's listing FIRST with explicit
+  // completeness, then derive that dispatch's facts against the
+  // evidence for ITS session. An incomplete fetch never proves
+  // zero-call coverage; a complete empty listing does.
+  const listingBySession = new Map<string, { requestIds: readonly string[]; complete: boolean }>();
+  for (const intent of intents) {
+    const sessionId = typeof intent.sessionId === "string" ? intent.sessionId : "";
+    if (sessionId === "" || listingBySession.has(sessionId)) continue;
+    let evidence: { requestIds: readonly string[]; complete: boolean } = { requestIds: [], complete: false };
+    try {
+      const ev = fetchCompleteSessionListing(transport, sessionId, { sinceMs: sinceMsFor(sessionId), acquiredAtMs: nowMs });
+      if (ev.complete) evidence = { requestIds: ev.requestIds, complete: true };
+    } catch { /* incomplete stays {[], false}: coverage refuses */ }
+    listingBySession.set(sessionId, evidence);
+    for (const id of evidence.requestIds) if (!allIds.includes(id)) allIds.push(id);
+  }
   for (const intent of intents) {
     const sessionId = typeof intent.sessionId === "string" ? intent.sessionId : "";
     const dispatchId = typeof intent.dispatchId === "string" ? intent.dispatchId : "";
     if (sessionId === "" || dispatchId === "") continue;
-    const derived = deriveDispatchFacts(prefix, dispatchId, []);
+    const evidence = listingBySession.get(sessionId) ?? { requestIds: [] as readonly string[], complete: false };
+    const derived = deriveDispatchFacts(prefix, dispatchId, evidence);
     if (derived === null) continue;
     coverage.push({ facts: derived.coverage, provider: query });
-    if (!seenSessions.has(sessionId)) {
-      seenSessions.add(sessionId);
-      let listed: readonly string[] = [];
-      try {
-        const ev = fetchCompleteSessionListing(transport, sessionId, { sinceMs: sinceMsFor(sessionId), acquiredAtMs: nowMs });
-        if (ev.complete) listed = ev.requestIds;
-      } catch { /* incomplete: listing stays empty, coverage refuses */ }
-      for (const id of listed) if (!allIds.includes(id)) allIds.push(id);
-    }
   }
   return { providerListing: allIds, coverage };
 }
@@ -429,6 +444,11 @@ export function makeAttemptRunnerAuditorSpawner(args: {
   sessionsDir: string;
   worktreePath?: string;
   timeoutMs?: number;
+  /** Per-cycle namespace (manifest id / cycle) making every auditor
+   *  session, snapshot and meta path unique to this cycle. Reusing a
+   *  bare assignment path across cycles would resume the prior cycle's
+   *  transcript in the CLI and re-collect its submissions. */
+  namespace?: string;
 }): AuditorSpawner & {
   runAuditorAsync(a: Parameters<AuditorSpawner["runAuditor"]>[0]): Promise<readonly Buffer[]>;
 } {
@@ -436,7 +456,20 @@ export function makeAttemptRunnerAuditorSpawner(args: {
     assignmentId: string; model: string; endpoint: string;
     snapshotBytes: Buffer; targetDigest: string; attempt: number;
   }): Promise<readonly Buffer[]> => {
-    const sessionPath = join(args.sessionsDir, `auditor-${a.assignmentId}-a${a.attempt}.jsonl`);
+    const ns = args.namespace !== undefined && args.namespace !== ""
+      ? `${args.namespace.replace(/[^A-Za-z0-9._-]/g, "-")}-`
+      : "";
+    const stem = `auditor-${ns}${a.assignmentId}-a${a.attempt}`;
+    const sessionPath = join(args.sessionsDir, `${stem}.jsonl`);
+    // Fresh-run isolation (review R3): a pre-existing transcript at the
+    // namespaced path means a prior crashed attempt — resuming it would
+    // leak prior context/submissions into this cycle. Refuse pre-spawn.
+    {
+      const { existsSync: existsNow } = await import("node:fs");
+      if (existsNow(sessionPath)) {
+        throw new Error(`auditor session path already exists for this cycle namespace (refusing resume leak): ${sessionPath}`);
+      }
+    }
     // (audit-fix 2) Snapshot delivery BEFORE spawn: snapshot bytes +
     // target digest + endpoint, atomically (tmp+fsync+rename, 0600)
     // beside the session file; the task binds promptDigest over the
@@ -455,10 +488,10 @@ export function makeAttemptRunnerAuditorSpawner(args: {
       if (!rdSync(dest).equals(bytes)) throw new Error("auditor snapshot delivery verification failed");
       return dest;
     };
-    const snapshotPath = deliver(`auditor-${a.assignmentId}-a${a.attempt}.snapshot`, a.snapshotBytes);
+    const snapshotPath = deliver(`${stem}.snapshot`, a.snapshotBytes);
     const digestHex = a.targetDigest.replace(/^sha256:/, "");
     if (!/^[0-9a-f]{64}$/.test(digestHex)) throw new Error("auditor targetDigest malformed");
-    const metaPath = deliver(`auditor-${a.assignmentId}-a${a.attempt}.meta.json`, Buffer.from(JSON.stringify({
+    const metaPath = deliver(`${stem}.meta.json`, Buffer.from(JSON.stringify({
       assignmentId: a.assignmentId, endpoint: a.endpoint, model: a.model,
       targetDigest: a.targetDigest, snapshotPath,
     }), "utf8"));
@@ -891,7 +924,7 @@ export async function driveGraphConvergence(args: DriveConvergenceArgs): Promise
     // boundary below; only a `prepared` result may authorize spawning.
     // With asserted completions, preparation is skipped and the
     // synchronous asserted-input cycle runs as before.
-    const deps: ConvergenceCycleDeps = {
+    const makeDeps = (cov: typeof coverage, listing: typeof providerListing, lp: typeof ledgerPrefix): ConvergenceCycleDeps => ({
       log: args.log as never,
       episodeRoot: args.episodeRoot,
       episodeId: args.episodeId,
@@ -900,13 +933,14 @@ export async function driveGraphConvergence(args: DriveConvergenceArgs): Promise
         budgetPolicy: enablement.budgetPolicy,
         dispatchFacts: [],
         cycleLevelUsdMicro: 0,
-        coverage,
-        ledgerPrefix,
-        providerListing,
+        coverage: cov,
+        ledgerPrefix: lp,
+        providerListing: listing,
       },
       bootSample: () => realBootSample(),
       now,
-    };
+    });
+    const deps: ConvergenceCycleDeps = makeDeps(coverage, providerListing, ledgerPrefix);
     // (audit-fix 5) Fresh durable queue view per cycle. An injected
     // reader wins; otherwise the standard episode queue log beside
     // the caller's findings log is replayed. Missing file = proven
@@ -956,6 +990,7 @@ export async function driveGraphConvergence(args: DriveConvergenceArgs): Promise
         } else {
           const asyncSpawner = makeAttemptRunnerAuditorSpawner({
             runner: args.runner, episodeId: args.episodeId, sessionsDir: args.sessionsDir,
+            namespace: `${prepared.manifest.id}-c${nextCycle}`,
             ...(args.worktreePath !== undefined ? { worktreePath: args.worktreePath } : {}),
           });
           const collectedSpawner = await precollectAuditorSubmissions({
@@ -964,8 +999,20 @@ export async function driveGraphConvergence(args: DriveConvergenceArgs): Promise
             snapshotBytes: prepared.snapshotBytes,
             targetDigest: prepared.targetDigest,
           });
+          // Review R1: spend/coverage evidence goes stale across auditor
+          // collection (the runner emits dispatch intents meanwhile).
+          // Re-derive ledger + coverage from the CURRENT durable prefix
+          // and complete against the refreshed evidence — new intents
+          // without coverage proof then read unknown at completion.
+          const refreshedPrefix = recordsOf(args.log);
+          const refreshedSince = (sessionId: string): number => {
+            const intent = refreshedPrefix.find((r) => r.kind === "dispatch-intent" && r.sessionId === sessionId);
+            return intent !== undefined && typeof intent.ts === "number" ? (intent.ts as number) : 0;
+          };
+          const refreshed = deriveCoverageAndListing(args.log, transport, refreshedSince, now());
+          const refreshedLedger = ledgerPrefixFromLog(args.log);
           const completionDeps: ConvergenceCycleDeps = {
-            ...deps,
+            ...makeDeps(refreshed.coverage, refreshed.providerListing, refreshedLedger),
             auditorDispatch: { spawner: collectedSpawner } as unknown as ConvergenceCycleDeps["auditorDispatch"],
           };
           cc = completePreparedConvergenceCycle(completionDeps, request);

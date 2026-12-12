@@ -400,7 +400,17 @@ function runConvergenceCycleInternal(
   const admissionFacts = derivedAdmissionFacts.length > 0 ? derivedAdmissionFacts : admitClosed.dispatchFacts;
   admissionExposure = admissionExposureUsable ? exposureLedger(admissionFacts, admitClosed.cycleLevelUsdMicro) : null;
   if (admissionExposure === null) admissionExposureUsable = false;
-  const currentCycleCapUsdMicro = admissionExposure?.cycleProjectionUsdMicro ?? 0;
+  // Review R7: when no ledger-derived facts represent prior cycles (the
+  // asserted-inputs door, or history without dispatch emission), the
+  // projection alone would charge zero for real historical spend. Charge
+  // the closed records' observed totals as the floor in that case only —
+  // when ledger facts ARE derived, the projection is authoritative and
+  // closed totals must not double-count against it.
+  const closedSpendFloorUsdMicro = priorSpends.reduce((a, b) => a + b, 0);
+  const ledgerDerived = derivedAdmissionFacts.length > 0;
+  const currentCycleCapUsdMicro = ledgerDerived
+    ? (admissionExposure?.cycleProjectionUsdMicro ?? 0)
+    : Math.max(admissionExposure?.cycleProjectionUsdMicro ?? 0, closedSpendFloorUsdMicro);
   const admissionUnknownSpend =
     reqIn.admitted === false ||
     !admissionExposureUsable ||
@@ -612,6 +622,20 @@ function runConvergenceCycleInternal(
     ? manifestRec.targetDigest.replace(/^sha256:/, "")
     : null;
   const queueEntriesForPending = reqIn.queueFullEntries ?? reqIn.queueEntries ?? [];
+  // Review R5: current-cycle elapsed posture, computed BEFORE cleanliness
+  // so an unproven current span (missing/unproven boot, mono regression,
+  // unreadable span) blocks cleanliness and the verdict — not merely the
+  // seam label after the fact.
+  const admitRecForElapsedEarly = (log.replay().records.find((r) => r.kind === "cycle" && (r as unknown as Record<string, unknown>).phase === "admit" && (r as unknown as Record<string, unknown>).cycle === reqIn.cycle) ?? null) as unknown as Record<string, unknown> | null;
+  const closeSampleEarly = depsIn.bootSample();
+  const admitBootIdEarly = typeof admitRecForElapsedEarly?.bootId === "string" ? admitRecForElapsedEarly.bootId : null;
+  const admitMonoEarly = typeof admitRecForElapsedEarly?.monoMsAtAdmit === "number" ? admitRecForElapsedEarly.monoMsAtAdmit : null;
+  const currentCycleElapsedUnknown =
+    admitRecForElapsedEarly === null ||
+    typeof admitRecForElapsedEarly.ts !== "number" ||
+    admitBootIdEarly === null || admitBootIdEarly === "" || admitBootIdEarly === UNPROVEN_BOOT_ID ||
+    closeSampleEarly.bootId === "" || closeSampleEarly.bootId === UNPROVEN_BOOT_ID ||
+    (admitMonoEarly !== null && admitBootIdEarly === closeSampleEarly.bootId && closeSampleEarly.monoMs < admitMonoEarly);
   const reloadFacts = admitClosed.ledgerPrefix !== undefined && admitClosed.providerListing !== undefined;
   const cleanliness = evaluateRoundCleanliness({
     manifest: manifestRec,
@@ -635,7 +659,10 @@ function runConvergenceCycleInternal(
       : (_f: AuditFinding, r: ReproRun) => typeof r.executedArtifactDigest === "string" && r.executedArtifactDigest === manifestTargetHex,
     seam: {
       unknownSpend: coverageUnknownEarly,
-      unknownElapsed: elapsedDeriv.unknownElapsed,
+      // Review R5: re-derive elapsed INCLUDING this cycle's span once the
+      // closed sample exists (computed below at seam build); the
+      // pre-admission derivation excludes this cycle by construction.
+      unknownElapsed: elapsedDeriv.unknownElapsed || currentCycleElapsedUnknown,
       quarantineStanding: exposure.perDispatch.some((d) => d.arm === "quarantined"),
       remoteTerminalUnproven: coverageUnknownEarly,
       // (audit-fix 5) Unproven queue view reads OPEN, never empty.
