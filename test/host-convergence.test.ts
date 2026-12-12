@@ -29,13 +29,13 @@ const POLICY: ConvergencePolicy = {
   contractTextPaths: ["docs/11.md"], opinionBlockers: "owner-only",
 };
 
-async function setup(t: { after?: (fn: () => void | Promise<void>) => void }) {
+async function setup(t: { after?: (fn: () => void | Promise<void>) => void }, graphOver: Record<string, unknown> = {}) {
   const root = await mkdtemp(join(tmpdir(), "tre-hostcc-"));
   t.after?.(() => rm(root, { recursive: true, force: true }));
   const graph: EpisodeGraph = {
     schema: "tre-graph/1", episodeId: "ep-hostcc", goal: "convergence conformance",
     tasks: [{ id: "t1", persona: "worker", promptRef: "prompts/t1.md", dependsOn: [], acceptance: { criteria: [], requiredChecks: [], artifacts: [] } }],
-    policy: { baseCommit: "abc123", gate: { cmd: "true" } },
+    policy: { baseCommit: "abc123", gate: { cmd: "true" }, ...(graphOver.policy as object | undefined) },
   } as EpisodeGraph;
   await createEpisodeLayout(root, graph.episodeId, graph);
   const epDir = episodeDir(root, graph.episodeId);
@@ -152,4 +152,31 @@ test("hostcc-owner: human-review finding + admitted => needs-owner; denied => bu
     const l = await runOnce(t, s, 1, { admitted, seedOwnerFinding: true });
     assert.match(l, new RegExp(`convergence-cycle:${want}`), `admitted=${admitted}: ${l}`);
   }
+});
+
+test("hostcc-enable: graph-declared cycleBudget+convergence enables the cycle with NO caller opt-in; absent blocks = no cycle", async (t) => {
+  const s = await setup(t, { policy: {
+    cycleBudget: { maxCycles: 5, maxConfirmingCycles: 3, maxWallclockS: 14400, maxUsd: 20, maxUsdScope: "audit+implement-only" },
+    convergence: POLICY,
+  } });
+  const graphEnabled = s.graph as never;
+  // seed the workspace files the cycle opens (episode dir is the workspace root)
+  const { execFileSync } = await import("node:child_process");
+  execFileSync("true");
+  const logs: string[] = [];
+  const res = await runHostEpisode({
+    episodesRoot: s.root, graph: graphEnabled, taskId: "t1", grantedBy: "test",
+    workerCommand: s.worker, maxIterations: 1, log: (l) => logs.push(l),
+  });
+  void res;
+  const cc = logs.find((l) => l.startsWith("convergence-cycle:"));
+  assert.ok(cc !== undefined, "graph enablement runs one cycle: " + logs.join(" | "));
+  // absent blocks on a fresh episode => no convergence-cycle line
+  const s2 = await setup(t);
+  const logs2: string[] = [];
+  await runHostEpisode({
+    episodesRoot: s2.root, graph: s2.graph, taskId: "t1", grantedBy: "test",
+    workerCommand: s2.worker, maxIterations: 1, log: (l) => logs2.push(l),
+  });
+  assert.equal(logs2.some((l) => l.startsWith("convergence-cycle:")), false, "absent blocks = pre-G3 behavior");
 });

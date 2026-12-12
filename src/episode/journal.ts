@@ -227,6 +227,30 @@ export interface EpisodeAuthority {
   models?: string[];
   diagnostics?: { maxToolCalls: number; maxUsd: number };
 }
+/** §14.13.1 desired cycle budget (graph input; durable authority is
+ *  the policy-revision store — this block only bootstraps it).
+ *  `maxUsd` is decimal USD in the graph (converted to micro-USD at
+ *  composition); scope MUST state "audit+implement-only" (O-G4-3). */
+export interface CycleBudgetInput {
+  maxCycles: number;
+  maxConfirmingCycles: number;
+  maxWallclockS: number;
+  maxUsd: number;
+  maxUsdScope: "audit+implement-only";
+}
+
+/** §14.12.1 desired convergence policy (graph input; durable
+ *  authority is the policy-revision store). Money-free; families is
+ *  the declared family table (never inferred from model strings). */
+export interface ConvergenceInput {
+  cleanRoundsRequired: number;
+  cleanRoundsRequiredProseContract: number;
+  minDistinctAuditorFamilies: number;
+  families: Record<string, string>;
+  contractTextPaths: string[];
+  opinionBlockers: "owner-only";
+}
+
 export interface EpisodePolicy {
   baseCommit?: string;
   gate?: { cmd: string; timeoutS?: number };
@@ -235,6 +259,8 @@ export interface EpisodePolicy {
   recoveryBudget?: RecoveryBudget;
   authority?: EpisodeAuthority;
   integration?: { autoMergeTested?: boolean; promoteToMain?: "auto" | "ask" };
+  cycleBudget?: CycleBudgetInput;
+  convergence?: ConvergenceInput;
 }
 
 export interface EpisodeGraph {
@@ -284,6 +310,8 @@ const GRAPH_JSON_SCHEMA: Shape = obj({
     authority: obj({ paths: strings, notPaths: strings, allowInstalls: bool, allowNetwork: bool, allowExternalEffects: bool, models: strings,
       diagnostics: obj({ maxToolCalls: count, maxUsd: num }, ["maxToolCalls", "maxUsd"]) }, ["paths", "notPaths"]),
     integration: obj({ autoMergeTested: bool, promoteToMain: choice("auto", "ask") }),
+    cycleBudget: obj({ maxCycles: revision, maxConfirmingCycles: revision, maxWallclockS: num, maxUsd: num, maxUsdScope: choice("audit+implement-only") }, ["maxCycles", "maxConfirmingCycles", "maxWallclockS", "maxUsd", "maxUsdScope"]),
+    convergence: obj({ cleanRoundsRequired: revision, cleanRoundsRequiredProseContract: revision, minDistinctAuditorFamilies: revision, families: { type: "object", values: id }, contractTextPaths: strings, opinionBlockers: choice("owner-only") }, ["cleanRoundsRequired", "cleanRoundsRequiredProseContract", "minDistinctAuditorFamilies", "families", "contractTextPaths", "opinionBlockers"]),
   }),
 }, ["schema", "episodeId", "goal", "tasks"]);
 

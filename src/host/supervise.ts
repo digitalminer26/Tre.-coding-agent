@@ -68,6 +68,7 @@ import { S5Log } from "../findings/s5log.js";
 import { runConvergenceCycle, type ConvergenceCycleDeps, type ConvergenceCycleRequest } from "./convergence-cycle.js";
 import { makeNamespaceLockDoor } from "../findings/namespace-lock.js";
 import { makePlatformAclProbe } from "../findings/acl-probe.js";
+import { convergenceFromGraph } from "./convergence-enable.js";
 import { verifyAttestation } from "../findings/provisioning.js";
 import { makeCallEmissionDoor } from "../findings/call-emission.js";
 import { settleIssuedGate } from "../findings/ledger-facts.js";
@@ -3893,12 +3894,37 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
     // G3-6 skeleton (opt-in): one convergence cycle under the lease,
     // after fix work. A refusal/failure is DISCLOSED on the host log
     // and never rewrites the loop result (the cycle is additive).
-    if (opts.convergenceCycle !== undefined) {
+    // Step 5 enablement: explicit caller config wins; otherwise the
+    // graph's declared blocks (policy.cycleBudget + policy.convergence)
+    // enable ONE convergence cycle with real doors. Absent blocks =
+    // pre-G3 behavior (no cycle appended).
+    const graphEnablement = opts.convergenceCycle === undefined ? convergenceFromGraph(graph) : null;
+    const convergenceOpt = opts.convergenceCycle ?? (graphEnablement !== null ? {
+      deps: {
+        manifestOpen: {},
+        admitClosed: {
+          budgetPolicy: graphEnablement.budgetPolicy,
+          dispatchFacts: [],
+          cycleLevelUsdMicro: 0,
+        },
+        bootSample: () => ({ bootId: "supervisor-boot", monoMs: performance.now() }),
+      },
+      request: {
+        cycle: 1, taskId: opts.taskId, baseCommit: graph.policy?.baseCommit ?? "",
+        targetPath: "", desiredPolicy: graphEnablement.desiredConvergence,
+        authority: opts.grantedBy, assignments: [],
+        implementerModel: task.model ?? "unknown", implementerFamily: null,
+        auditorSubmissions: [], completions: [],
+        partitionPrefix: [], computedOverRecordId: "", admitted: true,
+      },
+      cycle: 1,
+    } : undefined);
+    if (convergenceOpt !== undefined) {
       try {
         const findingsLog = new S5Log<never>({ path: opts.normsLogPath ?? join(epPath, "findings.jsonl") });
         const cc = runConvergenceCycle(
           {
-            ...opts.convergenceCycle.deps,
+            ...convergenceOpt.deps,
             manifestOpen: {
               // Real platform doors by default; caller overrides win.
               // Attestation: verified from the provisioned manifest
@@ -3910,11 +3936,12 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
                 const v = verifyAttestation(epPath, typeof process.geteuid === "function" ? process.geteuid() : -1);
                 return v.ok ? v.attestedDedicatedEuid : null;
               })(),
-              ...opts.convergenceCycle.deps.manifestOpen,
+              ...convergenceOpt.deps.manifestOpen,
             },
+            bootSample: (convergenceOpt.deps as { bootSample?: ConvergenceCycleDeps["bootSample"] }).bootSample ?? (() => ({ bootId: "supervisor-boot", monoMs: performance.now() })),
             log: findingsLog as never, episodeRoot: epPath, episodeId: graph.episodeId,
           },
-          { ...opts.convergenceCycle.request, cycle: opts.convergenceCycle.cycle },
+          { ...convergenceOpt.request, cycle: convergenceOpt.cycle },
         );
         log(`convergence-cycle:${cc.status === "refused" ? `refused:${cc.reason}` : cc.status}`);
       } catch (e) {
