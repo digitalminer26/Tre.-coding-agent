@@ -180,3 +180,12 @@ test("hostcc-enable: graph-declared cycleBudget+convergence enables the cycle wi
   });
   assert.equal(logs2.some((l) => l.startsWith("convergence-cycle:")), false, "absent blocks = pre-G3 behavior");
 });
+
+test("hostcc-enable-audit: hostile graph carrier refuses enablement (never throws); partial blocks never enable", async () => {
+  const { convergenceFromGraph } = await import("../src/host/convergence-enable.js");
+  const hostile: Record<string, unknown> = {};
+  Object.defineProperty(hostile, "policy", { enumerable: true, get: () => { throw new Error("graph boom"); } });
+  assert.equal(convergenceFromGraph(hostile), null);
+  assert.equal(convergenceFromGraph({ policy: { cycleBudget: { maxCycles: 5, maxConfirmingCycles: 3, maxWallclockS: 14400, maxUsd: 20, maxUsdScope: "audit+implement-only" } } }), null, "only one block declared => disabled");
+  assert.equal(convergenceFromGraph(null), null);
+});

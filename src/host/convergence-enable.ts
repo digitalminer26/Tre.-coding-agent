@@ -67,7 +67,19 @@ export interface ConvergenceEnablement {
  *  partially enables. */
 export function convergenceFromGraph(graphIn: unknown): ConvergenceEnablement | null {
   if (graphIn === null || typeof graphIn !== "object") return null;
-  const graph = graphIn as GraphPolicyView;
+  // Hostile-carrier discipline: snapshot the graph carrier ONCE
+  // (own-data; a throwing getter refuses enablement, never throws
+  // into host composition).
+  const graphSnap = ((): Record<string, unknown> | null => {
+    try {
+      const o = graphIn as Record<string, unknown>;
+      const d = Object.getOwnPropertyDescriptor(o, "policy");
+      if (d === undefined || !("value" in d)) return null;
+      return { policy: d.value };
+    } catch { return null; }
+  })();
+  if (graphSnap === null) return null;
+  const graph = graphSnap as unknown as GraphPolicyView;
   const policy = (graph as unknown as Record<string, unknown>).policy as Record<string, unknown> | undefined;
   if (policy === undefined || policy === null || typeof policy !== "object") return null;
   const cb = policy.cycleBudget as Record<string, unknown> | undefined;
