@@ -6044,3 +6044,70 @@ or test change; gate unchanged (1235 / 0 / 14).
 the WS10-era history) live in `HANDOFF-archive.md` — closed history, appended
 nothing since the 2026-10-23 split. This file keeps the current-status block;
 older entries move there at split time.
+
+## 2026-12-12 — Orchestrator production wiring hardened; audit x6 + sol review + live smoke (HEAD 7e401fa)
+
+Supersedes the deferred-provisioning NEXT line in part: production-wiring defects
+found by a six-lens self-audit were fixed, then independently reviewed by
+gpt-6.1-sol (CHANGES REQUESTED, 7 majors — all fixed in `7e401fa`), then proven
+end-to-end live. Full gate at HEAD: **4560 pass / 0 fail / 14 skipped** (4574
+tests; `npm test` incl. quality-check 132-file scan, contract v38, NDR
+register). Pushed (`34d8c1c..7e401fa`).
+
+Fixes landed (`578933a` + review fixes `7e401fa`):
+- Standing-admit reuse: a prepared/restarted cycle completes under its
+  existing admission instead of recomputing against its own open interval
+  (self-denial). Standing denials still refuse without minting a second admit.
+- Admission derives current spend evidence from the durable ledger BEFORE
+  minting; unknown arms, unusable derivation, and incomplete coverage deny.
+  Every dispatch intent needs a covered coverage entry (empty coverage
+  alongside dispatched work is unknown, never vacuous-complete). The cap
+  checks against the current cycle-cap projection; historical closed spend is
+  a floor only when no ledger facts represent it (no double-count).
+- Spend/coverage evidence is REFRESHED after auditor collection, before
+  completion (runner-emitted intents during collection are no longer invisible).
+- Zero-call coverage requires explicit completeness evidence
+  (`ProviderListingEvidence.complete`); a bare/empty listing proves nothing.
+- Auditor spawns bind `run --session <task.session> --model <assigned>` in the
+  default spawner and both host custom spawners; the CLI refuses unless
+  `--model` matches the meta model AND the resolved model's `baseUrl` equals
+  the assignment endpoint (R4 endpoint provenance).
+- Auditor session/snapshot/meta paths are namespaced per manifest+cycle;
+  a pre-existing transcript at the path refuses pre-spawn (no resume leak).
+- Unproven timeout stop throws `AuditorTerminationUnprovenError` — fatal to
+  collection, never downgraded to an incomplete attempt that permits a retry
+  alongside a possibly-live worker.
+- Owner queue: missing/unestablished logs refuse (unproven, never empty);
+  the S5 durability marker must pre-exist (checked BEFORE replay, since
+  replay itself establishes it); durable `drained`/`voided` flags refused
+  (fold views are derived from receipts/dispositions, never stored).
+- Boot identity: admits persist `bootId`; `UNPROVEN_BOOT_ID` is the shared
+  sentinel — `deriveElapsed`, the seam, and the verdict builder all treat it
+  as unresolved (equal sentinels never derive a same-boot tail). Current-cycle
+  elapsed posture is computed BEFORE cleanliness so it blocks the verdict.
+- Proportional compaction reserve (separate increment `6ee4d62`): default
+  8% of the context window floored at 16384 (trigger ~92%); TUI display
+  shares `defaultCompactionReserve()` so shown == compared.
+
+Verification: six self-audit lenses `.tre/audits/orch6/a1..a6-*.mjs` (57
+checks; A1 found the empty-coverage hole, A3 the replay-establishes-marker
+hole — both fixed), A7 pins for the sol fixes (9/9), and a **live smoke**
+(real AttemptRunner → real CLI subprocess → real
+`meta/muse-ember-1.1:free`): two cycles, receipts + boundaries landed,
+cycle-1 attempt-1 honestly incomplete → retry. Smoke harness:
+`.tre/audits/orch6/live-smoke.mjs` (gitignored audits dir).
+
+**RECOMMENDATION (next verification step — do not run another broad audit):**
+diminishing returns on re-auditing the same seams. Instead:
+  1. Add the four missing executable pins: R1 refresh-at-completion (intents
+     emitted during collection), R4 endpoint-mismatch refusal, R5
+     clean-cycle-with-unproven-boot verdict block, R7 historical-spend floor.
+  2. One narrow read-only sol review of the fix commit `7e401fa` only.
+  3. Optional: one live smoke with a `gpt-6.1-*` (Responses API) assignment —
+     R4 endpoint binding has never run live (smoke used OpenRouter completions).
+If (1)+(2) come back clean, stop: that is genuine diminishing-returns territory.
+
+Host provisioning REMAINS owner-deferred (see top entry); Step-9 runtime
+isolation remains guardrail-zone (human commits). The compaction-auto-fire
+diagnosis that preceded this work (flat 16384 reserve = 98.3% trigger on 1M
+windows) is closed by the proportional default above.
