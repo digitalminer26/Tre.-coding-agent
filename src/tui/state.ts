@@ -8,7 +8,7 @@
  * approval) — the keybinding table itself lives in app.tsx.
  */
 import { QUIET_ON_SUCCESS_TOOLS, guardEvidenceNote, guardRetryNote, lengthEndNote, loopStopNote, type AgentEvent, type AgentMessage, type ModelConfig, type ProgressKind, type SubtaskInfo, type Usage, type WorkerStatus } from "../types.js";
-import { DEFAULT_COMPACTION_RESERVE, SUMMARY_MARKER, estimateMessageTokens } from "../context/compact.js";
+import { SUMMARY_MARKER, defaultCompactionReserve, estimateMessageTokens } from "../context/compact.js";
 import { renderEditDiff } from "./diff.js";
 import { itemLines } from "./lines.js";
 import { OPENROUTER_PROVIDER } from "./model-prices.js";
@@ -34,7 +34,7 @@ export interface ModelOption {
   contextWindow: number;
   maxTokens: number;
   /** The model's compaction reserve (the trigger's headroom). OPTIONAL:
-   *  `undefined` (unset) → the TUI falls back to DEFAULT_COMPACTION_RESERVE;
+   *  `undefined` (unset) → the TUI falls back to defaultCompactionReserve(window);
    *  a legitimate `0` is preserved (compact as early as possible). */
   compactionReserve?: number;
 }
@@ -289,9 +289,9 @@ export interface TuiState {
   maxTokens: number;
   /** The model's compaction reserve (the trigger's headroom) — static, from
    *  ModelConfig. OPTIONAL: `undefined` means "unset" (the display falls back
-   *  to DEFAULT_COMPACTION_RESERVE), while `0` is a LEGITIMATE value ("compact
-   *  as early as possible") that must be preserved, not conflated with unset.
-   *  This mirrors compact.ts's `model.compactionReserve ?? DEFAULT`. */
+   *  to defaultCompactionReserve(contextWindow)), while `0` is a LEGITIMATE
+   *  value ("compact as early as possible") that must be preserved, not
+   *  conflated with unset. This mirrors compact.ts's compactionReserve(). */
   compactionReserve?: number;
   /**
    * Estimated tokens of the system prompt (chars/4) — static for the session
@@ -442,8 +442,9 @@ export function makeInitialState(
    *  context field splits on it. 0/0 = unknown → `sys` renders bare. */
   systemPromptSections: { ctx: number; skills: number } = { ctx: 0, skills: 0 },
   /** The model's compaction reserve (the trigger's headroom). OPTIONAL: pass
-   *  `undefined` for "unset" (the display falls back to DEFAULT_COMPACTION_RESERVE);
-   *  a legitimate `0` is preserved, not conflated with unset. */
+   *  `undefined` for "unset" (the display falls back to
+   *  defaultCompactionReserve(window)); a legitimate `0` is preserved, not
+   *  conflated with unset. */
   compactionReserve?: number,
 ): TuiState {
   return {
@@ -2275,10 +2276,11 @@ export function contextBreakdown(state: TuiState): ContextBreakdown {
   const summary = state.summaryTokens;
   const messages = Math.max(0, total - system - summary);
   // The trigger's reserve — EXACTLY compact.ts's compactionReserve(model):
-  // `compactionReserve ?? DEFAULT_COMPACTION_RESERVE`. `undefined` (unset) →
-  // the default; a legitimate `0` is preserved (NOT conflated with unset), so
-  // the displayed threshold is the number the loop actually compares against.
-  const reserve = state.compactionReserve ?? DEFAULT_COMPACTION_RESERVE;
+  // `compactionReserve ?? defaultCompactionReserve(contextWindow)`.
+  // `undefined` (unset) → the proportional default; a legitimate `0` is
+  // preserved (NOT conflated with unset), so the displayed threshold is the
+  // number the loop actually compares against.
+  const reserve = state.compactionReserve ?? defaultCompactionReserve(state.contextWindow);
   const threshold = compactThreshold(state.contextWindow, reserve);
   return { system, summary, messages, total, threshold, headroom: threshold - total };
 }

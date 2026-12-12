@@ -781,8 +781,8 @@ export interface ModelConfig {
    * server (and the keep plan's post-compaction fit), while `compactionReserve`
    * is only the leading "start compacting now" threshold. A smaller reserve
    * delays compaction (fewer compactions per session) WITHOUT shrinking what
-   * the model can emit. Optional — defaults to `DEFAULT_COMPACTION_RESERVE`
-   * (see compact.ts) when unset.
+   * the model can emit. Optional — defaults to 8% of the context window
+   * (floored at `DEFAULT_COMPACTION_RESERVE`; see compact.ts) when unset.
    */
   compactionReserve?: number;
   temperature?: number;

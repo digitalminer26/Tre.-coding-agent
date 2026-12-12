@@ -148,8 +148,9 @@ test("readActiveModelLenient: bad json / missing file → null; empty models →
 // Audit finding E: compactionReserve normalization. A finite, non-negative
 // number is preserved (0 is VALID — "compact as early as possible"); a
 // negative, non-finite, or non-numeric value is a config error and is DROPPED
-// (left unset) so the trigger falls back to DEFAULT_COMPACTION_RESERVE instead
-// of firing at a nonsense threshold. Tested through the REAL normalization
+// (left unset) so the trigger falls back to the proportional default (8% of
+// the window, floored at DEFAULT_COMPACTION_RESERVE) instead of firing at a
+// nonsense threshold. Tested through the REAL normalization
 // path (loadModelsFile → resolveModel → normalizeModel), which is what feeds
 // the compaction trigger (readActiveModelLenient is the raw setup-guide path).
 test("compactionReserve: finite non-negative preserved; negative/non-numeric dropped", (t) => {
@@ -169,7 +170,8 @@ test("compactionReserve: finite non-negative preserved; negative/non-numeric dro
   assert.equal(mk(0).compactionReserve, 0);
   assert.equal(mk(8192).compactionReserve, 8192);
   assert.equal(mk(16384.5).compactionReserve, 16384.5); // float is a valid token count
-  // config errors are dropped (left unset → the trigger defaults to 16384).
+  // config errors are dropped (left unset → the trigger uses the
+  // proportional default; 8% of this 131072 window is under the 16384 floor).
   assert.equal(mk(-1).compactionReserve, undefined);
   assert.equal(mk("16384").compactionReserve, undefined); // string is not a number
   assert.equal(mk(undefined).compactionReserve, undefined); // absent

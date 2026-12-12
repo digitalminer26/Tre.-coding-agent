@@ -81,23 +81,35 @@ export function summarizerMaxTokens(model: ModelConfig): number {
   return Math.min(SUMMARIZER_MAX_TOKENS, model.maxTokens);
 }
 
-/** The compaction trigger's reserved headroom (tokens) — the default reserve
- *  when a model's `compactionReserve` is unset. This is the "start compacting
- *  now" threshold, NOT the model's output cap: it is deliberately smaller
- *  than a full `maxTokens` so compaction fires later (fewer compactions per
- *  session) while the model's `maxTokens` (the `max_tokens` sent to the
- *  server and the keep plan's post-compaction fit) is left untouched. 16384
- *  halves the old `maxTokens`-sized reserve on the 131k window (trigger
- *  ~97k → ~113k tokens) without touching output capacity. */
+/** The compaction trigger's reserved headroom floor (tokens) — the minimum
+ *  reserve when a model's `compactionReserve` is unset. This is the "start
+ *  compacting now" threshold, NOT the model's output cap: it is deliberately
+ *  smaller than a full `maxTokens` so compaction fires later (fewer
+ *  compactions per session) while the model's `maxTokens` (the `max_tokens`
+ *  sent to the server and the keep plan's post-compaction fit) is left
+ *  untouched. 16384 halves the old `maxTokens`-sized reserve on the 131k
+ *  window (trigger ~97k → ~113k tokens) without touching output capacity. */
 export const DEFAULT_COMPACTION_RESERVE = 16384;
 
+/** Proportional default reserve: 8% of the context window (trigger at ~92%
+ *  of the window, before the 1024 slack), floored at
+ *  DEFAULT_COMPACTION_RESERVE so small-window models keep at least the
+ *  historical headroom. A flat token reserve does not scale: 16384 is 12.5%
+ *  of a 131k window but only 1.6% of a 1M window, deferring the trigger to
+ *  98.3% — one tool result from overflowing — while 8% fires at ~92% on
+ *  every window size. Windows at or below 204800 keep the flat floor
+ *  (8% ≤ 16384 inside that range). */
+export function defaultCompactionReserve(contextWindow: number): number {
+  return Math.max(DEFAULT_COMPACTION_RESERVE, Math.ceil(contextWindow * 0.08));
+}
+
 /** The compaction reserve for a model: its `compactionReserve` when set,
- *  else DEFAULT_COMPACTION_RESERVE. Single source of truth for the trigger's
- *  reserve — used by shouldCompact (the loop's auto-compact decision) and by
- *  the TUI's compactThreshold (the displayed trigger), so the number the user
- *  sees is the number the loop actually compares against. */
+ *  else defaultCompactionReserve(contextWindow). Single source of truth for
+ *  the trigger's reserve — used by shouldCompact (the loop's auto-compact
+ *  decision) and by the TUI's compactThreshold (the displayed trigger), so
+ *  the number the user sees is the number the loop actually compares against. */
 export function compactionReserve(model: ModelConfig): number {
-  return model.compactionReserve ?? DEFAULT_COMPACTION_RESERVE;
+  return model.compactionReserve ?? defaultCompactionReserve(model.contextWindow);
 }
 
 /** The user message that carries a compaction summary into the context. */

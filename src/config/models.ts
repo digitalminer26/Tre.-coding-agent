@@ -90,7 +90,8 @@ function normalizeModel(m: unknown, i: number): ModelConfig {
   }
   // compactionReserve: a finite, non-negative token count. A negative or
   // non-finite value is a config error — drop it (leave unset) so the trigger
-  // falls back to DEFAULT_COMPACTION_RESERVE rather than firing at a nonsense
+  // falls back to the proportional default (8% of the window, floored at
+  // DEFAULT_COMPACTION_RESERVE) rather than firing at a nonsense
   // (earlier-than-zero) threshold. `0` is VALID (compact as early as possible).
   if (
     typeof o.compactionReserve === "number" &&

@@ -43,6 +43,7 @@ import {
   makeSummaryMessage,
   compactionReserve,
   DEFAULT_COMPACTION_RESERVE,
+  defaultCompactionReserve,
   planCompaction,
   ruleBasedShrink,
   renderTranscript,
@@ -185,7 +186,7 @@ test("shouldCompact: no usage → false; under reserve → false; over → true"
   assert.equal(shouldCompact(usageOf(1500), 2000, 100), true); // 1500+100+1024 > 2000
 });
 
-test("compactionReserve: model's compactionReserve when set, else the default", () => {
+test("compactionReserve: model's compactionReserve when set, else the proportional default", () => {
   assert.equal(DEFAULT_COMPACTION_RESERVE, 16384);
   const base = {
     id: "m",
@@ -195,13 +196,30 @@ test("compactionReserve: model's compactionReserve when set, else the default", 
     contextWindow: 131072,
     maxTokens: 32768,
   };
-  // unset → default (the trigger's leading threshold)
+  // unset → default (the trigger's leading threshold): 8% of 131072 = 10486
+  // < the 16384 floor, so small windows keep the flat floor.
   assert.equal(compactionReserve(base), 16384);
   // set → the model's own value (per-model tuning)
   assert.equal(compactionReserve({ ...base, compactionReserve: 8192 }), 8192);
   // the reserve is INDEPENDENT of maxTokens: a big output cap does not
   // (and should not) push the trigger earlier.
   assert.equal(compactionReserve({ ...base, maxTokens: 65536 }), 16384);
+  // large windows: the reserve scales at 8% of the window (trigger ~92%),
+  // instead of the flat 16384 deferring it to ~98% on a 1M window.
+  assert.equal(compactionReserve({ ...base, contextWindow: 1048576 }), Math.ceil(1048576 * 0.08)); // 83887
+  assert.equal(compactionReserve({ ...base, contextWindow: 200000 }), 16384); // 8% = 16000 < floor
+  assert.equal(compactionReserve({ ...base, contextWindow: 300000 }), 24000); // 8% over the floor
+});
+
+test("defaultCompactionReserve: 8% of the window, floored at DEFAULT_COMPACTION_RESERVE", () => {
+  assert.equal(defaultCompactionReserve(0), 16384);
+  assert.equal(defaultCompactionReserve(131072), 16384); // 8% = 10486 → floor
+  assert.equal(defaultCompactionReserve(204800), 16384); // 8% = 16384 exactly
+  assert.equal(defaultCompactionReserve(204801), 16385); // 8% ceil clears the floor
+  assert.equal(defaultCompactionReserve(1048576), 83887); // ceil(83885.76)
+  // the trigger lands at ~92% of the window (minus the 1024 slack):
+  // 1M window → threshold 1048576 − 83887 − 1024 = 963665 (~91.9%)
+  assert.equal(1048576 - defaultCompactionReserve(1048576) - 1024, 963665);
 });
 
 test("planCompaction: context too short (fewer than 3 units) → undefined", () => {

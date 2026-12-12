@@ -477,7 +477,8 @@ interface Tool {
 
 `{ id, provider, baseUrl, api, contextWindow, maxTokens, compactionReserve?, temperature?, apiKey?, headers?, auth?, compat? }`
 — one entry per model. `maxTokens` is the output cap (the `max_tokens` sent to
-the server); `compactionReserve` (optional, default 16384) is the compaction
+the server); `compactionReserve` (optional, default 8% of `contextWindow`,
+floored at 16384) is the compaction
 trigger's reserved headroom — a SEPARATE knob that sets the leading "start
 compacting now" threshold without touching output capacity. `headers` (per-model,
 optional) is sent verbatim with every request (validated at config load;
