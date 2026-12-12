@@ -6198,3 +6198,26 @@ hit zero in three passes; the seam keeps yielding adjacent issues
 at the same doors. The loop's marginal value is now pins over
 fresh semantics, not new defect classes. Push still pending
 (local main: `6926a7d`..`108da92`).
+
+## 2026-12-12 — Ember 1.1 confirmation review of 108da92: minors only (HEAD 7956197)
+
+Owner directed the fourth pass with the agent's own model
+(`meta/muse-ember-1.1:free`, `.tre/audits/orch6/review5/`; first
+launch stalled mid-turn, relaunched bounded — verdict landed).
+**FINDINGS (minor only)**: both pass-3 majors confirmed fixed, no
+new major. Three minors, addressed in `7956197` (gate 4569/0):
+
+- **cycleLevel double-entry** (latent — production passes 0):
+  delta_0 already embeds mint-time cycleLevel; the floor added it
+  again. Removed; pin `g36-r7-cyclelevel` at the cycle door
+  (mutation-checked). A driver-level version was written first and
+  removed — the driver passes 0, so it could not discriminate.
+- **Asserted fallback**: last-appended total → clamped-delta sum.
+- **Estimate mean over cumulative spends**: pre-existing,
+  fail-safe, documented, left.
+
+Reviewer trajectory over the loop: 7 majors (sol) → 3 (sol
+follow-up) → 3 (astra) → 2 (astra) → minors-only (ember). The
+ember pass is the first with no major; per the standing
+recommendation the loop stops here. Push pending (local main
+`6926a7d`..`7956197`).
