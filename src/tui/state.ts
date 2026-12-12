@@ -2053,7 +2053,7 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   { name: "compact", summary: "manually compact the context now (summarize older messages)" },
   { name: "context", summary: "context breakdown: system/summary/messages + compaction trigger" },
   { name: "display-bottom", summary: "pick the bottom display fields (↑/↓ + space + enter) / /display-bottom f1 f2 … sets" },
-  { name: "episode", summary: "bound episode status (state.json cache; /episode <taskId> for one task)" },
+  { name: "episode", summary: "bound episode: status / <taskId> / launch <graph> <task> / stop" },
   { name: "exit", summary: "end the session (alias of /quit)" },
   { name: "models", summary: "pick the active model (↑/↓ + enter) / /models <id> switches" },
   { name: "mcp", summary: "MCP server status: one line per server (ready/starting/failed/disabled)" },

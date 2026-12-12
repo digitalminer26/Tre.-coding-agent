@@ -384,7 +384,14 @@ test("episode journal files have exactly two module owners: src/episode/ + src/r
     // P16: the host entry (docs/18 §0.1) is the ONE sanctioned external
     // consumer — it reads/writes the episode files through src/episode's
     // exported primitives.
-    .filter((line) => !line.startsWith("src/host/supervise.ts:")); // W1-minor: ':' pins the EXACT file (a src/host/supervise.ts.bak sibling must still trip the alarm)
+    .filter((line) => !line.startsWith("src/host/supervise.ts:")) // W1-minor: ':' pins the EXACT file (a src/host/supervise.ts.bak sibling must still trip the alarm)
+    // Step C/D: the TUI's read-only state.json cache reader (run.tsx)
+    // and its episode-control module (launch/stop) are sanctioned
+    // consumers — the reader never writes journal state; the stop
+    // path writes ONLY the supervisor's own shutdown marker file,
+    // the documented operator stop surface (supervise.ts polls it).
+    .filter((line) => !line.startsWith("src/tui/run.tsx:"))
+    .filter((line) => !line.startsWith("src/tui/episode-control.ts:"));
   assert.deepEqual(offenders, [], `episode journal files must have exactly one module owner (src/episode/) plus the P7 attempt runner (src/runner/) — nothing else writes them`);
 });
 

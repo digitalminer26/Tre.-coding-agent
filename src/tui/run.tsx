@@ -34,6 +34,8 @@ const constantsO_RDONLY = constants.O_RDONLY;
 const constantsO_NONBLOCK = constants.O_NONBLOCK;
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { EpisodeController, episodeLaunchSpec, parseEpisodeControl, type EpisodeControlAction } from "./episode-control.js";
 import { episodeDir } from "../episode/journal.js";
 import { render } from "ink";
 import { App } from "./app.js";
@@ -823,6 +825,24 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
     app.unmount();
   };
 
+  // Step D: quit must reap the episode supervisor BEFORE the process
+  // exits (an orphaned supervisor holds the episode lease and wedges
+  // relaunches). The first quit request starts the reap (marker +
+  // SIGTERM/SIGKILL grace, bounded); unmount/exit waits for it.
+  let episodeReapInFlight = false;
+  const quitWithEpisodeReap = (code: number): void => {
+    if (episodeReapInFlight) return;
+    if (episodeController.snapshot.kind === "idle" || episodeController.snapshot.kind === "exited") {
+      quit(code);
+      return;
+    }
+    episodeReapInFlight = true;
+    if (opts.episodeId !== undefined) {
+      try { episodeController.requestStop(opts.episodesRoot ?? join(homedir(), ".tre", "episodes"), opts.episodeId); } catch { /* reap escalates anyway */ }
+    }
+    void episodeController.reap().then(() => quit(code)).catch(() => quit(code));
+  };
+
   /**
    * /restart — re-exec the same argv as a child that inherits the TTY,
    * BLOCKING until that child exits (spawnSync, no `detached`). The child
@@ -879,7 +899,17 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
       activeTurn: () => activeWork.current()?.promise ?? null,
       drainTimeoutMs: 5000,
       abortTurn: () => (activeWork.current()?.abort ?? controller).abort(),
-      teardown: opts.teardownMcp,
+      // Step D: reap the episode supervisor FIRST (marker + TERM/KILL
+      // grace) — it must never outlive into the replacement TUI holding
+      // the episode lease. Unproven reap aborts the restart (no spawn).
+      teardown: async () => {
+        if (opts.episodeId !== undefined) {
+          try { episodeController.requestStop(opts.episodesRoot ?? join(homedir(), ".tre", "episodes"), opts.episodeId); } catch { /* reap escalates below */ }
+        }
+        const reaped = await episodeController.reap();
+        if (!reaped) throw new Error("episode supervisor did not exit (orphan risk) — restart aborted; quit to retry");
+        if (opts.teardownMcp) await opts.teardownMcp();
+      },
       isMounted: () => mounted,
       spawn: () => {
         // The child (the new tre.) owns the terminal and handles its own
@@ -1014,6 +1044,55 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
    * same applyEvent tap as a run (the ✂ line + context field update).
    * `context` (and the busy flag) update when the call settles.
    */
+  // Step D — episode control (launch/follow/stop). The supervisor
+  // child runs in THIS process group (never detached); its stderr
+  // lines append as info items; quit/restart reap it first.
+  const episodeController = new EpisodeController({
+    onLogLine: (line) => {
+      if (!mounted) return;
+      setStateNow({ ...state, items: [...state.items, { kind: "info", text: `episode⁝ ${line}` }] });
+    },
+    onState: (s) => {
+      if (!mounted) return;
+      const text = s.kind === "running" ? `episode: supervisor launched (pid ${s.pid}) — /episode stop to stop, /episode for status`
+        : s.kind === "stopping" ? "episode: stop requested (shutdown marker written)"
+        : s.kind === "exited" ? `episode: supervisor exited (code ${s.code ?? "?"}, signal ${s.signal ?? "none"})`
+        : "episode: supervisor idle";
+      setStateNow({ ...state, items: [...state.items, { kind: "info", text }] });
+    },
+  });
+  const episodeActivateEntry = (() => {
+    try {
+      return fileURLToPath(new URL("../host/activate.js", import.meta.url));
+    } catch { return ""; }
+  })();
+  const handleEpisodeControl = (action: EpisodeControlAction): void => {
+    if (action.kind === "stop") {
+      if (opts.episodeId === undefined) {
+        setStateNow({ ...state, items: [...state.items, { kind: "info", text: "episode: no episode bound — nothing to stop" }] });
+        return;
+      }
+      const root = opts.episodesRoot ?? join(homedir(), ".tre", "episodes");
+      const ok = episodeController.requestStop(root, opts.episodeId);
+      setStateNow({ ...state, items: [...state.items, { kind: "info", text: ok ? "episode: stop requested (shutdown marker written)" : "episode: no supervisor running to stop" }] });
+      return;
+    }
+    // launch
+    if (opts.episodeId === undefined) {
+      setStateNow({ ...state, items: [...state.items, { kind: "info", text: "episode: no episode bound — pass --episode <id> to bind before launch" }] });
+      return;
+    }
+    if (episodeActivateEntry === "") {
+      setStateNow({ ...state, items: [...state.items, { kind: "info", text: "episode: supervisor entry unresolvable in this install — cannot launch" }] });
+      return;
+    }
+    const spec = episodeLaunchSpec(process.execPath, episodeActivateEntry, action.graphPath, action.taskId, opts.episodesRoot);
+    const res = episodeController.launch(spec);
+    if (!res.ok) {
+      setStateNow({ ...state, items: [...state.items, { kind: "info", text: `episode: launch refused — ${res.reason}` }] });
+    }
+  };
+
   const manualCompact = (s: TuiState): void => {
     if (opts.noCompact) {
       setStateNow({
@@ -1122,7 +1201,7 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
         // swallowed silently).
         const cmd = state.input.trim();
         if (cmd === "/quit" || cmd === "/exit") {
-          quit(0);
+          quitWithEpisodeReap(0);
           return;
         }
         if (cmd === "/restart") {
@@ -1153,7 +1232,7 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
         const trimmed = state.input.trim();
         if ((trimmed === "/quit" || trimmed === "/exit") && state.busy) {
           controller.abort();
-          quit(0);
+          quitWithEpisodeReap(0);
         }
         // /restart while busy: abort the in-flight run (the session log
         // already holds every completed message — a torn tail is dropped
@@ -1196,6 +1275,15 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
           if (slashBusy.line === "/copy") {
             copySelection();
             return;
+          }
+          // Step D: episode launch/stop while busy — child spawn and
+          // marker write do not touch the running turn.
+          {
+            const action = parseEpisodeControl(slashBusy.line);
+            if (action !== null) {
+              handleEpisodeControl(action);
+              return;
+            }
           }
           const prevBottom = state.bottom;
           const slash = handleSlashCommand(slashBusy.state, slashBusy.line, sessionSizeBytes(opts.sessionPath), mcpStatusText(opts.mcpStatus), episodeStatusText(opts.episodesRoot, opts.episodeId));
@@ -1243,7 +1331,7 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
       }
       const prompt = r.prompt;
       if (prompt === "/quit" || prompt === "/exit") {
-        quit(0);
+        quitWithEpisodeReap(0);
         return;
       }
       if (prompt === "/restart") {
@@ -1259,6 +1347,15 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
       if (prompt === "/compact") {
         manualCompact(r.state);
         return;
+      }
+      // Step D: episode launch/stop are driver actions (like /compact),
+      // intercepted before the pure handler's status display.
+      {
+        const action = parseEpisodeControl(prompt);
+        if (action !== null) {
+          handleEpisodeControl(action);
+          return;
+        }
       }
       // Mouse selection: /copy copies the current selection to the system
       // clipboard (driver I/O — clipboard.ts). It is a UI command like
@@ -1329,10 +1426,10 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
         }
         controller.abort();
         lastInt = now;
-      } else quit(130);
+      } else quitWithEpisodeReap(130);
     },
     onApproval: (ok: boolean): void => setStateNow(approvalAnswer(state, ok)),
-    onQuit: (): void => quit(0),
+    onQuit: (): void => quitWithEpisodeReap(0),
     // C38: the model picker — pure state transitions (nav/close); confirm
     // switches via applyModelSwitch AND re-resolves the full ModelConfig +
     // system prompt (the same driver work as a typed `/models <id>` switch).
