@@ -452,7 +452,7 @@ function isEscalationId(v: unknown): v is string {
   return typeof v === 'string' && /^esc-[0-9a-f]{16}$/.test(v);
 }
 
-function escalationIdFor(episodeId: string, taskId: string, blocker: Blocker): string {
+export function escalationIdFor(episodeId: string, taskId: string, blocker: Blocker): string {
   // Cycle-2 F4: length-prefix each field — an unescaped '|' let
   // ('a|b','c') and ('a','b|c') hash to ONE escalationId, merging two
   // distinct questions into one dedup key (and one resolve closing both).
