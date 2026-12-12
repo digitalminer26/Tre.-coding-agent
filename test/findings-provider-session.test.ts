@@ -76,6 +76,63 @@ test("prov-session-audit: hostile page getters refuse incomplete (never throw); 
   assert.match(never.detail, /did not terminate/);
 });
 
+test("fresh-audit F5 (cycle 3): zero-width window refuses — a listing at the dispatch instant proves no calls", () => {
+  // Window [T, T] contains no instant after the intent: a call
+  // issued at T (same millisecond) is outside any listing the
+  // provider could return for it. acquiredAtMs must be STRICTLY
+  // after sinceMs for completeness to mean anything.
+  const zw = fetchCompleteSessionListing(transport([
+    { requestIds: [], declaredTotal: 0, isLastPage: true },
+  ]), "sess-1", { sinceMs: 1000, acquiredAtMs: 1000 });
+  assert.equal(zw.complete, false, "zero-width window must refuse, never prove zero-call");
+  const ok = fetchCompleteSessionListing(transport([
+    { requestIds: [], declaredTotal: 0, isLastPage: true },
+  ]), "sess-1", { sinceMs: 1000, acquiredAtMs: 1001 });
+  assert.equal(ok.complete, true, "positive-width window still completes");
+});
+
+test("fresh-audit F7 (cycle 3): hostile window carrier refuses complete:false (never throws)", () => {
+  // The door promises complete:false on ANY doubt. A window whose
+  // sinceMs getter throws must refuse typed, not propagate.
+  const evilWin: Record<string, unknown> = { acquiredAtMs: 2000 };
+  Object.defineProperty(evilWin, "sinceMs", { enumerable: true, get: () => { throw new Error("window boom"); } });
+  let r: ReturnType<typeof fetchCompleteSessionListing> | undefined;
+  assert.doesNotThrow(() => {
+    r = fetchCompleteSessionListing(transport([{ requestIds: [], declaredTotal: 0, isLastPage: true }]), "sess-1", evilWin as never);
+  });
+  assert.equal(r!.complete, false);
+  // Null / non-object window carriers likewise.
+  for (const badWin of [null, undefined, 42, "x"]) {
+    const rr = fetchCompleteSessionListing(transport([{ requestIds: [], declaredTotal: 0, isLastPage: true }]), "sess-1", badWin as never);
+    assert.equal(rr.complete, false, `window ${JSON.stringify(badWin)} refuses`);
+  }
+});
+
+test("fresh-audit F8 (cycle 3): hostile transport/page carriers refuse complete:false (never throw)", () => {
+  const cases: Array<[string, unknown]> = [
+    ["null transport", null],
+    ["throwing fetchPage getter", new Proxy({}, { get: () => { throw new Error("trap"); } })],
+    ["proxy page", { fetchPage: () => new Proxy({}, { get: () => { throw new Error("trap"); } }) }],
+    ["requestIds throwing length", { fetchPage: () => ({ requestIds: new Proxy([], { get: (t, k) => k === "length" ? (() => { throw new Error("len"); })() : Reflect.get(t, k) }) as never, declaredTotal: 0, isLastPage: true }) }],
+    ["page is array", { fetchPage: () => [] }],
+    ["page is string", { fetchPage: () => "nope" }],
+  ];
+  for (const [name, tr] of cases) {
+    let r: ReturnType<typeof fetchCompleteSessionListing> | undefined;
+    assert.doesNotThrow(() => {
+      r = fetchCompleteSessionListing(tr as never, "sess-1", W);
+    }, `${name} must not throw`);
+    assert.equal(r!.complete, false, `${name} refuses incomplete`);
+  }
+  // Getter-flipping requestIds: first read says ["k1"], snapshot
+  // must be descriptor-based — a flipping getter refuses typed.
+  const flip: Record<string, unknown> = { declaredTotal: 1, isLastPage: true };
+  let reads = 0;
+  Object.defineProperty(flip, "requestIds", { enumerable: true, get: () => (reads++ === 0 ? ["k1"] : ["k2"]) });
+  const rf = fetchCompleteSessionListing({ fetchPage: () => flip as never }, "sess-1", W);
+  assert.equal(rf.complete, false, "accessor requestIds carrier refuses (own-data snapshot discipline)");
+});
+
 test("prov-session-integration: listing feeds coverage set-equality (extra observed request refuses coverage)", () => {
   let seq = 0;
   const ph = (callId: string, phase: string, over: Partial<IntentPhaseRecord> = {}): IntentPhaseRecord => ({

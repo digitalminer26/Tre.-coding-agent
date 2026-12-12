@@ -54,10 +54,28 @@ export function fetchCompleteSessionListing(
 ): SessionEvidence {
   const bad = (detail: string): SessionEvidence => ({ complete: false, requestIds: [], detail });
   if (typeof sessionId !== "string" || sessionId === "") return bad("sessionId malformed");
-  if (typeof window.sinceMs !== "number" || !Number.isSafeInteger(window.sinceMs) ||
-      typeof window.acquiredAtMs !== "number" || !Number.isSafeInteger(window.acquiredAtMs) ||
-      window.acquiredAtMs < window.sinceMs) {
-    return bad("query window invalid (acquired before window start)");
+  // Snapshot the window (own-data) — a hostile getter refuses typed
+  // complete:false, never propagates (freshness audit F7).
+  const winSnap: { sinceMs: unknown; acquiredAtMs: unknown } | null = ((): { sinceMs: unknown; acquiredAtMs: unknown } | null => {
+    try {
+      if (window === null || typeof window !== "object") return null;
+      const o: Record<string, unknown> = {};
+      for (const k of ["sinceMs", "acquiredAtMs"]) {
+        const d = Object.getOwnPropertyDescriptor(window, k);
+        if (d === undefined || !("value" in d)) return null;
+        o[k] = d.value;
+      }
+      return o as { sinceMs: unknown; acquiredAtMs: unknown };
+    } catch { return null; }
+  })();
+  if (winSnap === null ||
+      typeof winSnap.sinceMs !== "number" || !Number.isSafeInteger(winSnap.sinceMs) ||
+      typeof winSnap.acquiredAtMs !== "number" || !Number.isSafeInteger(winSnap.acquiredAtMs) ||
+      // Strict: a zero-width window [T,T] contains no instant after
+      // the dispatch intent, so no listing can cover its calls —
+      // completeness over it would prove a vacuous zero-call (F5).
+      (winSnap.acquiredAtMs as number) <= (winSnap.sinceMs as number)) {
+    return bad("query window invalid (acquired at or before window start)");
   }
   const ids: string[] = [];
   const seen = new Set<string>();
