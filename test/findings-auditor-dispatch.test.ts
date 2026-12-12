@@ -108,3 +108,14 @@ test("dispatch: snapshot mismatch refuses before any spawn; transport-only submi
     assert.ok(r2.completions.every((c) => c.state === "incomplete"), "transport-only receipts never complete an attempt");
   } finally { h2.cleanup(); }
 });
+
+test("dispatch-audit: duplicate assignmentIds refuse (never two attempt-1 completions for one assignment)", () => {
+  const h = harness({ runAuditor: () => [Buffer.from('{"ok":1}\n')] });
+  try {
+    const m = manifest();
+    (m as unknown as Record<string, unknown>).assignments = [m.assignments[0], m.assignments[0]];
+    const r = dispatchAuditors(m, SNAP, h.deps);
+    assert.ok("refused" in r);
+    if ("refused" in r) assert.match(r.refused, /duplicate assignmentId/);
+  } finally { h.cleanup(); }
+});

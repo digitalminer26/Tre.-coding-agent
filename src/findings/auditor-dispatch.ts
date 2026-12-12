@@ -180,12 +180,19 @@ export function dispatchAuditors(
     return { state: framed > 0 ? "completed" : "incomplete", receiptIds };
   };
 
+  const seenAssignments = new Set<string>();
   for (const a0 of assignments) {
     const a = snapObj(a0);
     if (a === null || typeof a.assignmentId !== "string" || a.assignmentId === "") {
       return { refused: "assignment entry malformed" };
     }
     const assignmentId = a.assignmentId;
+    // One dispatch per assignmentId, ever: a duplicate would mint a
+    // second attempt-1 completion (rule-1 malformed downstream).
+    if (seenAssignments.has(assignmentId)) {
+      return { refused: `duplicate assignmentId ${assignmentId} in manifest` };
+    }
+    seenAssignments.add(assignmentId);
     const first = runAttempt(a, 1);
     if (first.state === "completed") {
       const rec: AuditorRoundCompletionRecord = {
