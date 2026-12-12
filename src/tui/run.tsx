@@ -29,13 +29,13 @@
  */
 import React from "react";
 import { spawnSync } from "node:child_process";
-import { closeSync, constants, existsSync, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 const constantsO_RDONLY = constants.O_RDONLY;
 const constantsO_NONBLOCK = constants.O_NONBLOCK;
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { EpisodeController, episodeLaunchSpec, parseEpisodeControl, type EpisodeControlAction } from "./episode-control.js";
+import { EpisodeController, episodeLaunchSpec, episodeLaunchRefusal, parseEpisodeControl, type EpisodeControlAction } from "./episode-control.js";
 import { episodeDir } from "../episode/journal.js";
 import { render } from "ink";
 import { App } from "./app.js";
@@ -840,7 +840,26 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
     if (opts.episodeId !== undefined) {
       try { episodeController.requestStop(opts.episodesRoot ?? join(homedir(), ".tre", "episodes"), opts.episodeId); } catch { /* reap escalates anyway */ }
     }
-    void episodeController.reap().then(() => quit(code)).catch(() => quit(code));
+    void episodeController.reap().then((reaped) => {
+      // disc1 m1: an unproven reap is disclosed, never silent —
+      // exit still proceeds (bounded), but the lease may be held
+      // by a dead-pid file the next launch's takeover recovers.
+      if (!reaped) {
+        try { process.stderr.write("episode: supervisor reap unproven on quit (child may hold the episode lease; next launch recovers via dead-pid takeover)\n"); } catch { /* stderr gone */ }
+      }
+      quit(code);
+    }).catch(() => quit(code));
+  };
+  // disc1 M1: signal/force exits must reap first (bounded): kick
+  // the reap, then exit when it settles or after a hard cap.
+  const forceExitWithEpisodeReap = (code: number): void => {
+    if (episodeController.snapshot.kind === "idle" || episodeController.snapshot.kind === "exited") {
+      process.exit(code);
+    }
+    let exited = false;
+    const finish = (): void => { if (!exited) { exited = true; process.exit(code); } };
+    void episodeController.reap().then(finish).catch(finish);
+    setTimeout(finish, 8000).unref?.();
   };
 
   /**
@@ -1047,9 +1066,14 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
   // Step D — episode control (launch/follow/stop). The supervisor
   // child runs in THIS process group (never detached); its stderr
   // lines append as info items; quit/restart reap it first.
+  // disc1 m2: transcript-side follow bound (controller ring bounds
+  // memory; the transcript must not grow per stderr line forever).
+  let episodeLogShown = 0;
   const episodeController = new EpisodeController({
     onLogLine: (line) => {
       if (!mounted) return;
+      episodeLogShown += 1;
+      if (episodeLogShown > 500) return;
       setStateNow({ ...state, items: [...state.items, { kind: "info", text: `episode⁝ ${line}` }] });
     },
     onState: (s) => {
@@ -1085,6 +1109,29 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
     if (episodeActivateEntry === "") {
       setStateNow({ ...state, items: [...state.items, { kind: "info", text: "episode: supervisor entry unresolvable in this install — cannot launch" }] });
       return;
+    }
+    // disc1 M2a: the graph's episodeId must equal the bound id —
+    // otherwise /episode stop would write the WRONG episode's
+    // marker while claiming success. Read bounded (1 MiB), fail
+    // closed on any doubt EXCEPT unreadable graph (supervisor
+    // refuses it itself; launch proceeds and follow shows why).
+    {
+      const root = opts.episodesRoot ?? join(homedir(), ".tre", "episodes");
+      let graphEpisodeId: string | null = null;
+      try {
+        const raw = readFileSync(action.graphPath, "utf8");
+        if (raw.length <= 1024 * 1024) {
+          const parsed = JSON.parse(raw) as { episodeId?: unknown };
+          if (typeof parsed?.episodeId === "string") graphEpisodeId = parsed.episodeId;
+        }
+      } catch { /* unreadable graph: supervisor refuses; launch proceeds */ }
+      if (graphEpisodeId !== null && graphEpisodeId !== opts.episodeId) {
+        setStateNow({ ...state, items: [...state.items, { kind: "info", text: `episode: launch refused — graph episodeId '${graphEpisodeId}' ≠ bound '${opts.episodeId}' (stop marker would target the wrong episode)` }] });
+        return;
+      }
+      // disc1 m5: clear a stale stop marker so the new supervisor
+      // does not instant-stop (scheduled poll reads it at start).
+      episodeController.clearStaleStopMarker(root, opts.episodeId);
     }
     const spec = episodeLaunchSpec(process.execPath, episodeActivateEntry, action.graphPath, action.taskId, opts.episodesRoot);
     const res = episodeController.launch(spec);
@@ -1284,6 +1331,11 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
               handleEpisodeControl(action);
               return;
             }
+            const refusal = episodeLaunchRefusal(slashBusy.line);
+            if (refusal !== null) {
+              setStateNow({ ...slashBusy.state, items: [...slashBusy.state.items, { kind: "info", text: refusal }] });
+              return;
+            }
           }
           const prevBottom = state.bottom;
           const slash = handleSlashCommand(slashBusy.state, slashBusy.line, sessionSizeBytes(opts.sessionPath), mcpStatusText(opts.mcpStatus), episodeStatusText(opts.episodesRoot, opts.episodeId));
@@ -1356,6 +1408,11 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
           handleEpisodeControl(action);
           return;
         }
+        const refusal = episodeLaunchRefusal(prompt);
+        if (refusal !== null) {
+          setStateNow({ ...r.state, busy: false, items: [...r.state.items, { kind: "info", text: refusal }] });
+          return;
+        }
       }
       // Mouse selection: /copy copies the current selection to the system
       // clipboard (driver I/O — clipboard.ts). It is a UI command like
@@ -1422,7 +1479,7 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
           stopSubtasksPoller();
           stopElapsedTick();
           restoreMouseMode();
-          process.exit(130);
+          forceExitWithEpisodeReap(130);
         }
         controller.abort();
         lastInt = now;
@@ -1553,8 +1610,8 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
   // (SIGKILL can't run anything — nothing to be done; the pty_feed
   // watchdog's kill -9 is the only one we hit, and it tears the PTY down.)
   process.on("exit", restoreMouseMode);
-  process.on("SIGTERM", () => process.exit(143));
-  process.on("SIGHUP", () => process.exit(129));
+  process.on("SIGTERM", () => forceExitWithEpisodeReap(143));
+  process.on("SIGHUP", () => forceExitWithEpisodeReap(129));
 
   app = render(React.createElement(App, { state, mouseEnabled, ...handlers }), { exitOnCtrlC: false });
 
@@ -1821,7 +1878,7 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
         stopSubtasksPoller();
         stopElapsedTick();
         restoreMouseMode();
-        process.exit(130);
+        forceExitWithEpisodeReap(130);
       }
       controller.abort();
       lastInt = now;
@@ -1831,7 +1888,7 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
       stopSubtasksPoller();
       stopElapsedTick();
       restoreMouseMode();
-      process.exit(130);
+      forceExitWithEpisodeReap(130);
     }
   };
   process.on("SIGINT", onSigint);

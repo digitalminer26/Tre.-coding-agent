@@ -6,12 +6,12 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import {
-  EpisodeController, episodeLaunchSpec, parseEpisodeControl,
+  EpisodeController, episodeLaunchSpec, episodeLaunchRefusal, parseEpisodeControl,
   type EpisodeChildHandle, type EpisodeLaunchSpec,
 } from "../src/tui/episode-control.js";
 import { episodeDir } from "../src/episode/journal.js";
@@ -31,7 +31,7 @@ class FakeChild extends EventEmitter {
   say(text: string): void { this.stderr.emit("data", Buffer.from(text, "utf8")); }
 }
 
-const spec = (): EpisodeLaunchSpec => ({ command: "node", args: ["/x/activate.js", "--graph", "g.json", "--task", "t1"] });
+const spec = (): EpisodeLaunchSpec => ({ command: "node", args: ["/x/activate.js", "--graph", "g.json", "--task", "t1"], detached: false });
 
 test("stepD-spec+parse: launch spec argv (no shell), parse shapes", () => {
   const s = episodeLaunchSpec("/usr/bin/node", "/repo/dist/src/host/activate.js", "/w/graph.json", "t1", "/eps");
@@ -45,6 +45,15 @@ test("stepD-spec+parse: launch spec argv (no shell), parse shapes", () => {
   assert.equal(parseEpisodeControl("/episode launch only-one"), null);
   assert.equal(parseEpisodeControl("/episode launch a b c"), null);
   assert.equal(parseEpisodeControl("/quit"), null);
+  // disc1 M3: detached is pinned false in the spec (mutant-killer)
+  assert.equal(s.detached, false);
+  assert.equal(episodeLaunchSpec("n", "/a.js", "g", "t", undefined).detached, false);
+  // disc1 m4: malformed launch attempts get refusal feedback
+  assert.match(episodeLaunchRefusal("/episode launch only-one") ?? "", /launch refused/);
+  assert.match(episodeLaunchRefusal("/episode launch a b c") ?? "", /launch refused/);
+  assert.equal(episodeLaunchRefusal("/episode launch a b"), null, "well-formed launch is not a refusal");
+  assert.equal(episodeLaunchRefusal("/episode"), null);
+  assert.equal(episodeLaunchRefusal("/episode stop"), null);
 });
 
 test("stepD-lifecycle: launch, double-launch refused, exit observed, relaunch after exit", async () => {
@@ -68,6 +77,36 @@ test("stepD-lifecycle: launch, double-launch refused, exit observed, relaunch af
   await c.reap();
 });
 
+test("stepD-disc1-guards: spawn-throw refused typed; launch-while-stopping refused; reap-false on never-exits", async () => {
+  const boom = new EpisodeController({
+    spawnChild: () => { throw new Error("spawn boom"); },
+  });
+  const refused = boom.launch(spec());
+  assert.equal(refused.ok, false);
+  assert.match(refused.ok === false ? refused.reason : "", /failed to spawn/);
+  assert.equal(boom.snapshot.kind, "idle", "failed spawn leaves controller idle");
+  // launch while stopping refused
+  const child = new FakeChild();
+  const c = new EpisodeController({ spawnChild: () => child as unknown as EpisodeChildHandle });
+  c.launch(spec());
+  const root = mkdtempSync(join(tmpdir(), "tre-stepd-g-"));
+  try {
+    mkdirSync(episodeDir(root, "ep-1"), { recursive: true });
+    assert.equal(c.requestStop(root, "ep-1"), true);
+    const during = c.launch(spec());
+    assert.equal(during.ok, false);
+    assert.match(during.ok === false ? during.reason : "", /stopping/);
+    child.emitExit(0, null);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+  // reap-false: child that NEVER exits even on SIGKILL
+  class Stubborn extends FakeChild { override kill(_s: string): void { this.kills.push(_s); } }
+  const stubborn = new Stubborn();
+  const c2 = new EpisodeController({ spawnChild: () => stubborn as unknown as EpisodeChildHandle, graceMs: 20 });
+  c2.launch(spec());
+  assert.equal(await c2.reap(), false, "unproven reap returns false (never resolves early-true)");
+  assert.deepEqual(stubborn.kills, ["SIGTERM", "SIGKILL"]);
+});
+
 test("stepD-stop: marker written to episode dir; idle stop is a no-op false", () => {
   const root = mkdtempSync(join(tmpdir(), "tre-stepd-"));
   try {
@@ -79,6 +118,10 @@ test("stepD-stop: marker written to episode dir; idle stop is a no-op false", ()
     c.launch(spec());
     assert.equal(c.requestStop(root, "ep-1"), true);
     assert.equal(existsSync(join(episodeDir(root, "ep-1"), "shutdown")), true, "shutdown marker written (supervisor polled surface)");
+    // disc1 M2: single-task surface too — steer.jsonl shutdown line
+    const steer = readFileSync(join(episodeDir(root, "ep-1"), "steer.jsonl"), "utf8");
+    const entry = JSON.parse(steer.trim()) as { text?: unknown };
+    assert.equal(entry.text, "shutdown", "steer line carries the shutdown text (single-task poll surface)");
     assert.equal(c.snapshot.kind, "stopping");
     child.emitExit(0, null);
   } finally { rmSync(root, { recursive: true, force: true }); }

@@ -18,13 +18,17 @@
  * builtins + the episode journal path helper.
  */
 import { spawn } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { appendFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { episodeDir } from "../episode/journal.js";
 
 export interface EpisodeLaunchSpec {
   readonly command: string;
   readonly args: readonly string[];
+  /** ALWAYS false: the supervisor stays in this process group (a
+   *  detached child loses the TTY foreground group and orphans).
+   *  Pinned by test — flipping this is the M3 mutant. */
+  readonly detached: false;
 }
 
 /** Build the supervisor spawn spec. `treEpisodeBin` is the resolved
@@ -40,7 +44,7 @@ export function episodeLaunchSpec(
 ): EpisodeLaunchSpec {
   const args = [treEpisodeEntry, "--graph", graphPath, "--task", taskId];
   if (episodesRoot !== undefined) args.push("--episodes-root", episodesRoot);
-  return { command: nodePath, args };
+  return { command: nodePath, args, detached: false as const };
 }
 
 /** Parse a TUI input line into an episode-control action.
@@ -57,6 +61,16 @@ export function parseEpisodeControl(line: string): EpisodeControlAction | null {
   const m = /^\/episode\s+launch\s+(\S+)\s+(\S+)$/.exec(t);
   if (m === null) return null;
   return { kind: "launch", graphPath: m[1]!, taskId: m[2]! };
+}
+
+/** disc1 m4: a malformed launch attempt gets refusal feedback
+ *  (not silent fallthrough to status). Returns the refusal line
+ *  or null when the line is not a launch attempt at all. */
+export function episodeLaunchRefusal(line: string): string | null {
+  const t = line.trim();
+  if (!/^\/episode\s+launch\b/.test(t)) return null;
+  if (parseEpisodeControl(t) !== null) return null;
+  return "episode: launch refused — usage: /episode launch <graphPath> <taskId>";
 }
 
 export type EpisodeControlState =
@@ -76,7 +90,7 @@ export interface EpisodeChildHandle {
 export type SpawnEpisodeChild = (spec: EpisodeLaunchSpec) => EpisodeChildHandle;
 
 export const defaultSpawnEpisodeChild: SpawnEpisodeChild = (spec) =>
-  spawn(spec.command, [...spec.args], { stdio: ["ignore", "pipe", "ignore"], detached: false }) as unknown as EpisodeChildHandle;
+  spawn(spec.command, [...spec.args], { stdio: ["ignore", "pipe", "ignore"], detached: spec.detached }) as unknown as EpisodeChildHandle;
 
 /** Bounded follow ring: last N stderr lines kept for display. */
 export const EPISODE_LOG_RING = 60;
@@ -155,15 +169,33 @@ export class EpisodeController {
     try { this.opts.onLogLine?.(clean); } catch { /* reporting only */ }
   }
 
-  /** Stop via the supervisor's own surface: write the shutdown
-   *  marker file. Returns false when nothing is running. */
+  /** Stop via the supervisor's own surfaces (disc1 M2): BOTH the
+   *  scheduled-mode marker file AND a steer line for single-task
+   *  mode (its poll reads <ep>/steer.jsonl text "shutdown").
+   *  Returns false when nothing is running OR when both writes
+   *  failed (honest: caller must not claim success). */
   requestStop(episodesRoot: string, episodeId: string): boolean {
     if (this.state.kind !== "running") return false;
+    const dir = episodeDir(episodesRoot, episodeId);
+    let wrote = false;
+    try { writeFileSync(join(dir, "shutdown"), "shutdown\n", "utf8"); wrote = true; } catch { /* steer may still land */ }
     try {
-      writeFileSync(join(episodeDir(episodesRoot, episodeId), "shutdown"), "shutdown\n", "utf8");
-    } catch { /* marker write failure still escalates via reap() */ }
+      appendFileSync(join(dir, "steer.jsonl"), JSON.stringify({ id: `tui-stop-${Date.now()}`, text: "shutdown", source: "tui" }) + "\n", "utf8");
+      wrote = true;
+    } catch { /* marker may still have landed */ }
+    if (!wrote) return false;
     this.set({ kind: "stopping" });
     return true;
+  }
+
+  /** disc1 m5: clear a stale stop marker before launch (scheduled
+   *  mode polls it at start — a leftover would instant-stop the
+   *  new supervisor). Best-effort; failure disclosed by caller. */
+  clearStaleStopMarker(episodesRoot: string, episodeId: string): boolean {
+    try {
+      rmSync(join(episodeDir(episodesRoot, episodeId), "shutdown"), { force: true });
+      return true;
+    } catch { return false; }
   }
 
   /** Reap for TUI quit/restart: marker first (requestStop already
