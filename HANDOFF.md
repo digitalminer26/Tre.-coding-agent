@@ -1,4 +1,5 @@
 ## 2026-12-13 — tre-release 0.4.10 (worker prep, NO push/publish): release.sh idempotent-resume fix + install-tre.sh canonical-DEST fix; dry-run + resume-run + HOME-sandboxed extract smoke test all green
+- **tre-release 0.4.10 c1 fixes (audit cycle-2 prep)**: install-tre.sh DEST canonicalization hardened — full `cd+pwd` resolution of DEST itself (parent+basename left `.`/`..`/`/` unresolved: audit F1), refuse-list for degenerate lexical DESTs, post-resolution guards (root / ancestor-of-HERE / inside-HERE), HERE check precedes any DEST mkdir (F2). F3 (resume ancestor check is grep-tied, not content-tied) accepted as residual risk; F4 (dist/test in tarball) left for a post-0.4.10 follow-up. Smoke (sandboxed HOME): default + DEST=.. refusal + genuine move all correct; gate 4745/4731/0/14. Push/publish still orchestrator-only.
 
 Baseline `cd5d15d` (0.4.9, 21 ahead of origin). Orchestrator cuts the real
 release (`sh scripts/release.sh 0.4.10`, push+publish) after audit. Status:

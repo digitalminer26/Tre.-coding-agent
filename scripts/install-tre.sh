@@ -122,11 +122,46 @@ install() {
   # --- canonicalize DEST the same way HERE was resolved (cd + pwd) ---
   # $HOME may contain ".." or symlink components (e.g. $TMPDIR/../T), which
   # made HERE != DEST lexically even when they are the same directory —
-  # the "move" below then removed the tree onto itself. Resolve the parent
-  # and append the basename so the comparison is apples-to-apples.
-  DEST_PARENT=$(dirname "$DEST")
-  mkdir -p "$DEST_PARENT"
-  DEST="$(cd "$DEST_PARENT" && pwd)/$(basename "$DEST")"
+  # the "move" below then removed the tree onto itself. Resolve DEST
+  # itself (not parent+basename: dirname/basename arithmetic leaves a
+  # degenerate basename like ".", "..", "/" unresolved, which again made
+  # HERE != DEST for the same directory — DEST=".." resolved to
+  # "<parent>/.." and DEST="/" to "//", both of which would have rm -rf'd
+  # outside the intended tree). mkdir -p first so cd works for a fresh
+  # DEST; the refuse-list below is belt-and-suspenders for the degenerate
+  # lexical cases. The HERE check above already ran before any DEST mkdir,
+  # so a failed HERE check creates nothing.
+  case "$DEST" in
+    /|.|..)
+      echo "ERROR: refusing degenerate DEST: $DEST" >&2
+      exit 1
+      ;;
+  esac
+  mkdir -p "$DEST"
+  DEST=$(cd "$DEST" && pwd)
+  # Post-resolution guards (same hazard class): DEST must not be the
+  # filesystem root, an ancestor of the extracted tree (e.g. a trailing
+  # "/.." — resolving it would make the move below rm -rf HERE's parent),
+  # or inside HERE (moving a tree into itself). HERE == DEST (no-op) is
+  # the only overlap allowed.
+  case "$DEST" in
+    /)
+      echo "ERROR: refusing degenerate DEST: $DEST (filesystem root)" >&2
+      exit 1
+      ;;
+  esac
+  case "$HERE" in
+    "$DEST"/*)
+      echo "ERROR: refusing DEST $DEST: it contains the extracted bundle tree ($HERE)" >&2
+      exit 1
+      ;;
+  esac
+  case "$DEST" in
+    "$HERE"/*)
+      echo "ERROR: refusing DEST $DEST: it is inside the extracted bundle tree ($HERE)" >&2
+      exit 1
+      ;;
+  esac
 
   # --- if the caller passed a different DEST, move the tree there ---
   if [ "$HERE" != "$DEST" ]; then
