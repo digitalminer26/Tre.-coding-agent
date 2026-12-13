@@ -1,4 +1,5 @@
 ## 2026-12-13 — telegram-contention cycle 1 (worker fixes): README/SKILL manual-send snippet, chatids SH-across-api, test network tail dropped
+- **telegram-contention cycle-2 wording fixes (post-cycle, orchestrator-landed, unaudited)**: docs/04 example filename `out.$.txt` -> `out.$$.txt` (literal $. does not expand); helper 409 die() is now method-aware (the "terminate the other consumer" advice only for getUpdates; generic conflict text for sendMessage). Both verified empirically (stubbed-409 probe: distinct lines per method, exit 1; gate 4743 tests green). The helper file itself is gitignored (single file via the ~/.tre/agent/skills symlink) — the committed delta is docs/04 only.
 
 Cycle-0 audit findings (baseline `8c396eb`, cycle-0 commit `b2bcdbb`).
 Gate: `PYTHONPYCACHEPREFIX=$TMPDIR/pycache-fix npm test` — 4743 tests,
