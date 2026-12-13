@@ -284,7 +284,7 @@ Rules:
   one project was invisible from every other launch dir, breaking the
   "launch tre. from any directory" deployment model. C40 moves both to the
   machine level: the config is `~/.tre/telegram.json` and the state dir is
-  `~/.tre/telegram/` (`last_update_id` + `out.txt`), resolved by new
+  `~/.tre/telegram/` (`last_update_id` + per-send exclusive `out.*.txt`), resolved by new
   `src/telegram/paths.ts` helpers (`telegramConfigPath(home)`,
   `telegramStateDir(home)`; `home` injectable, default `os.homedir()`).
   BOTH bridges (`src/telegram/bridge.ts`, `src/tui/telegram.ts`) take

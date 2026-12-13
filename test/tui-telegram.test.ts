@@ -350,7 +350,8 @@ test("stepC-episode-reader: episodeStatusText renders state.json honestly (absen
 });
 
 // ── telegram-contention (cycle 0): poll lease + exclusive TUI send ──────────
-// Deterministic, network-free. The fake helper is a real python3 script in
+// Deterministic; no network is exercised (refusals/firewalls are proven at
+// the flock layer, never via a live API call). The fake helper is a real python3 script in
 // the project skill root (resolver probes project before user), sharing ONE
 // fake home = ONE machine-level state dir, exactly like two live sessions.
 
@@ -470,13 +471,14 @@ test("contention: real helper poll/chatids refuse under a held flock (hermetic, 
     } finally {
       holder.kill("SIGKILL");
     }
-    // Free the lock by killing the holder: poll must now get PAST the lease
-    // (it will fail on the network with a fake token — but NOT with the
-    // lease refusal). Assert only the absence of the refusal line.
-    const after = spawnSync("python3", [realHelper, "poll"],
-      { env: { ...process.env, HOME: home }, encoding: "utf8", timeout: 20000 });
-    assert.doesNotMatch(after.stderr ?? "", /another session owns this bot/,
-      "after release the lease refusal is gone (poll proceeds to the API call)");
+    // After release, the lease is demonstrably FREE: a flock probe acquires
+    // LOCK_EX|NB on the fake-home poll.lock (cycle-1 F5 — no network tail).
+    const probe = spawnSync("python3", ["-c",
+      "import fcntl,sys; fh=open(sys.argv[1],'a+');\n" +
+      "try:\n fcntl.flock(fh.fileno(), fcntl.LOCK_EX|fcntl.LOCK_NB); print('free')\nexcept OSError:\n print('held')",
+      path.join(home, ".tre", "telegram", "poll.lock")],
+      { env: { ...process.env, HOME: home }, encoding: "utf8", timeout: 15000 });
+    assert.equal(probe.stdout.trim(), "free", "after release the poll lock is free (EX probe acquires)");
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

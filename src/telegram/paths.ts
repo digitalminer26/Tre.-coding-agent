@@ -109,7 +109,8 @@ export function telegramConfigPath(home: string = homedir()): string {
 
 /**
  * The machine-level telegram STATE dir: `~/.tre/telegram/` (holds
- * `last_update_id` + `out.txt`). Machine-wide (not workspace-relative).
+ * `last_update_id`, `poll.lock`, and per-send exclusive `out.<pid>...txt`
+ * files). Machine-wide (not workspace-relative).
  * `home` is injectable for tests.
  */
 export function telegramStateDir(home: string = homedir()): string {

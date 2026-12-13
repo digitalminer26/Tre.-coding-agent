@@ -149,8 +149,7 @@ ever talked to it. Both bridges filter at parse time
    `wx` pid+seq+random dance for you —
 
    ```bash
-   printf '%s\n' "<message text>" > ~/.tre/telegram/out.$.$RANDOM.txt
-   python3 ~/.tre/agent/skills/telegram/telegram.py send ~/.tre/telegram/out.$.$RANDOM.txt
+   f=~/.tre/telegram/out.$$.txt; printf '%s\n' "<message text>" > "$f" && python3 ~/.tre/agent/skills/telegram/telegram.py send "$f"
    ```
 
    Polling is leased: `poll` holds an exclusive `flock` on

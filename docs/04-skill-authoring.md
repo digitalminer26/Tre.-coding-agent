@@ -191,7 +191,7 @@ state on this deployment's sandboxed bash:
 ## bash classification of skill commands
 
 A helper invocation like `python3 <installed-skill-dir>/telegram/telegram.py
-send out.txt` is classified **mutating** (not read-only, no sensitive paths)
+send out.$.txt` (a per-send unique file — never a shared `out.txt`) is classified **mutating** (not read-only, no sensitive paths)
 → auto-approved in the default `--yes` mode (mutating bash that stays within
 the sandboxed workspace is allowed), prompted in `--ask`, and blocked in
 `--no-approve`. If a skill's commands must run in fail-closed mode they need

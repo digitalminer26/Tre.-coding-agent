@@ -1,3 +1,44 @@
+## 2026-12-13 — telegram-contention cycle 1 (worker fixes): README/SKILL manual-send snippet, chatids SH-across-api, test network tail dropped
+
+Cycle-0 audit findings (baseline `8c396eb`, cycle-0 commit `b2bcdbb`).
+Gate: `PYTHONPYCACHEPREFIX=$TMPDIR/pycache-fix npm test` — 4743 tests,
+4729 pass, 0 fail, 14 skipped (unchanged counts; no new tests).
+
+**F1 [bug] README snippet.** `src/telegram/README.md` manual-send flow now
+uses the single-variable form `f=~/.tre/telegram/out.$.txt; printf ... >
+"$f" && python3 ... send "$f"` (the old two-expansion `$RANDOM` form named
+different files per line). Executed verbatim (paths substituted) against a
+stub helper: written file == sent file, body intact — both sources.
+
+**F2 [bug] installed SKILL.md.** `~/.tre/agent/skills/telegram/SKILL.md`
+send flow now uses the same unique-file form (was the shared `out.txt`).
+No repo copy exists (`.tre/skills/telegram/` holds only `telegram.py`).
+Stale `~/.tre/telegram/out.txt` and skill-dir `out.txt` removed (grep
+confirmed no live code writes the shared name; bridge/TUI comments are
+historical). `src/telegram/paths.ts` + `docs/02-contracts.md` +
+`docs/04-skill-authoring.md` comments updated from `out.txt` to
+per-send exclusive `out.*.txt`.
+
+**F3 [recommendation, fixed] chatids window.** `probe_poll_lease()` now
+RETURNS the open LOCK_SH fh; `chatids` holds it across the `api()` call
+(unlock+close in `finally`). A poller starting mid-chatids conflicts with
+SH and refuses — window closed both directions; refusal message unchanged.
+Inverted repro verified: SH held ⇒ `poll` refuses (rc=1, lease line);
+`chatids` under SH coexists and proceeds; lease free after release.
+(Installed helper path symlinks to `.tre/skills/telegram/telegram.py` —
+one edit.)
+
+**F4 [recommendation, no change] 409 die() bypass.** Accepted as
+verified-harmless: process exit closes the fd, kernel releases the flock.
+No edit (per orchestrator disposition).
+
+**F5 [recommendation] test network tail.** The hermetic real-helper test
+no longer runs a live `poll` after holder release; it asserts lease-free
+via an `LOCK_EX|NB` flock probe on the fake-home `poll.lock`. Header
+wording corrected (no network exercised; refusals proven at flock layer).
+
+**No `src/tui/*` change this cycle — PTY not required.**
+
 ## 2026-12-13 — telegram-contention cycle 0 (worker): poll flock lease + atomic offset/dedup, chatids guard, 409 surfacing, TUI exclusive send
 
 Baseline `8c396eb`. Spec:
