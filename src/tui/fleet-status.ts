@@ -523,7 +523,10 @@ type EpisodeConfinement = "confined" | "refused" | "absent";
  * audit: the relative and default vectors slipped the absolute-only
  * confinement), while a symlink staying INSIDE the episode dir still
  * resolves and reads.
- * Tri-state (cycle-3 audit): ENOENT on realpath is plain ABSENCE (the
+ * Tri-state (cycle-3 audit): ENOENT — and ENOTDIR (accept-fix minor:
+ * a regular-file parent component, e.g. `package.json/x`, can never
+ * resolve to a real file, so it is absence like ENOENT, not an escape)
+ * on realpath is plain ABSENCE (the
  * not-yet-started case), NOT a hostile escape — absence flows through
  * as a candidate the reader will honestly fail on, so the note stays
  * "no session file (unreadable or absent)". "refused" (the only
@@ -542,7 +545,8 @@ function confineToEpisodeDir(epDir: string, candidate: string): { path?: string;
       if (candReal === epReal || candReal.startsWith(epReal + sep)) return { path: candReal, verdict: "confined" };
       return { verdict: "refused" };
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return { verdict: "absent" };
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") return { verdict: "absent" };
       return { verdict: "refused" };
     }
   } catch {

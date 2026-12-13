@@ -577,6 +577,28 @@ test("tail cap: seq high-water survives cap + restart (sidecar, not just the cap
   assert.equal(out3[0]!.seq, 5, "stream-max floor: never below the surviving max+1");
 });
 
+test("accept-fix [bug]: rotation skips torn/malformed lines before counting or selecting", async () => {
+  // Audit probe: worker seq1, "{" torn, seq2 with count cap 1 previously
+  // retained "{" + seq2. Malformed lines must never survive rotation.
+  const dir = await freshDir();
+  const sess = join(dir, "w1.jsonl");
+  const e = (id: string) => JSON.stringify({ type: "message", id, message: { role: "assistant", content: [{ type: "text", text: "z" }] } });
+  await writeFile(sess, `${e("m1")}\n`);
+  const obs = new FleetObserver(dir, { maxEnvelopesPerWorker: 1 });
+  obs.watchWorker("w1", sess);
+  await obs.refresh({ now: 1000 }); // seq 0
+  // Torn line injected into OUR stream between envelopes (crash shape).
+  await appendLine(join(dir, "events", "fleet.jsonl"), "{");
+  await appendLine(sess, e("m2"));
+  const out = await obs.refresh({ now: 2000 }); // seq 1, triggers rotation
+  assert.equal(out.length, 1);
+  const raw = await readFile(join(dir, "events", "fleet.jsonl"), "utf-8");
+  const kept = raw.split("\n").filter((l) => l.trim() !== "");
+  assert.ok(!kept.includes("{"), `torn line must not survive rotation: ${raw}`);
+  const parsed = kept.map((l) => JSON.parse(l) as Record<string, unknown>);
+  assert.deepEqual(parsed.map((r) => r.seq), [1], "only the valid newest envelope survives cap 1");
+});
+
 test("tail cap: unwatchWorker drops the slot and its offset state; re-watch starts clean", async () => {
   const dir = await freshDir();
   const sess = join(dir, "w1.jsonl");

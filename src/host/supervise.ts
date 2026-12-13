@@ -1253,7 +1253,11 @@ export interface HostEpisodeOptions {
    *  disclosure-only (fire-and-forget; a throwing/slow observer can never
    *  affect scheduling or episode behavior). `fleet: false` opts out
    *  entirely (no observer, no file — byte-identical pre-Phase-B behavior);
-   *  `fleet: { fleetObserverFactory }` is the in-process test seam. */
+   *  `fleet: { fleetObserverFactory }` is the in-process test seam.
+   *  accept-fix doc minor: an EMPTY object `{}` enables observation
+   *  exactly like omission (it selects the default observer; only
+   *  `false` disables) — documented so `{}` is never mistaken for an
+   *  opt-out. */
   fleet?: boolean | { fleetObserverFactory?: (episodeDir: string) => FleetObserverLike };
 }
 
@@ -1432,6 +1436,15 @@ interface ShellResult {
 export const GIT_ENV: NodeJS.ProcessEnv = {
   PATH: process.env["PATH"] ?? "/usr/bin:/bin",
   ...(process.env["HOME"] !== undefined ? { HOME: process.env["HOME"] } : {}),
+  // accept-fix (audit accept-fix): the host gate runs under this MINIMAL env,
+  // so no ambient TMPDIR/PYTHONPYCACHEPREFIX survives (the compiled probe
+  // showed both absent) and a gate that mkdtemps / writes .pyc under
+  // /tmp dies EPERM under the sandbox while the worker's own env worked.
+  // Supply an explicit, writable, host-approved temp/cache location that
+  // lives OUTSIDE the measured worktree (os.tmpdir()), so gate scratch
+  // never enters the artifact identity. Git isolation below is retained.
+  TMPDIR: tmpdir(),
+  PYTHONPYCACHEPREFIX: join(tmpdir(), "tre-gate-pycache"),
   GIT_CONFIG_NOSYSTEM: "1",
   // MG-C4 (audit cycle-4, scenario global-config): NOSYSTEM alone still
   // reads $HOME/.gitconfig (and its include.path chain) — a gate that
@@ -2771,6 +2784,11 @@ export async function collectAcceptanceEvidence(o: AcceptEvidenceOptions): Promi
   // 2. Policy gate — the ONE deterministic check the host can run itself
   //    (docs/18 §0.1: the host adds no policy; the gate command is the
   //    graph's grant). Evidence: the appended run record.
+  //    Unsupported-criteria disclosure (accept-fix minor): semantic
+  //    criteria and non-policy-gate requiredChecks the host cannot fund
+  //    here are NOT silently mapped to a gate — the evaluator refuses them
+  //    (uncertain criterion:/check: remaining work); the gate evidence line
+  //    discloses the gap at collection time.
   //    W1-M3: timeoutS is VALIDATED (a NaN/huge value fired setTimeout
   //    immediately or overflowed); exec runs with a MINIMAL env (no
   //    inherited secrets) in the task's tree, and the unscored-ness of
@@ -2791,9 +2809,25 @@ export async function collectAcceptanceEvidence(o: AcceptEvidenceOptions): Promi
     // cannot come from two different gits.
     const r = await runShell(gateCmd, cwd, gateTimeoutS, { env: GIT_ENV });
     const post = await runShell("git rev-parse HEAD", cwd, 10, { env: GIT_ENV });
-    postGate = post.code === 0 && post.stdout.trim() !== "" ? await observeIdentity(cwd, post.stdout.trim()) : preIdentity;
+    // accept-fix [bug]: a FAILED/empty post-gate HEAD lookup must NEVER
+    // fall back to preIdentity — that evaluated a PASS at the pre-gate
+    // identity with an unknown post-state (proven: complete despite
+    // post.code=1). The post-gate tree was not measured, so the current
+    // identity is UNOBSERVABLE (nonce digest; sameArtifact refuses it
+    // against everything, including the gate's own stamp) and the
+    // observation failure is disclosed in the evidence line. The gate
+    // row keeps its pre-gate stamp + PASS/FAIL (it did run there), but
+    // with current unobservable it can never fund `complete`.
+    const postLookupFailed = post.code !== 0 || post.stdout.trim() === "";
+    postGate = postLookupFailed
+      ? { sha: gateRanAt.sha, dirty: true, unobservable: true, dirtyDigest: createHash("sha256").update(`post-gate-head-unobservable:${randomUUID()}`).digest("hex") }
+      : await observeIdentity(cwd, post.stdout.trim());
     const changed = gateRanAt.sha !== postGate.sha || (gateRanAt.dirtyDigest ?? "") !== (postGate.dirtyDigest ?? "");
-    const ref = await appendEvidence(o.epPath, gateRanAt.sha, `gate ${JSON.stringify(gateCmd)} exit=${r.cause === "exit" ? r.code : r.cause}${changed ? " [identity-changed-post-gate]" : ""}\n${r.stdout.slice(-2048)}\n${r.stderr.slice(-2048)}`);
+    const unsupported = [
+      ...spec.criteria.filter((c) => c.kind !== "deterministic").map((c) => `criterion:${c.id}`),
+      ...spec.requiredChecks.filter((c) => c !== "policy-gate").map((c) => `check:${c}`),
+    ];
+    const ref = await appendEvidence(o.epPath, gateRanAt.sha, `gate ${JSON.stringify(gateCmd)} exit=${r.cause === "exit" ? r.code : r.cause}${changed ? " [identity-changed-post-gate]" : ""}${postLookupFailed ? ` [post-gate-observation-failed:code=${post.cause}:${post.code}]` : ""}${unsupported.length > 0 ? ` [unsupported-by-host-gate:${unsupported.join(",")}]` : ""}\n${r.stdout.slice(-2048)}\n${r.stderr.slice(-2048)}`);
     gates.push({ gateId: "policy-gate", pass: r.code === 0, at: gateRanAt, evidenceRef: ref });
   }
   // requiredChecks the host did not itself run have no current PASS —
@@ -4159,6 +4193,17 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
   // runner's known liveness — positive confirmation only (I3): true while
   // the host knows a worker process is up, undefined (never false) when
   // unobserved; nobody here asserts death from silence.
+  // accept-fix doc minors: (a) processRunning hint — every fleetRefresh()
+  // call site below omits the argument (undefined), so no positive
+  // liveness is asserted from this path; supply it only from a
+  // trustworthy per-worker liveness source, never by inferring that all
+  // watched processes are alive. (b) Harvest ordering: the built-in
+  // FleetObserver serializes refresh/emitDecision bodies on a FIFO queue
+  // (tail.ts bodyQueue), so an AWAITED final refresh drains every body
+  // queued before it under the lease; a CUSTOM FleetObserverLike factory
+  // must preserve that ordering for the same guarantee. (c) An empty
+  // fleet object {} enables observation exactly like omission — only
+  // false disables (see HostEpisodeOptions.fleet).
   const fleetEnabled = opts.fleet !== false;
   const fleetObserver: FleetObserverLike | null = (() => {
     if (!fleetEnabled) return null;

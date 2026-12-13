@@ -33,7 +33,7 @@ import { createEpisodeLayout, type EpisodeGraph } from "../src/episode/journal.j
 // orphaned count (teardown necessity pin — the c5f fix had none).
 const LEAK_SENTINELS: string[] = [];
 import { runHostEpisode, runShell, collectAcceptanceEvidence, observeIdentity, runObservedGit, fileDigest, filterNeutralizeArgs, workerPromptDeliveryEnv } from "../src/host/supervise.js";
-import { sameArtifact } from "../src/acceptance/evaluator.js";
+import { sameArtifact, evaluate } from "../src/acceptance/evaluator.js";
 import { makeTelegramDeliver } from "../src/telegram/escalation.js";
 
 async function freshEpisode(t: { diagnostic: (m: string) => void; after?: (fn: () => void | Promise<void>) => void }, graphOver: Partial<EpisodeGraph>): Promise<{ root: string; graph: EpisodeGraph }> {
@@ -482,6 +482,54 @@ test("W2-M5: the policy gate runs under the SAME unified env (GIT_ENV) as the id
   } finally {
     delete (await import("node:process")).env["TRE_W3_AMBIENT"];
   }
+});
+
+test("accept-fix [bug]: failed post-gate HEAD lookup never falsely completes (unobservable current + disclosure)", async () => {
+  // Audit accept-fix: with post.code=1 and a clean preIdentity the old
+  // fallback (postGate = preIdentity) evaluated PASS at preIdentity ⇒
+  // complete despite an unknown post-state. Now current is
+  // unobservable and the verdict is uncertain, never complete.
+  const root = await mkdtemp(join(tmpdir(), "tre-host-postgate-"));
+  const wt = join(root, "wt");
+  await mkdir(wt, { recursive: true });
+  execFileSync("git", ["init", "-q"], { cwd: wt });
+  await writeFile(join(wt, "f.txt"), "base\n");
+  execFileSync("git", ["add", "f.txt"], { cwd: wt });
+  execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "base"], { cwd: wt });
+  const sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: wt, encoding: "utf8" }).trim();
+  const graph: EpisodeGraph = {
+    schema: "tre-graph/1", episodeId: "ep-postgate", goal: "g",
+    tasks: [{ id: "t1", persona: "w", promptRef: "p", dependsOn: [], acceptance: { criteria: ["policy-gate"], requiredChecks: [], artifacts: [] } }],
+    policy: { gate: { cmd: "mv .git .git-gone; exit 0" } },
+  };
+  const ev = await collectAcceptanceEvidence({ graph, taskId: "t1", epPath: join(root, "eps"), worktreePath: wt });
+  assert.equal(ev.current.sha, sha);
+  assert.equal(ev.current.unobservable, true, "failed post-gate lookup ⇒ unobservable current, never the pre-gate identity");
+  assert.equal(ev.current.dirty, true);
+  assert.ok(ev.current.dirtyDigest && ev.current.dirtyDigest.length === 64);
+  assert.ok(!sameArtifact(ev.current, ev.current), "unobservable refuses self-equality");
+  const gate = ev.gates.find((g) => g.gateId === "policy-gate");
+  assert.ok(gate?.pass, "the gate itself passed at the pre-gate identity");
+  const verdict = evaluate(ev);
+  assert.equal(verdict.verdict, "uncertain", `verdict must not be complete: ${JSON.stringify(verdict)}`);
+  const evidence = await readFile(join(root, "eps", "acceptance", "evidence.jsonl"), "utf8");
+  assert.match(evidence, /post-gate-observation-failed/, "observation failure disclosed in evidence");
+});
+
+test("accept-fix [minor]: host gate env carries explicit TMPDIR + PYTHONPYCACHEPREFIX outside the tree", async () => {
+  const root = await mkdtemp(join(tmpdir(), "tre-host-gateenv-"));
+  const graph: EpisodeGraph = {
+    schema: "tre-graph/1", episodeId: "ep-gateenv", goal: "g",
+    tasks: [{ id: "t1", persona: "w", promptRef: "p", dependsOn: [], acceptance: { criteria: [], requiredChecks: [], artifacts: [] } }],
+    policy: { gate: { cmd: 'echo "tmpdir=$TMPDIR pycache_prefix=$PYTHONPYCACHEPREFIX gitglobal=$GIT_CONFIG_GLOBAL"' } },
+  };
+  await mkdir(join(root, "eps"), { recursive: true });
+  const ev = await collectAcceptanceEvidence({ graph, taskId: "t1", epPath: join(root, "eps") });
+  assert.ok(ev.gates.find((g) => g.gateId === "policy-gate")?.pass);
+  const evidence = await readFile(join(root, "eps", "acceptance", "evidence.jsonl"), "utf8");
+  assert.match(evidence, /tmpdir=\/[^ ]*tre-host-gateenv-|tmpdir=\/private\/tmp|tmpdir=\/var\/folders\//, `TMPDIR supplied (evidence: ${evidence.slice(-400)})`);
+  assert.match(evidence, /pycache_prefix=\S*tre-gate-pycache/, "PYTHONPYCACHEPREFIX supplied");
+  assert.match(evidence, /gitglobal=\/dev\/null/, "Git isolation retained");
 });
 
 test("W3-A1: untracked file CONTENT is bound into the dirty digest (two contents, one path — the digests move)", async () => {

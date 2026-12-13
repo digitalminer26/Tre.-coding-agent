@@ -26,9 +26,14 @@
  *  - §13.2 I6: the replay projection is deterministic (order-independent
  *    sort; identical projections for identical entry sets regardless of
  *    arrival order or source file).
- *  - Durability of our OWN writes: envelope appends are fsynced before
- *    return; JSON docs go through tmp + fsync + rename (process-death
+ *  - Durability of our OWN writes: refresh batches its envelopes into
+ *    ONE synced append (one fsync per batch, not per envelope) and
+ *    emitDecision syncs its single envelope; both are durable before
+ *    return. JSON docs go through tmp + fsync + rename (process-death
  *    durability — same bound as the P4 journal, not power-failure).
+ *    (accept-fix sync-cost minor: cost is per-batch/per-decision; no
+ *    throughput regression was measured — revisit only on profiling
+ *    evidence.)
  *  - HARD TAIL CAP on the persisted envelope stream (docs/23 §3.4, Phase
  *    B): `events/fleet.jsonl` is a DERIVED projection, deterministically
  *    regenerable from the durable sources (§13.2 I6 replay), so it is
@@ -991,8 +996,11 @@ export class FleetObserver {
 
   /**
    * Poll every watched worker, classify each new record (§14.8, at that
-   * point of the stream), and append the new envelopes (fsynced before
-   * return). Returns the envelopes written.
+   * point of the stream), and append the new envelopes as ONE batched
+   * synced append (durable before return). Bodies are FIFO-serialized:
+   * an awaited refresh also drains every body queued before it — the
+   * host's final-refresh harvest relies on that ordering (a custom
+   * observer factory must preserve it). Returns the envelopes written.
    */
   async refresh(opts?: { processRunning?: boolean; now?: number; staleAfterMs?: number }): Promise<FleetEnvelope[]> {
     // Serialized with every other body (see bodyQueue): concurrent
@@ -1173,25 +1181,36 @@ export class FleetObserver {
       // Cheap pre-checks before parsing anything: byte cap from stat,
       // count cap needs the per-worker histogram — parse seq+workerId
       // once and reuse for the suffix computation.
-      const parsed: { seq: number; workerId: string }[] = [];
+      // accept-fix [bug]: malformed/torn lines are SKIPPED before counting
+      // or selecting — previously a torn "{" line counted as a supervisor
+      // envelope and could be retained in the rotated suffix (proven:
+      // seq-1, "{", seq-2 with cap 1 retained "{" + seq-2). A line that
+      // does not parse as a JSON object is not an envelope and never
+      // survives rotation.
+      const parsed: ({ seq: number; workerId: string } | null)[] = [];
       let anyBad = false;
       for (const line of lines) {
         try {
-          const p = JSON.parse(line) as { seq?: unknown; workerId?: unknown };
-          const seq = typeof p.seq === "number" && Number.isSafeInteger(p.seq) ? p.seq : -1;
-          const workerId = typeof p.workerId === "string" && p.workerId.length > 0 ? p.workerId : "supervisor";
+          const p = JSON.parse(line) as unknown;
+          if (typeof p !== "object" || p === null || Array.isArray(p)) throw new Error("not an object");
+          const rec = p as { seq?: unknown; workerId?: unknown };
+          const seq = typeof rec.seq === "number" && Number.isSafeInteger(rec.seq) ? rec.seq : -1;
+          const workerId = typeof rec.workerId === "string" && rec.workerId.length > 0 ? rec.workerId : "supervisor";
           parsed.push({ seq, workerId });
         } catch {
           anyBad = true;
-          parsed.push({ seq: -1, workerId: "supervisor" });
+          parsed.push(null);
         }
       }
       const overBytes = info.size > this.maxFleetBytes;
       const perWorker = new Map<string, number>();
-      for (const p of parsed) perWorker.set(p.workerId, (perWorker.get(p.workerId) ?? 0) + 1);
+      for (const p of parsed) {
+        if (p === null) continue;
+        perWorker.set(p.workerId, (perWorker.get(p.workerId) ?? 0) + 1);
+      }
       const overCount = [...perWorker.values()].some((n) => n > this.maxEnvelopesPerWorker);
       const overTorn = anyBad && (overBytes || overCount);
-      if (!overBytes && !overCount) return;
+      if (!overBytes && !overCount && !overTorn) return;
 
       // Newest suffix satisfying both caps: walk from the tail, keeping
       // per-worker counts and byte total under their bounds. A single
@@ -1204,9 +1223,11 @@ export class FleetObserver {
       const kept = new Map<string, number>();
       let keptBytes = 0;
       for (let i = lines.length - 1; i >= 0; i--) {
+        const entry = parsed[i]!;
+        if (entry === null) continue; // torn/malformed: never selected (accept-fix)
         const line = lines[i]!;
         const lineBytes = Buffer.byteLength(line, "utf-8") + 1; // + newline
-        const workerId = parsed[i]!.workerId;
+        const workerId = entry.workerId;
         const n = kept.get(workerId) ?? 0;
         if (n >= this.maxEnvelopesPerWorker) continue;
         if (keptBytes + lineBytes > this.maxFleetBytes && suffix.length > 0) continue;
@@ -1215,7 +1236,7 @@ export class FleetObserver {
         keptBytes += lineBytes;
       }
       suffix.reverse();
-      void overTorn; // torn lines are simply not valid suffix members when over cap
+      void overTorn; // torn lines were skipped above; this rewrite also drops them
       const body = suffix.length > 0 ? suffix.join("\n") + "\n" : "";
       // Atomic whole-file replacement (tmp + fsync + rename — the same
       // writeJsonSynced discipline as our JSON docs, minus the JSON
