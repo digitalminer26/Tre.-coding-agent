@@ -142,13 +142,23 @@ ever talked to it. Both bridges filter at parse time
    with `--no-telegram` (any mode — it disables this process's poller, so no
    consumer races you).
 4. **Send a notification without a live session** (the drivers only exist
-   while their session runs): write the text to the machine state dir and
-   invoke the helper directly —
+   while their session runs): write the text to a UNIQUE file in the
+   machine state dir (never a shared `out.txt` — concurrent senders would
+   overwrite each other's body between write and the helper's read) and
+   invoke the helper directly — the bridges already do the exclusive
+   `wx` pid+seq+random dance for you —
 
    ```bash
-   printf '%s\n' "<message text>" > ~/.tre/telegram/out.txt
-   python3 ~/.tre/agent/skills/telegram/telegram.py send ~/.tre/telegram/out.txt
+   printf '%s\n' "<message text>" > ~/.tre/telegram/out.$.$RANDOM.txt
+   python3 ~/.tre/agent/skills/telegram/telegram.py send ~/.tre/telegram/out.$.$RANDOM.txt
    ```
+
+   Polling is leased: `poll` holds an exclusive `flock` on
+   `~/.tre/telegram/poll.lock` for the whole poll (offset read ->
+   `getUpdates` -> print -> atomic offset write); a second poller fails
+   fast ("another session owns this bot") and its driver backs off.
+   `chatids` probes the same lock (shared) and refuses while a live
+   session polls.
 
 5. **Single-consumer contract — one bot, one machine, one consumer.** The
    offset file (`~/.tre/telegram/last_update_id`) is shared by every helper

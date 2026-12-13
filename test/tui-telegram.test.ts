@@ -30,6 +30,7 @@ import {
 import { steerTelegramBatch, steerTelegramBusy, episodeStatusText } from "../src/tui/run.js";
 import { mkdirSync, writeFileSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { spawn, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { makeInitialState } from "../src/tui/state.js";
 import type { TuiState } from "../src/tui/state.js";
@@ -345,5 +346,138 @@ test("stepC-episode-reader: episodeStatusText renders state.json honestly (absen
     assert.match(forged, /pid unknown|supervisor pid unknown/);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ── telegram-contention (cycle 0): poll lease + exclusive TUI send ──────────
+// Deterministic, network-free. The fake helper is a real python3 script in
+// the project skill root (resolver probes project before user), sharing ONE
+// fake home = ONE machine-level state dir, exactly like two live sessions.
+
+const writeFake = (cwd: string, lines: string[]): void =>
+  fs.writeFileSync(
+    path.join(cwd, ".tre", "skills", "telegram", "telegram.py"),
+    ["#!/usr/bin/env python3", ...lines].join("\n") + "\n",
+  );
+
+test("contention: second poller fails fast while the first holds the poll lease", async () => {
+  const { cwd, home, cleanup } = setup();
+  try {
+    // Fake helper implementing the REAL lease semantics (exclusive flock on
+    // <home>/.tre/telegram/poll.lock held for the whole poll, die on busy),
+    // then sleeping so the first poll provably holds the lease.
+    const homePy = JSON.stringify(path.join(home, ".tre", "telegram"));
+    writeFake(cwd, [
+      "import fcntl, os, sys, time",
+      "state = " + homePy,
+      "os.makedirs(state, exist_ok=True)",
+      "fh = open(os.path.join(state, 'poll.lock'), 'a+')",
+      "try:",
+      "    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)",
+      "except OSError:",
+      "    print('telegram: another session owns this bot (poll lease held) — stop it or start this session with --no-telegram', file=sys.stderr)",
+      "    sys.exit(1)",
+      "time.sleep(2.5)",
+      "print('telegram: no new messages')",
+    ]);
+    const a = makeTelegramBridge(cwd, home);
+    const b = makeTelegramBridge(cwd, home);
+    const first = a.poll(); // holds the lease for ~2.5s
+    await new Promise((r) => setTimeout(r, 700)); // let bridge A's helper take the lock
+    let err: unknown;
+    const t0 = Date.now();
+    try { await b.poll(); } catch (e) { err = e; }
+    const elapsed = Date.now() - t0;
+    assert.ok(err instanceof Error, "second poller must fail while the lease is held");
+    assert.match((err as Error).message, /another session owns this bot/, "lease refusal surfaces the helper stderr");
+    assert.ok(elapsed < 2000, `second poller fails FAST (${elapsed}ms), it must not wait out the first poll`);
+    assert.equal(await first, null, "first poller completes normally once it releases");
+    // After release, a fresh poll succeeds (lease is not sticky).
+    assert.equal(await b.poll(), null);
+  } finally { cleanup(); }
+});
+
+test("contention: concurrent TUI sends use exclusive files (no crossed bodies)", async () => {
+  const { cwd, home, cleanup } = setup();
+  try {
+    const record = path.join(home, "sent-bodies.jsonl");
+    // Fake helper: record argv file basename + body, sleep so both sends
+    // overlap in flight. With the old shared out.txt the second write
+    // overwrote the first before either read — bodies would cross.
+    writeFake(cwd, [
+      "import json, sys, time",
+      "time.sleep(0.6)",
+      "body = open(sys.argv[2]).read()",
+      "import os",
+      "with open(" + JSON.stringify(record) + ", 'a') as f:",
+      "    f.write(json.dumps({'file': os.path.basename(sys.argv[2]), 'body': body}) + '\\n')",
+      "print('telegram: sent 1 message(s) to chat 0')",
+    ]);
+    const bridge = makeTelegramBridge(cwd, home);
+    await Promise.all([bridge.send("BODY-A"), bridge.send("BODY-B")]);
+    const rows = fs.readFileSync(record, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(rows.length, 2, "both sends reached the helper");
+    assert.deepEqual(rows.map((r: { body: string }) => r.body).sort(), ["BODY-A", "BODY-B"],
+      "each helper invocation read its OWN body (no overwrite race)");
+    assert.notEqual(rows[0].file, rows[1].file, "distinct exclusive filenames per send");
+    assert.ok(rows.every((r: { file: string }) => r.file !== "out.txt"), "shared out.txt is gone");
+    const stateFiles = fs.readdirSync(path.join(home, ".tre", "telegram"));
+    assert.deepEqual(stateFiles.filter((f) => f.startsWith("out.")), [], "exclusive files removed in finally");
+  } finally { cleanup(); }
+});
+
+test("contention: real helper poll/chatids refuse under a held flock (hermetic, stubbed HOME)", () => {
+  // The REAL installed helper, run hermetically: HOME -> temp dir with a
+  // fake config, and a stub subprocess holding LOCK_EX on poll.lock. The
+  // refusal happens BEFORE any api() call, so no network is touched.
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "tre-tg-py-home-"));
+  const realHelper = path.join(process.cwd(), ".tre", "skills", "telegram", "telegram.py");
+  try {
+    assert.ok(fs.existsSync(realHelper), "shadow helper present for the hermetic run");
+    fs.mkdirSync(path.join(home, ".tre", "telegram"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".tre", "telegram.json"),
+      JSON.stringify({ token: "fake-token", chatId: "0" }));
+    const holdScript = path.join(home, "hold.py");
+    fs.writeFileSync(holdScript, [
+      "import fcntl, os, sys, time",
+      "p = os.path.join(sys.argv[1], 'poll.lock')",
+      "fh = open(p, 'a+')",
+      "fcntl.flock(fh.fileno(), fcntl.LOCK_EX)",
+      "print('locked', flush=True)",
+      "time.sleep(30)",
+    ].join("\n"));
+    const holder = spawn("python3", [holdScript, path.join(home, ".tre", "telegram")],
+      { env: { ...process.env, HOME: home } });
+    try {
+      // Wait for the holder to actually own the lock (deterministic, no sleeps guessed).
+      const t0 = Date.now();
+      while (Date.now() - t0 < 8000) {
+        const probe = spawnSync("python3", ["-c",
+          "import fcntl,sys; fh=open(sys.argv[1],'a+');\n" +
+          "try:\n fcntl.flock(fh.fileno(), fcntl.LOCK_EX|fcntl.LOCK_NB); print('free')\nexcept OSError:\n print('held')",
+          path.join(home, ".tre", "telegram", "poll.lock")],
+          { env: { ...process.env, HOME: home }, encoding: "utf8" });
+        if (probe.stdout.trim() === "held") break;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      }
+      for (const argv of [["poll"], ["chatids"]]) {
+        const r = spawnSync("python3", [realHelper, ...argv],
+          { env: { ...process.env, HOME: home }, encoding: "utf8", timeout: 15000 });
+        assert.equal(r.status, 1, `${argv[0]} exits non-zero under a held lease (stderr: ${r.stderr})`);
+        assert.match(r.stderr, argv[0] === "poll" ? /another session owns this bot/ : /live session is polling/,
+          `${argv[0]} refusal message`);
+      }
+    } finally {
+      holder.kill("SIGKILL");
+    }
+    // Free the lock by killing the holder: poll must now get PAST the lease
+    // (it will fail on the network with a fake token — but NOT with the
+    // lease refusal). Assert only the absence of the refusal line.
+    const after = spawnSync("python3", [realHelper, "poll"],
+      { env: { ...process.env, HOME: home }, encoding: "utf8", timeout: 20000 });
+    assert.doesNotMatch(after.stderr ?? "", /another session owns this bot/,
+      "after release the lease refusal is gone (poll proceeds to the API call)");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });

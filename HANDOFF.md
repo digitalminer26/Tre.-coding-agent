@@ -1,3 +1,66 @@
+## 2026-12-13 — telegram-contention cycle 0 (worker): poll flock lease + atomic offset/dedup, chatids guard, 409 surfacing, TUI exclusive send
+
+Baseline `8c396eb`. Spec:
+`.tre/implement-audit/housekeeping/logs/tg-contention.result.md` (B/D/G/H).
+Gate: `PYTHONPYCACHEPREFIX=$TMPDIR/pycache-fix npm test` — 4743 tests,
+4729 pass, 0 fail, 14 skipped (baseline 4740/4725/14; +3 new tests).
+
+**Helpers synced first.** Installed `~/.tre/agent/skills/telegram/telegram.py`
+(237 lines, dedup guard) is the source of truth; the repo shadow was stale
+(196 lines). Copied installed -> shadow, patched, and made the installed
+path a symlink to the shadow so both copies are byte-identical by
+construction (`cmp` clean). The shadow is gitignored — present on disk,
+not committed.
+
+**Fix 1 — poll lease (both copies).** `poll` acquires an exclusive
+non-blocking `flock` on `~/.tre/telegram/poll.lock` BEFORE reading the
+offset and holds it through `getUpdates` + print + offset write
+(finally unlock+close; kernel auto-releases on exit). Second poller
+fails fast ("another session owns this bot — stop it or use
+--no-telegram"); drivers already back off on helper failure, so
+loop-prevention is not weakened. Offset writes are atomic (temp +
+`os.replace`).
+
+**Fix 2 — chatids guard.** Shared-lock probe on `poll.lock` before the
+negative-offset `getUpdates`; held exclusively ⇒ refuse ("a live
+session is polling — stop it first"). Free ⇒ unchanged behavior.
+
+**Fix 3 — dedup atomicity.** `last_sent.json` written via temp +
+`os.replace`; digest re-checked on a fresh read immediately before
+`sendMessage`. Residual TOCTOU is atomic-write-only (documented in the
+helper; no lock over-engineered).
+
+**Fix 4 — TUI send.** `src/tui/telegram.ts` `send()` now mirrors
+`src/telegram/bridge.ts` `sendImpl` exactly (`wx` pid+seq+random name in
+the state dir, retries, `rmSync` in finally); shared `out.txt` removed.
+`poll()`/`run()` untouched.
+
+**Fix 6 — 409 surfacing.** Helper `api()` dies on HTTP 409 with a
+distinct stderr line ("409 Conflict … another getUpdates consumer owns
+this bot"); no in-helper retry of 409.
+
+**Fix 5 — README.** `src/telegram/README.md` manual-send flow now uses a
+unique file and documents the poll lease / chatids probe.
+
+**Tests (deterministic, network-free, mkdtemp-home style;
+`test/tui-telegram.test.ts` +3).** (a) Two bridges, one fake home, fake
+helper sleeping in poll: second poller fails fast with the lease refusal
+while the first holds it, then succeeds after release. (b) Two
+concurrent TUI sends: fake helper records argv basename+body — bodies
+do not cross, filenames differ, files removed in finally. (c) Hermetic
+real-helper test: stub subprocess holds `LOCK_EX`; real `poll` and
+`chatids` refuse with the expected messages + exit 1 before any API
+call; after release the refusal is gone.
+
+**PTY verification (self-improve recipe, `src/tui/*` touched).** Capture
+ran (the recipe's script session does not self-terminate; the frame was
+read from the partial capture): stripped last lines show hint / `─` /
+input row / `─` / bottom-display block intact. Note: the capture also
+showed a lease-refusal line from a TUI tick — a leftover holder from a
+killed earlier test run held the real `~/.tre/telegram/poll.lock`; it
+was killed before the gate (the gate's own hermetic test uses a stubbed
+HOME and is unaffected).
+
 ## 2026-12-13 — scheduled-closeout cycle 4 (ember implement-audit fixes): sup-intent-windowed gate-denied discriminator, diverged info/exclude binds every identity, construct-conflict retry branch revived
 
 Cycle-4 audit (`audit-closeout-c4.md`: 2 bugs + 1 minor, all reproduced

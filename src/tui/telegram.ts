@@ -17,7 +17,7 @@
  * the driver's lifecycle code stays readable.
  */
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -75,6 +75,7 @@ export function makeTelegramBridge(
   // MACHINE-LEVEL (~/.tre) — a bot configured once works from any launch dir.
   const script = resolveTelegramHelper(cwd, home);
   const outDir = telegramStateDir(home);
+  let sendSeq = 0;
   // M2 (cross-chat leak): the owner's chat id, from the machine-level config.
   // Messages from any OTHER chat are dropped at parse time — see
   // telegramAllowedChatIds in ./paths.ts.
@@ -132,13 +133,40 @@ export function makeTelegramBridge(
       return msgs.length > 0 ? msgs : null;
     },
     async send(text: string) {
-      const file = join(outDir, "out.txt");
-      // The write tool is workspace-confined, but this is the driver (not the
-      // agent under test) — a direct fs write of the message body is the
-      // same boundary the skill's send flow uses.
+      // Per-send EXCLUSIVE file (mirrors src/telegram/bridge.ts sendImpl,
+      // the P18-C2 F6 fix the TUI path missed): a fresh
+      // `wx` pid+seq+random name in the state dir, removed in finally.
+      // The old shared out.txt let a concurrent sender (another bridge,
+      // an escalation deliver, a manual send) overwrite the body between
+      // write and the helper's read — A's helper would send B's body and
+      // still exit 0. `wx` proves the name is fresh.
       mkdirSync(outDir, { recursive: true });
-      writeFileSync(file, text, "utf8");
-      await run(["send", file]);
+      let file = "";
+      for (let tries = 0; tries < 5; tries++) {
+        sendSeq += 1;
+        const candidate = join(
+          outDir,
+          `out.${process.pid}.${sendSeq}.${Math.floor(Math.random() * 2 ** 32).toString(36)}.txt`,
+        );
+        try {
+          writeFileSync(candidate, text, { encoding: "utf8", flag: "wx" });
+          file = candidate;
+          break;
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+          // name collision (astronomically unlikely): retry with a new one
+        }
+      }
+      if (file === "") throw new Error("telegram: could not create an exclusive send file");
+      try {
+        await run(["send", file]);
+      } finally {
+        try {
+          rmSync(file, { force: true });
+        } catch {
+          /* best effort */
+        }
+      }
     },
   };
 }
