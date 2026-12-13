@@ -509,26 +509,44 @@ function scanEpisode(
   return view;
 }
 
+/** Outcome of confining one session candidate (tri-state, cycle-3 audit):
+ *  a plain ABSENT file is NOT an escaping hint and must render as such. */
+type EpisodeConfinement = "confined" | "refused" | "absent";
+
 /**
  * Confine a session candidate to the episode dir (the
- * workerPromptDeliveryEnv pattern): realpath BOTH sides (a missing file
- * realpaths nowhere ⇒ refused) and require the candidate's real path
- * to be the episode dir itself or under it. Applied to EVERY candidate
- * — absolute hints, resolved-relative hints and the default path
- * alike — so a symlink at the file itself OR at the `sessions/` dir
- * that escapes the episode dir refuses (cycle-2 audit: the relative
- * and default vectors slipped the absolute-only confinement), while a
- * symlink staying INSIDE the episode dir still resolves and reads.
- * Undefined = refused (never read the raw candidate).
+ * workerPromptDeliveryEnv pattern): realpath BOTH sides and require
+ * the candidate's real path to be the episode dir itself or under it.
+ * Applied to EVERY candidate — absolute hints, resolved-relative hints
+ * and the default path alike — so a symlink at the file itself OR at
+ * the `sessions/` dir that escapes the episode dir refuses (cycle-2
+ * audit: the relative and default vectors slipped the absolute-only
+ * confinement), while a symlink staying INSIDE the episode dir still
+ * resolves and reads.
+ * Tri-state (cycle-3 audit): ENOENT on realpath is plain ABSENCE (the
+ * not-yet-started case), NOT a hostile escape — absence flows through
+ * as a candidate the reader will honestly fail on, so the note stays
+ * "no session file (unreadable or absent)". "refused" (the only
+ * refused-flag trigger) means a REAL candidate resolved outside the
+ * episode dir: never read, evidence contributes nothing. An exotic
+ * failure on the episode realpath (EACCES/EMFILE) stays "refused" —
+ * confinement could not be established, which is the honest reading
+ * (an ENOENT there means the episode dir vanished mid-scan and is
+ * indistinguishable from candidate absence anyway).
  */
-function confineToEpisodeDir(epDir: string, candidate: string): string | undefined {
+function confineToEpisodeDir(epDir: string, candidate: string): { path?: string; verdict: EpisodeConfinement } {
   try {
     const epReal = realpathSync(epDir);
-    const candReal = realpathSync(candidate);
-    if (candReal === epReal || candReal.startsWith(epReal + sep)) return candReal;
-    return undefined;
+    try {
+      const candReal = realpathSync(candidate);
+      if (candReal === epReal || candReal.startsWith(epReal + sep)) return { path: candReal, verdict: "confined" };
+      return { verdict: "refused" };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return { verdict: "absent" };
+      return { verdict: "refused" };
+    }
   } catch {
-    return undefined;
+    return { verdict: "refused" };
   }
 }
 
@@ -590,7 +608,12 @@ function scanTask(
   // itself that escapes the episode dir is refused and contributes
   // NO evidence; an inside-symlink stays readable. The confinement on
   // the resolved candidate also covers the `sessions/`-itself-a-
-  // symlink vector (the realpath follows it out).
+  // symlink vector (the realpath follows it out). Confinement is
+  // TRI-STATE (cycle-3 audit): a candidate that is simply ABSENT is
+  // not an escape — it flows on as a candidate the reader fails on
+  // honestly ("no session file (unreadable or absent)"), while only a
+  // REAL candidate resolving outside the episode dir sets the refused
+  // flags and the "(refused)" note.
   //
   // taskId gate (§3.5, cycle-2 audit finding 2): the taskId key is
   // hostile state.json input (Object.keys) — a key like
@@ -606,31 +629,41 @@ function scanTask(
   const hint = row !== null && typeof row === "object" && typeof row.session === "string" ? row.session : undefined;
   const candidates: string[] = [];
   let hintRefused = false;
+  // An ABSENT confinement verdict never reaches the reader as a
+  // candidate (a candidate is pushed only after its REAL path is
+  // verified inside the episode dir — the cycle-2 invariant); it is
+  // remembered here so the note can tell "nothing existed" from
+  // "no path was ever built".
+  let sawAbsent = false;
   if (hint !== undefined) {
     if (hint.startsWith("/")) {
       const confined = confineToEpisodeDir(epDir, hint);
-      if (confined !== undefined) candidates.push(confined);
-      else hintRefused = true;
+      if (confined.verdict === "confined") candidates.push(confined.path!);
+      else if (confined.verdict === "refused") hintRefused = true;
+      else sawAbsent = true;
     } else if (EPISODE_SAFE_ID.test(hint)) {
       // Safe-id stem: sessions/<stem>.jsonl under the episode dir —
       // still realpath-confined below (sessions/link.jsonl escape).
       const confined = confineToEpisodeDir(epDir, join(epDir, "sessions", `${hint}.jsonl`));
-      if (confined !== undefined) candidates.push(confined);
-      else hintRefused = true;
+      if (confined.verdict === "confined") candidates.push(confined.path!);
+      else if (confined.verdict === "refused") hintRefused = true;
+      else sawAbsent = true;
     } else if (!hint.includes("..") && /^[A-Za-z0-9._/-]+\.jsonl$/.test(hint)) {
       // Relative path: resolved against the episode dir, then confined
       // exactly like the absolute branch (sessions/link.jsonl escape).
       const confined = confineToEpisodeDir(epDir, join(epDir, hint));
-      if (confined !== undefined) candidates.push(confined);
-      else hintRefused = true;
+      if (confined.verdict === "confined") candidates.push(confined.path!);
+      else if (confined.verdict === "refused") hintRefused = true;
+      else sawAbsent = true;
     }
   }
   // Default layout path — confined like every other candidate (the
   // file-symlink and sessions/-dir-symlink escapes).
   {
     const confined = confineToEpisodeDir(epDir, join(epDir, "sessions", `${taskId}.jsonl`));
-    if (confined !== undefined) candidates.push(confined);
-    else sessionRefused = true;
+    if (confined.verdict === "confined") candidates.push(confined.path!);
+    else if (confined.verdict === "refused") sessionRefused = true;
+    else sawAbsent = true; // the not-yet-started case
   }
   for (const p of candidates) {
     raw = readBoundedTail(p, MAX_SESSION_BYTES);
@@ -644,7 +677,9 @@ function scanTask(
       ? "not read (scan byte budget exhausted — /fleet <episodeId> for a focused view)"
       : hintRefused || sessionRefused
         ? "session hint outside episode dir (refused)"
-        : candidates.length === 0 ? "no session path" : "no session file (unreadable or absent)";
+        : candidates.length === 0 && !sawAbsent
+          ? "no session path"
+          : "no session file (unreadable or absent)";
     return classifyInto(base, undefined, t0, staleAfterMs);
   }
 

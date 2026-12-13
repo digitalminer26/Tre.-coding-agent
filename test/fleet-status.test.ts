@@ -300,7 +300,7 @@ test("scanFleet: absolute session hint OUTSIDE the episode dir is refused (no es
   const row = r.episodes[0]!.tasks[0]!;
   assert.deepEqual(row.tokens, { input: -1, output: -1 }); // planted evidence NOT folded
   assert.notEqual(row.state, "tool");
-  assert.ok(row.note?.includes("outside episode dir"), `note: ${row.note}`);
+  assert.equal(row.note, "session hint outside episode dir (refused)"); // exact note pinned: refusal ONLY on a real escape
 });
 
 test("scanFleet: absolute session hint INSIDE the episode dir still resolves (confined)", async () => {
@@ -345,7 +345,7 @@ test("scanFleet: relative session hint escaping via symlink is refused (no escap
   const row = r.episodes[0]!.tasks[0]!;
   assert.deepEqual(row.tokens, { input: -1, output: -1 }); // planted evidence NOT folded
   assert.notEqual(row.state, "tool");
-  assert.ok(row.note?.includes("outside episode dir"), `note: ${row.note}`);
+  assert.equal(row.note, "session hint outside episode dir (refused)"); // exact note pinned: refusal ONLY on a real escape
 });
 
 test("scanFleet: safe-id session hint escaping via symlink is refused (no escape)", async () => {
@@ -360,7 +360,7 @@ test("scanFleet: safe-id session hint escaping via symlink is refused (no escape
   const row = r.episodes[0]!.tasks[0]!;
   assert.deepEqual(row.tokens, { input: -1, output: -1 });
   assert.notEqual(row.state, "tool");
-  assert.ok(row.note?.includes("outside episode dir"), `note: ${row.note}`);
+  assert.equal(row.note, "session hint outside episode dir (refused)"); // exact note pinned: refusal ONLY on a real escape
 });
 
 test("scanFleet: default session path escaping via file symlink is refused (no escape)", async () => {
@@ -375,7 +375,7 @@ test("scanFleet: default session path escaping via file symlink is refused (no e
   const row = r.episodes[0]!.tasks[0]!;
   assert.deepEqual(row.tokens, { input: -1, output: -1 });
   assert.notEqual(row.state, "tool");
-  assert.ok(row.note?.includes("outside episode dir"), `note: ${row.note}`);
+  assert.equal(row.note, "session hint outside episode dir (refused)"); // exact note pinned: refusal ONLY on a real escape
 });
 
 test("scanFleet: default session path escaping via sessions/ dir symlink is refused (no escape)", async () => {
@@ -394,7 +394,7 @@ test("scanFleet: default session path escaping via sessions/ dir symlink is refu
   const row = r.episodes[0]!.tasks[0]!;
   assert.deepEqual(row.tokens, { input: -1, output: -1 });
   assert.notEqual(row.state, "tool");
-  assert.ok(row.note?.includes("outside episode dir"), `note: ${row.note}`);
+  assert.equal(row.note, "session hint outside episode dir (refused)"); // exact note pinned: refusal ONLY on a real escape
 });
 
 test("scanFleet: inside-symlink session still reads (confinement is not a ban)", async () => {
@@ -408,6 +408,59 @@ test("scanFleet: inside-symlink session still reads (confinement is not a ban)",
   const row = r.episodes[0]!.tasks[0]!;
   assert.equal(row.state, "tool");
   assert.deepEqual(row.tokens, { input: 10, output: 5 });
+});
+
+// Cycle-3 audit: confinement is TRI-STATE — plain ABSENCE (the common
+// not-yet-started case) is not a hostile escape and must never render
+// the "(refused)" note; only a REAL candidate resolving outside the
+// episode dir does. These pin the absent-default note (no test asserted
+// either note string before) alongside the exact-equality refused pins.
+
+test("scanFleet: absent default session file is the honest absent note, NOT a refusal", async () => {
+  const root = await freshDir();
+  await makeEpisode(root, "ep-abs", {
+    state: { tasks: { w1: { status: "queued" } } }, // sessions/w1.jsonl simply absent
+  });
+  const r = scanFleet(root, { scope: "ep-abs", probe: () => false, now: () => T0 });
+  const row = r.episodes[0]!.tasks[0]!;
+  assert.equal(row.note, "no session file (unreadable or absent)");
+  assert.ok(!row.note.includes("outside episode dir"), `must not signal a hostile hint: ${row.note}`);
+  assert.equal(row.state, "unknown");
+  assert.deepEqual(row.tokens, { input: -1, output: -1 });
+});
+
+test("scanFleet: relative hint to a missing file is absent, not an escape refusal", async () => {
+  const root = await freshDir();
+  await makeEpisode(root, "ep-absrel", {
+    state: { tasks: { w1: { status: "running", pid: 4242, session: "sessions/never-started.jsonl" } } },
+  });
+  const r = scanFleet(root, { scope: "ep-absrel", probe: () => true, now: () => T0 });
+  const row = r.episodes[0]!.tasks[0]!;
+  assert.equal(row.note, "no session file (unreadable or absent)");
+});
+
+test("scanFleet: absolute hint to a missing inside-episode file is absent, not refused", async () => {
+  const root = await freshDir();
+  await makeEpisode(root, "ep-absabs", {
+    state: { tasks: { w1: { status: "running", pid: 4242, session: join(root, "ep-absabs", "sessions", "gone.jsonl") } } },
+  });
+  const r = scanFleet(root, { scope: "ep-absabs", probe: () => true, now: () => T0 });
+  const row = r.episodes[0]!.tasks[0]!;
+  assert.equal(row.note, "no session file (unreadable or absent)");
+});
+
+test("scanFleet: absolute hint to a missing outside file is absent too (nothing escaped)", async () => {
+  const root = await freshDir();
+  await makeEpisode(root, "ep-absout", {
+    state: { tasks: { w1: { status: "running", pid: 4242, session: join(root, "never-existed.jsonl") } } },
+  });
+  const r = scanFleet(root, { scope: "ep-absout", probe: () => true, now: () => T0 });
+  const row = r.episodes[0]!.tasks[0]!;
+  // An absent candidate resolves to NOTHING outside the episode dir —
+  // honesty keeps the absent note; "(refused)" is reserved for a real
+  // path that resolved outside (see the symlink-refusal tests).
+  assert.equal(row.note, "no session file (unreadable or absent)");
+  assert.deepEqual(row.tokens, { input: -1, output: -1 });
 });
 
 test("scanFleet: traversing hostile taskId keys never open a path outside (no escape)", async () => {
@@ -429,7 +482,7 @@ test("scanFleet: traversing hostile taskId keys never open a path outside (no es
   for (const row of rows) {
     assert.deepEqual(row.tokens, { input: -1, output: -1 }); // sibling evidence NOT folded as this task's
     assert.notEqual(row.state, "tool");
-    assert.ok(row.note?.includes("outside episode dir"), `note: ${row.note}`);
+    assert.equal(row.note, "session hint outside episode dir (refused)"); // exact note pinned: refusal ONLY on a real escape
   }
 });
 
