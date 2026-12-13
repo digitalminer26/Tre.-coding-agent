@@ -208,6 +208,11 @@ export interface CliOptions {
   episodeId?: string;
   /** Episodes root for `/episode` (default ~/.tre/episodes). */
   episodesRoot?: string;
+  /** docs/23 §3.2: tre.json `fleet` defaults (durable baseline for the
+   *  TUI `/fleet` scope + staleness window). Filled from tre.json at
+   *  startup (validated fail-closed there); undefined = built-in
+   *  defaults. An explicit `/fleet <arg>` still wins per invocation. */
+  fleet?: { scope: "live" | "all"; staleAfterS: number };
   /** D20: fresh session under ~/.tre/sessions/ (outside any repository). */
   sessionAuto: boolean;
   skillDirs: string[];
@@ -1911,6 +1916,11 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
   if (args.maxContinuations === undefined && treConfig?.maxContinuations !== undefined) {
     args.maxContinuations = treConfig.maxContinuations;
   }
+  // docs/23 §3.2: durable /fleet defaults from tre.json (scope + staleness
+  // window). parseTreConfig already validated them fail-closed (a bad
+  // value refused the startup above, exit 2, with disclosure). The TUI
+  // applies them to a bare `/fleet`; an explicit `/fleet <arg>` wins.
+  args.fleet = treConfig?.fleet;
   // C35: validate the explicitly assigned extra roots BEFORE wiring anything
   // (fail-closed: a root that would widen the boundary onto a secret surface
   // or outside the home dir refuses the startup). Tracked in two lists so the
@@ -2373,6 +2383,7 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
       noTelegram: args.noTelegram,
       ...(args.episodeId !== undefined ? { episodeId: args.episodeId } : {}),
       ...(args.episodesRoot !== undefined ? { episodesRoot: args.episodesRoot } : {}),
+      ...(args.fleet !== undefined ? { fleet: args.fleet } : {}),
       // C34: the full catalog + a prompt rebuild for /models switches (the
       // system prompt embeds the model name, so a switch must rebuild it).
       modelsFile,

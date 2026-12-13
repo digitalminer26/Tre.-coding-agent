@@ -57,8 +57,29 @@ const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, (c) => "\\" + c);
 // ─────────────────────────────── parse ───────────────────────────────
 
 test("parseTreConfig: no extraRoots → empty list; no budget keys → undefined", () => {
-  assert.deepEqual(parseTreConfig("{}"), { extraRoots: [], mcpServers: {}, maxTurns: undefined, maxContinuations: undefined });
-  assert.deepEqual(parseTreConfig('{"extraRoots": []}'), { extraRoots: [], mcpServers: {}, maxTurns: undefined, maxContinuations: undefined });
+  assert.deepEqual(parseTreConfig("{}"), { extraRoots: [], fleet: { scope: "live", staleAfterS: 300 }, mcpServers: {}, maxTurns: undefined, maxContinuations: undefined });
+  assert.deepEqual(parseTreConfig('{"extraRoots": []}'), { extraRoots: [], fleet: { scope: "live", staleAfterS: 300 }, mcpServers: {}, maxTurns: undefined, maxContinuations: undefined });
+});
+
+test("parseTreConfig: fleet defaults (docs/23 §3.2) — absent → live/300s; present → validated", () => {
+  assert.deepEqual(parseTreConfig("{}").fleet, { scope: "live", staleAfterS: 300 });
+  assert.deepEqual(parseTreConfig('{"fleet": {"scope": "all", "staleAfterS": 60}}').fleet, { scope: "all", staleAfterS: 60 });
+  // Partial objects fall back per-field to the built-in defaults.
+  assert.deepEqual(parseTreConfig('{"fleet": {"scope": "all"}}').fleet, { scope: "all", staleAfterS: 300 });
+  assert.deepEqual(parseTreConfig('{"fleet": {"staleAfterS": 120}}').fleet, { scope: "live", staleAfterS: 120 });
+  assert.deepEqual(parseTreConfig('{"fleet": {}}').fleet, { scope: "live", staleAfterS: 300 });
+});
+
+test("parseTreConfig: malformed fleet values → descriptive throw (fail-closed, disclosed)", () => {
+  assert.throws(() => parseTreConfig('{"fleet": "all"}'), /'fleet' must be an object/);
+  assert.throws(() => parseTreConfig('{"fleet": []}'), /'fleet' must be an object/);
+  assert.throws(() => parseTreConfig('{"fleet": null}'), /'fleet' must be an object/);
+  assert.throws(() => parseTreConfig('{"fleet": {"scope": "everything"}}'), /fleet\.scope.*live.*all/);
+  assert.throws(() => parseTreConfig('{"fleet": {"scope": 3}}'), /fleet\.scope/);
+  assert.throws(() => parseTreConfig('{"fleet": {"staleAfterS": 0}}'), /fleet\.staleAfterS.*positive integer/);
+  assert.throws(() => parseTreConfig('{"fleet": {"staleAfterS": -10}}'), /fleet\.staleAfterS.*positive integer/);
+  assert.throws(() => parseTreConfig('{"fleet": {"staleAfterS": 1.5}}'), /fleet\.staleAfterS.*positive integer/);
+  assert.throws(() => parseTreConfig('{"fleet": {"staleAfterS": "300"}}'), /fleet\.staleAfterS.*positive integer/);
 });
 
 test("parseTreConfig: a list of dirs is kept in order", () => {
@@ -178,7 +199,7 @@ test("loadTreConfig: reads and parses a file", (t) => {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const p = path.join(dir, "tre.json");
   fs.writeFileSync(p, '{"extraRoots": ["/x"]}');
-  assert.deepEqual(loadTreConfig(p), { extraRoots: ["/x"], mcpServers: {}, maxTurns: undefined, maxContinuations: undefined });
+  assert.deepEqual(loadTreConfig(p), { extraRoots: ["/x"], fleet: { scope: "live", staleAfterS: 300 }, mcpServers: {}, maxTurns: undefined, maxContinuations: undefined });
 });
 
 test("findTreConfig: explicit path wins even if it does not exist", () => {

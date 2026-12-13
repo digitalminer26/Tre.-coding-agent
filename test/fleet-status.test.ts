@@ -20,11 +20,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GRAPH_SCHEMA_ID, STATE_SCHEMA_ID } from "../src/episode/journal.js";
 import {
+  defaultProbe,
   fleetStatusText,
   renderFleet,
   scanFleet,
   type FleetScanResult,
-} from "../src/fleet/fleet-status.js";
+} from "../src/tui/fleet-status.js";
 import { fleetArgOf } from "../src/tui/state.js";
 
 async function freshDir(): Promise<string> {
@@ -261,6 +262,159 @@ test("scanFleet: task list beyond the cap renders an honest truncation row", asy
   const marker = ep.tasks[64]!;
   assert.equal(marker.taskId, "(truncated)");
   assert.equal(marker.truncated, true);
+  assert.equal(marker.pseudo, true);
+  assert.equal(ep.tasksTruncated, true);
+  assert.equal(ep.taskCount, 65);
+});
+
+// ── cycle-1 audit regressions (docs/23 §3–4 audit findings) ───────────
+
+test("defaultProbe: invalid pids are UNOBSERVED (undefined), never confirmed-gone", () => {
+  // kill(2**32, 0) throws ERR_INVALID_ARG_TYPE — a probe FAILURE must
+  // never read as ESRCH (confirmed death, §14.8 I3).
+  assert.equal(defaultProbe(2 ** 32), undefined);
+  assert.equal(defaultProbe(-1), undefined);
+  assert.equal(defaultProbe(1.5), undefined);
+  assert.equal(defaultProbe(0), undefined);
+  assert.equal(defaultProbe(Number.NaN), undefined);
+  // A real, certainly-dead pid (above any live pid_max in practice is NOT
+  // guaranteed gone — only ESRCH proves it) — assert only that the probe
+  // never claims an invalid pid is dead; a live pid probes alive.
+  assert.equal(defaultProbe(process.pid), true);
+});
+
+test("scanFleet: absolute session hint OUTSIDE the episode dir is refused (no escape)", async () => {
+  const root = await freshDir();
+  const outside = join(root, "planted.jsonl");
+  const planted =
+    msgEntry("m1", "assistant", {
+      role: "assistant",
+      content: [{ type: "toolCall", id: "c1", name: "bash", arguments: {} }],
+      usage: { input: 999, output: 888 },
+    }, T0 - 1000) + "\n";
+  await writeFile(outside, planted);
+  await makeEpisode(root, "ep-hint", {
+    state: { tasks: { w1: { status: "running", pid: 4242, session: outside } } },
+  });
+  const r = scanFleet(root, { scope: "ep-hint", probe: () => true, now: () => T0 });
+  const row = r.episodes[0]!.tasks[0]!;
+  assert.deepEqual(row.tokens, { input: -1, output: -1 }); // planted evidence NOT folded
+  assert.notEqual(row.state, "tool");
+  assert.ok(row.note?.includes("outside episode dir"), `note: ${row.note}`);
+});
+
+test("scanFleet: absolute session hint INSIDE the episode dir still resolves (confined)", async () => {
+  const root = await freshDir();
+  const dir = join(root, "ep-in");
+  await makeEpisode(root, "ep-in", {
+    state: { tasks: { w1: { status: "running", pid: 4242, session: join(dir, "sessions", "w1.jsonl") } } },
+    sessions: {
+      w1: msgEntry("m1", "assistant", {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "c1", name: "bash", arguments: {} }],
+        usage: { input: 10, output: 5 },
+      }, T0 - 1000) + "\n",
+    },
+  });
+  const r = scanFleet(root, { scope: "ep-in", probe: () => true, now: () => T0 });
+  const row = r.episodes[0]!.tasks[0]!;
+  assert.equal(row.state, "tool");
+  assert.deepEqual(row.tokens, { input: 10, output: 5 });
+});
+
+test("scanFleet: files under the root are NOT episodes (dirs only)", async () => {
+  const root = await freshDir();
+  await writeFile(join(root, "stray.ts"), "export const x = 1;\n");
+  await writeFile(join(root, "notes.md"), "# hi\n");
+  await makeEpisode(root, "ep-real", { state: { tasks: {} } });
+  const r = scanFleet(root, { scope: "all", now: () => T0 });
+  assert.deepEqual(r.episodes.map((e) => e.episodeId), ["ep-real"]);
+  assert.equal(r.rollup.episodes, 1);
+});
+
+test("scanFleet: episode listing cap discloses in the EMPTY live path too", async () => {
+  const root = await freshDir();
+  // 65 terminal episodes (dirs) — live set is empty but the scan is capped.
+  for (let i = 0; i < 65; i++) {
+    await makeEpisode(root, `ep${String(i).padStart(3, "0")}`, { state: { tasks: { t1: { status: "done" } } } });
+  }
+  const r = scanFleet(root, { now: () => T0 });
+  assert.equal(r.capped, true);
+  assert.deepEqual(r.episodes, []);
+  const lines = renderFleet(r);
+  assert.ok(lines.some((l) => l.includes("capped") || l.includes("truncated")), lines.join("\n"));
+  assert.ok(lines.some((l) => l.includes("no live episodes") && l.includes("truncated")), lines.join("\n"));
+});
+
+test("scanFleet: task cap changes neither live membership nor rollup totals", async () => {
+  const root = await freshDir();
+  const tasks: Record<string, unknown> = {};
+  for (let i = 0; i < 64; i++) tasks[`t${String(i).padStart(3, "0")}`] = { status: "done" };
+  tasks["t064"] = { status: "running" }; // sorts AFTER the cap slice
+  await makeEpisode(root, "ep-cap", { state: { tasks } });
+  const live = scanFleet(root, { now: () => T0 });
+  assert.deepEqual(live.episodes.map((e) => e.episodeId), ["ep-cap"]); // live via t064
+  const ep = live.episodes[0]!;
+  assert.equal(ep.hasLiveTask, true);
+  assert.equal(ep.tasksTruncated, true);
+  // The pseudo marker is never counted as a task (or an unknown).
+  assert.equal(live.rollup.tasks, 64);
+  assert.equal(live.rollup.unknown, 64); // the 64 rendered done rows, not +1 marker
+});
+
+test("renderFleet: rows sort stalest-first (id tie-break) and show classifiedFrom", async () => {
+  const root = await freshDir();
+  await makeEpisode(root, "ep-sort", {
+    state: { tasks: { fresh: { status: "running" }, stale1: { status: "running" }, stale2: { status: "running" } } },
+    sessions: {
+      fresh: msgEntry("m1", "assistant", { role: "assistant", content: [] }, T0 - 1000) + "\n",
+      stale1: msgEntry("m1", "assistant", { role: "assistant", content: [] }, T0 - 500_000) + "\n",
+      stale2: msgEntry("m1", "assistant", { role: "assistant", content: [] }, T0 - 900_000) + "\n",
+    },
+  });
+  const r = scanFleet(root, { scope: "ep-sort", now: () => T0 });
+  const lines = renderFleet(r);
+  const taskLines = lines.filter((l) => /^\s+(fresh|stale1|stale2)\b/.test(l));
+  assert.ok(taskLines.length >= 3, lines.join("\n"));
+  assert.ok(taskLines[0]!.includes("stale2"), lines.join("\n")); // stalest first
+  assert.ok(taskLines[1]!.includes("stale1"), lines.join("\n"));
+  assert.ok(taskLines[2]!.includes("fresh"), lines.join("\n"));
+  // The WHY (§3.5 classifiedFrom) is displayed, sanitized.
+  assert.ok(lines.some((l) => l.includes("from=") && l.includes("no distinguishing evidence")), lines.join("\n"));
+});
+
+test("fleetStatusText: hostile clock error is single-line sanitized (no raw newline/ANSI)", () => {
+  const text = fleetStatusText("x", {
+    now() {
+      throw new Error("a\nb\u001b[31mRED");
+    },
+  });
+  assert.ok(!text.includes("\n"), JSON.stringify(text)); // fallback is ONE line
+  assert.ok(!text.includes("\u001b"), JSON.stringify(text));
+  assert.ok(text.includes("cannot read root"));
+  // Non-Error throws are handled safely too.
+  const text2 = fleetStatusText("y", {
+    now() {
+      throw "plain string\nwith newline";
+    },
+  });
+  assert.ok(!text2.includes("\n"), JSON.stringify(text2));
+});
+
+test("scanFleet: warned state surfaces via the engine (same_error_warn)", async () => {
+  const root = await freshDir();
+  await makeEpisode(root, "ep-warn", {
+    state: { tasks: { w1: { status: "running" } } },
+    sessions: {
+      w1:
+        JSON.stringify({ type: "message", id: "m1", timestamp: T0 - 2000, message: { role: "toolResult", toolCallId: "c1", toolName: "bash", isError: true, content: [], details: { sameErrorWarn: true } } }) + "\n",
+    },
+  });
+  const r = scanFleet(root, { scope: "ep-warn", now: () => T0 });
+  const row = r.episodes[0]!.tasks[0]!;
+  assert.equal(row.state, "warned");
+  assert.ok(row.detail.includes("same_error_warn"), row.detail);
+  assert.ok(row.classifiedFrom.includes("warn"), row.classifiedFrom);
 });
 
 // ── renderFleet / fleetStatusText ──────────────────────────────────────

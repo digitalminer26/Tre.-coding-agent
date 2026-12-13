@@ -28,6 +28,13 @@
  * non-string entry) is a startup error (exit 2) — the same fail-closed
  * posture as a bad `--extra-root`, never a silent ignore.
  *
+ * Fleet defaults (docs/23 §3.2): `"fleet": { "scope": "live" | "all",
+ * "staleAfterS": 300 }` — the durable baseline for `/fleet` in the TUI.
+ * A malformed value refuses the startup (exit 2) with a disclosure,
+ * exactly like the other keys; absent → the built-in defaults (scope
+ * `live`, staleness 300 s = the §14.8 engine default). `/fleet`'s
+ * explicit argument still wins per invocation.
+ *
  * Precedence: the CLI flag wins — `--extra-root` entries are APPENDED after
  * the tre.json entries (both are validated; a bad tre.json entry refuses the
  * startup just like a bad flag). So tre.json is the durable baseline and the
@@ -41,10 +48,24 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 
+/** Fleet defaults (docs/23 §3.2): the durable baseline for `/fleet`. */
+export interface FleetConfig {
+  /** Default /fleet scope: "live" (default) | "all". An explicit
+   *  `/fleet all` / `/fleet <episodeId>` argument overrides per call. */
+  scope: "live" | "all";
+  /** Staleness window in SECONDS (default 300 = the §14.8 engine default
+   *  DEFAULT_STALE_AFTER_MS). The TUI multiplies by 1000 for the scan. */
+  staleAfterS: number;
+}
+
 export interface TreConfig {
   /** Durable extra roots (C35). Each entry is validated at startup exactly
    *  like a `--extra-root` value (exists, non-sensitive, under home). */
   extraRoots: string[];
+  /** Fleet defaults (docs/23 §3.2). Absent `fleet` key → built-in
+   *  defaults ({ scope: "live", staleAfterS: 300 }); a bad value refuses
+   *  the startup (exit 2) with disclosure, never a silent ignore. */
+  fleet: FleetConfig;
   /** Durable per-cycle LLM-turn cap (the runaway guard's size). undefined =
    *  not set in tre.json — the CLI flag wins, else deriveMaxTurns derives it
    *  from the model (C24). */
@@ -103,6 +124,7 @@ export function parseTreConfig(raw: string): TreConfig {
     mcpServers?: unknown;
     maxTurns?: unknown;
     maxContinuations?: unknown;
+    fleet?: unknown;
   };
   const extraRoots: string[] = [];
   if (j.extraRoots !== undefined) {
@@ -118,10 +140,38 @@ export function parseTreConfig(raw: string): TreConfig {
   }
   return {
     extraRoots,
+    fleet: parseFleetConfig(j.fleet),
     maxTurns: parsePosInt(j.maxTurns, "maxTurns"),
     maxContinuations: parseNonNegInt(j.maxContinuations, "maxContinuations"),
     mcpServers: parseMcpServers(j.mcpServers),
   };
+}
+
+/** Built-in fleet defaults (docs/23 §3.2): scope `live`, staleness 300 s
+ *  (= the §14.8 engine default DEFAULT_STALE_AFTER_MS). */
+export const FLEET_DEFAULTS: FleetConfig = { scope: "live", staleAfterS: 300 };
+
+/** docs/23 §3.2 — parse the `fleet` key. Absent → FLEET_DEFAULTS; present
+ *  → each field validated fail-closed (a bad value refuses the startup
+ *  with a disclosure, exactly like the other tre.json keys): `scope`
+ *  must be "live" | "all" when present; `staleAfterS` must be a positive
+ *  integer (seconds) when present. Never a silent ignore. */
+function parseFleetConfig(v: unknown): FleetConfig {
+  if (v === undefined) return { ...FLEET_DEFAULTS };
+  if (typeof v !== "object" || v === null || Array.isArray(v)) {
+    throw new Error("tre.json: 'fleet' must be an object like { \"scope\": \"live\", \"staleAfterS\": 300 }");
+  }
+  const f = v as { scope?: unknown; staleAfterS?: unknown };
+  let scope: "live" | "all" = FLEET_DEFAULTS.scope;
+  if (f.scope !== undefined) {
+    if (f.scope !== "live" && f.scope !== "all") {
+      throw new Error("tre.json: 'fleet.scope' must be \"live\" or \"all\"");
+    }
+    scope = f.scope;
+  }
+  const staleAfterS =
+    f.staleAfterS === undefined ? FLEET_DEFAULTS.staleAfterS : parsePosInt(f.staleAfterS, "fleet.staleAfterS")!;
+  return { scope, staleAfterS };
 }
 
 /** Durable per-cycle turn cap (C24): absent → undefined (the CLI flag wins,

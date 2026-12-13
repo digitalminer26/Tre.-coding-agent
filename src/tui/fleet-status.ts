@@ -7,7 +7,13 @@
  * not even a `.offset.json` appears next to a session file), never touches
  * graph/state/decisions/session files, and never intervenes in a worker
  * loop. It folds with the SAME engine P5
- * shipped in ./tail.ts — `JsonlTailer` (byte-exact bounded reads),
+ * shipped in ../fleet/tail.ts — `JsonlTailer` (byte-exact bounded reads),
+ * This module lives OUTSIDE the src/fleet/ compartment (docs/23 §4.1) as
+ * the ONE sanctioned external consumer of the P5 primitives: src/fleet/
+ * itself imports only node: builtins and its own siblings (guard:
+ * test/fleet-tail.test.ts). The journal import below is schema-id STRING
+ * CONSTANTS only (`GRAPH_SCHEMA_ID`/`STATE_SCHEMA_ID`); this module is a
+ * read-only consumer of episode files (guard: test/episode-journal.test.ts).
  * `projectSessionReplay` (entry-id dedup), `evidenceFromEntries` (the
  * §2 evidence fold), and `classifyWorkerState` (the §14.8 state machine) —
  * over the episode tree:
@@ -29,9 +35,9 @@
  * "cannot render" lines over any missing/corrupt input — `fleetStatusText`
  * NEVER throws.
  */
-import { closeSync, constants, fstatSync, openSync, readSync, readdirSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, opendirSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { kill } from "node:process";
 import { GRAPH_SCHEMA_ID, STATE_SCHEMA_ID } from "../episode/journal.js";
 import {
@@ -44,7 +50,7 @@ import {
   type TailedLine,
   type WorkerState,
   type WorkerStateEvidence,
-} from "./tail.js";
+} from "../fleet/tail.js";
 
 /** Episode ids accepted by the supervisor side (episodeDir's contract). */
 const EPISODE_SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -122,12 +128,17 @@ function clean(v: string): string {
 export type ProbeFn = (pid: number) => boolean | undefined;
 
 export function defaultProbe(pid: number): boolean | undefined {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+  // Only ESRCH reports "gone" (§14.8 I3: `dead` needs POSITIVELY CONFIRMED
+  // process loss). An invalid pid (non-integer / ≤0 / out of range —
+  // kill(2**32, 0) throws ERR_INVALID_ARG_TYPE, NOT ESRCH) or any other
+  // inconclusive error (EPERM, EINVAL, …) is UNOBSERVED, never false: a
+  // probe FAILURE must never be misread as a confirmed death.
+  if (!Number.isInteger(pid) || pid <= 0) return undefined;
   try {
     kill(pid, 0);
     return true;
   } catch (err) {
-    return (err as { code?: string }).code === "EPERM" ? undefined : false;
+    return (err as { code?: string }).code === "ESRCH" ? false : undefined;
   }
 }
 
@@ -184,6 +195,9 @@ export interface FleetTaskRow {
   note?: string;
   /** True when state.json recorded a model for this task (S6 `modelsTried`). */
   modelTried: boolean;
+  /** True for the synthetic "(truncated)" cap marker row — a disclosure,
+   *  NOT a task: excluded from live membership and from rollup task counts. */
+  pseudo?: boolean;
 }
 
 /** One episode in the scan. `error` set ⇒ an honest episode row. */
@@ -204,6 +218,16 @@ export interface FleetEpisodeView {
   tasks: FleetTaskRow[];
   /** Episode-level failure (unreadable directory etc.) — tasks empty then. */
   error?: string;
+  /** True when state.json listed more tasks than MAX_TASKS_PER_EPISODE
+   *  (the "(truncated)" marker row renders; live membership still used
+   *  EVERY task status — see scanEpisode). */
+  tasksTruncated?: boolean;
+  /** Total task count in state.json (before the render cap). */
+  taskCount?: number;
+  /** True when ANY task in state.json (including beyond the render cap)
+   *  has a non-terminal status — the §3.2 live-membership signal,
+   *  computed from the FULL status list, never the rendered slice. */
+  hasLiveTask?: boolean;
 }
 
 export interface FleetScanResult {
@@ -263,9 +287,11 @@ export function scanFleet(root: string, opts?: FleetScanOptions): FleetScanResul
     return finish(root, scope, episodes, capped);
   }
 
-  let names: string[];
+  let selected: string[];
   try {
-    names = readdirSync(root);
+    const listed = listEpisodeDirsCapped(root);
+    selected = listed.dirs;
+    capped = listed.capped;
   } catch (err) {
     const e = err as NodeJS.ErrnoException;
     // ENOENT (no episodes dir yet) is an honest empty scan; anything else
@@ -276,9 +302,6 @@ export function scanFleet(root: string, opts?: FleetScanOptions): FleetScanResul
     return result;
   }
   const include = new Set((opts?.include ?? []).filter((id) => EPISODE_SAFE_ID.test(id)));
-  const safe = names.filter((n) => EPISODE_SAFE_ID.test(n)).sort();
-  const selected = safe.slice(0, MAX_EPISODE_DIRS);
-  capped = safe.length > selected.length;
   for (const id of selected) {
     const ep = scanEpisode(join(root, id), id, t0, staleAfterMs, probe);
     if (scope === "all") {
@@ -299,6 +322,40 @@ export function scanFleet(root: string, opts?: FleetScanOptions): FleetScanResul
   return finish(root, scope, episodes, capped);
 }
 
+/**
+ * Bounded episodes-root listing (docs/23 §3.5): iterate the directory
+ * handle ENTRY BY ENTRY — never materializing the whole name list — and
+ * CLOSE the handle as soon as we hold MAX_EPISODE_DIRS directories (plus
+ * proof that one more exists, for the capped disclosure). Only
+ * DIRECTORIES count as episodes (an entry's Dirent `isDirectory()` —
+ * symlinks included: an episode dir reached through a symlink is still
+ * an episode dir, and scanEpisode's own bounded reads gate the contents);
+ * a stray FILE under the root is skipped, never counted as an episode.
+ * Entries are collected in listing order and STOPPED under the cap, so
+ * the caller sorts the (≤ cap) selection for display; when the tree is
+ * bigger than the cap, which episodes show is listing order — the
+ * capped disclosure says so and points at /fleet <episodeId>.
+ */
+function listEpisodeDirsCapped(root: string): { dirs: string[]; capped: boolean } {
+  const dirs: string[] = [];
+  const dir = opendirSync(root);
+  try {
+    let entry;
+    while ((entry = dir.readSync()) !== null) {
+      if (!EPISODE_SAFE_ID.test(entry.name)) continue;
+      if (!entry.isDirectory()) continue;
+      if (dirs.length >= MAX_EPISODE_DIRS) {
+        // One more episode dir exists beyond the cap: disclose, stop.
+        return { dirs, capped: true };
+      }
+      dirs.push(entry.name);
+    }
+  } finally {
+    try { dir.closeSync(); } catch { /* best-effort */ }
+  }
+  return { dirs, capped: false };
+}
+
 function finish(
   root: string,
   scope: string,
@@ -310,6 +367,7 @@ function finish(
   let stale = 0;
   for (const ep of episodes) {
     for (const t of ep.tasks) {
+      if (t.pseudo) continue; // cap marker: a disclosure, never a task
       tasks++;
       if (t.state === "unknown") unknown++;
       if (t.stale) stale++;
@@ -318,11 +376,17 @@ function finish(
   return { root, scope, episodes, capped, rollup: { episodes: episodes.length, tasks, unknown, stale } };
 }
 
-/** §3.2 live scope: live lease, or any non-terminal task row. */
+/** §3.2 live scope: live lease, or any non-terminal task row. The
+ *  pseudo cap-marker row carries taskStatus "-" and would never match —
+ *  and scanEpisode sets `hasLiveTask` from ALL state statuses (not the
+ *  rendered slice), so a truncated episode is live iff ANY of its tasks
+ *  is. The row scan is kept as the lease-free fast path for uncapped
+ *  episodes. */
 function isLive(ep: FleetEpisodeView): boolean {
   if (ep.error) return false;
   if (ep.leaseAlive) return true;
-  return ep.tasks.some((t) => LIVE_TASK_STATUSES.has(t.taskStatus));
+  if (ep.hasLiveTask === true) return true;
+  return ep.tasks.some((t) => !t.pseudo && LIVE_TASK_STATUSES.has(t.taskStatus));
 }
 
 function badEpisode(episodeId: string, error: string): FleetEpisodeView {
@@ -396,6 +460,14 @@ function scanEpisode(
 
   const taskMap = state.tasks as Record<string, StateTaskRow | null>;
   const taskIds = Object.keys(taskMap).sort((a, b) => a.localeCompare(b));
+  view.taskCount = taskIds.length;
+  // Live membership (§3.2) is decided from EVERY task status in state.json
+  // — never from the rendered (capped) slice: 64 done + 1 running beyond
+  // the cap is a live episode.
+  view.hasLiveTask = taskIds.some((id) => {
+    const r = taskMap[id];
+    return r !== null && typeof r === "object" && typeof r.status === "string" && LIVE_TASK_STATUSES.has(r.status);
+  });
   let shownIds = taskIds;
   let taskCapNote = false;
   if (taskIds.length > MAX_TASKS_PER_EPISODE) {
@@ -405,6 +477,7 @@ function scanEpisode(
   for (const taskId of shownIds) {
     view.tasks.push(scanTask(episodeId, taskId, taskMap[taskId] ?? null, epDir, t0, staleAfterMs, probe));
   }
+  view.tasksTruncated = taskCapNote;
   if (taskCapNote) {
     view.tasks.push({
       episodeId,
@@ -419,9 +492,28 @@ function scanEpisode(
       truncated: true,
       stale: false,
       modelTried: false,
+      pseudo: true,
     });
   }
   return view;
+}
+
+/**
+ * Confine an absolute session hint to the episode dir (the
+ * workerPromptDeliveryEnv pattern): realpath BOTH sides (a missing file
+ * realpaths nowhere ⇒ refused) and require the hint's real path to be
+ * the episode dir itself or under it. Symlinks escaping the episode
+ * dir refuse. Undefined = refused (never read the raw hint).
+ */
+function confineToEpisodeDir(epDir: string, hint: string): string | undefined {
+  try {
+    const epReal = realpathSync(epDir);
+    const hintReal = realpathSync(hint);
+    if (hintReal === epReal || hintReal.startsWith(epReal + sep)) return hintReal;
+    return undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function coercePid(v: unknown): number | undefined {
@@ -474,13 +566,23 @@ function scanTask(
   };
 
   // Session file: state.json's `session` is the cache hint (S6); the
-  // default layout is sessions/<taskId>.jsonl.
+  // default layout is sessions/<taskId>.jsonl. EVERY hint resolves
+  // INSIDE the episode dir (§3.5 descriptor discipline): an absolute
+  // hint is confined by realpath prefix (like
+  // workerPromptDeliveryEnv) — symlinks escaping the episode dir are
+  // refused, never read as this task's evidence. A hint that escapes
+  // contributes NO candidate (the default layout may still supply the
+  // file); the note below says the hint was refused when nothing read.
   let raw: string | undefined;
   const hint = row !== null && typeof row === "object" && typeof row.session === "string" ? row.session : undefined;
   const candidates: string[] = [];
+  let hintRefused = false;
   if (hint !== undefined) {
-    if (hint.startsWith("/")) candidates.push(hint);
-    else if (EPISODE_SAFE_ID.test(hint)) candidates.push(join(epDir, "sessions", `${hint}.jsonl`));
+    if (hint.startsWith("/")) {
+      const confined = confineToEpisodeDir(epDir, hint);
+      if (confined !== undefined) candidates.push(confined);
+      else hintRefused = true;
+    } else if (EPISODE_SAFE_ID.test(hint)) candidates.push(join(epDir, "sessions", `${hint}.jsonl`));
     else if (!hint.includes("..") && /^[A-Za-z0-9._/-]+\.jsonl$/.test(hint)) candidates.push(join(epDir, hint));
   }
   candidates.push(join(epDir, "sessions", `${taskId}.jsonl`));
@@ -494,7 +596,9 @@ function scanTask(
   if (raw === undefined) {
     base.note = budgetLeft() <= 0
       ? "not read (scan byte budget exhausted — /fleet <episodeId> for a focused view)"
-      : candidates.length === 0 ? "no session path" : "no session file (unreadable or absent)";
+      : hintRefused
+        ? "session hint outside episode dir (refused)"
+        : candidates.length === 0 ? "no session path" : "no session file (unreadable or absent)";
     return classifyInto(base, undefined, t0, staleAfterMs);
   }
 
@@ -652,9 +756,15 @@ export function renderFleet(result: FleetScanResult): string[] {
   if (result.rootError !== undefined) {
     lines.push(`(${clean(result.rootError)})`);
   }
+  // The listing-cap disclosure renders BEFORE the episode rows — and in
+  // the empty path too: a truncated scan must never read as a complete
+  // "nothing live" answer.
+  if (result.capped) lines.push(`(episode listing capped at ${MAX_EPISODE_DIRS} — scan incomplete; /fleet all or /fleet <episodeId>)`);
   if (result.episodes.length === 0) {
     lines.push(result.scope === "live" && result.rootError === undefined
-      ? "(no live episodes — /fleet all lists every episode dir)"
+      ? result.capped
+        ? "(no live episodes in the scanned set — listing truncated)"
+        : "(no live episodes — /fleet all lists every episode dir)"
       : "(no episodes)");
     lines.push(rollupLine(result));
     return lines.map(clipRow);
@@ -675,28 +785,48 @@ export function renderFleet(result: FleetScanResult): string[] {
       lines.push("  (no tasks recorded)");
       continue;
     }
-    for (const t of ep.tasks) {
+    // Stalest first (the operator glance: who needs eyes) — ageMs
+    // descending, unknown-age (-1) last, taskId ascending as the
+    // deterministic tie-break. The pseudo cap marker always renders
+    // last, after the real tasks.
+    const sorted = [...ep.tasks].sort((a, b) => {
+      if (a.pseudo !== b.pseudo) return a.pseudo ? 1 : -1;
+      const aa = a.ageMs < 0 ? -1 : a.ageMs;
+      const bb = b.ageMs < 0 ? -1 : b.ageMs;
+      if (bb !== aa) return bb - aa;
+      return a.taskId < b.taskId ? -1 : a.taskId > b.taskId ? 1 : 0;
+    });
+    for (const t of sorted) {
       const stateCol = t.detail === "" ? t.state : `${t.state}:${t.detail}`;
       const flags = [
         t.stale ? "stale" : undefined,
         t.truncated ? "tail-trunc" : undefined,
       ].filter((x): x is string => x !== undefined);
+      // §3.5: display the engine's `classifiedFrom` WHY on every row.
+      // Primary line keeps the ≤79 budget; when the why would clip away
+      // entirely, a second detail line carries it (still ≤79).
+      const why = clean(t.classifiedFrom);
       const tail = [
         `age=${ageLabel(t.ageMs)}`,
         `tok=${tokLabel(t.tokens)}`,
         liveLabel(t.processRunning),
         ...flags,
         t.note !== undefined ? clean(t.note) : undefined,
+        why !== "" ? `from=${why}` : undefined,
       ].join(" ");
-      lines.push(
-        clip(
-          `  ${clip(t.taskId, 14).padEnd(14)} ${clip(stateCol, 14).padEnd(14)} ${tail}`,
-          MAX_ROW,
-        ),
-      );
+      const row = `  ${clip(t.taskId, 14).padEnd(14)} ${clip(stateCol, 14).padEnd(14)} ${tail}`;
+      const clippedRow = clip(row, MAX_ROW);
+      lines.push(clippedRow);
+      // The why must be READABLE, not just started: when the clip would
+      // cut the reason mid-word, carry it whole on a detail line.
+      if (why !== "" && !clippedRow.includes(`from=${why}`)) {
+        lines.push(clip(`    from=${why}`, MAX_ROW));
+      }
+    }
+    if (ep.tasksTruncated === true) {
+      lines.push(clip(`  (task list capped at ${MAX_TASKS_PER_EPISODE} of ${ep.taskCount ?? ep.tasks.length} — marker row above is a disclosure, not a task)`, MAX_ROW));
     }
   }
-  if (result.capped) lines.push(`(episode listing capped at ${MAX_EPISODE_DIRS} — refine with /fleet <episodeId>)`);
   lines.push("");
   lines.push(rollupLine(result));
   return lines.map(clipRow);
@@ -724,8 +854,14 @@ export function fleetStatusText(
   try {
     result = scanFleet(root, opts);
   } catch (err) {
-    // scanFleet's only throw path is a hostile root path itself.
-    return `fleet: cannot read root ${clean(root)} (${(err as Error).message})`;
+    // scanFleet's only throw path is a hostile root path itself (or a
+    // hostile injected clock/probe). The fallback is SINGLE-LINE text
+    // like every other interpolation: the message is sanitized through
+    // `clean`, and non-Error throws are stringified, never interpolated
+    // raw — a newline or ANSI sequence in an error can never forge a
+    // line in the info surface.
+    const msg = err instanceof Error ? err.message : typeof err === "string" ? err : "unreadable root";
+    return `fleet: cannot read root ${clean(root)} (${clean(msg)})`;
   }
   return renderFleet(result).join("\n");
 }

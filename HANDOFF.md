@@ -1,3 +1,31 @@
+## 2026-12-13 — Fleet Phase A audit-fix cycle 1 (bf69882 findings): reader moved + 7 bugs fixed + fleet config wired
+
+Fixes every finding from the cycle-1 audits (`.tre/implement-audit/fleet-phase-a/audit-c1*.md`)
+against the Phase A `/fleet` view (docs/23 §3–4), no disputes. **Reader location:**
+`src/fleet/fleet-status.ts` → `src/tui/fleet-status.ts` (docs/23 §4.1 puts the pure core
+with its TUI consumer); `src/fleet/` imports node: + siblings ONLY again (journal-schema
+exception deleted) — `test/fleet-tail.test.ts` P5 guards restored to node-only + the named
+reader allowlisted as the sole external importer of `src/fleet/tail.js`; journal-ownership
+guard re-blesses `src/tui/fleet-status.ts` as read-only consumer. **Bugs:** absolute
+`session` hints confined to the episode dir (realpath prefix; escape ⇒ refused note,
+planted-file tokens never folded); `defaultProbe` returns false ONLY for ESRCH (invalid
+pids like 2**32 ⇒ undefined, never a false death); root listing iterates an `opendir`
+handle entry-by-entry under the 64-episode cap and counts DIRECTORIES only (files skipped);
+the cap disclosure renders before the rows AND in the empty-live path; live membership is
+computed from ALL state statuses (a running task beyond the 64-render cap still makes the
+episode live) and the "(truncated)" marker is a `pseudo` disclosure excluded from rollup
+task/unknown/stale counts; rows sort stalest-first (taskId tie-break) and display the
+engine's sanitized `classifiedFrom` (detail line when the 79-col row would clip it away);
+the error fallback sanitizes non-Error throws through `clean()` (single-line discipline).
+**Config (docs/23 §3.2, was a dropped spec item):** tre.json `fleet: {scope, staleAfterS}`
+parsed fail-closed in `parseTreConfig` (bad values refuse startup exit 2 with disclosure —
+same posture as the other keys; absent ⇒ `{live, 300}`), threaded main.ts → TuiRunOptions;
+bare `/fleet` uses `fleet.scope`, explicit `/fleet <arg>` overrides, `fleet.staleAfterS`
+drives the staleness window. Gate: `PYTHONPYCACHEPREFIX=$TMPDIR/pycache-fix npm test` —
+4654 pass / 0 fail / 14 skipped (the pycache env works around the pre-existing sandbox
+py_compile failure, unfixed per instructions). PTY-verified: `/fleet` (live scope, bound
+episode + lease-alive) and `/fleet all` render through the real TUI.
+
 ## 2026-12-13 — Audit-file cleanup (commit a5e10c1): repo 618 MB → ~1.7 MB in docs/audits
 
 "Clean audit files properly." Untracked + deleted the 951 generated

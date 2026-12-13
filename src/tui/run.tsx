@@ -42,7 +42,7 @@ import { App } from "./app.js";
 import { priceCachePath, resolveModelPrices } from "./model-prices.js";
 import { restartCommand } from "./restart.js";
 import { mcpStatusLine, type McpServerHandle } from "../mcp/registry.js";
-import { fleetStatusText } from "../fleet/fleet-status.js";
+import { fleetStatusText } from "./fleet-status.js";
 import { startPerfEntrySweep } from "./perf-sweep.js";
 import { isHighFrequencyStreamEvent, makeInputHandlers, makeRenderCoalescer, makeStateUpdateRouter } from "./render-coalesce.js";
 import { loadTuiConfig, resolveBottomFields, saveTuiConfig, tuiConfigPath } from "./tui-config.js";
@@ -486,6 +486,12 @@ export interface TuiRunOptions {
   episodeId?: string;
   /** Episodes root for `/episode` (default ~/.tre/episodes). */
   episodesRoot?: string;
+  /** docs/23 §3.2: tre.json `fleet` defaults (main.ts fills from tre.json,
+   *  validated fail-closed at startup). Bare `/fleet` uses `fleet.scope`
+   *  as its default scope and `fleet.staleAfterS` as the staleness window;
+   *  an explicit `/fleet all` / `/fleet <episodeId>` argument overrides
+   *  the scope per invocation. Undefined = built-in defaults. */
+  fleet?: { scope: "live" | "all"; staleAfterS: number };
   /** Historical model totals loaded from all local session logs. */
   historicalModelUsage?: ModelTokenTotals;
   /**
@@ -1134,8 +1140,13 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
   const fleetStatusFor = (line: string): string | undefined => {
     const arg = fleetArgOf(line);
     if (arg === null) return undefined;
+    // docs/23 §3.2: bare `/fleet` takes its scope from tre.json's
+    // `fleet.scope` (durable baseline, main.ts-validated); an explicit
+    // argument (`all` / an episode id) overrides it. The staleness
+    // window always comes from tre.json's `fleet.staleAfterS`.
     return fleetStatusText(episodeRootNow(), {
-      scope: arg === "" ? "live" : arg,
+      scope: arg === "" ? (opts.fleet?.scope ?? "live") : arg,
+      ...(opts.fleet !== undefined ? { staleAfterMs: opts.fleet.staleAfterS * 1000 } : {}),
       ...(boundEpisodeId !== undefined ? { include: [boundEpisodeId] } : {}),
     });
   };
