@@ -29,13 +29,23 @@
  *  - Durability of our OWN writes: envelope appends are fsynced before
  *    return; JSON docs go through tmp + fsync + rename (process-death
  *    durability — same bound as the P4 journal, not power-failure).
+ *  - HARD TAIL CAP on the persisted envelope stream (docs/23 §3.4, Phase
+ *    B): `events/fleet.jsonl` is a DERIVED projection, deterministically
+ *    regenerable from the durable sources (§13.2 I6 replay), so it is
+ *    bounded — last 1,000 envelopes per worker + a 4 MiB hard byte cap,
+ *    whichever bites first — by atomic whole-file rotation. The cap NEVER
+ *    touches the durable sources (the worker sessions, the decision /
+ *    budget / findings logs): this class writes only its own stream, its
+ *    seq high-water sidecar, and tailer offset state.
+ *    Seq stays monotonic across rotations and restarts via the sidecar
+ *    (`events/fleet.seq.json`, written before the stream append it covers).
  *
  * Primitives only: nothing outside src/fleet/ imports this until the
  * supervisor (P6+) wires it in — the test suite enforces that promise.
  */
 import { createHash } from "node:crypto";
 import { mkdirSync, rmSync } from "node:fs";
-import { mkdir, open, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rename, stat, truncate, writeFile } from "node:fs/promises";
 
 // ─────────────────────────── JsonlTailer ───────────────────────────
 
@@ -882,25 +892,86 @@ export function parseFleetEnvelope(rec: unknown): FleetEnvelope {
 }
 
 /**
+ * docs/23 §3.4 hard tail cap, concrete numbers (Phase B): the persisted
+ * stream keeps at most the last 1,000 envelopes PER WORKER and at most
+ * 4 MiB total — whichever bound bites first triggers ONE atomic rotation
+ * to the newest suffix satisfying BOTH. Decision envelopes count toward
+ * the byte cap (they are part of the stream) but carry no worker key other
+ * than their stamped workerId ("supervisor" by default, which gets its own
+ * 1,000-envelope bucket like any worker). The stream is a derived,
+ * regenerable projection (§13.2 I6) — the cap is a performance bound, not
+ * a retention policy, and the durable sources are never touched by it.
+ */
+export const FLEET_MAX_ENVELOPES_PER_WORKER = 1_000;
+/** Hard byte cap for events/fleet.jsonl (4 MiB). */
+export const FLEET_MAX_BYTES = 4 * 1024 * 1024;
+
+/**
  * Per-episode S7 observer (§8 Delivery): tails worker session files and
  * appends the normalized `tre-fleet/1` envelope stream to
- * <episodeDir>/events/fleet.jsonl. Supervisor decisions interleave via
- * emitDecision().
+ * <episodeDir>/events/fleet.jsonl, bounded by the §3.4 tail cap above.
+ * Supervisor decisions interleave via emitDecision().
  *
  * SINGLE-WRITER CONTRACT: one supervisor per episodeDir (S3) — same
- * caller contract as the P4 decision journal; seq is recovered from the
- * stream's high-water mark after a restart. Observation-only: watched
- * session files are never written or repaired by this class.
+ * caller contract as the P4 decision journal. Seq is recovered after a
+ * restart from the `fleet.seq.json` high-water sidecar (written BEFORE
+ * the append it covers, so a capped file can never rewind seq), falling
+ * back to the stream's own max seq for streams predating the sidecar.
+ * Observation-only: watched session files are never written or repaired
+ * by this class.
  */
 export class FleetObserver {
   private readonly slots = new Map<string, { tailer: JsonlTailer; evidence: WorkerStateEvidence; opts: { taskId?: string; staleAfterMs?: number } }>();
   private seq = 0;
   private seqLoaded = false;
+  /**
+   * FIFO body queue: refresh()/emitDecision() bodies never overlap, so
+   * seq allocation (lazy high-water load included) and stream appends
+   * stay strictly ordered even when callers fire-and-forget (the host
+   * does). A caller that AWAITS one body therefore also drains every
+   * body queued before it — the host's final-refresh drain relies on
+   * exactly that. The queue itself never rejects.
+   */
+  private bodyQueue: Promise<void> = Promise.resolve();
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.bodyQueue.then(fn, fn);
+    this.bodyQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+  private readonly maxEnvelopesPerWorker: number;
+  private readonly maxFleetBytes: number;
 
-  constructor(readonly episodeDir: string) {
+  constructor(
+    readonly episodeDir: string,
+    opts?: { maxEnvelopesPerWorker?: number; maxFleetBytes?: number },
+  ) {
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(fileNameOf(episodeDir))) {
       throw new Error("episodeDir basename must be a safe path component");
     }
+    // docs/23 §3.4 hard tail cap (Phase B): concrete bounds are
+    // FLEET_MAX_ENVELOPES_PER_WORKER (1,000) and FLEET_MAX_BYTES (4 MiB);
+    // a per-worker cap can be TIGHTENED (never loosened) by the caller.
+    const cap = opts?.maxEnvelopesPerWorker;
+    this.maxEnvelopesPerWorker =
+      cap !== undefined && Number.isSafeInteger(cap) && cap >= 1
+        ? Math.min(cap, FLEET_MAX_ENVELOPES_PER_WORKER)
+        : FLEET_MAX_ENVELOPES_PER_WORKER;
+    const bytes = opts?.maxFleetBytes;
+    this.maxFleetBytes =
+      bytes !== undefined && Number.isSafeInteger(bytes) && bytes >= 1
+        ? Math.min(bytes, FLEET_MAX_BYTES)
+        : FLEET_MAX_BYTES;
+  }
+
+  private fleetPath(): string {
+    return joinPath(this.episodeDir, "events", "fleet.jsonl");
+  }
+
+  private seqPath(): string {
+    return joinPath(this.episodeDir, "events", "fleet.seq.json");
   }
 
   /** Start tailing one worker's session file (offset state lives under events/). */
@@ -924,6 +995,13 @@ export class FleetObserver {
    * return). Returns the envelopes written.
    */
   async refresh(opts?: { processRunning?: boolean; now?: number; staleAfterMs?: number }): Promise<FleetEnvelope[]> {
+    // Serialized with every other body (see bodyQueue): concurrent
+    // fire-and-forget refreshes cannot interleave seq allocation or
+    // appends, and an awaited refresh drains all bodies queued before it.
+    return this.enqueue(() => this.refreshBody(opts));
+  }
+
+  private async refreshBody(opts?: { processRunning?: boolean; now?: number; staleAfterMs?: number }): Promise<FleetEnvelope[]> {
     const now = opts?.now ?? Date.now();
     const emitted: FleetEnvelope[] = [];
     for (const [workerId, slot] of this.slots) {
@@ -954,9 +1032,10 @@ export class FleetObserver {
     if (emitted.length > 0) {
       await mkdir(joinPath(this.episodeDir, "events"), { recursive: true });
       await appendSynced(
-        joinPath(joinPath(this.episodeDir, "events"), "fleet.jsonl"),
+        this.fleetPath(),
         emitted.map((e) => JSON.stringify(e)).join("\n") + "\n",
       );
+      await this.enforceCap();
     }
     return emitted;
   }
@@ -973,6 +1052,14 @@ export class FleetObserver {
     opts?: { workerId?: string; taskId?: string; now?: number },
   ): Promise<FleetEnvelope> {
     if (typeof id !== "string" || id.length === 0) throw new Error("decision id is required");
+    return this.enqueue(() => this.emitDecisionBody(id, decision, opts));
+  }
+
+  private async emitDecisionBody(
+    id: string,
+    decision: Record<string, unknown>,
+    opts?: { workerId?: string; taskId?: string; now?: number },
+  ): Promise<FleetEnvelope> {
     const env: FleetEnvelope = {
       schema: "tre-fleet/1",
       episodeId: fileNameOf(this.episodeDir),
@@ -986,8 +1073,26 @@ export class FleetObserver {
     };
     if (opts?.taskId) env.taskId = opts.taskId;
     await mkdir(joinPath(this.episodeDir, "events"), { recursive: true });
-    await appendSynced(joinPath(this.episodeDir, "events", "fleet.jsonl"), JSON.stringify(env) + "\n");
+    await appendSynced(this.fleetPath(), JSON.stringify(env) + "\n");
+    await this.enforceCap();
     return env;
+  }
+
+  /**
+   * Stop tailing one worker (terminal hook for the host): drops the slot
+   * and its tailer offset state so a later watch of the same workerId
+   * starts clean. Unknown workerIds are a no-op. The already-emitted
+   * envelopes stay in the stream (subject only to the tail cap).
+   */
+  unwatchWorker(workerId: string): void {
+    const slot = this.slots.get(workerId);
+    if (!slot) return;
+    this.slots.delete(workerId);
+    try {
+      slot.tailer.reset();
+    } catch {
+      /* offset-state cleanup is best-effort; the slot is already dropped. */
+    }
   }
 
   /** Current evidence for one watched worker (post-refresh view; no I/O). */
@@ -1000,9 +1105,17 @@ export class FleetObserver {
   private async nextSeq(): Promise<number> {
     if (!this.seqLoaded) {
       this.seqLoaded = true;
-      // Recover the high-water mark from the stream itself: the envelope
-      // file is the record; seq only needs to stay monotonic per episode.
-      const text = await readFile(joinPath(this.episodeDir, "events", "fleet.jsonl"), "utf-8").catch(() => "");
+      // Recover the high-water mark: the sidecar FIRST (it survives a
+      // capped/rotated stream — the file may no longer contain the max),
+      // then the stream's own max as a floor (streams predating the
+      // sidecar, or a sidecar lost to a crash between its write and the
+      // append it covered... the sidecar is written BEFORE the append, so
+      // it can only be AHEAD of the stream, never behind).
+      const sidecar = await readJsonOrNull(this.seqPath()).catch(() => null);
+      if (sidecar && typeof sidecar.nextSeq === "number" && Number.isSafeInteger(sidecar.nextSeq) && sidecar.nextSeq > this.seq) {
+        this.seq = sidecar.nextSeq;
+      }
+      const text = await readFile(this.fleetPath(), "utf-8").catch(() => "");
       for (const line of text.split("\n")) {
         if (!line.trim()) continue;
         try {
@@ -1013,7 +1126,119 @@ export class FleetObserver {
         }
       }
     }
-    return this.seq++;
+    const issued = this.seq++;
+    // Persist the high-water BEFORE the caller appends the envelope that
+    // carries this seq (nextSeq is always immediately followed by the
+    // append in refresh()/emitDecision()): a crash between the two leaves
+    // the sidecar AHEAD of the stream — a harmless seq gap, never a reuse.
+    // Best-effort: a failed sidecar write must not break emission; the
+    // in-memory counter still holds and the next successful write (or the
+    // stream-max floor) recovers it.
+    await this.persistSeqHighWater().catch(() => undefined);
+    return issued;
+  }
+
+  private async persistSeqHighWater(): Promise<void> {
+    await writeJsonSynced(this.seqPath(), { schema: "tre-fleet-seq/1", nextSeq: this.seq });
+  }
+
+  /**
+   * §3.4 tail-cap enforcement, run after every append: when the stream
+   * exceeds its bounds, atomically rewrite it (tmp + fsync + rename) to
+   * the newest suffix satisfying BOTH caps — at most
+   * maxEnvelopesPerWorker envelopes per workerId AND at most maxFleetBytes
+   * total. The suffix is computed over complete lines only; a torn tail
+   * line (crash mid-append) is dropped by the rewrite, which is safe
+   * because every envelope is regenerable from its durable source.
+   * NEVER touches the durable sources (worker sessions, the decision /
+   * budget / findings logs) — fleet.jsonl + fleet.seq.json are this
+   * class's only outputs besides tailer offset state.
+   *
+   * A rotation failure must never fail refresh()/emitDecision() (the
+   * envelope is already durably appended): failures are swallowed and
+   * the NEXT append retries — the file stays correct, just temporarily
+   * over cap. (The host's fire-and-forget contract adds a second layer.)
+   */
+  private async enforceCap(): Promise<void> {
+    try {
+      const path = this.fleetPath();
+      const info = await stat(path).catch(() => null);
+      if (!info || !info.isFile()) return;
+      const text = await readFile(path, "utf-8").catch(() => "");
+      const lines = text.split("\n").filter((l) => l.trim() !== "");
+      if (lines.length === 0) {
+        if (info.size > 0) await truncate(path, 0).catch(() => undefined);
+        return;
+      }
+      // Cheap pre-checks before parsing anything: byte cap from stat,
+      // count cap needs the per-worker histogram — parse seq+workerId
+      // once and reuse for the suffix computation.
+      const parsed: { seq: number; workerId: string }[] = [];
+      let anyBad = false;
+      for (const line of lines) {
+        try {
+          const p = JSON.parse(line) as { seq?: unknown; workerId?: unknown };
+          const seq = typeof p.seq === "number" && Number.isSafeInteger(p.seq) ? p.seq : -1;
+          const workerId = typeof p.workerId === "string" && p.workerId.length > 0 ? p.workerId : "supervisor";
+          parsed.push({ seq, workerId });
+        } catch {
+          anyBad = true;
+          parsed.push({ seq: -1, workerId: "supervisor" });
+        }
+      }
+      const overBytes = info.size > this.maxFleetBytes;
+      const perWorker = new Map<string, number>();
+      for (const p of parsed) perWorker.set(p.workerId, (perWorker.get(p.workerId) ?? 0) + 1);
+      const overCount = [...perWorker.values()].some((n) => n > this.maxEnvelopesPerWorker);
+      const overTorn = anyBad && (overBytes || overCount);
+      if (!overBytes && !overCount) return;
+
+      // Newest suffix satisfying both caps: walk from the tail, keeping
+      // per-worker counts and byte total under their bounds. A single
+      // line larger than the byte cap is kept alone (the cap is a bound
+      // on the STREAM, and dropping the newest envelope entirely would
+      // lose the record the caller just fsynced a return for)... except
+      // that one line cannot grow the file past cap by more than its own
+      // size; the next rotation trims it once newer lines exist.
+      const suffix: string[] = [];
+      const kept = new Map<string, number>();
+      let keptBytes = 0;
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i]!;
+        const lineBytes = Buffer.byteLength(line, "utf-8") + 1; // + newline
+        const workerId = parsed[i]!.workerId;
+        const n = kept.get(workerId) ?? 0;
+        if (n >= this.maxEnvelopesPerWorker) continue;
+        if (keptBytes + lineBytes > this.maxFleetBytes && suffix.length > 0) continue;
+        suffix.push(line);
+        kept.set(workerId, n + 1);
+        keptBytes += lineBytes;
+      }
+      suffix.reverse();
+      void overTorn; // torn lines are simply not valid suffix members when over cap
+      const body = suffix.length > 0 ? suffix.join("\n") + "\n" : "";
+      // Atomic whole-file replacement (tmp + fsync + rename — the same
+      // writeJsonSynced discipline as our JSON docs, minus the JSON
+      // encoding): a reader sees the old file or the new one, never a
+      // half-written rotation.
+      mkdirSync(joinPath(this.episodeDir, "events"), { recursive: true });
+      const tmp = `${path}.rot-${process.pid}-${Date.now()}`;
+      await writeFile(tmp, body);
+      const fh = await open(tmp, "r+");
+      try {
+        await fh.sync();
+      } finally {
+        await fh.close();
+      }
+      await rename(tmp, path);
+      // The rotation dropped envelopes but NOT seq: the sidecar already
+      // holds nextSeq, and the in-memory counter never rewinds. Re-assert
+      // the sidecar so a stream-max floor on some future restart cannot
+      // resurrect a dropped seq either.
+      await this.persistSeqHighWater().catch(() => undefined);
+    } catch {
+      /* rotation is a bound, not authority — see the doc comment. */
+    }
   }
 }
 

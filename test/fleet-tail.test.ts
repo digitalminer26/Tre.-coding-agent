@@ -482,6 +482,119 @@ test("parseFleetEnvelope: source.kind is a checked closed set (audit finding 2)"
 });
 
 // ---------------------------------------------------------------------------
+// §3.4 hard tail cap (Phase B) — bounded stream, monotonic seq, sources untouched
+// ---------------------------------------------------------------------------
+
+test("tail cap: per-worker count rotation keeps the newest suffix, seq stays monotonic, sources untouched", async () => {
+  const dir = await freshDir();
+  const sess = join(dir, "w1.jsonl");
+  const entries = Array.from({ length: 5 }, (_, i) =>
+    JSON.stringify({ type: "message", id: `m${i}`, message: { role: "assistant", content: [{ type: "text", text: `x${i}` }] } }));
+  await writeFile(sess, entries.join("\n") + "\n");
+  // Durable sources must NEVER be modified by the cap (docs/23 §3.4.1).
+  const decisions = join(dir, "events", "decisions.jsonl");
+  const budget = join(dir, "events", "budget.jsonl");
+  const findings = join(dir, "findings.jsonl");
+  await mkdir(join(dir, "events"), { recursive: true });
+  await writeFile(decisions, '{"keep":"decisions"}\n');
+  await writeFile(budget, '{"keep":"budget"}\n');
+  await writeFile(findings, '{"keep":"findings"}\n');
+
+  const obs = new FleetObserver(dir, { maxEnvelopesPerWorker: 3 });
+  obs.watchWorker("w1", sess);
+  const envs = await obs.refresh({ now: 1000 });
+  assert.equal(envs.length, 5);
+  assert.deepEqual(envs.map((e) => e.seq), [0, 1, 2, 3, 4], "seq is monotonic within the batch");
+  const onDisk = await readJsonl(join(dir, "events", "fleet.jsonl"));
+  assert.equal(onDisk.length, 3, "capped to the last 3 envelopes for the worker");
+  assert.deepEqual(onDisk.map((r) => r.seq), [2, 3, 4], "the NEWEST suffix survives rotation");
+  assert.deepEqual(onDisk.map((r) => (r.source as { entryId: string }).entryId), ["m2", "m3", "m4"]);
+
+  // seq does not rewind after rotation: the next envelope continues past 4.
+  await appendLine(sess, '{"type":"message","id":"m5","message":{"role":"assistant","content":[{"type":"text","text":"y"}]}}');
+  const more = await obs.refresh({ now: 2000 });
+  assert.equal(more.length, 1);
+  assert.equal(more[0]!.seq, 5, "seq monotonic across the rotation");
+  const after = await readJsonl(join(dir, "events", "fleet.jsonl"));
+  assert.deepEqual(after.map((r) => r.seq), [3, 4, 5]);
+
+  // The cap never touched the durable sources.
+  assert.equal(await readFile(decisions, "utf-8"), '{"keep":"decisions"}\n');
+  assert.equal(await readFile(budget, "utf-8"), '{"keep":"budget"}\n');
+  assert.equal(await readFile(findings, "utf-8"), '{"keep":"findings"}\n');
+  assert.equal((await readFile(sess, "utf-8")).split("\n").filter(Boolean).length, 6, "the watched session itself is untouched");
+});
+
+test("tail cap: hard byte cap bounds the file regardless of envelope size", async () => {
+  const dir = await freshDir();
+  const sess = join(dir, "w1.jsonl");
+  const big = "x".repeat(400);
+  const lines = Array.from({ length: 6 }, (_, i) =>
+    JSON.stringify({ type: "message", id: `m${i}`, message: { role: "assistant", content: [{ type: "text", text: `${big}-${i}` }] } }));
+  await writeFile(sess, lines.join("\n") + "\n");
+  const obs = new FleetObserver(dir, { maxFleetBytes: 900 });
+  obs.watchWorker("w1", sess);
+  const envs = await obs.refresh({ now: 1000 });
+  assert.equal(envs.length, 6);
+  const { stat } = await import("node:fs/promises");
+  const info = await stat(join(dir, "events", "fleet.jsonl"));
+  assert.ok(info.size <= 900, `fleet.jsonl bounded by the byte cap (got ${info.size})`);
+  const onDisk = await readJsonl(join(dir, "events", "fleet.jsonl"));
+  assert.ok(onDisk.length >= 1 && onDisk.length < 6, "only the fitting suffix survives");
+  const seqs = onDisk.map((r) => r.seq as number);
+  assert.deepEqual(seqs, [...seqs].sort((a, b) => a - b), "surviving seqs are ordered");
+  assert.equal(seqs[seqs.length - 1], 5, "the newest envelope is retained");
+});
+
+test("tail cap: seq high-water survives cap + restart (sidecar, not just the capped file)", async () => {
+  const dir = await freshDir();
+  const sess = join(dir, "w1.jsonl");
+  const entries = Array.from({ length: 4 }, (_, i) =>
+    JSON.stringify({ type: "message", id: `m${i}`, message: { role: "assistant", content: [{ type: "text", text: "z" }] } }));
+  await writeFile(sess, entries.join("\n") + "\n");
+  const o1 = new FleetObserver(dir, { maxEnvelopesPerWorker: 2 });
+  o1.watchWorker("w1", sess);
+  await o1.refresh({ now: 1000 });
+  const capped = await readJsonl(join(dir, "events", "fleet.jsonl"));
+  assert.deepEqual(capped.map((r) => r.seq), [2, 3], "file capped — seq 0/1 no longer present");
+
+  // Restart: a fresh observer must NOT reuse seq 2/3 even though the
+  // capped file's own max is 3 — well, it must continue at 4.
+  const o2 = new FleetObserver(dir, { maxEnvelopesPerWorker: 2 });
+  o2.watchWorker("w1", sess);
+  await appendLine(sess, '{"type":"message","id":"m4","message":{"role":"assistant","content":[{"type":"text","text":"z"}]}}');
+  const out = await o2.refresh({ now: 2000 });
+  assert.equal(out.length, 1, "offsets persisted: only the new record emits");
+  assert.equal(out[0]!.seq, 4, "seq continues past the pre-restart high-water (sidecar)");
+
+  // And with the sidecar REMOVED, the stream floor still prevents reuse
+  // below the surviving max (a lost sidecar degrades to a gap, never reuse).
+  await import("node:fs/promises").then((m) => m.rm(join(dir, "events", "fleet.seq.json"), { force: true }));
+  const o3 = new FleetObserver(dir, { maxEnvelopesPerWorker: 2 });
+  o3.watchWorker("w1", sess);
+  await appendLine(sess, '{"type":"message","id":"m5","message":{"role":"assistant","content":[{"type":"text","text":"z"}]}}');
+  const out3 = await o3.refresh({ now: 3000 });
+  assert.equal(out3[0]!.seq, 5, "stream-max floor: never below the surviving max+1");
+});
+
+test("tail cap: unwatchWorker drops the slot and its offset state; re-watch starts clean", async () => {
+  const dir = await freshDir();
+  const sess = join(dir, "w1.jsonl");
+  await writeFile(sess, '{"type":"message","id":"m1","message":{"role":"assistant","content":[{"type":"text","text":"a"}]}}\n');
+  const obs = new FleetObserver(dir);
+  obs.watchWorker("w1", sess);
+  assert.equal((await obs.refresh({ now: 1 })).length, 1);
+  obs.unwatchWorker("w1");
+  assert.deepEqual(obs.watchedWorkers(), []);
+  assert.throws(() => obs.evidenceOf("w1"), /not watched/);
+  obs.unwatchWorker("w1"); // unknown id: no-op, never throws
+  obs.watchWorker("w1", sess);
+  const again = await obs.refresh({ now: 2 });
+  assert.equal(again.length, 1, "re-watch re-reads from 0 (offset state was dropped)");
+  assert.equal(again[0]!.seq, 1, "seq still monotonic across unwatch/re-watch");
+});
+
+// ---------------------------------------------------------------------------
 // Compartment guards
 // ---------------------------------------------------------------------------
 
@@ -496,6 +609,12 @@ test("P5 guard: outside importers of src/fleet/ are only the Phase A reader (src
     // imports the READER (./fleet-status.js), never src/fleet/ directly.
     // Everything else must stay compartmentalized until P6+ wires the fleet in.
     if (file === join("src", "tui", "fleet-status.ts")) continue;
+    // Phase B (docs/23 §5): the host is now the second sanctioned external
+    // importer — src/host/supervise.ts instantiates FleetObserver per
+    // episode activation and watches each worker session (the P6 wiring
+    // this guard always anticipated). src/fleet/ itself still imports only
+    // node: builtins (the next guard below pins that).
+    if (file === join("src", "host", "supervise.ts")) continue;
     const content = await readFile(file, "utf-8").catch(() => "");
     if (/(?:from\s+|import\s*\(\s*)["'][^"']*\/fleet\/[^"']+["']/.test(content)) offenders.push(file);
   }

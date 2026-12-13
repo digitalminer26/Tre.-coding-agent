@@ -49,6 +49,11 @@ import {
   type TaskAcceptance,
 } from "../episode/journal.js";
 import { evaluate as evaluateAcceptance } from "../acceptance/evaluator.js";
+// Phase B fleet stream (docs/23 §5): the host is the sanctioned P6 wiring
+// point for FleetObserver — one observer per episode activation, watching
+// each worker session at the existing ingest points. test/fleet-tail.test.ts
+// names this module in its external-importer allowlist.
+import { FleetObserver } from "../fleet/tail.js";
 import type { GateResult, ArtifactEvidence, ArtifactIdentity, EvaluateInput, AcceptanceAssessment } from "../acceptance/evaluator.js";
 import { runSupervisorEpisode, type ComposePorts, type GatePort, type GateRequestLike, type RunnerPort, type SupervisorConfig, type SupervisorResult } from "../supervisor/compose.js";
 import { executeRecoveryAction } from "../executor/exec.js";
@@ -1240,6 +1245,26 @@ export interface HostEpisodeOptions {
   /** Provider session transport for coverage evidence. ABSENT =
    *  fail-closed incomplete (coverage never reads complete). */
   providerSessionTransport?: SessionQueryTransport;
+  /** Phase B fleet stream (docs/23 §5): per-episode `tre-fleet/1` envelope
+   *  stream at events/fleet.jsonl, observed via FleetObserver (hard tail
+   *  cap inside the observer — docs/23 §3.4). Default ON when absent:
+   *  the stream is a DERIVED, regenerable projection that never touches
+   *  the durable sources, and every observer call on this path is
+   *  disclosure-only (fire-and-forget; a throwing/slow observer can never
+   *  affect scheduling or episode behavior). `fleet: false` opts out
+   *  entirely (no observer, no file — byte-identical pre-Phase-B behavior);
+   *  `fleet: { fleetObserverFactory }` is the in-process test seam. */
+  fleet?: boolean | { fleetObserverFactory?: (episodeDir: string) => FleetObserverLike };
+}
+
+/** Structural FleetObserver seam (host wiring): the real FleetObserver
+ *  satisfies it; test doubles need only these four methods. */
+export interface FleetObserverLike {
+  watchWorker(workerId: string, sessionFile: string, opts?: { taskId?: string; staleAfterMs?: number }): void;
+  refresh(opts?: { processRunning?: boolean; now?: number; staleAfterMs?: number }): Promise<unknown>;
+  emitDecision(id: string, decision: Record<string, unknown>, opts?: { workerId?: string; taskId?: string; now?: number }): Promise<unknown>;
+  unwatchWorker(workerId: string): void;
+  watchedWorkers(): string[];
 }
 
 export interface HostEpisodeResult {
@@ -4123,11 +4148,79 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
   // loop marks acked but nobody received was B-F1's exact failure mode.
   const escalationDispatcher = makeEscalationDispatcher({ channel: escalation });
 
+  // ── Phase B fleet stream (docs/23 §5) ─────────────────────────────────
+  // One FleetObserver per episode activation. Disclosure-only contract
+  // (mirrors the onLiveSet slots projection): EVERY observer call below is
+  // wrapped so a throwing observer can never fail the episode, and
+  // refresh() runs fire-and-forget — never awaited on the loop's path.
+  // watchWorker rides the existing ingestSession points (piggyback: the
+  // ledger ingest stays FIRST and authoritative; the fleet watch is the
+  // observation of the same session files). processRunning comes from the
+  // runner's known liveness — positive confirmation only (I3): true while
+  // the host knows a worker process is up, undefined (never false) when
+  // unobserved; nobody here asserts death from silence.
+  const fleetEnabled = opts.fleet !== false;
+  const fleetObserver: FleetObserverLike | null = (() => {
+    if (!fleetEnabled) return null;
+    try {
+      const factory = typeof opts.fleet === "object" && opts.fleet !== null ? opts.fleet.fleetObserverFactory : undefined;
+      return factory !== undefined ? factory(epPath) : new FleetObserver(epPath);
+    } catch (e) {
+      log(`fleet: observer construction failed (${(e as Error)?.name ?? "error"}) — fleet stream disabled for this activation`);
+      return null;
+    }
+  })();
+  const fleetWatched = new Set<string>();
+  /** Idempotent watch: a second spawn of the same task reuses the slot. */
+  const fleetWatch = (session: string, taskId: string): void => {
+    if (fleetObserver === null || session.length === 0) return;
+    const workerId = taskId;
+    if (fleetWatched.has(workerId)) return;
+    try {
+      fleetObserver.watchWorker(workerId, session, { taskId });
+      fleetWatched.add(workerId);
+    } catch (e) {
+      log(`fleet: watch failed for ${taskId} (${(e as Error)?.name ?? "error"}) — continuing without fleet observation`);
+    }
+  };
+  /** Fire-and-forget refresh — MUST never be awaited by callers. */
+  const fleetRefresh = (processRunning?: boolean): void => {
+    if (fleetObserver === null) return;
+    try {
+      void fleetObserver.refresh({ now: now(), ...(processRunning !== undefined ? { processRunning } : {}) }).catch((e: unknown) => {
+        try { log(`fleet: refresh failed (${(e as Error)?.name ?? "error"}) — disclosure only, episode unaffected`); } catch { /* log is not authority */ }
+      });
+    } catch (e) {
+      try { log(`fleet: refresh threw (${(e as Error)?.name ?? "error"}) — disclosure only, episode unaffected`); } catch { /* log is not authority */ }
+    }
+  };
+  /** Decision interleave at the journal-append seam: after the durable
+   *  DecisionJournal append succeeds, mirror the record (verbatim, keyed
+   *  by its journal id) into the fleet stream. Fire-and-forget; a fleet
+   *  failure never reaches the journal's outcome. */
+  const fleetEmitDecision = (record: Record<string, unknown>): void => {
+    if (fleetObserver === null) return;
+    const id = typeof record["id"] === "string" && record["id"].length > 0 ? record["id"] : undefined;
+    if (id === undefined) return;
+    const taskId = typeof record["taskId"] === "string" && record["taskId"].length > 0 ? record["taskId"] : undefined;
+    try {
+      void fleetObserver.emitDecision(id, record, { workerId: "supervisor", ...(taskId !== undefined ? { taskId } : {}), now: now() }).catch(() => undefined);
+    } catch { /* disclosure only */ }
+  };
+  const fleetUnwatch = (taskId: string): void => {
+    if (fleetObserver === null || !fleetWatched.has(taskId)) return;
+    fleetWatched.delete(taskId);
+    try { fleetObserver.unwatchWorker(taskId); } catch { /* disclosure only */ }
+  };
+
   // ── ports ───────────────────────────────────────────────────────────────
 
   const journalPort: ComposePorts["journal"] = {
     // DecisionJournal.append validates on the way in (P4 §14.7).
-    append: async (record) => { await journal.append(record as SupervisorRecord); },
+    append: async (record) => {
+      await journal.append(record as SupervisorRecord);
+      fleetEmitDecision(record as Record<string, unknown>);
+    },
     read: async () => journal.read(),
   };
 
@@ -4143,7 +4236,17 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
       return { id: openRec.id };
     },
     closeReservation: async (refId, reason, attest) => ledger.closeReservation(refId, reason, attest),
-    ingestSession: async (session, scope) => ledger.ingestSession(session, scope),
+    ingestSession: async (session, scope) => {
+      const out = await ledger.ingestSession(session, scope);
+      // Phase B piggyback: watch + first harvest at the ledger's own
+      // ingest points (initial run + executor spawns). The worker has
+      // exited by the time the loop ingests, so processRunning is left
+      // undefined here (I3 — never assert death from silence; the
+      // classification falls back to persisted evidence).
+      fleetWatch(session, opts.taskId);
+      fleetRefresh();
+      return out;
+    },
     recordManualSpend: async (spend, scope) => ledger.recordManualSpend(spend, scope),
     recordWallclock: async (scope, seconds) => ledger.recordWallclock(scope, seconds),
   };
@@ -5035,6 +5138,11 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
     journal: journalPort,
     steer: {
       poll: async () => {
+        // Phase B: harvest the fleet stream on the supervisor poll
+        // cadence (this per-iteration poll IS the loop's cadence point).
+        // Fire-and-forget — the poll's return path is never delayed or
+        // failed by an observer (docs/23 §5).
+        fleetRefresh();
         const items = steerQueue.drain();
         const texts: string[] = [];
         let shutdown = false;
@@ -5073,6 +5181,15 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
 
   try {
     const result = await runSupervisorEpisode(cfg, ports);
+    // Phase B terminal: final harvest, then unwatch (task terminal). The
+    // final refresh is awaited under the lease so the episode's last
+    // session records land in the stream before we release it — bounded
+    // and disclosure-only (a failure logs and never rewrites the result).
+    if (fleetObserver !== null) {
+      try { await fleetObserver.refresh({ now: now() }); }
+      catch (e) { log(`fleet: final refresh failed (${(e as Error)?.name ?? "error"}) — disclosure only`); }
+      fleetUnwatch(opts.taskId);
+    }
     // G3-6 skeleton (opt-in): one convergence cycle under the lease,
     // after fix work. A refusal/failure is DISCLOSED on the host log
     // and never rewrites the loop result (the cycle is additive).
@@ -5345,11 +5462,63 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
     });
     const dispatcher = makeEscalationDispatcher({ channel: escalation });
     const acceptanceKeys = new Map<string, { ts: number; id: string }>();
+    // Phase B fleet stream (scheduled mode): same disclosure-only
+    // contract as the single-task path — one observer for the episode,
+    // per-task watches at the loopPorts ingest points, fire-and-forget
+    // refreshes on the steer-poll cadence, unwatch on scheduler terminal
+    // (the onLiveSet projection below), decisions interleaved at the
+    // journal-append seam. `fleet: false` = no observer, no file.
+    const fleetObserver: FleetObserverLike | null = (() => {
+      if (opts.fleet === false) return null;
+      try {
+        const factory = typeof opts.fleet === "object" && opts.fleet !== null ? opts.fleet.fleetObserverFactory : undefined;
+        return factory !== undefined ? factory(epPath) : new FleetObserver(epPath);
+      } catch (e) {
+        log(`fleet: observer construction failed (${(e as Error)?.name ?? "error"}) — fleet stream disabled for this activation`);
+        return null;
+      }
+    })();
+    const fleetWatched = new Set<string>();
+    const fleetWatch = (session: string, taskId: string): void => {
+      if (fleetObserver === null || session.length === 0) return;
+      if (fleetWatched.has(taskId)) return;
+      try {
+        fleetObserver.watchWorker(taskId, session, { taskId });
+        fleetWatched.add(taskId);
+      } catch (e) {
+        log(`fleet: watch failed for ${taskId} (${(e as Error)?.name ?? "error"}) — continuing without fleet observation`);
+      }
+    };
+    const fleetRefresh = (processRunning?: boolean): void => {
+      if (fleetObserver === null) return;
+      try {
+        void fleetObserver.refresh({ now: now(), ...(processRunning !== undefined ? { processRunning } : {}) }).catch((e: unknown) => {
+          try { log(`fleet: refresh failed (${(e as Error)?.name ?? "error"}) — disclosure only`); } catch { /* log is not authority */ }
+        });
+      } catch (e) {
+        try { log(`fleet: refresh threw (${(e as Error)?.name ?? "error"}) — disclosure only`); } catch { /* log is not authority */ }
+      }
+    };
+    const fleetEmitDecision = (record: Record<string, unknown>): void => {
+      if (fleetObserver === null) return;
+      const id = typeof record["id"] === "string" && record["id"].length > 0 ? record["id"] : undefined;
+      if (id === undefined) return;
+      const taskId = typeof record["taskId"] === "string" && record["taskId"].length > 0 ? record["taskId"] : undefined;
+      try {
+        void fleetObserver.emitDecision(id, record, { workerId: "supervisor", ...(taskId !== undefined ? { taskId } : {}), now: now() }).catch(() => undefined);
+      } catch { /* disclosure only */ }
+    };
+    const fleetUnwatch = (taskId: string): void => {
+      if (fleetObserver === null || !fleetWatched.has(taskId)) return;
+      fleetWatched.delete(taskId);
+      try { fleetObserver.unwatchWorker(taskId); } catch { /* disclosure only */ }
+    };
     const journalPort: ComposePorts["journal"] = {
       append: async (rec) => {
         const r = rec as SupervisorRecord;
         await journal.append(r);
         if (r.kind === "acceptance" && r.taskId) acceptanceKeys.set(r.taskId, { ts: r.ts, id: r.id });
+        fleetEmitDecision(r as unknown as Record<string, unknown>);
       },
       read: async () => journal.read(),
     };
@@ -5357,8 +5526,10 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
     // decision-outcome notes, with the scheduler's activation-unique id.
     const schedulerJournal = { append: async (record: object): Promise<void> => {
       const r = record as { episodeId: string; taskId: string; actionId: string; ts: number; seq: number };
-      await journal.append({ kind: "decision-outcome", schema: "tre-supervisor/1", episodeId: r.episodeId, taskId: r.taskId,
-        id: `sched-${r.actionId}`, actionId: r.actionId, ts: r.ts, acked: true, progress: "none", notes: JSON.stringify(record) } as SupervisorRecord);
+      const stored = { kind: "decision-outcome", schema: "tre-supervisor/1", episodeId: r.episodeId, taskId: r.taskId,
+        id: `sched-${r.actionId}`, actionId: r.actionId, ts: r.ts, acked: true, progress: "none", notes: JSON.stringify(record) } as SupervisorRecord;
+      await journal.append(stored);
+      fleetEmitDecision(stored as unknown as Record<string, unknown>);
     } };
     const shutdown = { poll: async (): Promise<boolean> => {
       try { await stat(join(epPath, "shutdown")); return true; }
@@ -5469,7 +5640,12 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
               return { id: rec.id };
             },
             closeReservation: (ref, why, attest) => ledger.closeReservation(ref, why, attest),
-            ingestSession: (s, scope) => ledger.ingestSession(s, scope),
+            ingestSession: async (s, scope) => {
+              const out = await ledger.ingestSession(s, scope);
+              fleetWatch(s, t.id);
+              fleetRefresh();
+              return out;
+            },
             recordManualSpend: (s, scope) => ledger.recordManualSpend(s, scope),
             recordWallclock: (scope, seconds) => ledger.recordWallclock(scope, seconds),
           };
@@ -5540,6 +5716,7 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
             investigate: hooks.investigate,
             accept: { evaluate: async () => evaluateAcceptance(await collectAcceptanceEvidence({ graph, taskId: t.id, epPath, worktreePath: treeFor(t.id) })) },
             steer: { poll: async () => {
+              fleetRefresh();
               let stopped = await shutdown.poll();
               const texts: string[] = [];
               for (const item of queue.drain()) {
@@ -5560,6 +5737,22 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
           liveSlots.clear();
           for (const { taskId, endpoint } of live) liveSlots.set(`${endpoint}#${taskId}`, taskId);
           writeSlotsProjection();
+          // Phase B: a task leaving the scheduler's live set is terminal
+          // for fleet purposes — final harvest (fire-and-forget), then
+          // unwatch. Tasks still live keep their watches untouched.
+          if (fleetObserver !== null) {
+            const liveIds = new Set(live.map((x) => x.taskId));
+            for (const watched of [...fleetWatched]) {
+              if (!liveIds.has(watched)) {
+                // Final harvest, THEN unwatch: the unwatch is chained
+                // after the refresh settles so the slot cannot be deleted
+                // while its tailer poll is in flight.
+                try {
+                  void fleetObserver.refresh({ now: now() }).catch(() => undefined).finally(() => fleetUnwatch(watched));
+                } catch { fleetUnwatch(watched); }
+              }
+            }
+          }
         },
         acceptanceFor: async (t) => {
           const { records } = await journal.read();
@@ -5580,6 +5773,15 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
         log("convergence-cycle:refused:convergenceCycle opt-in not honored in scheduled mode");
       }
       const res = await runSchedulerEpisode({ episodeId: graph.episodeId }, deps);
+      // Phase B terminal (scheduled): scheduler drained — one awaited
+      // final harvest under the lease, then unwatch everything left
+      // (tasks that never entered the live set have no onLiveSet
+      // terminal). Disclosure-only; never rewrites the result.
+      if (fleetObserver !== null) {
+        try { await fleetObserver.refresh({ now: now() }); }
+        catch (e) { log(`fleet: final refresh failed (${(e as Error)?.name ?? "error"}) — disclosure only`); }
+        for (const watched of [...fleetWatched]) fleetUnwatch(watched);
+      }
       // Graph-enabled convergence (scheduled mode): same repeated
       // driver as the single-task path, under the lease, after the
       // scheduler drains. Absent blocks = pre-G3 behavior.
