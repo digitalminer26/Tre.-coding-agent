@@ -384,7 +384,24 @@ test("contention: second poller fails fast while the first holds the poll lease"
     const a = makeTelegramBridge(cwd, home);
     const b = makeTelegramBridge(cwd, home);
     const first = a.poll(); // holds the lease for ~2.5s
-    await new Promise((r) => setTimeout(r, 700)); // let bridge A's helper take the lock
+    // Cycle-2 F3: WAIT-PROBE instead of a fixed 700ms sleep — on a loaded
+    // host python3 startup could exceed the sleep and B's poll would race
+    // BEFORE A's lease was held (flaky). Poll the flock itself until it is
+    // provably held (same bounded pattern as the hermetic test below).
+    const lockPath = path.join(home, ".tre", "telegram", "poll.lock");
+    const t0wait = Date.now();
+    for (;;) {
+      const probe = spawnSync("python3", ["-c",
+        "import fcntl,sys; fh=open(sys.argv[1],'a+');\n" +
+        "try:\n fcntl.flock(fh.fileno(), fcntl.LOCK_EX|fcntl.LOCK_NB); print('free')\nexcept OSError:\n print('held')",
+        lockPath],
+        { env: { ...process.env, HOME: home }, encoding: "utf8" });
+      // "held" => A owns the lease; anything else (dir not yet created,
+      // "free" => not yet acquired) keeps waiting, bounded.
+      if (probe.stdout.trim() === "held") break;
+      assert.ok(Date.now() - t0wait < 8000, "bridge A's helper takes the poll lease within 8s");
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
     let err: unknown;
     const t0 = Date.now();
     try { await b.poll(); } catch (e) { err = e; }
@@ -482,4 +499,111 @@ test("contention: real helper poll/chatids refuse under a held flock (hermetic, 
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+// ── cycle 2 (telegram-contention r2): hermetic probes of the REAL helper ────
+// F1: method-aware 409 wording; F2: chatids' SH lease held ACROSS api().
+// Both stub at the urlopen/api seam INSIDE a python probe with a fake HOME —
+// zero network, deterministic (no sleeps, no timing guesses).
+
+function hermeticHome(): { home: string; helper: string; cleanup: () => void } {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "tre-tg-r2-home-"));
+  const helper = path.join(process.cwd(), ".tre", "skills", "telegram", "telegram.py");
+  fs.mkdirSync(path.join(home, ".tre", "telegram"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".tre", "telegram.json"),
+    JSON.stringify({ token: "fake-token", chatId: "0" }));
+  return { home, helper, cleanup: () => fs.rmSync(home, { recursive: true, force: true }) };
+}
+
+test("helper 409 wording is method-aware: getUpdates names the consumer-terminate advice, sendMessage stays generic (hermetic, urlopen stubbed)", () => {
+  const { home, helper, cleanup } = hermeticHome();
+  try {
+    // Probe: stub urllib.request.urlopen to raise HTTPError 409 (with a
+    // Telegram-shaped body), then runpy the REAL helper as __main__ with
+    // the given argv. die() prints to stderr and sys.exit(1) — captured
+    // straight from the subprocess.
+    const probe = path.join(home, "probe409.py");
+    fs.writeFileSync(probe, [
+      "import io, runpy, sys, urllib.error, urllib.request",
+      "class _Resp(io.BytesIO): pass",
+      "def _raise409(req, *a, **kw):",
+      "    url = req.full_url",
+      "    if url.endswith('/getUpdates'):",
+      "        body = b'{\"ok\": false, \"description\": \"Conflict: terminated by other getUpdates request\"}'",
+      "    else:",
+      "        body = b'{\"ok\": false, \"description\": \"Conflict: another connection is busy\"}'",
+      "    raise urllib.error.HTTPError(req.full_url, 409, 'Conflict', {}, _Resp(body))",
+      "urllib.request.urlopen = _raise409",
+      "target = sys.argv[1]",
+      "sys.argv = [target] + sys.argv[2:]",  // the helper sees telegram.py <cmd> ...
+      "runpy.run_path(target, run_name='__main__')",
+    ].join("\n"));
+    const bodyFile = path.join(home, "body.txt");
+    fs.writeFileSync(bodyFile, "409-wording probe body\n");
+
+    const runPoll = spawnSync("python3", [probe, helper, "poll"],
+      { env: { ...process.env, HOME: home }, encoding: "utf8", timeout: 15000 });
+    assert.equal(runPoll.status, 1, `getUpdates-409 exits 1 (stderr: ${runPoll.stderr})`);
+    assert.match(runPoll.stderr, /another getUpdates consumer owns this bot/,
+      "getUpdates 409 carries the one-consumer diagnosis");
+    assert.match(runPoll.stderr, /terminate the other consumer/,
+      "getUpdates 409 keeps the terminate-the-consumer advice");
+
+    const runSend = spawnSync("python3", [probe, helper, "send", bodyFile],
+      { env: { ...process.env, HOME: home, TELEGRAM_SEND_COOLDOWN: "0" }, encoding: "utf8", timeout: 15000 });
+    assert.equal(runSend.status, 1, `sendMessage-409 exits 1 (stderr: ${runSend.stderr})`);
+    assert.match(runSend.stderr, /409 conflict/, "sendMessage 409 gives the generic conflict line");
+    assert.doesNotMatch(runSend.stderr, /terminate/,
+      "sendMessage must NOT advise terminating a consumer (sendMessage is not the queue consumer)");
+    assert.doesNotMatch(runSend.stderr, /another getUpdates consumer owns this bot/,
+      "sendMessage must not claim the getUpdates-consumer diagnosis");
+  } finally { cleanup(); }
+});
+
+test("helper chatids holds a SHARED lease across api(): a poller starting mid-chatids is refused, lock free after (hermetic, api stubbed)", () => {
+  const { home, helper, cleanup } = hermeticHome();
+  try {
+    // Probe: import the REAL helper as a module, replace its api() with a
+    // stub that — DURING chatids' call — attempts LOCK_EX|NB on the same
+    // poll.lock. Correct behaviour: the SH held by probe_poll_lease makes
+    // the EX attempt REFUSE. Then it returns [] so chatids completes;
+    // finally the probe asserts the lock is free again. Deterministic:
+    // the contention check runs inside the stub, no sleeps.
+    const probe = path.join(home, "probe_sh.py");
+    fs.writeFileSync(probe, [
+      "import fcntl, importlib.util, os, sys",
+      "spec = importlib.util.spec_from_file_location('tg', sys.argv[1])",
+      "tg = importlib.util.module_from_spec(spec)",
+      "spec.loader.exec_module(tg)",
+      "def fake_api(token, method, payload=None, timeout=60, _retry=1):",
+      "    fh = open(tg.LOCK_FILE, 'a+')",
+      "    try:",
+      "        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)",
+      "        print('PROBE BAD: EX acquired during chatids (SH not held across api)')",
+      "        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)",
+      "    except OSError:",
+      "        print('PROBE OK: EX refused during chatids (SH held across api)')",
+      "    fh.close()",
+      "    return []",
+      "tg.api = fake_api",
+      "sys.argv = ['telegram.py', 'chatids']",
+      "tg.main()",
+      "print('PROBE: chatids completed', flush=True)",
+      "fh = open(tg.LOCK_FILE, 'a+')",
+      "try:",
+      "    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB); print('PROBE OK: lock free after chatids')",
+      "except OSError:",
+      "    print('PROBE BAD: lock still held after chatids')",
+      "finally:",
+      "    fh.close()",
+    ].join("\n"));
+    const r = spawnSync("python3", [probe, helper],
+      { env: { ...process.env, HOME: home }, encoding: "utf8", timeout: 15000 });
+    assert.equal(r.status, 0, `probe exits 0 (stderr: ${r.stderr})`);
+    assert.match(r.stdout, /PROBE OK: EX refused during chatids \(SH held across api\)/,
+      "a poller starting mid-chatids conflicts with the SH lease");
+    assert.match(r.stdout, /no recent updates/, "chatids completed through the stubbed api ([] result)");
+    assert.match(r.stdout, /PROBE OK: lock free after chatids/, "the SH lease is released when chatids returns");
+    assert.doesNotMatch(r.stdout, /PROBE BAD/, "no lease-contract violation");
+  } finally { cleanup(); }
 });
