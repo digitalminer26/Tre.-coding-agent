@@ -1,3 +1,22 @@
+## 2026-12-13 — docs/24 first-run setup LANDED (`532641b`): interactive `tre.` boots degraded (placeholder model) + `/models-setup` in-TUI form instead of exit-2 when no endpoint is configured
+
+Orchestrated episode (Ember 1.1 implementer/tester waves + gpt-6.1-terra auditor ×6 cycles):
+Degraded boot is TUI-only (TTY + ui=tui/auto; `run`/piped/`--plain` keep guide+exit-2
+bit-identically). Placeholder model never reaches the wire (submitInput guard + driver
+sentinel + telegram/compact guards); `/models-setup` validates with the loader's own
+rules (`validateModelForSave` shares `normalizeModelCore`), writes atomically
+(`saveModelsFileAtomic`: wx 0o600 temp + fsync + mode-preserve + rename), merge-preserves
+the catalog (raw round-trip of unrelated entries, originalId stale/rename/collision
+refusals, id-less-entry refusal, strict pre-write validation + reload-bytes-verify +
+hot-swap), and keeps typed apiKeys OUT of TuiState (driver holder; masked-preserve).
+Episode start/launch refuse while degraded (docs/24 §2.7). Gate 4804/4790/0 (script-
+verified at commit `532641b`, 12 files +2989/−73). Audit: c1 2B+7M+2m → c6 0M+2m =
+bar met; both c6 minors fixed post-verdict (picker selected-row preference + pin).
+Recorded residual (owner decision pending): no driven TTY/Ink harness — helper pins +
+real-Session capture substitute; named undetected-wiring risks in
+`.tre/delegation/first-run-setup/logs/p4c6.log`. Cautionary: wave-7 telegram test-file
+strip caught by test-count audit, restored before commit (HEAD +41 lines only).
+
 ## 2026-12-13 — tre-release 0.4.10 (worker prep, NO push/publish): release.sh idempotent-resume fix + install-tre.sh canonical-DEST fix; dry-run + resume-run + HOME-sandboxed extract smoke test all green
 - **tre-release 0.4.10 CUT (orchestrator, post-audit-c3 CLEAN)**: pushed, published https://github.com/digitalminer26/Tre.-coding-agent/releases/tag/v0.4.10 with tre-coding-agent-0.4.10-offline.tgz (sha256 7131d8fc...) + install-tre-0.4.10.sh; verify-release OK (not draft, both assets). Install: curl -fsSL https://github.com/digitalminer26/Tre.-coding-agent/releases/download/v0.4.10/install-tre-0.4.10.sh | sh. Pipeline defects fixed this round: release.sh resume-refusal, install-tre DEST canonicalization holes (lexical, case/symlink alias), models.json DEST guard. Follow-ups: strip dist/test from tarball; stale "40 packages" string (now 43); audit M1/M2 cosmetics.
 - **Machine catalog incident (2026-12-13 ~17:31)**: the machine model catalog under the tre config dir was destroyed (likely a smoke install with real default DEST). Rebuilt same-day from fragments: Qwen 3.8 (key intact, CATALOG-OK) + chatgpt OAuth entries live; OpenRouter apiKey NOT recovered — the Ember entry 401s until its key is re-added. Two rebuilt backups kept beside the catalog. Root-cause class closed in install-tre.sh (catalog DEST refusal + -ef identity).
