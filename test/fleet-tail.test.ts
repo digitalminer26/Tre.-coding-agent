@@ -485,25 +485,34 @@ test("parseFleetEnvelope: source.kind is a checked closed set (audit finding 2)"
 // Compartment guards
 // ---------------------------------------------------------------------------
 
-test("P5 guard: nothing outside src/fleet/ imports the fleet module", async () => {
+test("P5 guard: outside importers of src/fleet/ are only the Phase A /fleet command", async () => {
   const files = await walkTs("src");
   const offenders: string[] = [];
   for (const file of files) {
     if (file.startsWith("src/fleet" + "/")) continue;
+    // Phase A (docs/23) intentionally wires the read-only /fleet view into
+    // the TUI: src/tui/run.tsx is the single blessed consumer. Everything
+    // else must stay compartmentalized until P6+ wires the fleet in.
+    if (file === join("src", "tui", "run.tsx")) continue;
     const content = await readFile(file, "utf-8").catch(() => "");
-    if (/(?:from\s+|import\s*\(\s*)["'][^"']*\/fleet\/[a-z]+["']/.test(content)) offenders.push(file);
+    if (/(?:from\s+|import\s*\(\s*)["'][^"']*\/fleet\/[^"']+["']/.test(content)) offenders.push(file);
   }
   assert.deepEqual(offenders, [], `fleet primitives must stay compartmentalized until P6+ wires them in: ${offenders.join(", ")}`);
 });
 
-test("P5 guard: src/fleet imports nothing in the repo except node: builtins", async () => {
+test("P5 guard: src/fleet imports node: builtins, its own files, and the journal schema constants only", async () => {
   const files = await walkTs(join("src", "fleet"));
   assert.ok(files.length >= 1);
   for (const file of files) {
     const content = await readFile(file, "utf-8");
     const specifiers = [...content.matchAll(/(?:from\s+|import\s*\(\s*)["']([^"']+)["']/g)].map((m) => m[1]!);
-    const foreign = specifiers.filter((s) => !s.startsWith("node:"));
-    assert.deepEqual(foreign, [], `${file} must import only node: builtins (found: ${foreign.join(", ")})`);
+    // Phase A exception: fleet-status.ts borrows the schema-id CONSTANTS
+    // (values, but inert strings) from the episode journal; no behavior,
+    // no state, no writers.
+    const foreign = specifiers.filter(
+      (s) => !s.startsWith("node:") && !s.startsWith("./") && s !== "../episode/journal.js",
+    );
+    assert.deepEqual(foreign, [], `${file} must import node: builtins, sibling fleet files, and the journal schema constants only (found: ${foreign.join(", ")})`);
   }
   const mod = await import("../src/fleet/tail.js");
   assert.ok(mod.JsonlTailer);

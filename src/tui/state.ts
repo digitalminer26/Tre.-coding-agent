@@ -2055,6 +2055,7 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   { name: "display-bottom", summary: "pick the bottom display fields (↑/↓ + space + enter) / /display-bottom f1 f2 … sets" },
   { name: "episode", summary: "bound episode: status / <taskId> / launch <graph> <task> / stop" },
   { name: "exit", summary: "end the session (alias of /quit)" },
+  { name: "fleet", summary: "supervised fleet: live episodes, per-task worker state (§14.8) / all / <episodeId>" },
   { name: "models", summary: "pick the active model (↑/↓ + enter) / /models <id> switches" },
   { name: "mcp", summary: "MCP server status: one line per server (ready/starting/failed/disabled)" },
   { name: "usage", summary: "historical token totals by model across local sessions" },
@@ -3573,12 +3574,25 @@ export function episodeTaskIdRendered(id: string): string {
     .replace(/:/g, "␚␦");
 }
 
+/**
+ * `/fleet` argument parse (pure, exported so the driver and the handler
+ * agree on exactly one regex — docs/23 §4 Phase A). Returns the raw scope
+ * word ('' = bare command) when the line IS a /fleet command, null when
+ * it is not. The scope's MEANING ("live" default | "all" | episode id)
+ * is resolved on the scan side (`scanFleet`), not here.
+ */
+export function fleetArgOf(line: string): string | null {
+  const fm = /^\/fleet(?:\s+(\S+))?\s*$/.exec(line.trim());
+  return fm === null ? null : (fm[1] ?? "");
+}
+
 export function handleSlashCommand(
   s: TuiState,
   line: string,
   sessionBytes?: number,
   mcpStatus?: string,
   episodeStatus?: string,
+  fleetStatus?: string,
 ): { state: TuiState; handled: boolean } {
   const withInfo = (st: TuiState, text: string): TuiState => ({
     ...st,
@@ -3623,6 +3637,14 @@ export function handleSlashCommand(
       }
       return { state: withInfo(s, `${lines[0] ?? "episode"}\n${hit}`), handled: true };
     }
+  }
+  // Phase A (docs/23 §4): /fleet [all|<episodeId>] — the read-only fleet
+  // matrix. Driver-side read like /episode and /mcp (state.ts stays pure):
+  // the driver parsed the scope with fleetArgOf and pre-rendered the scan;
+  // undefined here means the driver declined (never happens in practice —
+  // the driver always attempts the scan; it renders its own honest errors).
+  if (fleetArgOf(line) !== null) {
+    return { state: withInfo(s, fleetStatus ?? "fleet: scan unavailable"), handled: true };
   }
   if (line.trim() === "/mcp") {
     // WS12 (scope §7): one line per configured MCP server, reflecting its

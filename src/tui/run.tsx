@@ -42,6 +42,7 @@ import { App } from "./app.js";
 import { priceCachePath, resolveModelPrices } from "./model-prices.js";
 import { restartCommand } from "./restart.js";
 import { mcpStatusLine, type McpServerHandle } from "../mcp/registry.js";
+import { fleetStatusText } from "../fleet/fleet-status.js";
 import { startPerfEntrySweep } from "./perf-sweep.js";
 import { isHighFrequencyStreamEvent, makeInputHandlers, makeRenderCoalescer, makeStateUpdateRouter } from "./render-coalesce.js";
 import { loadTuiConfig, resolveBottomFields, saveTuiConfig, tuiConfigPath } from "./tui-config.js";
@@ -54,6 +55,7 @@ import {
   bottomFieldsNav,
   bottomFieldsToggle,
   episodeTaskIdRendered,
+  fleetArgOf,
   handleSlashCommand,
   inputBackspace,
   inputChar,
@@ -1125,6 +1127,18 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
     } catch { return ""; }
   })();
   const episodeRootNow = (): string => opts.episodesRoot ?? join(homedir(), ".tre", "episodes");
+  // /fleet (docs/23 §4 Phase A): driver-side read like /episode — scan the
+  // episode tree with the bounded, never-throwing reader and hand the pure
+  // handler the pre-rendered matrix. The bound episode rides along in the
+  // live scope (§3.2) even when it is not itself live.
+  const fleetStatusFor = (line: string): string | undefined => {
+    const arg = fleetArgOf(line);
+    if (arg === null) return undefined;
+    return fleetStatusText(episodeRootNow(), {
+      scope: arg === "" ? "live" : arg,
+      ...(boundEpisodeId !== undefined ? { include: [boundEpisodeId] } : {}),
+    });
+  };
   const episodeInfo = (text: string): void => {
     setStateNow({ ...state, items: [...state.items, { kind: "info", text }] });
   };
@@ -1496,7 +1510,7 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
             }
           }
           const prevBottom = state.bottom;
-          const slash = handleSlashCommand(slashBusy.state, slashBusy.line, sessionSizeBytes(opts.sessionPath), mcpStatusText(opts.mcpStatus), episodeStatusText(opts.episodesRoot, boundEpisodeId));
+          const slash = handleSlashCommand(slashBusy.state, slashBusy.line, sessionSizeBytes(opts.sessionPath), mcpStatusText(opts.mcpStatus), episodeStatusText(opts.episodesRoot, boundEpisodeId), fleetStatusFor(slashBusy.line));
           setStateNow(slash.handled ? slash.state : slashBusy.state);
           // The picker transitioned null→open (bare /display-bottom while
           // busy): snapshot the selection it opened with — esc restores it,
@@ -1586,7 +1600,7 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
       // driver measures the session file (I/O) for /stats and the MCP
       // handles for /mcp.
       const prevBottom = state.bottom;
-      const slash = handleSlashCommand(r.state, prompt, sessionSizeBytes(opts.sessionPath), mcpStatusText(opts.mcpStatus), episodeStatusText(opts.episodesRoot, boundEpisodeId));
+      const slash = handleSlashCommand(r.state, prompt, sessionSizeBytes(opts.sessionPath), mcpStatusText(opts.mcpStatus), episodeStatusText(opts.episodesRoot, boundEpisodeId), fleetStatusFor(prompt));
       if (slash.handled) {
         setStateNow({ ...slash.state, busy: false });
         // The picker transitioned null→open (bare /display-bottom): snapshot

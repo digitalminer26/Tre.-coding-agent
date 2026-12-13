@@ -391,7 +391,11 @@ test("episode journal files have exactly two module owners: src/episode/ + src/r
     // path writes ONLY the supervisor's own shutdown marker file,
     // the documented operator stop surface (supervise.ts polls it).
     .filter((line) => !line.startsWith("src/tui/run.tsx:"))
-    .filter((line) => !line.startsWith("src/tui/episode-control.ts:"));
+    .filter((line) => !line.startsWith("src/tui/episode-control.ts:"))
+    // Phase A (docs/23 §4): /fleet's scan module is a READ-ONLY consumer —
+    // it opens graph.json/state.json through its own bounded never-writing
+    // reader and imports only the journal's schema-id constants. No writer.
+    .filter((line) => !line.startsWith("src/fleet/fleet-status.ts:"));
   assert.deepEqual(offenders, [], `episode journal files must have exactly one module owner (src/episode/) plus the P7 attempt runner (src/runner/) — nothing else writes them`);
 });
 

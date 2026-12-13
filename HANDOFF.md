@@ -6540,3 +6540,43 @@ strip defeat, site-1 byte-identity, pin gaps) all fixed.
 Next per plan: Step B spike (exhaustive provider listing for a
 real provider), then `tre.-episode` convergence wiring (Step B),
 then the TUI `/episode` surface (Step C).
+
+## 2026-12-13 — Fleet observability Phase A: `/fleet` landed (docs/23 §4)
+
+On-demand read-only fleet view over the P5 engine — no new writers, no
+schema change, no worker-loop change. `src/fleet/fleet-status.ts`
+scans `~/.tre/episodes` with bounded never-throwing readers (32 MiB
+scan budget, 1 MiB JSON cap, 512 KiB session-tail window, 64-episode /
+64-task caps with disclosure rows), folds each task session through
+the ENGINE (`projectSessionReplay` dedup → `evidenceFromEntries` →
+`classifyWorkerState`, §14.8 states re-derived nowhere in the view),
+and supplies `processRunning` from a positive `kill(pid,0)` probe
+(injected via `probe` opt; undefined never coerces to false — I3).
+graph.json/state.json are schema- AND identity-checked (foreign/corrupt
+state renders as a note, never as the episode). Lease liveness from
+host.lease {pid} + probe. Scopes: bare `/fleet` = live (or bound
+episode via `include`), `all`, or a single-episode drill-down; unsafe
+ids are honest error rows, never throws (`fleetStatusText` converts
+even a hostile root to text).
+
+Wiring: `SLASH_COMMANDS` +`/fleet` (13→14 — pinned menu tests updated:
+window/clamp/wrap indices, `menuComplete`, alphabetical list);
+`fleetArgOf` is the ONE shared parse (state.ts, pure); run.tsx scans
+driver-side (`fleetStatusFor`) like `/episode` and hands the pure
+handler the pre-rendered matrix. Guards updated with documented
+allowlist entries: fleet-tail compartment guards now bless exactly
+src/tui/run.tsx as the sole external importer and fleet-status's
+journal schema-CONSTANT import (values only, no writers); the P4/P7
+journal-ownership guard blesses fleet-status.ts as a read-only
+consumer.
+
+Tests: new test/fleet-status.test.ts (17: arg parse, root/scope/
+include/identity/probe/dedup/stale/cap/render/never-throw). Full gate
+4657 tests, 4643 pass, 0 fail (14 pre-existing skips; the
+findings-mutate py_compile failure in a bare shell is a sandbox
+artifact — python3 .pyc cache outside writable roots; green under
+PYTHONPYCACHEPREFIX). PTY-verified live: `/fleet` (live scope, 3 eps),
+`/fleet all` (4 eps incl. terminal episode, rollup footer,
+tool:edit/dead:no-terminal/alive/gone/stale/tail-trunc rendering from
+real episode dirs), completion menu shows `/fleet — supervised fleet:
+…`, TUI frame intact, no `unknown command` leaks.
