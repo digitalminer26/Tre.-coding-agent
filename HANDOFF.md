@@ -1,3 +1,40 @@
+## 2026-12-13 — Fleet Phase C-lite (docs/23 §6): ephemeral live markers lift the post-toolResult unknown residue
+
+Phase C-lite lands the worker-side liveness side-channel the measured
+probe justified (1,330 envelopes: unknown 52%, of which 72% are
+toolResult entries — the worker almost certainly mid-next-LLM-call).
+**Publisher:** `makeLiveMarkerPublisher` (`src/loop/agent-loop.ts`) —
+env-gated by `TRE_LIVE_MARKER_DIR` + `TRE_LIVE_MARKER_WORKER_ID`
+(absent ⇒ zero behavior change; interactive runs never publish),
+throttled (phase changes immediate, same-phase ≥1 s), identity from env
+only; publishes `thinking` at turn_start and after each tool batch,
+`tool` (first call's name) during dispatch. Marker doc =
+`tre.live.v1` + `phase`/`toolName` ONLY (identity+phase+pid+heartbeat;
+no prompt/content). **Location:** `<epDir>/live/<taskId>.live.json`
+(confined subdir; reader realpath-confines and refuses escapes).
+**Host injection:** `liveMarkerEnvFor` in `src/host/supervise.ts`,
+injected via the AttemptTask env at both runnerPorts' run/resume (the
+runner's `{...specEnv, ...taskEnv}` merge makes it effective for every
+spawner, default or custom) and in both workerCommand spawner closures
+(cleared when `fleet: false` — same opt-out as the observer; stray
+supervisor-env keys cannot leak in). **Consumers:**
+`classifyOptionsFromLiveMarker` (`src/fleet/tail.ts`) projects FRESH
+markers only (≤60 s; stale/absent/corrupt ⇒ all-undefined ⇒ pre-C
+behavior, I3 preserved); `FleetObserver.refresh` reads per-worker per
+batch (caller hints win); the `/fleet` reader (`scanTask`) supplies the
+flags with the pid probe outranking the marker (a fresh marker asserts
+liveness `processRunning: true` only as positive heartbeat evidence, and
+NEVER death). **Classifier refinement:** ephemeral `llmStreaming` yields
+to a persisted pending toolCall — positive evidence outranks
+self-report, so the marker lifts ONLY the residue, never the toolCall
+envelope. `await-approval` is in the vocabulary and projected, but no
+loop site emits it yet (the approval prompt lives in the tool pipeline's
+safety hooks — guardrail zone, untouched by design). Tests: 95 across
+`live-marker-loop` (new), `fleet-tail`, `fleet-status`, `host-fleet`
+(marker freshness, throttle, env gating incl. an end-to-end spawn-env
+capture, post-toolResult+fresh⇒thinking / +stale⇒unknown, probe-outranks-
+marker, confinement, privacy of doc keys). Full gate after docs update.
+
 ## 2026-12-13 — accept-fix cycle 2 (ember, audit-c1 minors): disclosure covers the common case, rotation requires envelope shape, stale fleet docs deleted
 
 Fixes the 3 minors from `.tre/implement-audit/accept-fix/audit-c1.md` on

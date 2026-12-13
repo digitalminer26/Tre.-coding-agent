@@ -15,7 +15,8 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { writeLiveMarker } from "../src/fleet/tail.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GRAPH_SCHEMA_ID, STATE_SCHEMA_ID } from "../src/episode/journal.js";
@@ -642,6 +643,143 @@ test("renderFleet: root error is disclosed under the header", async () => {
   const missing = join(await freshDir(), "gone");
   const lines = renderFleet(scanFleet(missing, { now: () => T0 }));
   assert.ok(lines.some((l) => l.includes("no episodes directory")));
+});
+
+// ---------------------------------------------------------------------------
+// Phase C-lite (docs/23 §6): live-marker ephemeral flags in the /fleet reader
+// ---------------------------------------------------------------------------
+
+/** Post-toolResult residue session text (assistant toolCall + its result):
+ *  persisted evidence alone classifies `unknown`. */
+const POST_TOOL_RESULT_SESSION =
+  msgEntry("a1", "toolResult", {
+    role: "assistant",
+    model: "m",
+    content: [{ type: "toolCall", id: "c1", name: "bash", arguments: {} }],
+    stopReason: "toolUse",
+  }) +
+  "\n" +
+  msgEntry("r1", "toolResult", {
+    role: "toolResult",
+    toolCallId: "c1",
+    toolName: "bash",
+    content: [{ type: "text", text: "output" }],
+    isError: false,
+  }) +
+  "\n";
+
+function stateRow(extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    schema: STATE_SCHEMA_ID,
+    episodeId: "ep-m",
+    tasks: { "task-1": { status: "running", pid: 424242, session: "task-1", modelsTried: ["m"], ...extra } },
+  };
+}
+
+test("Phase C-lite /fleet: post-toolResult + fresh thinking marker ⇒ thinking (fromLiveMarker)", async () => {
+  const root = await freshDir();
+  const dir = await makeEpisode(root, "ep-m", { state: stateRow(), sessions: { "task-1": POST_TOOL_RESULT_SESSION } });
+  await mkdir(join(dir, "live"), { recursive: true });
+  await writeLiveMarker(join(dir, "live"), { workerId: "task-1", pid: 424242, commandFingerprint: "", startedAt: T0 - 1000, phase: "thinking" }, T0 - 1000);
+
+  // Probe says the pid is unobservable (undefined) — the marker supplies liveness.
+  const res = scanFleet(root, { scope: "ep-m", now: () => T0, probe: () => undefined });
+  const row = res.episodes[0]!.tasks[0]!;
+  assert.equal(row.state, "thinking", "the fresh marker lifts the residue");
+  assert.equal(row.classifiedFrom, "ephemeral open LLM stream");
+  assert.equal(row.fromLiveMarker, true);
+  assert.equal(row.processRunning, true, "a fresh marker is positive liveness evidence");
+
+  const text = fleetStatusText(root, { scope: "ep-m", now: () => T0, probe: () => undefined });
+  assert.ok(text.includes("thinking"), "the row renders thinking");
+});
+
+test("Phase C-lite /fleet: same residue + stale or absent marker ⇒ unknown (I3 preserved)", async () => {
+  const root = await freshDir();
+  const dir = await makeEpisode(root, "ep-m", { state: stateRow(), sessions: { "task-1": POST_TOOL_RESULT_SESSION } });
+  await mkdir(join(dir, "live"), { recursive: true });
+  // Heartbeat 2 min before the scan clock: stale ⇒ contributes nothing.
+  await writeLiveMarker(join(dir, "live"), { workerId: "task-1", pid: 424242, commandFingerprint: "", startedAt: T0 - 121_000, phase: "thinking" }, T0 - 120_000);
+
+  const stale = scanFleet(root, { scope: "ep-m", now: () => T0, probe: () => undefined });
+  const srow = stale.episodes[0]!.tasks[0]!;
+  assert.equal(srow.state, "unknown", "stale marker ⇒ honest unknown");
+  assert.equal(srow.fromLiveMarker, undefined);
+  assert.equal(srow.processRunning, undefined, "a stale marker asserts no liveness");
+
+  // Absent marker: identical to pre-Phase-C behavior.
+  const root2 = await freshDir();
+  await makeEpisode(root2, "ep-m", { state: stateRow(), sessions: { "task-1": POST_TOOL_RESULT_SESSION } });
+  const absent = scanFleet(root2, { scope: "ep-m", now: () => T0, probe: () => undefined });
+  const arow = absent.episodes[0]!.tasks[0]!;
+  assert.equal(arow.state, "unknown");
+  assert.equal(arow.fromLiveMarker, undefined);
+});
+
+test("Phase C-lite /fleet: fresh tool/await-approval markers lift to tool/await-approval", async () => {
+  const root = await freshDir();
+  const dir = await makeEpisode(root, "ep-m", { state: stateRow(), sessions: { "task-1": POST_TOOL_RESULT_SESSION } });
+  await mkdir(join(dir, "live"), { recursive: true });
+  await writeLiveMarker(join(dir, "live"), { workerId: "task-1", pid: 424242, commandFingerprint: "", startedAt: T0 - 1000, phase: "tool", toolName: "bash" }, T0 - 1000);
+  const tool = scanFleet(root, { scope: "ep-m", now: () => T0, probe: () => true });
+  assert.equal(tool.episodes[0]!.tasks[0]!.state, "tool");
+  assert.equal(tool.episodes[0]!.tasks[0]!.detail, "bash");
+
+  await writeLiveMarker(join(dir, "live"), { workerId: "task-1", pid: 424242, commandFingerprint: "", startedAt: T0 - 1000, phase: "await-approval", toolName: "bash" }, T0 - 1000);
+  const appr = scanFleet(root, { scope: "ep-m", now: () => T0, probe: () => true });
+  assert.equal(appr.episodes[0]!.tasks[0]!.state, "await-approval");
+});
+
+test("Phase C-lite /fleet: the probe outranks the marker (confirmed-gone pid still dead)", async () => {
+  const root = await freshDir();
+  const dir = await makeEpisode(root, "ep-m", { state: stateRow(), sessions: { "task-1": POST_TOOL_RESULT_SESSION } });
+  await mkdir(join(dir, "live"), { recursive: true });
+  await writeLiveMarker(join(dir, "live"), { workerId: "task-1", pid: 424242, commandFingerprint: "", startedAt: T0 - 1000, phase: "thinking" }, T0 - 1000);
+  const res = scanFleet(root, { scope: "ep-m", now: () => T0, probe: () => false });
+  const row = res.episodes[0]!.tasks[0]!;
+  assert.equal(row.state, "dead", "positive ESRCH outranks a self-report (dead needs confirmation; a marker cannot resurrect)");
+  assert.equal(row.processRunning, false);
+});
+
+test("Phase C-lite /fleet: corrupt/foreign markers degrade to absence, never a row error", async () => {
+  const root = await freshDir();
+  const dir = await makeEpisode(root, "ep-m", { state: stateRow(), sessions: { "task-1": POST_TOOL_RESULT_SESSION } });
+  await mkdir(join(dir, "live"), { recursive: true });
+
+  // Foreign schema.
+  await writeFile(join(dir, "live", "task-1.live.json"), JSON.stringify({ schema: "evil/v9", workerId: "task-1", pid: 1, heartbeatTs: T0, phase: "thinking" }));
+  const foreign = scanFleet(root, { scope: "ep-m", now: () => T0, probe: () => undefined });
+  assert.equal(foreign.episodes[0]!.tasks[0]!.state, "unknown");
+
+  // Identity mismatch (another worker's marker).
+  await writeFile(join(dir, "live", "task-1.live.json"), JSON.stringify({ schema: "tre.live.v1", workerId: "other", pid: 1, heartbeatTs: T0, phase: "thinking" }));
+  const mismatched = scanFleet(root, { scope: "ep-m", now: () => T0, probe: () => undefined });
+  assert.equal(mismatched.episodes[0]!.tasks[0]!.state, "unknown", "a foreign worker's marker never classifies this task");
+
+  // Garbage bytes.
+  await writeFile(join(dir, "live", "task-1.live.json"), "{not json");
+  const garbage = scanFleet(root, { scope: "ep-m", now: () => T0, probe: () => undefined });
+  assert.equal(garbage.episodes[0]!.tasks[0]!.state, "unknown");
+
+  // A symlink escaping the episode dir is confined out (reads as absent).
+  const outside = join(await freshDir(), "outside.json");
+  await writeFile(outside, JSON.stringify({ schema: "tre.live.v1", workerId: "task-1", pid: 1, heartbeatTs: T0, phase: "thinking" }));
+  await rm(join(dir, "live", "task-1.live.json"));
+  await symlink(outside, join(dir, "live", "task-1.live.json"));
+  const escaped = scanFleet(root, { scope: "ep-m", now: () => T0, probe: () => undefined });
+  assert.equal(escaped.episodes[0]!.tasks[0]!.state, "unknown", "an escaping live/ symlink is refused (confinement)");
+});
+
+test("Phase C-lite /fleet: legacy phaseless fresh marker asserts liveness only (no phase lift)", async () => {
+  const root = await freshDir();
+  const dir = await makeEpisode(root, "ep-m", { state: stateRow(), sessions: { "task-1": POST_TOOL_RESULT_SESSION } });
+  await mkdir(join(dir, "live"), { recursive: true });
+  await writeLiveMarker(join(dir, "live"), { workerId: "task-1", pid: 424242, commandFingerprint: "", startedAt: T0 - 1000 }, T0 - 1000);
+  const res = scanFleet(root, { scope: "ep-m", now: () => T0, probe: () => undefined });
+  const row = res.episodes[0]!.tasks[0]!;
+  assert.equal(row.state, "unknown", "liveness alone invents no phase (I3)");
+  assert.equal(row.processRunning, true, "but the fresh heartbeat is positive liveness");
+  assert.equal(row.fromLiveMarker, undefined);
 });
 
 test("fleetStatusText: never throws — hostile roots come back as text", () => {

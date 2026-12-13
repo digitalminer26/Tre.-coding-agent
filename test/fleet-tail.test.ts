@@ -23,7 +23,9 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   JsonlTailer,
+  classifyOptionsFromLiveMarker,
   classifyWorkerState,
+  evidenceFromEntries,
   projectSessionReplay,
   projectWorkerEnvelope,
   parseWorkerEnvelope,
@@ -364,6 +366,135 @@ test("live marker: round-trip and staleness by age", async () => {
   assert.equal(old!.fresh, false, "marker older than 60s is stale (dead-pid false positive guard)");
 
   assert.equal(await readLiveMarker(dir, "nope", now), undefined);
+});
+
+// ---------------------------------------------------------------------------
+// Phase C-lite (docs/23 §6): marker phase + ephemeral classification inputs
+// ---------------------------------------------------------------------------
+
+/** Post-toolResult residue: assistant(toolCall) then toolResult — the
+ *  instant persisted evidence alone reads `unknown` (the measured
+ *  72%-of-unknowns population). */
+const POST_TOOL_RESULT_ENTRIES: SessionEntryShape[] = [
+  { type: "message", id: "a1", message: { role: "assistant", content: [{ type: "toolCall", id: "t1", name: "bash" }], stopReason: "toolUse" } },
+  { type: "message", id: "r1", message: { role: "toolResult", toolCallId: "t1", toolName: "bash", content: [{ type: "text", text: "ok" }], isError: false } },
+];
+
+test("live marker phase: round-trip, legacy absence, foreign phase reads as absent", async () => {
+  const dir = await freshDir();
+  const now = 1_800_000_000_000;
+  await writeLiveMarker(dir, { workerId: "w1", pid: 42, commandFingerprint: "fp", startedAt: now - 1000, phase: "thinking" }, now);
+  const m = await readLiveMarker(dir, "w1", now);
+  assert.equal(m!.phase, "thinking");
+  assert.equal(m!.toolName, undefined);
+
+  await writeLiveMarker(dir, { workerId: "w1", pid: 42, commandFingerprint: "fp", startedAt: now - 1000, phase: "tool", toolName: "bash" }, now);
+  const t = await readLiveMarker(dir, "w1", now);
+  assert.equal(t!.phase, "tool");
+  assert.equal(t!.toolName, "bash");
+
+  // Legacy marker (no phase): still a valid liveness record.
+  await writeLiveMarker(dir, { workerId: "w1", pid: 42, commandFingerprint: "fp", startedAt: now - 1000 }, now);
+  const legacy = await readLiveMarker(dir, "w1", now);
+  assert.equal(legacy!.fresh, true);
+  assert.equal(legacy!.phase, undefined, "legacy marker asserts no phase");
+
+  // Foreign phase value: corrupt — reads as no phase, never coerced.
+  await writeFile(join(dir, "w1.live.json"), JSON.stringify({ schema: "tre.live.v1", workerId: "w1", pid: 42, commandFingerprint: "fp", startedAt: now, heartbeatTs: now, phase: "sleeping" }) + "\n");
+  const foreign = await readLiveMarker(dir, "w1", now);
+  assert.equal(foreign!.phase, undefined, "a foreign phase is absent, not guessed");
+});
+
+test("classifyOptionsFromLiveMarker: fresh phases project; stale/absent project nothing (I3)", async () => {
+  const dir = await freshDir();
+  const now = 1_800_000_000_000;
+  const ev = evidenceFromEntries(POST_TOOL_RESULT_ENTRIES);
+  assert.equal(classifyWorkerState(ev).state, "unknown", "persisted evidence alone: the post-toolResult residue is unknown");
+
+  await writeLiveMarker(dir, { workerId: "w1", pid: 42, commandFingerprint: "fp", startedAt: now - 1000, phase: "thinking" }, now);
+  const fresh = await readLiveMarker(dir, "w1", now);
+  assert.deepEqual(classifyOptionsFromLiveMarker(fresh), { processRunning: true, llmStreaming: true });
+  assert.equal(classifyWorkerState(ev, classifyOptionsFromLiveMarker(fresh)).state, "thinking", "post-toolResult + fresh thinking marker ⇒ thinking");
+  assert.equal(classifyWorkerState(ev, classifyOptionsFromLiveMarker(fresh)).classifiedFrom, "ephemeral open LLM stream");
+
+  await writeLiveMarker(dir, { workerId: "w1", pid: 42, commandFingerprint: "fp", startedAt: now - 1000, phase: "tool", toolName: "bash" }, now);
+  const tool = await readLiveMarker(dir, "w1", now);
+  assert.deepEqual(classifyOptionsFromLiveMarker(tool), { processRunning: true, toolRunning: true, toolName: "bash" });
+  assert.equal(classifyWorkerState(ev, classifyOptionsFromLiveMarker(tool)).state, "tool");
+
+  await writeLiveMarker(dir, { workerId: "w1", pid: 42, commandFingerprint: "fp", startedAt: now - 1000, phase: "await-approval", toolName: "bash" }, now);
+  const appr = await readLiveMarker(dir, "w1", now);
+  assert.equal(classifyWorkerState(ev, classifyOptionsFromLiveMarker(appr)).state, "await-approval");
+
+  // Stale marker asserts NOTHING — the residue returns to unknown.
+  await writeLiveMarker(dir, { workerId: "w1", pid: 42, commandFingerprint: "fp", startedAt: now - 1000, phase: "thinking" }, now);
+  const stale = await readLiveMarker(dir, "w1", now + 2 * 60_000);
+  assert.deepEqual(classifyOptionsFromLiveMarker(stale), {}, "stale marker ⇒ no flags (never assert life from a stale heartbeat)");
+  assert.equal(classifyWorkerState(ev, classifyOptionsFromLiveMarker(stale)).state, "unknown", "same residue + stale marker ⇒ unknown");
+
+  // Absent marker ⇒ no flags; legacy (phaseless) fresh marker ⇒ liveness only.
+  assert.deepEqual(classifyOptionsFromLiveMarker(undefined), {});
+  await writeLiveMarker(dir, { workerId: "w1", pid: 42, commandFingerprint: "fp", startedAt: now - 1000 }, now);
+  const legacy = await readLiveMarker(dir, "w1", now);
+  assert.deepEqual(classifyOptionsFromLiveMarker(legacy), { processRunning: true }, "phaseless fresh marker asserts liveness only");
+  assert.equal(classifyWorkerState(ev, classifyOptionsFromLiveMarker(legacy)).state, "unknown", "liveness alone does not invent a phase (I3)");
+
+  // A marker can never assert death.
+  assert.notEqual(classifyOptionsFromLiveMarker(fresh).processRunning, false);
+
+  // Phase C-lite refinement: ephemeral streaming NEVER overrides a
+  // positive persisted pending-tool classification — before the matching
+  // toolResult, the toolCall entry still reads `tool`.
+  const pendingEv = evidenceFromEntries([POST_TOOL_RESULT_ENTRIES[0]!]);
+  assert.equal(classifyWorkerState(pendingEv, { llmStreaming: true }).state, "tool", "pending toolCall outranks ephemeral streaming");
+  assert.equal(classifyWorkerState(pendingEv, { llmStreaming: true }).classifiedFrom, "toolCall with no matching toolResult");
+});
+
+test("FleetObserver Phase C-lite: fresh thinking marker lifts post-toolResult envelopes; stale does not", async () => {
+  const dir = await freshDir();
+  const sess = join(dir, "w1.jsonl");
+  const now = 1_700_000_000_000;
+  await writeFile(sess,
+    '{"type":"message","id":"a1","message":{"role":"assistant","model":"m","content":[{"type":"toolCall","id":"t1","name":"bash"}],"stopReason":"toolUse"}}\n' +
+    '{"type":"message","id":"r1","message":{"role":"toolResult","toolCallId":"t1","toolName":"bash","content":[{"type":"text","text":"ok"}],"isError":false}}\n');
+  // Marker in the confined live/ subdir (the production layout).
+  const liveDir = join(dir, "live");
+  await mkdir(liveDir, { recursive: true });
+  await writeLiveMarker(liveDir, { workerId: "w1", pid: 42, commandFingerprint: "fp", startedAt: now - 1000, phase: "thinking" }, now);
+
+  const obs = new FleetObserver(dir);
+  obs.watchWorker("w1", sess, { taskId: "task-1" });
+  const envs = await obs.refresh({ now });
+  assert.equal(envs.length, 2);
+  assert.equal(envs[0]!.workerState, "tool", "the toolCall envelope is tool (pending call)");
+  assert.equal(envs[1]!.workerState, "thinking", "the post-toolResult envelope lifts to thinking on the fresh marker");
+  assert.equal(envs[1]!.workerStateDetail, undefined);
+
+  // Same session, stale marker (heartbeat 2 min before the refresh clock):
+  // the lifted envelope must read unknown — silence is never evidence.
+  const dir2 = await freshDir();
+  const sess2 = join(dir2, "w1.jsonl");
+  await writeFile(sess2,
+    '{"type":"message","id":"a1","message":{"role":"assistant","model":"m","content":[{"type":"toolCall","id":"t1","name":"bash"}],"stopReason":"toolUse"}}\n' +
+    '{"type":"message","id":"r1","message":{"role":"toolResult","toolCallId":"t1","toolName":"bash","content":[{"type":"text","text":"ok"}],"isError":false}}\n');
+  const liveDir2 = join(dir2, "live");
+  await mkdir(liveDir2, { recursive: true });
+  await writeLiveMarker(liveDir2, { workerId: "w1", pid: 42, commandFingerprint: "fp", startedAt: now - 1000, phase: "thinking" }, now - 120_000);
+  const obs2 = new FleetObserver(dir2);
+  obs2.watchWorker("w1", sess2, { taskId: "task-1" });
+  const envs2 = await obs2.refresh({ now });
+  assert.equal(envs2[1]!.workerState, "unknown", "stale marker ⇒ the residue stays honest unknown");
+
+  // No marker at all: identical to pre-Phase-C behavior.
+  const dir3 = await freshDir();
+  const sess3 = join(dir3, "w1.jsonl");
+  await writeFile(sess3,
+    '{"type":"message","id":"a1","message":{"role":"assistant","model":"m","content":[{"type":"toolCall","id":"t1","name":"bash"}],"stopReason":"toolUse"}}\n' +
+    '{"type":"message","id":"r1","message":{"role":"toolResult","toolCallId":"t1","toolName":"bash","content":[{"type":"text","text":"ok"}],"isError":false}}\n');
+  const obs3 = new FleetObserver(dir3);
+  obs3.watchWorker("w1", sess3, { taskId: "task-1" });
+  const envs3 = await obs3.refresh({ now });
+  assert.equal(envs3[1]!.workerState, "unknown", "absent marker ⇒ unknown (unchanged behavior)");
 });
 
 // ---------------------------------------------------------------------------

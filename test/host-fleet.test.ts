@@ -19,7 +19,7 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createEpisodeLayout, type EpisodeGraph } from "../src/episode/journal.js";
-import { runHostEpisode, runScheduledHostEpisode, type FleetObserverLike } from "../src/host/supervise.js";
+import { liveMarkerDirFor, liveMarkerEnvFor, runHostEpisode, runScheduledHostEpisode, type FleetObserverLike } from "../src/host/supervise.js";
 import type { SupervisorConfig, ComposePorts } from "../src/supervisor/compose.js";
 
 async function freshEpisode(t: { after?: (fn: () => void | Promise<void>) => void }, graphOver: Partial<EpisodeGraph> = {}): Promise<{ root: string; graph: EpisodeGraph }> {
@@ -230,4 +230,76 @@ test("host fleet: a throwing observer never fails the episode (disclosure-only)"
   // The failure is disclosed, never silent.
   assert.ok(logs.some((l) => l.includes("fleet:")), "fleet failure disclosed on the host log");
   await assert.rejects(stat(join(res.episodePath, "events", "fleet.jsonl")), { code: "ENOENT" }, "the throwing double wrote nothing");
+});
+
+// ---------------------------------------------------------------------------
+// Phase C-lite (docs/23 §6): managed spawns carry the live-marker env;
+// `fleet: false` clears it; the marker is confined to <epDir>/live.
+// ---------------------------------------------------------------------------
+
+/** A scripted worker that records its marker env into a capture file
+ *  beside the session (the env it was SPAWNED with — hard evidence). */
+async function envCapturingWorker(root: string, capture: string): Promise<string> {
+  const p = join(root, "envworker.sh");
+  await writeFile(p, `#!/bin/sh
+printf 'DIR=%s\\nID=%s\\nEP=%s\\n' "$TRE_LIVE_MARKER_DIR" "$TRE_LIVE_MARKER_WORKER_ID" "$TRE_EPISODE_ID" > ${capture}
+S=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--session" ] || [ "$prev" = "--resume" ]; then S="$a"; fi
+  prev="$a"
+done
+printf '%s\\n' '{"type":"session","id":"h1","timestamp":1}' >> "$S"
+exit 0
+`);
+  await chmod(p, 0o755);
+  return p;
+}
+
+test("host Phase C-lite: managed spawns receive TRE_LIVE_MARKER_DIR/WORKER_ID (confined <epDir>/live)", async (t) => {
+  const { root, graph, wt } = await acceptedEpisode(t);
+  const capture = join(root, "captured.env");
+  const worker = await envCapturingWorker(root, capture);
+  const logs: string[] = [];
+  const res = await runHostEpisode({
+    episodesRoot: root, graph, taskId: "t1", grantedBy: "test-harness",
+    workerCommand: worker, worktreePath: wt, maxIterations: 3,
+    log: (l) => logs.push(l),
+  });
+  assert.equal(res.result.stopped, "accepted-finish", logs.join("\n"));
+  const captured = await readFile(capture, "utf-8");
+  const env = Object.fromEntries(captured.trim().split("\n").map((l) => { const i = l.indexOf("="); return [l.slice(0, i), l.slice(i + 1)]; }));
+  assert.equal(env["DIR"], join(res.episodePath, "live"), "marker dir is confined inside the episode dir");
+  assert.equal(env["ID"], "t1");
+  assert.equal(env["EP"], "ep-fleet", "episode identity still rides TRE_EPISODE_ID (the loop reads it from there)");
+});
+
+test("liveMarkerEnvFor: confined dir + worker id; suppressed when opted out or unsafe", () => {
+  assert.equal(liveMarkerDirFor("/ep/x"), "/ep/x/live");
+  assert.deepEqual(liveMarkerEnvFor("/ep/x", "t1", true), {
+    TRE_LIVE_MARKER_DIR: "/ep/x/live",
+    TRE_LIVE_MARKER_WORKER_ID: "t1",
+  });
+  assert.equal(liveMarkerEnvFor("/ep/x", "t1", false), undefined, "fleet:false ⇒ nothing injected");
+  assert.equal(liveMarkerEnvFor("/ep/x", "../evil", true), undefined, "unsafe taskId ⇒ nothing injected (never a path escape)");
+  assert.equal(liveMarkerEnvFor("/ep/x", "", true), undefined);
+});
+
+test("host Phase C-lite: fleet:false suppresses marker env injection (same opt-out as the observer)", async (t) => {
+  const { root, graph, wt } = await acceptedEpisode(t);
+  const capture = join(root, "captured.env");
+  const worker = await envCapturingWorker(root, capture);
+  const logs: string[] = [];
+  const res = await runHostEpisode({
+    episodesRoot: root, graph, taskId: "t1", grantedBy: "test-harness",
+    workerCommand: worker, worktreePath: wt, maxIterations: 3,
+    fleet: false,
+    log: (l) => logs.push(l),
+  });
+  assert.equal(res.result.stopped, "accepted-finish", logs.join("\n"));
+  const captured = await readFile(capture, "utf-8");
+  const env = Object.fromEntries(captured.trim().split("\n").map((l) => { const i = l.indexOf("="); return [l.slice(0, i), l.slice(i + 1)]; }));
+  assert.equal(env["DIR"] ?? "", "", "opted out ⇒ marker dir cleared (empty — the loop treats it as disabled)");
+  assert.equal(env["ID"] ?? "", "", "opted out ⇒ worker id cleared");
+  assert.equal(env["EP"], "ep-fleet", "episode identity unaffected by the fleet opt-out");
 });

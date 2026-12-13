@@ -73,6 +73,7 @@
  *    the driver discards leftovers (a new prompt starts a fresh queue).
  */
 import { resolve } from "node:path";
+import { mkdir, rename, writeFile } from "node:fs/promises";
 import type {
   AgentEvent,
   AgentMessage,
@@ -97,6 +98,150 @@ import type {
 // implement it without depending on the loop layer. Re-exported for
 // compatibility with the WS2-era location.
 export type { ExecuteToolCall } from "../types.js";
+
+/**
+ * Phase C-lite live marker (docs/23 §6) — the ephemeral side-channel.
+ *
+ * When the host spawner injects `TRE_LIVE_MARKER_DIR` (managed episode
+ * workers only; interactive processes never see it), the loop publishes
+ * `<staged workerId>.live.json` at turn/tool boundaries so the fleet
+ * classification can lift the post-toolResult `unknown` residue to
+ * `thinking`/`tool` while the worker is VERIFIABLY streaming. The marker
+ * carries identity + phase + pid + heartbeat ONLY — never prompt or
+ * content (privacy).
+ *
+ * Contract:
+ *  - Env absent ⇒ ZERO behavior change and zero allocation beyond the
+ *    initial option/env read (the `publishLive` guard is one boolean
+ *    check at each boundary below). Interactive/unmanaged runs never
+ *    write markers.
+ *  - Identity comes ENTIRELY from env (`TRE_LIVE_MARKER_DIR` /
+ *    `TRE_LIVE_MARKER_WORKER_ID` / `TRE_EPISODE_ID`), injected by the
+ *    spawner at spawn — the loop never invents an identity (a filename
+ *    the host didn't ask for could collide with a real worker's marker).
+ *    An unsafe workerId (path escape) disables publishing instead of
+ *    throwing: a telemetry heartbeat must never break a run (I3).
+ *  - Throttled: at most one write per LIVE_MARKER_MIN_INTERVAL_MS (1 s)
+ *    unless the PHASE changed; the 60 s freshness window
+ *    (`LIVE_MARKER_STALE_MS` in src/fleet/tail.ts) then tolerates a hung
+ *    LLM call up to ~59 s before the classification falls back to
+ *    `unknown` — a stale marker asserts NOTHING (I3 preserved).
+ *  - Fire-and-forget: writes are queued on a promise chain, never
+ *    awaited on the loop's path; failures are swallowed (best-effort
+ *    telemetry, exactly like the host's fleet writes).
+ *  - The doc SHAPE mirrors `tre.live.v1` (src/fleet/tail.ts
+ *    writeLiveMarker/readLiveMarker) but is written here with plain
+ *    node:fs: the loop must not import the fleet compartment (its
+ *    guard enumerates sanctioned importers; a hot-path loop import of
+ *    the whole tailer/classifier module for one JSON write is the wrong
+ *    coupling direction — fleet stays the observable side, the loop
+ *    stays the observed side).
+ */
+export const LIVE_MARKER_DIR_ENV = "TRE_LIVE_MARKER_DIR";
+export const LIVE_MARKER_WORKER_ID_ENV = "TRE_LIVE_MARKER_WORKER_ID";
+export const LIVE_MARKER_EPISODE_ID_ENV = "TRE_EPISODE_ID";
+
+/** Phase C-lite minimum spacing between marker writes (ms). */
+export const LIVE_MARKER_MIN_INTERVAL_MS = 1000;
+
+/** The loop's self-reported phase vocabulary (mirrors LiveMarkerPhase). */
+export type LiveMarkerPhase = "thinking" | "tool" | "await-approval";
+
+/** Wire doc written by the loop (tre.live.v1 + phase). Exported for tests. */
+export interface LiveMarkerDoc {
+  schema: "tre.live.v1";
+  workerId: string;
+  pid: number;
+  commandFingerprint: string;
+  startedAt: number;
+  episodeId?: string;
+  phase: LiveMarkerPhase;
+  toolName?: string;
+  heartbeatTs: number;
+}
+
+/**
+ * Minimal live-marker publisher for one run. `enabled` is false when the
+ * env is absent/unsafe (the common case) — `publish` is then a no-op
+ * that allocates nothing. When enabled, `publish(phase)` writes at most
+ * once per `minIntervalMs` (phase changes always write immediately).
+ * `now`/`writeDoc` are injectable for tests.
+ */
+export interface LiveMarkerPublisher {
+  readonly enabled: boolean;
+  publish(phase: LiveMarkerPhase, toolName?: string): void;
+  /** Drain queued writes (never rejects). Drivers may await it at exit so
+   *  the final heartbeat lands; tests use it for determinism. */
+  flush(): Promise<void>;
+}
+
+/** Default doc writer: atomic tmp+rename (same discipline as fleet's
+ *  writeJsonSynced, minus the fsync — a heartbeat is disposable; the 60 s
+ *  freshness window, not durability, is the contract). */
+async function writeLiveMarkerDoc(path: string, doc: LiveMarkerDoc): Promise<void> {
+  await mkdir(path.slice(0, path.lastIndexOf("/")), { recursive: true });
+  const tmp = `${path}.tmp-${process.pid}`;
+  await writeFile(tmp, JSON.stringify(doc) + "\n");
+  await rename(tmp, path);
+}
+
+export function makeLiveMarkerPublisher(args: {
+  dir?: string;
+  workerId?: string;
+  episodeId?: string;
+  pid?: number;
+  minIntervalMs?: number;
+  now?: () => number;
+  writeDoc?: (path: string, doc: LiveMarkerDoc) => Promise<void>;
+}): LiveMarkerPublisher {
+  const dir = args.dir ?? process.env[LIVE_MARKER_DIR_ENV];
+  const workerId = args.workerId ?? process.env[LIVE_MARKER_WORKER_ID_ENV];
+  const OWN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+  const enabled =
+    typeof dir === "string" && dir.length > 0 &&
+    typeof workerId === "string" && OWN.test(workerId);
+  if (!enabled) {
+    return { enabled: false, publish: () => undefined, flush: () => Promise.resolve() };
+  }
+  const episodeId = args.episodeId ?? process.env[LIVE_MARKER_EPISODE_ID_ENV];
+  const pid = args.pid ?? process.pid;
+  const minInterval = args.minIntervalMs ?? LIVE_MARKER_MIN_INTERVAL_MS;
+  const nowFn = args.now ?? Date.now;
+  const writeDoc = args.writeDoc ?? writeLiveMarkerDoc;
+  const path =
+    (dir!.endsWith("/") ? dir! : `${dir!}/`) + `${workerId}.live.json`;
+  const startedAt = nowFn();
+  let lastPhase: LiveMarkerPhase | undefined;
+  let lastToolName: string | undefined;
+  let lastWriteTs = 0;
+  let chain: Promise<void> = Promise.resolve();
+  return {
+    enabled: true,
+    publish(phase, toolName) {
+      const t = nowFn();
+      // Heartbeat discipline: phase changes (or a new tool name) always
+      // land immediately; same-phase repeats are throttled to
+      // minIntervalMs so a token-heavy stream is one write/second.
+      if (phase === lastPhase && toolName === lastToolName && t - lastWriteTs < minInterval) return;
+      lastPhase = phase;
+      lastToolName = toolName;
+      lastWriteTs = t;
+      const doc: LiveMarkerDoc = {
+        schema: "tre.live.v1",
+        workerId: workerId!,
+        pid,
+        commandFingerprint: "",
+        startedAt,
+        ...(episodeId !== undefined && episodeId.length > 0 ? { episodeId } : {}),
+        phase,
+        ...(toolName !== undefined && toolName.length > 0 ? { toolName: toolName.slice(0, 64) } : {}),
+        heartbeatTs: t,
+      };
+      chain = chain.then(() => writeDoc(path, doc)).catch(() => undefined);
+    },
+    flush: () => chain,
+  };
+}
 
 /**
  * Steering queue — the driver's seam for injecting user guidance into a run
@@ -187,6 +332,13 @@ export interface AgentLoopOptions {
    * before each LLM call and injected as a user message. See `SteeringQueue`.
    */
   steeringQueue?: SteeringQueue;
+  /**
+   * Phase C-lite (docs/23 §6): live-marker publisher. Defaults to the
+   * env-derived publisher (`TRE_LIVE_MARKER_DIR` +
+   * `TRE_LIVE_MARKER_WORKER_ID`, absent ⇒ disabled no-op). Tests inject
+   * a fake; production drivers leave it undefined.
+   */
+  liveMarkerPublisher?: LiveMarkerPublisher;
 }
 
 /**
@@ -667,8 +819,25 @@ export async function* runLoop(
       tool.execute(call.id, call.arguments, sig, onUpdate));
   const byName = new Map<string, Tool>(tools.map((t) => [t.name, t]));
 
+  // Phase C-lite (docs/23 §6): env-gated live-marker publisher. Disabled
+  // (the default) ⇒ `publishLive` is one boolean check per boundary and
+  // nothing is allocated or written.
+  const liveMarker = options.liveMarkerPublisher ?? makeLiveMarkerPublisher({});
+  const publishLive = liveMarker.enabled
+    ? (phase: LiveMarkerPhase, toolName?: string): void => {
+        try {
+          liveMarker.publish(phase, toolName);
+        } catch {
+          /* heartbeat is best-effort telemetry — never a run failure (I3) */
+        }
+      }
+    : undefined;
+
   const context: AgentMessage[] = [...options.initialMessages];
   yield { type: "agent_start" };
+  // First heartbeat: from here on the host can see this worker is alive
+  // even before the first turn's stream opens.
+  publishLive?.("thinking");
 
   let turn = 0;
   let stopReason: StopReason = "aborted"; // fallback: no assistant turn ran
@@ -847,6 +1016,10 @@ export async function* runLoop(
     }
     turn += 1;
     yield { type: "turn_start", turn };
+    // Phase C-lite: between turns the worker is (about to be) blocked in
+    // the next LLM call — this is the heartbeat that lifts the
+    // post-toolResult unknown residue to `thinking` while fresh.
+    publishLive?.("thinking");
 
     // D27b audit: the consumer may abort while handling the previous turn's
     // events (or the run may already be aborted at the top of the loop — the
@@ -1341,6 +1514,7 @@ export async function* runLoop(
       (c) => byName.get(c.name)?.executionMode === "sequential",
     );
 
+    publishLive?.("tool", execCalls[0]?.name);
     for (const call of execCalls) {
       yield { type: "tool_execution_start", toolCall: call };
     }
@@ -1545,6 +1719,10 @@ export async function* runLoop(
     ) {
       guardEvidence = { ...guardEvidence, skipped: skippedByStall };
     }
+    // Phase C-lite: the batch is done — the worker is back to thinking
+    // (next LLM call) until the run ends; the marker then simply goes
+    // stale (60 s freshness) and asserts nothing.
+    publishLive?.("thinking");
     // Audit v2: record this executed batch (signature + result digest +
     // failure flag) for the loop/cycle guards. Digest parts are in call
     // order, matching the signature; JSON-encoded so block-boundary text

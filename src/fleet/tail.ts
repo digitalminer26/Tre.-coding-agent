@@ -565,9 +565,10 @@ export interface WorkerStateClassification {
  *
  * §14.8 mapping order: `dead` (supervisor-written `crashed` terminal, or
  * process confirmed gone without terminal record) → `stopped` (guardStop
- * OR runEnd at the tail) → ephemeral tool/approval/streaming → persisted
- * toolCall with no result → `warned` (last persisted warn with no later
- * successful activity) → otherwise `unknown`.
+ * OR runEnd at the tail) → ephemeral tool/approval → ephemeral streaming
+ * (Phase C-lite: only with no pending tool call — see the branch) →
+ * persisted toolCall with no result → `warned` (last persisted warn with
+ * no later successful activity) → otherwise `unknown`.
  */
 export function classifyWorkerState(
   evidence: WorkerStateEvidence,
@@ -595,7 +596,14 @@ export function classifyWorkerState(
   if (opts?.awaitApproval === true) {
     return { state: "await-approval", detail: opts.toolName ?? "", classifiedFrom: "ephemeral approval prompt" };
   }
-  if (opts?.llmStreaming === true) {
+  // Phase C-lite refinement (docs/23 §6): ephemeral streaming lifts the
+  // residue ONLY where persisted evidence has no pending tool call. A
+  // pending toolCall is POSITIVE persisted evidence ("issued, unanswered")
+  // and outranks a self-reported stream — the marker's measured target is
+  // the post-toolResult unknown, never the toolCall itself. (toolRunning /
+  // awaitApproval above still outrank pending: a worker blocked in a tool
+  // or on approval is stronger evidence than an unanswered call.)
+  if (opts?.llmStreaming === true && evidence.pendingToolCalls.length === 0) {
     return { state: "thinking", detail: "", classifiedFrom: "ephemeral open LLM stream" };
   }
   if (evidence.pendingToolCalls.length > 0) {
@@ -774,16 +782,40 @@ export function parseWorkerEnvelope(rec: unknown): WorkerEnvelope {
 
 // ─────────────────────────── live-worker marker (§3 S2/S7 liveness) ───────────────────────────
 
-/** What a worker publishes while alive (pid is a hint, not ownership — §7). */
+/**
+ * What a worker publishes while alive (pid is a hint, not ownership — §7).
+ * Phase C-lite (docs/23 §6): `phase` is EPHEMERAL self-report — thinking =
+ * blocked in the LLM call, tool = a tool batch is in flight, await-approval
+ * = blocked on an approval prompt. The marker carries NO prompt/content
+ * (privacy — identity + phase only). A marker WITHOUT `phase` (legacy
+ * writer) is still valid; it merely asserts liveness (freshness), nothing
+ * about what the worker is doing, so `readLiveMarker` leaves `phase`
+ * undefined and the classification falls back to persisted evidence.
+ */
+export type LiveMarkerPhase = "thinking" | "tool" | "await-approval";
+
+/** Closed set of wire phases — a foreign value is corrupt, never coerced. */
+export const LIVE_MARKER_PHASES: readonly LiveMarkerPhase[] = Object.freeze([
+  "thinking",
+  "tool",
+  "await-approval",
+] as const);
+
 export interface LiveMarkerInfo {
   workerId: string;
   pid: number;
   commandFingerprint: string;
   startedAt: number;
   episodeId?: string;
+  /** Ephemeral self-reported phase (Phase C-lite) — optional on old writers. */
+  phase?: LiveMarkerPhase;
+  /** Running tool's name when `phase === "tool"` (detail only; no args). */
+  toolName?: string;
 }
 
-/** A marker read back, with its staleness verdict. */
+/** A marker read back, with its staleness verdict. `phase`/`toolName`
+ *  are absent on legacy markers (no phase asserted) and on corrupt phase
+ *  values (read as absent — never guessed). */
 export interface LiveMarkerRecord extends LiveMarkerInfo {
   /** Heartbeat time written into the marker (ms epoch). */
   heartbeatTs: number;
@@ -837,7 +869,52 @@ export async function readLiveMarker(
     ageMs,
   };
   if (typeof doc.episodeId === "string") record.episodeId = doc.episodeId;
+  // Phase survives ONLY as the closed-set member it actually is — an
+  // absent/foreign phase (legacy writer, tampered file) reads as "no
+  // phase asserted", never a guessed one. toolName is a detail string
+  // only (capped; names are operator-visible state, like pending-tool
+  // detail), never arguments or content.
+  if (typeof doc.phase === "string" && (LIVE_MARKER_PHASES as readonly string[]).includes(doc.phase)) {
+    record.phase = doc.phase as LiveMarkerPhase;
+    if (typeof doc.toolName === "string" && doc.toolName.length > 0) {
+      record.toolName = doc.toolName.slice(0, 64);
+    }
+  }
   return record;
+}
+
+/**
+ * Phase C-lite (docs/23 §6): project a live marker onto the ephemeral
+ * §14.8 classification inputs. ONLY a FRESH marker asserts anything —
+ * stale/absent/corrupt ⇒ all-undefined (the current behavior; silence is
+ * never evidence, I3). A fresh marker with no `phase` asserts liveness
+ * only (`processRunning: true` — the pid/heartbeat are positive
+ * evidence, not inference) and leaves phase flags undefined so persisted
+ * evidence decides. A fresh marker NEVER asserts `processRunning: false`:
+ * death needs positive confirmation elsewhere (§3.3).
+ */
+export function classifyOptionsFromLiveMarker(
+  marker: LiveMarkerRecord | undefined,
+): ClassifyEvidenceOptions {
+  if (marker === undefined || !marker.fresh) return {};
+  if (marker.phase === "tool") {
+    return {
+      processRunning: true,
+      toolRunning: true,
+      ...(marker.toolName !== undefined ? { toolName: marker.toolName } : {}),
+    };
+  }
+  if (marker.phase === "await-approval") {
+    return {
+      processRunning: true,
+      awaitApproval: true,
+      ...(marker.toolName !== undefined ? { toolName: marker.toolName } : {}),
+    };
+  }
+  if (marker.phase === "thinking") {
+    return { processRunning: true, llmStreaming: true };
+  }
+  return { processRunning: true };
 }
 
 // ─────────────────────────── §8 episode envelope stream ───────────────────────────
@@ -975,6 +1052,12 @@ export class FleetObserver {
     return joinPath(this.episodeDir, "events", "fleet.jsonl");
   }
 
+  /** Phase C-lite marker dir (docs/23 §6): <episodeDir>/live/ — inside
+   *  the episode dir, one <workerId>.live.json per worker. */
+  private liveMarkerDir(): string {
+    return joinPath(this.episodeDir, "live");
+  }
+
   private seqPath(): string {
     return joinPath(this.episodeDir, "events", "fleet.seq.json");
   }
@@ -1002,14 +1085,30 @@ export class FleetObserver {
    * host's final-refresh harvest relies on that ordering (a custom
    * observer factory must preserve it). Returns the envelopes written.
    */
-  async refresh(opts?: { processRunning?: boolean; now?: number; staleAfterMs?: number }): Promise<FleetEnvelope[]> {
+  async refresh(opts?: {
+    processRunning?: boolean;
+    toolRunning?: boolean;
+    toolName?: string;
+    awaitApproval?: boolean;
+    llmStreaming?: boolean;
+    now?: number;
+    staleAfterMs?: number;
+  }): Promise<FleetEnvelope[]> {
     // Serialized with every other body (see bodyQueue): concurrent
     // fire-and-forget refreshes cannot interleave seq allocation or
     // appends, and an awaited refresh drains all bodies queued before it.
     return this.enqueue(() => this.refreshBody(opts));
   }
 
-  private async refreshBody(opts?: { processRunning?: boolean; now?: number; staleAfterMs?: number }): Promise<FleetEnvelope[]> {
+  private async refreshBody(opts?: {
+    processRunning?: boolean;
+    toolRunning?: boolean;
+    toolName?: string;
+    awaitApproval?: boolean;
+    llmStreaming?: boolean;
+    now?: number;
+    staleAfterMs?: number;
+  }): Promise<FleetEnvelope[]> {
     const now = opts?.now ?? Date.now();
     const emitted: FleetEnvelope[] = [];
     for (const [workerId, slot] of this.slots) {
@@ -1017,10 +1116,25 @@ export class FleetObserver {
       const mtime = await logMtimeMs(slot.tailer.path);
       const staleAfter = opts?.staleAfterMs ?? slot.opts.staleAfterMs ?? DEFAULT_STALE_AFTER_MS;
       const stale = mtime === null ? true : now - mtime > staleAfter;
+      // Phase C-lite (docs/23 §6): ephemeral self-report from the
+      // worker's live marker — FRESH markers only (stale/absent ⇒
+      // all-undefined ⇒ current behavior, I3 preserved). Read once per
+      // worker per batch, not per line. Marker flags are the DEFAULT;
+      // an explicit caller-supplied hint (opts) always wins — the host's
+      // positive probe outranks a self-report, never the reverse.
+      const markerOpts = classifyOptionsFromLiveMarker(
+        await readLiveMarker(this.liveMarkerDir(), workerId, now).catch(() => undefined),
+      );
       for (const line of lines) {
         if (line.json === null) continue;
         slot.evidence = foldEntry(slot.evidence, line.json as SessionEntryShape, slot.evidence.lastSeq + 1);
-        const cls = classifyWorkerState(slot.evidence, { processRunning: opts?.processRunning });
+        const cls = classifyWorkerState(slot.evidence, {
+          processRunning: opts?.processRunning ?? markerOpts.processRunning,
+          toolRunning: opts?.toolRunning ?? markerOpts.toolRunning,
+          toolName: opts?.toolName ?? markerOpts.toolName,
+          awaitApproval: opts?.awaitApproval ?? markerOpts.awaitApproval,
+          llmStreaming: opts?.llmStreaming ?? markerOpts.llmStreaming,
+        });
         const env: FleetEnvelope = {
           schema: "tre-fleet/1",
           episodeId: fileNameOf(this.episodeDir),

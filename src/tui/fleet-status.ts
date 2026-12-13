@@ -29,6 +29,17 @@
  * (undefined, NEVER false), success ⇒ alive (true). `dead` therefore only
  * fires on positive confirmation (§14.8 I3).
  *
+ * Phase C-lite (docs/23 §6): when a managed worker publishes a FRESH
+ * live marker (`<epDir>/live/<taskId>.live.json`, 60 s freshness), its
+ * ephemeral phase (`thinking`/`tool`/`await-approval`) is supplied to
+ * the classifier — this is the ONLY reader-side lift of the
+ * post-toolResult `unknown` residue, and it rests on the worker's own
+ * heartbeat, never on silence. Stale/absent/corrupt markers contribute
+ * NOTHING (undefined ⇒ current behavior). The marker is confined to the
+ * episode dir like every other candidate path (realpath; a symlink
+ * escape reads as absent) and parsed tolerantly — a foreign/corrupt
+ * marker degrades to absence, never a row error.
+ *
  * The reader follows the existing `/episode` discipline (docs/23 §3.5):
  * bounded descriptor-safe reads (regular-file + size gates, O_NONBLOCK),
  * single-line sanitization of every interpolated field, honest
@@ -41,11 +52,14 @@ import { join, sep } from "node:path";
 import { kill } from "node:process";
 import { GRAPH_SCHEMA_ID, STATE_SCHEMA_ID } from "../episode/journal.js";
 import {
+  classifyOptionsFromLiveMarker,
   classifyWorkerState,
   DEFAULT_STALE_AFTER_MS,
   emptyWorkerEvidence,
   evidenceFromEntries,
+  LIVE_MARKER_STALE_MS,
   projectSessionReplay,
+  type LiveMarkerRecord,
   type SessionEntryShape,
   type TailedLine,
   type WorkerState,
@@ -68,6 +82,11 @@ const MAX_JSON_BYTES = 1024 * 1024;
  *  "bounded tail window"). Oversize sessions degrade: only the window is
  *  folded, and the row carries a `truncated` disclosure. */
 const MAX_SESSION_BYTES = 512 * 1024;
+
+/** Phase C-lite (docs/23 §6): live-marker file cap. A marker is a small
+ *  JSON heartbeat (identity + phase); anything past 64 KiB is not a
+ *  marker this reader trusts. */
+const MAX_MARKER_BYTES = 64 * 1024;
 
 /** Hard caps on the scan itself (count-capped directory listings). */
 const MAX_EPISODE_DIRS = 64;
@@ -198,6 +217,10 @@ export interface FleetTaskRow {
   /** True for the synthetic "(truncated)" cap marker row — a disclosure,
    *  NOT a task: excluded from live membership and from rollup task counts. */
   pseudo?: boolean;
+  /** Phase C-lite (docs/23 §6): true when the classification rested on a
+   *  FRESH live marker's ephemeral phase (the reason rides
+   *  `classifiedFrom`). Absent/false ⇒ persisted evidence only. */
+  fromLiveMarker?: boolean;
 }
 
 /** One episode in the scan. `error` set ⇒ an honest episode row. */
@@ -570,6 +593,49 @@ function parseJson<T>(raw: string | undefined): T | undefined {
   }
 }
 
+/**
+ * Phase C-lite (docs/23 §6): read this task's live marker
+ * (`<epDir>/live/<taskId>.live.json`) tolerantly. Confined to the
+ * episode dir (realpath — a symlink escaping the episode dir reads as
+ * absent, never followed); bounded (MAX_MARKER_BYTES); tolerant parse
+ * (schema + identity + heartbeat must check out, phase must be in the
+ * closed set — a corrupt/foreign marker is ABSENCE, never a guess).
+ * Returns undefined on ANY failure. Freshness is judged by the caller
+ * (`classifyOptionsFromLiveMarker` gates on `fresh`).
+ */
+function readTaskLiveMarker(epDir: string, taskId: string, t0: number): LiveMarkerRecord | undefined {
+  const confined = confineToEpisodeDir(epDir, join(epDir, "live", `${taskId}.live.json`));
+  if (confined.verdict !== "confined" || confined.path === undefined) return undefined;
+  const raw = readBounded(confined.path, MAX_MARKER_BYTES);
+  if (raw === undefined) return undefined;
+  const doc = parseJson<{ schema?: unknown; workerId?: unknown; pid?: unknown; heartbeatTs?: unknown; phase?: unknown; toolName?: unknown; episodeId?: unknown; commandFingerprint?: unknown; startedAt?: unknown }>(raw);
+  if (doc === undefined || doc.schema !== "tre.live.v1") return undefined;
+  if (typeof doc.workerId !== "string" || doc.workerId !== taskId) return undefined;
+  if (typeof doc.pid !== "number" || !Number.isInteger(doc.pid) || doc.pid <= 0) return undefined;
+  if (typeof doc.heartbeatTs !== "number" || !Number.isFinite(doc.heartbeatTs)) return undefined;
+  const ageMs = Math.max(0, t0 - doc.heartbeatTs);
+  const record: LiveMarkerRecord = {
+    workerId: doc.workerId,
+    pid: doc.pid,
+    commandFingerprint: typeof doc.commandFingerprint === "string" ? doc.commandFingerprint : "",
+    startedAt: typeof doc.startedAt === "number" && Number.isFinite(doc.startedAt) ? doc.startedAt : 0,
+    heartbeatTs: doc.heartbeatTs,
+    fresh: ageMs <= LIVE_MARKER_STALE_MS,
+    ageMs,
+  };
+  if (typeof doc.episodeId === "string") record.episodeId = doc.episodeId;
+  if (
+    typeof doc.phase === "string" &&
+    (doc.phase === "thinking" || doc.phase === "tool" || doc.phase === "await-approval")
+  ) {
+    record.phase = doc.phase;
+    if (typeof doc.toolName === "string" && doc.toolName.length > 0) {
+      record.toolName = doc.toolName.slice(0, 64);
+    }
+  }
+  return record;
+}
+
 /** Fold one task's session file and classify it. NEVER throws. */
 function scanTask(
   episodeId: string,
@@ -628,7 +694,7 @@ function scanTask(
   let sessionRefused = false;
   if (!EPISODE_SAFE_ID.test(taskId)) {
     base.note = "session hint outside episode dir (refused)";
-    return classifyInto(base, undefined, t0, staleAfterMs);
+    return classifyInto(base, undefined, t0, staleAfterMs, undefined);
   }
   const hint = row !== null && typeof row === "object" && typeof row.session === "string" ? row.session : undefined;
   const candidates: string[] = [];
@@ -684,7 +750,11 @@ function scanTask(
         : candidates.length === 0 && !sawAbsent
           ? "no session path"
           : "no session file (unreadable or absent)";
-    return classifyInto(base, undefined, t0, staleAfterMs);
+    // Phase C-lite: a readable session is what the marker supplements —
+    // no session evidence means nothing to classify WITH the phase
+    // (a fresh marker alone does not manufacture a state; `no entries`
+    // stays honest). The marker read is skipped entirely here.
+    return classifyInto(base, undefined, t0, staleAfterMs, undefined);
   }
 
   const entries: SessionEntryShape[] = [];
@@ -721,7 +791,12 @@ function scanTask(
     // Dedup happened — fold once, disclosure rides the note.
     base.note = `deduped ${projection.duplicates.length} duplicate entr${projection.duplicates.length === 1 ? "y" : "ies"}`;
   }
-  return classifyInto(base, evidence, t0, staleAfterMs);
+  // Phase C-lite: supply ephemeral flags from a FRESH live marker only
+  // (stale/absent/corrupt ⇒ undefined ⇒ current behavior). The probe's
+  // processRunning outranks the marker's (classifyInto merges so); the
+  // marker never asserts death (I3).
+  const marker = evidence !== undefined ? readTaskLiveMarker(epDir, taskId, t0) : undefined;
+  return classifyInto(base, evidence, t0, staleAfterMs, marker);
 }
 
 /** Read the LAST maxBytes of a regular file (a true tail window). The
@@ -774,15 +849,25 @@ function fingerprintLine(s: string): string {
 /** Run the §14.8 machine on the fold and fill the row. The classification
  *  call is the ENGINE's (`classifyWorkerState`) — the view re-derives
  *  nothing (§3.5). `processRunning` is forwarded exactly as probed:
- *  undefined never coerces to false (I3). */
+ *  undefined never coerces to false (I3). A Phase C-lite live marker
+ *  (fresh only — `classifyOptionsFromLiveMarker` yields {} otherwise)
+ *  supplies the ephemeral flags as the DEFAULT: the probe's
+ *  `processRunning` is forwarded exactly as probed and outranks the
+ *  marker's liveness claim; the marker never asserts death. */
 function classifyInto(
   base: FleetTaskRow,
   evidence: WorkerStateEvidence | undefined,
   t0: number,
   staleAfterMs: number,
+  marker?: LiveMarkerRecord,
 ): FleetTaskRow {
+  const markerOpts = classifyOptionsFromLiveMarker(marker);
   const cls = classifyWorkerState(evidence ?? emptyWorkerEvidence(), {
-    processRunning: base.processRunning,
+    processRunning: base.processRunning ?? markerOpts.processRunning,
+    toolRunning: markerOpts.toolRunning,
+    toolName: markerOpts.toolName,
+    awaitApproval: markerOpts.awaitApproval,
+    llmStreaming: markerOpts.llmStreaming,
   });
   const row: FleetTaskRow = {
     ...base,
@@ -790,6 +875,19 @@ function classifyInto(
     detail: clean(cls.detail).slice(0, 40),
     classifiedFrom: clean(cls.classifiedFrom),
   };
+  // Phase C-lite disclosure: set exactly when a fresh marker's ephemeral
+  // flags were supplied (the classifiedFrom reason names it); persisted-
+  // evidence classifications leave it absent.
+  if (
+    markerOpts.toolRunning === true ||
+    markerOpts.awaitApproval === true ||
+    markerOpts.llmStreaming === true
+  ) {
+    row.fromLiveMarker = true;
+  }
+  if (markerOpts.processRunning === true && base.processRunning === undefined && row.processRunning === undefined) {
+    row.processRunning = true;
+  }
   if (evidence !== undefined) {
     if (evidence.lastRecordTimestamp !== null) {
       row.ageMs = Math.max(0, t0 - evidence.lastRecordTimestamp);
@@ -886,6 +984,7 @@ export function renderFleet(result: FleetScanResult): string[] {
       const flags = [
         t.stale ? "stale" : undefined,
         t.truncated ? "tail-trunc" : undefined,
+        t.fromLiveMarker === true ? "live" : undefined,
       ].filter((x): x is string => x !== undefined);
       // §3.5: display the engine's `classifiedFrom` WHY on every row.
       // Primary line keeps the ≤79 budget; when the why would clip away

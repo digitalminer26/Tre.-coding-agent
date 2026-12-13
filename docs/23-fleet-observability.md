@@ -161,12 +161,51 @@ and cross-host tokenomics ingestion through the existing push door.
 Trigger to start: Phase A proves useful and an audit consumer needs the
 durable stream.
 
-## 6. Phase C — worker liveness (deferred)
+## 6. Phase C — worker liveness (Phase C-lite LANDED 2026-12-13)
 
 Worker loop publishes `writeLiveMarker` heartbeats and ephemeral flags
 (`toolRunning`/`llmStreaming`/`awaitApproval`) so classification can lift
 the common `unknown` residue to `thinking`/`tool`. Trigger: Phase A/B data
 shows `unknown` dominating for genuinely-live workers.
+
+**Status (2026-12-13, measured trigger):** an orchestrator probe over
+7 episodes / 1,330 envelopes found `unknown` 698 (52%) — of which 72% are
+toolResult entries (the instant after a tool result lands; the worker is
+almost certainly mid-next-LLM-call), 20% decision envelopes (unknown BY
+DESIGN, I3 — untouched), 8% trivial. Phase C-lite implements the narrow
+side-channel the probe justified:
+
+- **Publisher (worker):** `makeLiveMarkerPublisher` in
+  `src/loop/agent-loop.ts` — env-gated (`TRE_LIVE_MARKER_DIR` +
+  `TRE_LIVE_MARKER_WORKER_ID`, injected ONLY by the host spawner for
+  managed spawns; absent ⇒ zero behavior change for interactive runs),
+  throttled (phase changes immediate, same-phase ≥1 s), identity from env
+  only, marker = `{schema, workerId, pid, episodeId, phase, toolName?,
+  heartbeatTs}` — NO prompt/content (privacy). Publishes `thinking` at
+  turn_start and after each tool batch, `tool` during dispatch.
+  (`await-approval` is in the vocabulary for a future approval hook; the
+  loop has no approval-prompt site today — the approval path lives in the
+  tool pipeline's safety hooks, guardrail zone, deliberately untouched.)
+- **Location:** `<episodeDir>/live/<taskId>.live.json` — one subdir per
+  episode (confined, symlink-refused by the reader), NOT `events/`
+  (fleet.jsonl's owned stream + offset state would mix with per-worker
+  heartbeats) and NOT `sessions/` (the worker's own JSONL namespace).
+- **Consumers:** `FleetObserver.refresh` (per-worker batch read, caller
+  hints win) and the `/fleet` reader (`scanTask` → `classifyInto`).
+  `classifyOptionsFromLiveMarker` projects FRESH markers only (age ≤
+  `LIVE_MARKER_STALE_MS` 60 s); stale/absent/corrupt ⇒ all-undefined ⇒
+  pre-Phase-C behavior (I3 preserved). A fresh marker never asserts
+  death; the `kill(pid,0)` probe outranks it in the reader.
+- **Classifier refinement:** ephemeral `llmStreaming` now yields to a
+  persisted pending toolCall (positive evidence outranks self-report) —
+  the marker lifts ONLY the post-toolResult residue, never the toolCall
+  envelope itself.
+- **Opt-out:** `fleet: false` suppresses injection entirely (same opt as
+  the observer); the spawner closures clear stray supervisor-env keys.
+- **Known limit (honest):** the 60 s freshness window means a worker
+  blocked in a >60 s LLM call reverts to `unknown` until its next
+  boundary heartbeat — the marker asserts life only within the window,
+  by design (I3: never infer from silence).
 
 ## 7. Open questions
 

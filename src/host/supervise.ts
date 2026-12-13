@@ -54,6 +54,44 @@ import { evaluate as evaluateAcceptance } from "../acceptance/evaluator.js";
 // each worker session at the existing ingest points. test/fleet-tail.test.ts
 // names this module in its external-importer allowlist.
 import { FleetObserver } from "../fleet/tail.js";
+
+/**
+ * Phase C-lite live markers (docs/23 §6): the env keys the host spawner
+ * injects into MANAGED worker spawns so the worker loop publishes a
+ * fresh `<epDir>/live/<taskId>.live.json` heartbeat carrying its
+ * ephemeral phase. The loop contract lives in src/loop/agent-loop.ts
+ * (makeLiveMarkerPublisher: env-gated, throttled, identity from env
+ * only, no prompt/content in the doc). Injection points are the host's
+ * dispatch doors (runnerPort.run/resume + workerCommand spawner
+ * closures) — the runner's spawn merge (`{...specEnv, ...taskEnv}`)
+ * makes task env effective for EVERY spawner, default or custom.
+ * `fleet: false` suppresses injection entirely (the same opt-out as the
+ * observer); interactive processes never see these keys.
+ */
+export const LIVE_MARKER_DIR_ENV = "TRE_LIVE_MARKER_DIR";
+export const LIVE_MARKER_WORKER_ID_ENV = "TRE_LIVE_MARKER_WORKER_ID";
+
+/** The marker dir for an episode (inside the episode dir, confined). */
+export function liveMarkerDirFor(episodeDir: string): string {
+  return join(episodeDir, "live");
+}
+
+/**
+ * The Phase C-lite env for one managed spawn, or undefined when fleet
+ * observation is opted out. Merged into the AttemptTask env at dispatch
+ * (and, in the workerCommand spawner closures, over the spec env so a
+ * stray supervisor-env key can neither leak in when opted out nor be
+ * overridden when opted in). `episodeId` is already bound by the
+ * spawner's TRE_EPISODE_ID; the loop reads it from there.
+ */
+export function liveMarkerEnvFor(episodeDir: string, taskId: string, fleetEnabled: boolean): Record<string, string> | undefined {
+  if (!fleetEnabled) return undefined;
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(taskId)) return undefined;
+  return {
+    [LIVE_MARKER_DIR_ENV]: liveMarkerDirFor(episodeDir),
+    [LIVE_MARKER_WORKER_ID_ENV]: taskId,
+  };
+}
 import type { GateResult, ArtifactEvidence, ArtifactIdentity, EvaluateInput, AcceptanceAssessment } from "../acceptance/evaluator.js";
 import { runSupervisorEpisode, type ComposePorts, type GatePort, type GateRequestLike, type RunnerPort, type SupervisorConfig, type SupervisorResult } from "../supervisor/compose.js";
 import { executeRecoveryAction } from "../executor/exec.js";
@@ -4148,11 +4186,15 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
       if (oneShot && t.model !== undefined && t.model !== "") args.push("--model", t.model);
       const env: Record<string, string> = { ...(t.env ?? {}) };
       if (o?.resume) { delete env["TRE_WORKER_PROMPT_PATH"]; delete env["TRE_WORKER_PROMPT_DIGEST"]; }
+      // Phase C-lite (docs/23 §6): managed workers publish live markers
+      // (fleet opt-out suppresses; the task env from runnerPort carries
+      // the same keys and wins the runner's merge either way).
+      const markerEnv = liveMarkerEnvFor(epPath, t.taskId, opts.fleet !== false);
       return {
         command: opts.workerCommand ?? "tre.",
         args,
         cwd: t.worktreePath ?? opts.worktreePath,
-        env: { ...process.env, ...env, TRE_ATTEMPT_ID: attemptId, TRE_EPISODE_ID: t.episodeId, TRE_TASK_ID: t.taskId },
+        env: { ...process.env, ...env, ...(markerEnv ?? { [LIVE_MARKER_DIR_ENV]: "", [LIVE_MARKER_WORKER_ID_ENV]: "" }), TRE_ATTEMPT_ID: attemptId, TRE_EPISODE_ID: t.episodeId, TRE_TASK_ID: t.taskId },
       };
     } } } : {}),
   });
@@ -4363,10 +4405,20 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
       let delivery: Readonly<Record<string, string>> | null = null;
       try { delivery = workerPromptDeliveryEnv(epPath, (graph.tasks.find((x) => x.id === t.taskId) ?? {}) as { promptRef?: string }); }
       catch (e) { log(`worker prompt delivery unavailable (${e instanceof Error ? e.message : String(e)}) — spawning without task prompt`); }
-      return runner.run({ episodeId: graph.episodeId, taskId: t.taskId, session: t.session || sessionFor(t), ...(t.attemptId ? { attemptId: t.attemptId } : {}), ...(t.model ? { model: t.model } : {}), ...((t.worktreePath ?? opts.worktreePath) ? { worktreePath: t.worktreePath ?? opts.worktreePath } : {}), ...(delivery ? { env: { ...(t.env ?? {}), ...delivery }, promptDigest: delivery["TRE_WORKER_PROMPT_DIGEST"] } : {}) });
+      // Phase C-lite (docs/23 §6): the task env is the spawn-env carrier
+      // every spawner honors (runner merge, task wins) — inject the
+      // live-marker keys here so default AND custom spawners alike hand
+      // the worker its marker dir. `fleet: false` ⇒ no injection.
+      const markerEnv = liveMarkerEnvFor(epPath, t.taskId, fleetEnabled);
+      const taskEnv = { ...(t.env ?? {}), ...(delivery ?? {}), ...(markerEnv ?? {}) };
+      return runner.run({ episodeId: graph.episodeId, taskId: t.taskId, session: t.session || sessionFor(t), ...(t.attemptId ? { attemptId: t.attemptId } : {}), ...(t.model ? { model: t.model } : {}), ...((t.worktreePath ?? opts.worktreePath) ? { worktreePath: t.worktreePath ?? opts.worktreePath } : {}), ...(Object.keys(taskEnv).length > 0 ? { env: taskEnv } : {}), ...(delivery ? { promptDigest: delivery["TRE_WORKER_PROMPT_DIGEST"] } : {}) });
     },
     reconcile: async (t) => runner.reconcile({ episodeId: graph.episodeId, taskId: (t as { taskId: string }).taskId, session: (t as { session?: string }).session ?? sessionFor(t as { taskId?: string }) }),
-    resume: async (t, attemptId) => runner.resume({ episodeId: graph.episodeId, taskId: (t as { taskId: string }).taskId, session: (t as { session?: string }).session ?? sessionFor(t as { taskId?: string }) }, attemptId),
+    resume: async (t, attemptId) => {
+      const rid = (t as { taskId: string }).taskId;
+      const markerEnv = liveMarkerEnvFor(epPath, rid, fleetEnabled);
+      return runner.resume({ episodeId: graph.episodeId, taskId: rid, session: (t as { session?: string }).session ?? sessionFor(t as { taskId?: string }), ...(markerEnv ? { env: markerEnv } : {}) }, attemptId);
+    },
     stop: async (h) => runner.stop({ session: h.session, ...(h.attemptId !== undefined ? { attemptId: h.attemptId } : {}) }),
     // docs/18 step A: preflight reports open intents (reconcile territory
     // stays with P7; the host only surfaces what the journal shows).
@@ -5618,9 +5670,12 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
         if (oneShot && t.model !== undefined && t.model !== "") args.push("--model", t.model);
         const env: Record<string, string> = { ...(t.env ?? {}) };
         if (o?.resume) { delete env["TRE_WORKER_PROMPT_PATH"]; delete env["TRE_WORKER_PROMPT_DIGEST"]; }
+        // Phase C-lite (docs/23 §6): see the single-task spawner above —
+        // managed workers publish live markers; `fleet: false` clears.
+        const markerEnv = liveMarkerEnvFor(epPath, t.taskId, opts.fleet !== false);
         return {
           command: opts.workerCommand!, args, cwd: t.worktreePath,
-          env: { ...process.env, ...env, TRE_ATTEMPT_ID: attemptId, TRE_EPISODE_ID: t.episodeId, TRE_TASK_ID: t.taskId },
+          env: { ...process.env, ...env, ...(markerEnv ?? { [LIVE_MARKER_DIR_ENV]: "", [LIVE_MARKER_WORKER_ID_ENV]: "" }), TRE_ATTEMPT_ID: attemptId, TRE_EPISODE_ID: t.episodeId, TRE_TASK_ID: t.taskId },
         };
       } } } : {}),
     });
@@ -5738,7 +5793,10 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
               let delivery: Readonly<Record<string, string>> | null = null;
               try { delivery = workerPromptDeliveryEnv(epPath, t as { promptRef?: string }); }
               catch (e) { log(`${t.id}: worker prompt delivery unavailable (${e instanceof Error ? e.message : String(e)}) — spawning without task prompt`); }
-              const env = { ...((task as { env?: Record<string, string> }).env ?? {}), ...(delivery ?? {}) };
+              // Phase C-lite (docs/23 §6): task-env carrier (every
+              // spawner honors it; `fleet: false` ⇒ no injection).
+              const markerEnv = liveMarkerEnvFor(epPath, t.id, opts.fleet !== false);
+              const env = { ...((task as { env?: Record<string, string> }).env ?? {}), ...(delivery ?? {}), ...(markerEnv ?? {}) };
               return runner.run({ ...task, episodeId: graph.episodeId, session, worktreePath: treeFor(t.id), ...(Object.keys(env).length > 0 ? { env } : {}), ...(delivery ? { promptDigest: delivery["TRE_WORKER_PROMPT_DIGEST"] } : {}) });
             },
             reconcile: () => runner.reconcile({ episodeId: graph.episodeId, taskId: t.id, session, worktreePath: treeFor(t.id) }),
@@ -5746,7 +5804,8 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
               const target = (task as { model?: string }).model ?? model;
               if (!hooks.capacitySwap(target, model)) throw new Error("capacity:full");
               model = target;
-              return runner.resume({ episodeId: graph.episodeId, taskId: t.id, session, model, worktreePath: treeFor(t.id) }, attemptId);
+              const markerEnv = liveMarkerEnvFor(epPath, t.id, opts.fleet !== false);
+              return runner.resume({ episodeId: graph.episodeId, taskId: t.id, session, model, worktreePath: treeFor(t.id), ...(markerEnv ? { env: markerEnv } : {}) }, attemptId);
             },
             stop: (h) => runner.stop({ session: h.session, ...(h.attemptId !== undefined ? { attemptId: h.attemptId } : {}) }),
           };
