@@ -167,3 +167,15 @@ tmp/
 .tre/adjudicate-mutation-scratch/
 .staging/
 .audit-cycle/
+
+# Audit-scratch policy (2026-12-13 cleanup): generated probe INPUT corpora are
+# regenerable scratch — the durable record is the harness (run.py/run.cjs),
+# the .err/.stderr verdicts, and docs/audits/audit-r21-findings.md. The 951
+# ~679 KB input .md copies (645 MB) were untracked; small tracked inputs
+# (probes-r21-c15sweep/, harnesses) stay as long-standing exceptions —
+# .gitignore never affects already-tracked files.
+docs/audits/probes-r21-*/
+
+# findings-mutate-driver.py scratch workspaces (tempfile.mkdtemp in CWD on
+# SIGKILL; they land in the repo root and the r3copy). Untracked by policy.
+fmd-reg-*/
