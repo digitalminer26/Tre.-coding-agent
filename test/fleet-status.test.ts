@@ -15,7 +15,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GRAPH_SCHEMA_ID, STATE_SCHEMA_ID } from "../src/episode/journal.js";
@@ -320,6 +320,146 @@ test("scanFleet: absolute session hint INSIDE the episode dir still resolves (co
   const row = r.episodes[0]!.tasks[0]!;
   assert.equal(row.state, "tool");
   assert.deepEqual(row.tokens, { input: 10, output: 5 });
+});
+
+// ── cycle-2 audit regressions (relative/default confinement + taskId) ──
+
+/** Planted out-of-episode evidence: a toolCall with distinctive tokens. */
+function plantedToolEntry(input: number, output: number): string {
+  return msgEntry("m1", "assistant", {
+    role: "assistant",
+    content: [{ type: "toolCall", id: "c1", name: "bash", arguments: {} }],
+    usage: { input, output },
+  }, T0 - 1000) + "\n";
+}
+
+test("scanFleet: relative session hint escaping via symlink is refused (no escape)", async () => {
+  const root = await freshDir();
+  const outside = join(root, "planted-rel.jsonl");
+  await writeFile(outside, plantedToolEntry(999, 888));
+  await makeEpisode(root, "ep-rel", {
+    state: { tasks: { w1: { status: "running", pid: 4242, session: "sessions/link.jsonl" } } },
+  });
+  await symlink(outside, join(root, "ep-rel", "sessions", "link.jsonl"));
+  const r = scanFleet(root, { scope: "ep-rel", probe: () => true, now: () => T0 });
+  const row = r.episodes[0]!.tasks[0]!;
+  assert.deepEqual(row.tokens, { input: -1, output: -1 }); // planted evidence NOT folded
+  assert.notEqual(row.state, "tool");
+  assert.ok(row.note?.includes("outside episode dir"), `note: ${row.note}`);
+});
+
+test("scanFleet: safe-id session hint escaping via symlink is refused (no escape)", async () => {
+  const root = await freshDir();
+  const outside = join(root, "planted-safe.jsonl");
+  await writeFile(outside, plantedToolEntry(999, 888));
+  await makeEpisode(root, "ep-safeid", {
+    state: { tasks: { w1: { status: "running", pid: 4242, session: "link" } } },
+  });
+  await symlink(outside, join(root, "ep-safeid", "sessions", "link.jsonl"));
+  const r = scanFleet(root, { scope: "ep-safeid", probe: () => true, now: () => T0 });
+  const row = r.episodes[0]!.tasks[0]!;
+  assert.deepEqual(row.tokens, { input: -1, output: -1 });
+  assert.notEqual(row.state, "tool");
+  assert.ok(row.note?.includes("outside episode dir"), `note: ${row.note}`);
+});
+
+test("scanFleet: default session path escaping via file symlink is refused (no escape)", async () => {
+  const root = await freshDir();
+  const outside = join(root, "planted-def.jsonl");
+  await writeFile(outside, plantedToolEntry(999, 888));
+  await makeEpisode(root, "ep-def", {
+    state: { tasks: { w1: { status: "running", pid: 4242 } } }, // no hint
+  });
+  await symlink(outside, join(root, "ep-def", "sessions", "w1.jsonl"));
+  const r = scanFleet(root, { scope: "ep-def", probe: () => true, now: () => T0 });
+  const row = r.episodes[0]!.tasks[0]!;
+  assert.deepEqual(row.tokens, { input: -1, output: -1 });
+  assert.notEqual(row.state, "tool");
+  assert.ok(row.note?.includes("outside episode dir"), `note: ${row.note}`);
+});
+
+test("scanFleet: default session path escaping via sessions/ dir symlink is refused (no escape)", async () => {
+  const root = await freshDir();
+  const outsideDir = join(root, "outside-dir");
+  await mkdir(outsideDir, { recursive: true });
+  await writeFile(join(outsideDir, "w1.jsonl"), plantedToolEntry(321, 888));
+  const dir = join(root, "ep-dirlink");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "state.json"), JSON.stringify({
+    schema: STATE_SCHEMA_ID, episodeId: "ep-dirlink",
+    tasks: { w1: { status: "running", pid: 4242 } },
+  }));
+  await symlink(outsideDir, join(dir, "sessions"));
+  const r = scanFleet(root, { scope: "ep-dirlink", probe: () => true, now: () => T0 });
+  const row = r.episodes[0]!.tasks[0]!;
+  assert.deepEqual(row.tokens, { input: -1, output: -1 });
+  assert.notEqual(row.state, "tool");
+  assert.ok(row.note?.includes("outside episode dir"), `note: ${row.note}`);
+});
+
+test("scanFleet: inside-symlink session still reads (confinement is not a ban)", async () => {
+  const root = await freshDir();
+  await makeEpisode(root, "ep-inside", {
+    state: { tasks: { w1: { status: "running", pid: 4242 } } },
+    sessions: { "real-w1": plantedToolEntry(10, 5) },
+  });
+  await symlink(join(root, "ep-inside", "sessions", "real-w1.jsonl"), join(root, "ep-inside", "sessions", "w1.jsonl"));
+  const r = scanFleet(root, { scope: "ep-inside", probe: () => true, now: () => T0 });
+  const row = r.episodes[0]!.tasks[0]!;
+  assert.equal(row.state, "tool");
+  assert.deepEqual(row.tokens, { input: 10, output: 5 });
+});
+
+test("scanFleet: traversing hostile taskId keys never open a path outside (no escape)", async () => {
+  const root = await freshDir();
+  // The old join(epDir,"sessions","../plantedT.jsonl") landed at
+  // <epDir>/plantedT.jsonl — mirror the auditor's exact probe spots.
+  await writeFile(join(root, "plantedT.jsonl"), plantedToolEntry(777, 888));
+  await mkdir(join(root, "ep-evil"), { recursive: true });
+  await writeFile(join(root, "ep-evil", "plantedT.jsonl"), plantedToolEntry(777, 888));
+  // ../../plantedT2 relative to sessions/ = <root>/plantedT2.jsonl;
+  // relative to the episode dir (the old join) it is outside too.
+  await writeFile(join(root, "plantedT2.jsonl"), plantedToolEntry(778, 888));
+  await makeEpisode(root, "ep-evil", {
+    state: { tasks: { "../plantedT": { status: "running", pid: 4242 }, "../../plantedT2": { status: "running", pid: 4242 } } },
+  });
+  const r = scanFleet(root, { scope: "ep-evil", probe: () => true, now: () => T0 });
+  const rows = r.episodes[0]!.tasks;
+  assert.equal(rows.length, 2);
+  for (const row of rows) {
+    assert.deepEqual(row.tokens, { input: -1, output: -1 }); // sibling evidence NOT folded as this task's
+    assert.notEqual(row.state, "tool");
+    assert.ok(row.note?.includes("outside episode dir"), `note: ${row.note}`);
+  }
+});
+
+test("scanFleet: episode listing order is deterministic (sorted, not opendir order)", async () => {
+  const root = await freshDir();
+  // Create in non-alphabetical order; opendir order on most filesystems
+  // tracks creation order, so an unsorted listing would leak it.
+  for (const id of ["ep-bbb", "ep-aaa", "ep-ccc"]) {
+    await makeEpisode(root, id, { state: { tasks: { t1: { status: "done" } } } });
+  }
+  const r = scanFleet(root, { scope: "all", now: () => T0 });
+  assert.deepEqual(r.episodes.map((e) => e.episodeId), ["ep-aaa", "ep-bbb", "ep-ccc"]);
+});
+
+test("scanFleet: symlinked episode dir is listed in scope=all and bound by scanEpisode gates", async () => {
+  const root = await freshDir();
+  await makeEpisode(root, "ep-real", {
+    state: { tasks: { w1: { status: "running", pid: 4242 } } },
+    sessions: { w1: plantedToolEntry(10, 5) },
+  });
+  await symlink(join(root, "ep-real"), join(root, "ep-linkdir"));
+  const r = scanFleet(root, { scope: "all", probe: () => true, now: () => T0 });
+  const ids = r.episodes.map((e) => e.episodeId);
+  assert.ok(ids.includes("ep-linkdir"), `ids: ${ids.join(",")}`);
+  // scanEpisode's identity gate judges the target: state.json under
+  // ep-linkdir names ep-real, so the row is honestly unbound (foreign),
+  // never silently dropped and never misattributed.
+  const link = r.episodes.find((e) => e.episodeId === "ep-linkdir")!;
+  assert.equal(link.stateBound, false);
+  assert.ok(link.stateNote?.includes("foreign"), `stateNote: ${link.stateNote}`);
 });
 
 test("scanFleet: files under the root are NOT episodes (dirs only)", async () => {

@@ -1,3 +1,25 @@
+## 2026-12-13 — Fleet Phase A audit-fix cycle 2 (9653f18 findings): every session candidate confined
+
+Fixes the 4 findings from the cycle-2 audit (`.tre/implement-audit/fleet-phase-a/audit-c2.md`)
+against the Phase A `/fleet` view (docs/23 §3–4), no disputes. **Confinement completed:**
+`confineToEpisodeDir` now realpath-confines EVERY session candidate — absolute hints,
+resolved relative hints, safe-id-stem hints AND the default `sessions/<taskId>.jsonl`
+path — not just absolute hints, so a symlink at the file or at `sessions/` itself that
+escapes the episode dir is refused (no evidence contributed, refused note renders) while
+inside-symlinks stay readable. **Hostile taskId keys:** a state.json task key that fails
+the episode-safe id pattern never builds a path at all (refused note renders) — the
+`../plantedT` / `../../plantedT2` traversal vectors no longer reach any sibling/root file.
+**Deterministic listing:** the ≤64 episode selection is sorted before scanning (opendir
+order no longer leaks into the matrix; capped stop condition unchanged). **Symlinked
+episode dirs:** `listEpisodeDirsCapped` accepts `isDirectory() || isSymbolicLink()` —
+scanEpisode's identity/bounded-read gates judge the target (a symlink to a foreign
+episode renders honestly unbound, never silently dropped). 8 regression tests pin all
+vectors (relative/safe-id/default file-symlink, sessions/-dir-symlink, inside-symlink,
+traversing taskIds, sorted listing, symlinked episode dir). Gate:
+`PYTHONPYCACHEPREFIX=$TMPDIR/pycache-fix npm test` — 4662 pass / 0 fail / 14 skipped.
+PTY-verified: `/fleet all` renders through the real TUI unchanged in shape (episode
+headers + rollup footer).
+
 ## 2026-12-13 — Fleet Phase A audit-fix cycle 1 (bf69882 findings): reader moved + 7 bugs fixed + fleet config wired
 
 Fixes every finding from the cycle-1 audits (`.tre/implement-audit/fleet-phase-a/audit-c1*.md`)

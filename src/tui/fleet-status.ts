@@ -302,6 +302,13 @@ export function scanFleet(root: string, opts?: FleetScanOptions): FleetScanResul
     return result;
   }
   const include = new Set((opts?.include ?? []).filter((id) => EPISODE_SAFE_ID.test(id)));
+  // Deterministic episode order (cycle-2 audit finding 3): opendir
+  // order is filesystem-dependent, so sort the (≤ cap) selection
+  // before scanning — result order is stable run-to-run. The capped
+  // stop condition in listEpisodeDirsCapped is unchanged (which
+  // episodes fall beyond the cap stays listing-order, and the capped
+  // disclosure says so).
+  selected.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   for (const id of selected) {
     const ep = scanEpisode(join(root, id), id, t0, staleAfterMs, probe);
     if (scope === "all") {
@@ -328,9 +335,13 @@ export function scanFleet(root: string, opts?: FleetScanOptions): FleetScanResul
  * CLOSE the handle as soon as we hold MAX_EPISODE_DIRS directories (plus
  * proof that one more exists, for the capped disclosure). Only
  * DIRECTORIES count as episodes (an entry's Dirent `isDirectory()` —
- * symlinks included: an episode dir reached through a symlink is still
- * an episode dir, and scanEpisode's own bounded reads gate the contents);
- * a stray FILE under the root is skipped, never counted as an episode.
+ * plus `isSymbolicLink()`: Node reports a symlink-to-dir as
+ * isDirectory=false/isSymbolicLink=true, and an episode dir reached
+ * through a symlink is still an episode dir; scanEpisode's
+ * identity/bounded-read gates judge the target, so a stray symlink to
+ * a non-episode degrades to an honest "no state.json" row rather than
+ * vanishing undisclosed — cycle-2 audit finding 4); a stray FILE
+ * under the root is skipped, never counted as an episode.
  * Entries are collected in listing order and STOPPED under the cap, so
  * the caller sorts the (≤ cap) selection for display; when the tree is
  * bigger than the cap, which episodes show is listing order — the
@@ -343,7 +354,7 @@ function listEpisodeDirsCapped(root: string): { dirs: string[]; capped: boolean 
     let entry;
     while ((entry = dir.readSync()) !== null) {
       if (!EPISODE_SAFE_ID.test(entry.name)) continue;
-      if (!entry.isDirectory()) continue;
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
       if (dirs.length >= MAX_EPISODE_DIRS) {
         // One more episode dir exists beyond the cap: disclose, stop.
         return { dirs, capped: true };
@@ -499,17 +510,22 @@ function scanEpisode(
 }
 
 /**
- * Confine an absolute session hint to the episode dir (the
+ * Confine a session candidate to the episode dir (the
  * workerPromptDeliveryEnv pattern): realpath BOTH sides (a missing file
- * realpaths nowhere ⇒ refused) and require the hint's real path to be
- * the episode dir itself or under it. Symlinks escaping the episode
- * dir refuse. Undefined = refused (never read the raw hint).
+ * realpaths nowhere ⇒ refused) and require the candidate's real path
+ * to be the episode dir itself or under it. Applied to EVERY candidate
+ * — absolute hints, resolved-relative hints and the default path
+ * alike — so a symlink at the file itself OR at the `sessions/` dir
+ * that escapes the episode dir refuses (cycle-2 audit: the relative
+ * and default vectors slipped the absolute-only confinement), while a
+ * symlink staying INSIDE the episode dir still resolves and reads.
+ * Undefined = refused (never read the raw candidate).
  */
-function confineToEpisodeDir(epDir: string, hint: string): string | undefined {
+function confineToEpisodeDir(epDir: string, candidate: string): string | undefined {
   try {
     const epReal = realpathSync(epDir);
-    const hintReal = realpathSync(hint);
-    if (hintReal === epReal || hintReal.startsWith(epReal + sep)) return hintReal;
+    const candReal = realpathSync(candidate);
+    if (candReal === epReal || candReal.startsWith(epReal + sep)) return candReal;
     return undefined;
   } catch {
     return undefined;
@@ -566,14 +582,27 @@ function scanTask(
   };
 
   // Session file: state.json's `session` is the cache hint (S6); the
-  // default layout is sessions/<taskId>.jsonl. EVERY hint resolves
-  // INSIDE the episode dir (§3.5 descriptor discipline): an absolute
-  // hint is confined by realpath prefix (like
-  // workerPromptDeliveryEnv) — symlinks escaping the episode dir are
-  // refused, never read as this task's evidence. A hint that escapes
-  // contributes NO candidate (the default layout may still supply the
-  // file); the note below says the hint was refused when nothing read.
+  // default layout is sessions/<taskId>.jsonl. EVERY candidate
+  // resolves INSIDE the episode dir (§3.5 descriptor discipline):
+  // absolute hints, resolved relative hints, the safe-id default AND
+  // the default layout path all pass through realpath confinement
+  // (confineToEpisodeDir) — a symlink at the file or at `sessions/`
+  // itself that escapes the episode dir is refused and contributes
+  // NO evidence; an inside-symlink stays readable. The confinement on
+  // the resolved candidate also covers the `sessions/`-itself-a-
+  // symlink vector (the realpath follows it out).
+  //
+  // taskId gate (§3.5, cycle-2 audit finding 2): the taskId key is
+  // hostile state.json input (Object.keys) — a key like
+  // "../../planted" would traverse out of the episode dir via the
+  // default path. A nonconforming key never builds a path AT ALL:
+  // hints are skipped and only the refused note renders.
   let raw: string | undefined;
+  let sessionRefused = false;
+  if (!EPISODE_SAFE_ID.test(taskId)) {
+    base.note = "session hint outside episode dir (refused)";
+    return classifyInto(base, undefined, t0, staleAfterMs);
+  }
   const hint = row !== null && typeof row === "object" && typeof row.session === "string" ? row.session : undefined;
   const candidates: string[] = [];
   let hintRefused = false;
@@ -582,10 +611,27 @@ function scanTask(
       const confined = confineToEpisodeDir(epDir, hint);
       if (confined !== undefined) candidates.push(confined);
       else hintRefused = true;
-    } else if (EPISODE_SAFE_ID.test(hint)) candidates.push(join(epDir, "sessions", `${hint}.jsonl`));
-    else if (!hint.includes("..") && /^[A-Za-z0-9._/-]+\.jsonl$/.test(hint)) candidates.push(join(epDir, hint));
+    } else if (EPISODE_SAFE_ID.test(hint)) {
+      // Safe-id stem: sessions/<stem>.jsonl under the episode dir —
+      // still realpath-confined below (sessions/link.jsonl escape).
+      const confined = confineToEpisodeDir(epDir, join(epDir, "sessions", `${hint}.jsonl`));
+      if (confined !== undefined) candidates.push(confined);
+      else hintRefused = true;
+    } else if (!hint.includes("..") && /^[A-Za-z0-9._/-]+\.jsonl$/.test(hint)) {
+      // Relative path: resolved against the episode dir, then confined
+      // exactly like the absolute branch (sessions/link.jsonl escape).
+      const confined = confineToEpisodeDir(epDir, join(epDir, hint));
+      if (confined !== undefined) candidates.push(confined);
+      else hintRefused = true;
+    }
   }
-  candidates.push(join(epDir, "sessions", `${taskId}.jsonl`));
+  // Default layout path — confined like every other candidate (the
+  // file-symlink and sessions/-dir-symlink escapes).
+  {
+    const confined = confineToEpisodeDir(epDir, join(epDir, "sessions", `${taskId}.jsonl`));
+    if (confined !== undefined) candidates.push(confined);
+    else sessionRefused = true;
+  }
   for (const p of candidates) {
     raw = readBoundedTail(p, MAX_SESSION_BYTES);
     if (raw !== undefined) {
@@ -596,7 +642,7 @@ function scanTask(
   if (raw === undefined) {
     base.note = budgetLeft() <= 0
       ? "not read (scan byte budget exhausted — /fleet <episodeId> for a focused view)"
-      : hintRefused
+      : hintRefused || sessionRefused
         ? "session hint outside episode dir (refused)"
         : candidates.length === 0 ? "no session path" : "no session file (unreadable or absent)";
     return classifyInto(base, undefined, t0, staleAfterMs);
