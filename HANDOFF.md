@@ -1,3 +1,69 @@
+## 2026-12-13 — scheduled-closeout cycle 3 (ember implement-audit fixes): merge rebuild-retest, gitdir-keyed info/exclude pin, dirty-adoption refusal, repoPath fail-fast
+
+Cycle-3 audit (`audit-closeout-c3.md`: 3 bugs + 2 minors, all reproduced
+against dist/) closed against baseline `48214d8`. Gate:
+`PYTHONPYCACHEPREFIX=$TMPDIR/pycache-fix npm test` — 4734 tests, 4720
+pass, 0 fail, 14 skipped (baseline 4729/4715/14; +5 new tests).
+
+**F1 [bug] merge contention loses clean work.** The on-finish intercept
+(and the planner merge route) halted `integration-refused` on ANY
+non-executed P12 result. Fixed in `src/supervisor/compose.ts`: a refusal
+whose journaled P12 outcome is a PROVABLE no-effect (`no-effect:
+head-moved`/`advance-failed` on the tight backward window, or a
+pre-intent construct conflict) rebuilds+retests under a FRESH identity —
+`retryOf` names the spent actionId, the host port advances past its
+proven spent seq (never re-issuing it), bounded to 3 retries past the
+initial dispatch; exhausted retries halt `integration-refused`
+honestly. `gate-threw`/`gate-timeout` (no verdict produced) rebuild;
+`gate-denied` rebuilds ONLY with a concurrent acked merge in the
+journal (contention collateral against moved parents) — a bare denial
+(audit-round2 A1b's idempotent layout attack) halts, regression-pinned.
+act-unknown/not-replayable/dedup-terminal never journal `no-effect:`
+and halt. **Concurrent-gate interference (same finding, proven by the
+new overlap test under load):** sibling gate visits were denying each
+other — the layout digest bound the shared worktrees registry (a
+sibling registration appearing/vanishing between snapshots read
+`git-layout-drift-post-gate`) and each cleanup ran `worktree prune`
+over the shared registry. The digest now binds only THIS gate's own
+admin dir (siblings contribute nothing — presence is not
+interpretation; shared config/info/objects stay bound), the trailing
+prune is gone (live registration + directory removal already bound
+residue), and effective-config reads retry once on transient failure
+(persistent unreadability still fails closed).
+
+**F2 [bug] info/exclude certification laundering.** The snapshot was
+keyed by worktree path while the file is per-GITDIR shared, and each
+ensure re-certified current bytes — t2 inherited t1's tamper as
+certified. `infoExcludeSnapshotKey` now keys by the canonical shared
+file (`--git-common-dir` + `info/exclude`, realpath'd), and ONE
+certified snapshot per repo per activation (`beginInfoExcludeActivation`
+at both episode entries): first pin wins; later ensures never
+re-certify diverged bytes (divergence = worker-hidden for every task).
+The hand-rolled single-task pin now routes through the shared pin.
+
+**F3 [bug] dirty-kept worktree silently adopted.** `ensureTaskWorktree`
+now refuses adoption of a preexisting tree that is not provably clean
+(`adopted-dirty` — same fresh-index + neutralization gate as removal;
+design choice: REFUSE over certify-as-new-boundary, because leftover
+bytes carry no provenance and anchoring acceptance at a dirty digest
+would still let them ride the next `add -A`). The scheduled ensure
+discloses `worktree-adopted-dirty` (log + journal) and the task parks
+`worktree-refused:adopted-dirty`; clean adoptions disclose
+`worktree-adopted-clean`. Re-activation test pins it.
+
+**F4 [minor] repoPath fail-fast.** `policy.repoPath` is canonicalized
+at activation (resolve + realpath) and proven to be the repo toplevel
+BEFORE the `merge-port:injected` line and before any worker runs;
+relative spellings canonicalize, subdir/unresolvable spellings throw
+at activation instead of burning an episode into a late P12 refuse.
+
+**F5 [minor] genuine-overlap tests.** `test/host-schedule-merge.test.ts`
+(+5, network-free, `test -f`/`sleep 0.8` fixture gates): disjoint-file
+overlap ⇒ both done with both works at the tip (the loser rebuilt —
+fails pre-fix 3/3 per probe3a2); same-file overlap ⇒ exactly one done;
+t1-tamper⇒t1+t2 fail closed (F2); dirty re-activation parks (F3);
+relative/subdir repoPath (F4).
+
 ## 2026-12-13 — scheduled-mode worktree close-out via P12 (sched-closeout imeplement-audit increment)
 
 Scheduled mode now closes out through the EXISTING P12 merge port:

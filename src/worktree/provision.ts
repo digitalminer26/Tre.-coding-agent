@@ -97,6 +97,7 @@ export type ProvisionErrorCode =
   | "locked"                    // worktree is `git worktree lock`ed — explicit unlock required
   | "routing-poisoned"          // remove refused: the worktree's OWN file-based config (extensions.worktreeConfig + config.worktree core.worktree, or common core.worktree) re-routes git's checkout resolution away from the registered directory — no cleanliness proof through git would read THIS tree (audit-sol round-5 B1)
   | "bad-wt-root"               // wtRoot exists as a non-directory (open() refuses)
+  | "adopted-dirty"             // ensure refused: a preexisting registered worktree is DIRTY (cycle-3 F3) — leftover uncommitted/ignored content must never be adopted as fresh provenance
   | "git-failed";               // any other git failure (command + stderr attached)
 
 export class WorktreeProvisionError extends Error {
@@ -329,6 +330,70 @@ async function refuseReinterpretingAttributes(cwd: string, pins: string[]): Prom
   if (hasEffectiveAttrRules(buf)) return refuse(`at ${p} holds attribute rules that may reinterpret tracked bytes (filter/eol/text)`);
 }
 
+/** Cycle-3 F3: the adoption cleanliness proof. A preexisting
+ *  registered worktree is adopted ONLY when provably clean — the
+ *  same fresh-index + neutralization gate `removeTaskWorktree`
+ *  uses, run in the opposite direction (a dirty tree is KEPT by
+ *  removal; here it is REFUSED for adoption): leftover uncommitted
+ *  or ignored content from a prior activation must never silently
+ *  become the new activation's provenance (probe3d2: `?? scratch/`
+ *  rode the next worker's `add -A` to the episode tip with zero
+ *  disclosure). Every failure is a refusal, never an assumed
+ *  clean: routing poison, index flags, submodules, reinterpret-
+ *  ing attributes, an unbuildable fresh index, or any status line
+ *  (tracked, untracked, or IGNORED — ignored content is dirt the
+ *  acceptance identity cannot certify from an adopted boundary)
+ *  all refuse. `force` does not exist here: adoption has no
+ *  discard authorization; the operator cleans the tree (commit,
+ *  stash, or remove the worktree) and re-activates. */
+async function assertAdoptableClean(worktreePath: string, path: string): Promise<void> {
+  // Honest routing first (layer 1): a re-routed checkout's own
+  // cleanliness proof would read a different tree.
+  await assertHonestRouting(worktreePath, path);
+  // Index-flag gate: status is blind to assume-unchanged/skip-worktree
+  // entries — same gate (and same fail-closed empty-index rule) as
+  // removal, so "clean" here means the same provable-clean.
+  const tagged = await git(worktreePath, [...routeArgs(worktreePath), "-c", "core.fsmonitor=false", "ls-files", "-v"]);
+  const flagged = tagged.split("\n").filter((l) => l !== "" && l[0] !== "H");
+  if (flagged.length > 0) {
+    const kinds = [...new Set(flagged.map((l) => l[0] ?? "?"))].sort().join(",");
+    throw new WorktreeProvisionError("adopted-dirty", `adoption gate: worktree ${path} has ${flagged.length} index entr${flagged.length === 1 ? "y" : "ies"} with disclaiming flags (${kinds}: assume-unchanged/skip-worktree/other) whose content status cannot show — refusing to adopt a tree whose cleanliness is unprovable (fail-closed)`);
+  }
+  if (tagged.trim() === "") {
+    throw new WorktreeProvisionError("adopted-dirty", `adoption gate: worktree ${path} reported an EMPTY index (ls-files -v) — cannot prove clean; refusing to adopt (corrupt/unreadable index fails closed)`);
+  }
+  const stages = await git(worktreePath, [...routeArgs(worktreePath), "-c", "core.fsmonitor=false", "ls-files", "-s"]);
+  if (stages.split("\n").some((l) => l.startsWith("160000 "))) {
+    throw new WorktreeProvisionError("adopted-dirty", `adoption gate: worktree ${path} contains submodule entries — agent worktrees do not carry submodules and git cannot prove them clean safely; refusing to adopt`);
+  }
+  // Fresh-index status proof (no stat cache, conversion neutralized,
+  // attributes source pinned to the empty tree) — mirrors the removal
+  // gate exactly; ignored content counts as dirty for adoption.
+  const pins = await filterNeutralizeArgs(worktreePath);
+  await refuseReinterpretingAttributes(worktreePath, pins);
+  let freshIdxDir: string | null = null;
+  let status: string;
+  try {
+    freshIdxDir = await mkdtemp(join(tmpdir(), "tre-adopt-idx-"));
+    const freshEnv: Record<string, string> = {
+      GIT_INDEX_FILE: join(freshIdxDir, "idx"),
+      GIT_ATTR_SOURCE: EMPTY_TREE_OID,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+    };
+    await gitWithEnv(worktreePath, [...routeArgs(worktreePath), ...pins, "read-tree", "HEAD"], freshEnv);
+    status = await gitWithEnv(worktreePath, [...routeArgs(worktreePath), ...pins, "-c", "core.fsmonitor=false", "status", "--porcelain=1", "--ignored=traditional", "--untracked-files=all", "--ignore-submodules=none"], freshEnv);
+  } finally {
+    if (freshIdxDir !== null) void rm(freshIdxDir, { recursive: true, force: true }).catch(() => {});
+  }
+  if (status.trim() !== "") {
+    const lines = status.split("\n").filter((l) => l.trim() !== "");
+    const ordinary = lines.filter((l) => !l.startsWith("!!"));
+    const kind = ordinary.length > 0 ? "dirty" : "hidden-content";
+    throw new WorktreeProvisionError("adopted-dirty", `adoption gate: preexisting worktree ${path} is ${kind} — ${lines.length} entr${lines.length === 1 ? "y" : "ies"} of uncommitted/ignored content from a prior activation (worktree-adopted-dirty) — refusing to adopt it as fresh provenance; the operator cleans the tree (commit/stash/remove the worktree) and re-activates`, { stderr: status.slice(0, 2000) });
+  }
+}
+
 async function git(cwd: string, args: string[]): Promise<string> {
   try {
     const { stdout } = await execFileAsync("git", args, {
@@ -543,6 +608,14 @@ export interface TaskWorktree {
   repoRoot: string;
   /** True when this call found an existing registered worktree. */
   preexisting: boolean;
+  /** Cycle-3 F3: for an ADOPTED (preexisting) worktree, the tree's
+   *  cleanliness at adoption time. `ensureTaskWorktree` REFUSES a
+   *  dirty preexisting tree (`adopted-dirty`), so a returned
+   *  preexisting result always carries `clean: true` — the field is
+   *  the disclosure input the scheduled host journals as
+   *  `worktree-adopted-dirty` when a refusal (or a dirty-aware
+   *  re-check) fires. Fresh creations carry "" (never adopted). */
+  adoptCleanliness?: "clean" | "dirty";
 }
 
 export interface EnsureTaskWorktreeParams {
@@ -713,7 +786,17 @@ export class WorktreeProvisioner {
           `worktree ${path} is registered at ${entry.head || "(no head)"}, which does not descend from the requested base ${baseSha} — refusing to adopt (re-provisioning a moved base is P7/P12 territory)`,
         );
       }
-      return { episodeId, taskId, path: entry.path, branch: entry.branch, head: entry.head, baseCommit: baseSha, repoRoot: this.repoRoot, preexisting: true };
+      // Cycle-3 F3: a registered entry that descends from base is
+      // adoptable ONLY when its tree is provably clean. A dirty-kept
+      // worktree from a prior activation (release refused removal
+      // precisely because it held content) must never be silently
+      // adopted: its leftover bytes would ride the new worker's
+      // commit to the episode tip with no provenance boundary at
+      // all (probe3d2). Refuse (`adopted-dirty`) — the operator
+      // cleans the tree and re-activates; adoption-as-fresh-
+      // provenance over dirty bytes is never granted.
+      await assertAdoptableClean(entry.path, path);
+      return { episodeId, taskId, path: entry.path, branch: entry.branch, head: entry.head, baseCommit: baseSha, repoRoot: this.repoRoot, preexisting: true, adoptCleanliness: "clean" };
     }
 
     // Unregistered target: anything at the path that git does not manage

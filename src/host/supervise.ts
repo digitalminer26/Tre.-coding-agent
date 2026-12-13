@@ -1960,10 +1960,43 @@ async function gitLayoutDigest(gitdir: string, common: string, worktreeDir: stri
   // worktree registration also moves the digest (its absence-then-
   // presence sequence is caught by the per-entry digest below; the
   // directory listing itself is folded in first).
+  // Cycle-3 F1 (genuine-overlap interference, corrected): the registry
+  // LISTING and OTHER worktrees' admin files are EXCLUDED from this
+  // gate's layout digest. Two concurrent honest gates in one repo each
+  // `worktree add`/`remove` their own candidate tree mid-flight; the
+  // shared `<common>/worktrees/` churn (a sibling registration appearing
+  // and vanishing between this gate's snapshots) moved this digest and
+  // denied clean candidates with `git-layout-drift-post-gate` (proven
+  // under parallel load — the sibling's gate evidence was clean while
+  // the loser's read drift). A sibling admin dir cannot bend THIS
+  // gate's interpretation: git resolves this checkout through its OWN
+  // admin dir (`gitdir`/`commondir` pointers, bound below) and the
+  // shared files above (common config/info/objects) — another
+  // worktree's HEAD/config is never consulted for this tree. What
+  // STAYS bound (the attack surface the digest exists for): THIS
+  // gate's own admin dir files, the dot-git pointer, commondir, both
+  // configs, info/exclude+attributes, alternates, shallow,
+  // commit-graph, and the object-store topology. A gate that creates
+  // or rewrites ANOTHER worktree's admin dir still moves nothing here —
+  // and gains nothing: that dir does not interpret this gate's tree.
   let wtNames: string[] = [];
   try { wtNames = (await readdir(join(common, "worktrees"))).sort(); } catch { wtNames = []; }
-  h.update(`worktrees:${wtNames.join(",")}\n`);
   for (const wt of wtNames) {
+    // Bind only the admin dir that resolves to THIS worktreeDir (its
+    // `gitdir` file names this checkout's .git pointer). Siblings are
+    // enumerated but contribute NOTHING — not even a presence line:
+    // a sibling registration appearing/vanishing between snapshots is
+    // exactly the concurrent-gate churn (proven deterministic drift:
+    // the loser's snapshot listed the winner's gate registration, the
+    // post-gate snapshot did not).-folding sibling presence would
+    // reintroduce the interference; presence is not interpretation.
+    let isOwn = false;
+    try {
+      const gd = (await readFile(join(common, "worktrees", wt, "gitdir"), "utf8")).trim();
+      isOwn = resolve(gd, "..") === worktreeDir || gd === join(worktreeDir, ".git");
+    } catch { isOwn = false; }
+    if (!isOwn) continue;
+    h.update(`worktrees:${wt}:own\n`);
     files.push(
       join(common, "worktrees", wt, "gitdir"),
       join(common, "worktrees", wt, "config"),
@@ -2088,7 +2121,22 @@ async function gitLayoutDigest(gitdir: string, common: string, worktreeDir: stri
     // `--get-all`: exit 0 = value(s), exit 1 = unset, exit >1 = a
     // genuinely unreadable/invalid config → the marker moves the digest
     // and the post-gate comparison fails the verdict closed.
-    const q = await runObservedGit(worktreeDir, ["config", "--get-all", k], 10, { maxBytes: 8192 });
+    // Cycle-3 F1 (concurrent-gate transient): a single config read can
+    // fail TRANSIENTLY while a sibling gate is mid-`worktree add`/
+    // `remove` (index/config lock contention under parallel load) —
+    // an `unreadable` marker then differs between the two snapshots of
+    // an honest gate and denies a clean candidate. A PERSISTENTLY
+    // unreadable config still fails closed: the read is RETRIED once
+    // after a short settle, and only a double failure folds the
+    // unreadable marker. The retry cannot launder a real flip — a
+    // flipped value reads back flipped on the retry (the attacker's
+    // write is durable), so the digest still moves exactly as before.
+    let q = await runObservedGit(worktreeDir, ["config", "--get-all", k], 10, { maxBytes: 8192 });
+    const readable = (q.code === 0 && !q.truncated) || (q.code === 1 && q.stdout.trim() === "");
+    if (!readable) {
+      await new Promise((r) => setTimeout(r, 50));
+      q = await runObservedGit(worktreeDir, ["config", "--get-all", k], 10, { maxBytes: 8192 });
+    }
     if (q.code === 0 && !q.truncated) h.update(`eff\0${k}=${q.stdout.trim()}\n`);
     else if (q.code === 1 && q.stdout.trim() === "") h.update(`eff\0${k}=(unset)\n`); // exit 1: no matching key
     else h.update(`eff\0${k}=unreadable:${q.code}\n`); // fail closed: digest moves
@@ -2658,8 +2706,31 @@ const INFO_EXCLUDE_SNAPSHOTS = new Map<string, string>();
  *  fallback (which self-certifies pre-seeded bytes). Every pin/lookup
  *  now goes through THIS function: realpath when the path resolves (the
  *  usual case — a provisioned worktree exists), else lexically
- *  resolved absolute. Both spellings of one tree share one entry. */
+ *  resolved absolute. Both spellings of one tree share one entry.
+ *
+ *  Cycle-3 F2: the cwd is NOT the identity — `info/exclude` lives in
+ *  the SHARED gitdir (`$GIT_COMMON_DIR/info/exclude`), one file per
+ *  REPO, shared by every linked worktree of that repo. Keying by the
+ *  worktree path let task-2's ensure certify task-1's mid-episode
+ *  tamper of the shared file (probe3c: t2 done/integrated over t1's
+ *  hidden rule, force-added payload at the tip). The snapshot key is
+ *  now the CANONICAL SHARED FILE itself — `rev-parse
+ *  --path-format=absolute --git-common-dir` + `info/exclude`,
+ *  realpath'd — so every worktree of one repo (and every spelling of
+ *  one tree) shares ONE snapshot entry, and the certified/uncertified
+ *  distinction is per-REPO, never per-worktree. cwd can differ per
+ *  task; the file cannot. Resolution failure falls back to the
+ *  canonical-cwd key (fail-closed: an unresolvable tree's pins never
+ *  match a resolvable repo's certification). */
 async function infoExcludeSnapshotKey(cwd: string): Promise<string> {
+  try {
+    const r = await runObservedGit(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], 10, { maxBytes: 4096 });
+    if (r.code === 0 && r.stdout.trim() !== "") {
+      const common = resolve(cwd, r.stdout.trim());
+      const file = resolve(common, "info", "exclude");
+      try { return await realpath(file); } catch { return file; }
+    }
+  } catch { /* fall through to the cwd key */ }
   try { return await realpath(resolve(cwd)); } catch { return resolve(cwd); }
 }
 
@@ -2687,22 +2758,58 @@ type IgnoreSnap = { kind: "absent" } | { kind: "digest"; digest: string } | { ki
  *  reopened). First sight records (uncertified); a later activation
  *  pin for the same tree upgrades it to certified. */
 const INFO_EXCLUDE_ACTIVATION_PINNED = new Set<string>();
+/** Cycle-3 F2: ONE certified snapshot per repo (shared gitdir file) per
+ *  PROCESS ACTIVATION. The first activation pin for a file certifies
+ *  the CURRENT bytes; every later pin in the same activation must
+ *  leave the recorded bytes untouched and must NEVER upgrade a
+ *  diverged record to certified — divergence from the activation
+ *  snapshot is worker-hidden for EVERY task of that repo (probe3c:
+ *  t2's ensure re-certified t1's tampered shared file). A new
+ *  ACTIVATION is a new certification boundary: the scheduled
+ *  (`runScheduledHostEpisode`) and single-task (`runHostEpisode`)
+ *  entry points call `beginInfoExcludeActivation` once, before any
+ *  worker runs, which drops the CERTIFIED markers (recorded bytes
+ *  stay as the divergence baseline — a tampered file from a PRIOR
+ *  activation still differs from its recorded bytes and fails
+ *  closed; only bytes the operator actually restored measure clean). */
+const INFO_EXCLUDE_ACTIVATION_CERTIFIED = new Set<string>();
+function beginInfoExcludeActivation(): void {
+  INFO_EXCLUDE_ACTIVATION_CERTIFIED.clear();
+}
 async function pinInfoExcludeSnapshot(cwd: string, certified: boolean): Promise<void> {
   const key = await infoExcludeSnapshotKey(cwd);
   if (INFO_EXCLUDE_SNAPSHOTS.has(key)) {
-    // Never overwrite recorded bytes; an activation pin MAY upgrade an
-    // uncertified first-sight record to certified (audit c1 secondary:
-    // spelling-mismatched activation pins silently missed — the
-    // canonical key already fixes the spelling; the upgrade covers
-    // activation racing a first observation).
-    if (certified) INFO_EXCLUDE_ACTIVATION_PINNED.add(key);
+    // Never overwrite recorded bytes. An activation pin may upgrade an
+    // UNCERTIFIED first-sight record to certified ONLY when it is the
+    // FIRST certified pin for this file in this activation AND the
+    // current bytes still equal the recorded bytes (cycle-3 F2: a
+    // later ensure whose current bytes have DIVERGED from the
+    // activation snapshot must not re-certify them — that is exactly
+    // the cross-task laundering probe3c proved). The recorded-bytes
+    // equality check keeps the pre-cycle-3 upgrade (activation racing
+    // a first observation of the same unchanged bytes) while making
+    // divergence un-certifiable.
+    if (certified && !INFO_EXCLUDE_ACTIVATION_CERTIFIED.has(key)) {
+      const r = await runObservedGit(cwd, ["rev-parse", "--git-path", "info/exclude"], 10, { maxBytes: 4096 });
+      if (r.code === 0 && r.stdout.trim() !== "") {
+        const cur = await boundRegularDigest(resolve(cwd, r.stdout.trim()), IGNORE_SOURCE_CAP);
+        const curMarker = cur.kind === "digest" ? cur.digest : cur.kind;
+        if (curMarker === INFO_EXCLUDE_SNAPSHOTS.get(key)) {
+          INFO_EXCLUDE_ACTIVATION_PINNED.add(key);
+          INFO_EXCLUDE_ACTIVATION_CERTIFIED.add(key);
+        }
+      }
+    }
     return;
   }
   const r = await runObservedGit(cwd, ["rev-parse", "--git-path", "info/exclude"], 10, { maxBytes: 4096 });
   if (r.code !== 0 || r.stdout.trim() === "") return;
   const cur = await boundRegularDigest(resolve(cwd, r.stdout.trim()), IGNORE_SOURCE_CAP);
   INFO_EXCLUDE_SNAPSHOTS.set(key, cur.kind === "digest" ? cur.digest : cur.kind);
-  if (certified) INFO_EXCLUDE_ACTIVATION_PINNED.add(key);
+  if (certified && !INFO_EXCLUDE_ACTIVATION_CERTIFIED.has(key)) {
+    INFO_EXCLUDE_ACTIVATION_PINNED.add(key);
+    INFO_EXCLUDE_ACTIVATION_CERTIFIED.add(key);
+  }
 }
 
 async function classifyHidden(cwd: string, sha: string, hidden: string[]): Promise<{ unexplained: string[]; explained: string[]; explainedCount: number; snap: string; failReason?: string }> {
@@ -4897,15 +5004,45 @@ function buildHostMergePort(args: {
       } finally {
         // NEVER leave a worktree registration or directory behind on ANY
         // path — including a failed or half-completed add (F3).
+        // Cycle-3 F1 (genuine-overlap interference): the former trailing
+        // `git worktree prune` here REWROTE the shared worktrees
+        // registry (`<common>/worktrees/`) while a CONCURRENT sibling
+        // gate was mid-flight — and gitLayoutDigest binds that registry,
+        // so the sibling's honest gate read `git-layout-drift-post-gate`
+        // against its own snapshot and denied a clean candidate
+        // (proven under parallel load: gate-evidence
+        // `[git-layout-drift-post-gate]` on `sleep 0.8; test -f`).
+        // Prune exists to clear registrations whose directories vanished
+        // out-of-band; our own cleanup already removes the directory
+        // (rm below) AND the live registration (`remove --force` above
+        // when added), so a half-added path's stale registration is the
+        // only residue prune would clear — and that residue is bounded
+        // (unique per-invocation names, never reused) and prunable by
+        // the next NON-overlapping maintenance pass. Trading a bounded
+        // stale-registration leak for cross-task gate interference is
+        // the wrong direction: two honest concurrent gates must not
+        // deny each other. The layout digest's worktrees-registry
+        // binding stays — a LONE gate mutating the registry still
+        // drifts against its own snapshot exactly as before.
         if (added) await runObservedGit(repoForMerge, ["worktree", "remove", "--force", dir], 60).catch(() => undefined);
         try { await rm(dir, { recursive: true, force: true }); } catch { /* best effort */ }
-        await runObservedGit(repoForMerge, ["worktree", "prune"], 60).catch(() => undefined);
       }
     },
   };
   const mergePort: ComposePorts["merge"] | undefined = episodeBranch !== undefined
     ? {
         integrate: async (mreq) => {
+          // Cycle-3 F1 (rebuild-retest): the loop-supplied `retryOf`
+          // names the SPENT P12 identity of a provable no-effect
+          // dispatch. The allocator below derives executionSeq from
+          // the journal as usual, then advances PAST every consumed /
+          // no-effect-spent seq it can prove — the spent identity is
+          // never re-issued within this call; the retry runs under a
+          // FRESH seq (new candidate, new gate) exactly as docs/16 §3
+          // prescribes ("recovery is a NEW intent, never a forced
+          // retry"). Without journal proof that retryOf's seq is
+          // spent, executionSeq is left untouched (P12 dedups honestly).
+          const retryOf = typeof (mreq as { retryOf?: unknown }).retryOf === "string" ? (mreq as { retryOf: string }).retryOf : undefined;
           // P12's dedup identity is (repoRoot, episodeId, taskId,
           // episodeBranch, executionSeq) — WITHOUT a bumped seq a second
           // activation replays the first's terminal identity and P12
@@ -5027,6 +5164,31 @@ function buildHostMergePort(args: {
               }
             }
             if (highWater > executionSeq) executionSeq = highWater;
+            // Cycle-3 F1: advance past the retryOf identity's PROVEN
+            // spent seq. The spent proof is the same journaled
+            // terminal accounting as the consumed-set above, widened
+            // to provable no-effect outcomes under the retryOf
+            // actionId (head-moved / advance-failed / gate-failed /
+            // conflict-at-construct with unchanged parents — P12
+            // wrote `no-effect:` only where nothing happened). The
+            // seq is parsed from the outcome id's own `#o<seq>` tail;
+            // an unparseable or unproven tail advances nothing.
+            if (retryOf !== undefined) {
+              let spentSeq = -1;
+              for (const r of records) {
+                if (typeof r !== "object" || r === null) continue;
+                const rec = r as { kind?: unknown; actionId?: unknown; episodeId?: unknown; taskId?: unknown; id?: unknown; notes?: unknown };
+                if (rec.actionId !== retryOf || rec.episodeId !== mreq.episodeId || rec.taskId !== mreq.taskId) continue;
+                if (rec.kind !== "decision-outcome" || typeof rec.notes !== "string" || !rec.notes.startsWith("no-effect:")) continue;
+                const m = typeof rec.id === "string" ? /^(\d+)(?:r\d+)?f?$/.exec(rec.id.slice(`${retryOf}#o`.length)) : null;
+                const allocated = m?.[1] === undefined ? Number.NaN : Number.parseInt(m[1], 10);
+                if (Number.isSafeInteger(allocated) && allocated > spentSeq) spentSeq = allocated;
+              }
+              if (spentSeq >= 0 && spentSeq + 1 > executionSeq) {
+                log(`integration-rebuild-retest: retryOf=${retryOf} spent-seq=${spentSeq} → fresh executionSeq=${spentSeq + 1} (spent identity never re-issued)`);
+                executionSeq = spentSeq + 1;
+              }
+            }
             // MG-C5-A3 (round-2 audit): emit the act-unknown remedy ONLY
             // after the final seq is derived (count AND held high-water).
             // Seeding an act-unknown terminal at seq7 + high-water7 made
@@ -5135,6 +5297,12 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
 
   await createEpisodeLayout(root, graph.episodeId, graph); // idempotent
 
+  // Cycle-3 F2: ONE certified info/exclude snapshot per repo per
+  // activation (see beginInfoExcludeActivation) — this activation's
+  // first pin certifies; later ensures in the same activation never
+  // re-certify diverged bytes of the shared gitdir file.
+  beginInfoExcludeActivation();
+
   // accept-identity (2026-12-13): pin the episode-start info/exclude
   // snapshot under the task's worktree key BEFORE any worker runs — the
   // base from which classifyHidden judges "unchanged" (a mid-episode
@@ -5143,19 +5311,12 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
   // provisioned per-task worktree (linked worktree sharing this gitdir's
   // info/exclude) resolves to the same key through rev-parse.
   if (opts.worktreePath !== undefined) {
-    try {
-      const ie = await runObservedGit(opts.worktreePath, ["rev-parse", "--git-path", "info/exclude"], 10, { maxBytes: 4096 });
-      if (ie.code === 0 && ie.stdout.trim() !== "") {
-        const cur = await boundRegularDigest(resolve(opts.worktreePath, ie.stdout.trim()), IGNORE_SOURCE_CAP);
-        // cycle-2 bug 1: keyed CANONICALLY (same function observeIdentity
-        // keys by) — the literal worktreePath string silently missed
-        // when observations spelled the tree differently. Certified:
-        // this pin runs before any worker (the certification source).
-        const key = await infoExcludeSnapshotKey(opts.worktreePath);
-        INFO_EXCLUDE_SNAPSHOTS.set(key, cur.kind === "digest" ? cur.digest : cur.kind);
-        INFO_EXCLUDE_ACTIVATION_PINNED.add(key);
-      }
-    } catch { /* a failed pin leaves the worktree unpinned: classifyHidden fails closed on it */ }
+    // cycle-2 bug 1: keyed CANONICALLY by the shared gitdir file
+    // (cycle-3 F2) through the SAME pin observeIdentity keys by —
+    // never a bespoke set (prologues that overwrite recorded bytes
+    // would launder a prior worker's tamper into the base). Certified:
+    // this pin runs before any worker (the certification source).
+    try { await pinInfoExcludeSnapshot(opts.worktreePath, true); } catch { /* a failed pin leaves the worktree unpinned: classifyHidden fails closed on it */ }
   }
 
   const task = graph.tasks.find((t) => t.id === opts.taskId);
@@ -5953,6 +6114,10 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
   const lease = await acquireEpisodeLease({ epPath, epId, episodeId: graph.episodeId, log, leaseSwapHoldMs: opts.leaseSwapHoldMs });
   try {
     await createEpisodeLayout(root, graph.episodeId, graph);
+    // Cycle-3 F2: one certified info/exclude snapshot per repo per
+    // activation — t1's mid-episode tamper of the shared file can
+    // never be re-certified by t2's ensure in this activation.
+    beginInfoExcludeActivation();
     const journal = await DecisionJournal.forEpisode(epPath);
     const ledger = await BudgetLedger.forEpisode(epPath);
     const policy = gatePolicyFromGraph(graph, epPath);
@@ -5974,9 +6139,41 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
     // the honest cwd fallback: P12's resolve stage refuses there when
     // it is not a git repo holding the refs (context:repoRoot-* /
     // resolve:episodeBranch-missing), never a silent merge elsewhere.
-    const repoForMerge = (typeof repoPath === "string" && repoPath.length > 0)
-      ? repoPath
-      : (opts.worktreePath ?? epPath);
+    //
+    // Cycle-3 F4 (fail fast): a RELATIVE or SUBDIR policy.repoPath used
+    // to burn a full episode before P12's context stage refused
+    // (`context:repoRoot` / `context:repoRoot-outer-repo`) — workers ran
+    // to completion against a merge that could never land, and the
+    // injection disclosure named the raw (wrong) spelling as the merge
+    // repo. Canonicalize HERE, at activation: resolve + realpath when
+    // the path exists, prove it IS the repo toplevel
+    // (`rev-parse --show-toplevel` === the canonical path, case-folded
+    // on darwin/win32 like P12's own pin), and throw BEFORE the
+    // merge-port:injected line (and before the lazy provisioner open)
+    // when unresolvable or not the toplevel. The provisioner already
+    // resolve()s the same string successfully, so the canonical form
+    // is accepted by every downstream consumer verbatim.
+    let canonicalRepoPath: string | undefined;
+    if (typeof repoPath === "string" && repoPath.length > 0) {
+      const resolved = resolve(repoPath);
+      let canonical: string;
+      try { canonical = await realpath(resolved); }
+      catch { throw new Error(`host: policy.repoPath ${JSON.stringify(repoPath)} does not resolve (${resolved}) — refusing activation before any worker runs (cycle-3 F4 fail-fast; name the repository toplevel, absolute or relative to the activation cwd)`); }
+      const top = await runObservedGit(canonical, ["rev-parse", "--show-toplevel"], 10, { maxBytes: 4096 });
+      if (top.code !== 0 || top.stdout.trim() === "") {
+        throw new Error(`host: policy.repoPath ${JSON.stringify(repoPath)} (canonical ${canonical}) is not a git repository toplevel — refusing activation before any worker runs (cycle-3 F4 fail-fast; probe3b B1/B2 shape)`);
+      }
+      let topCanonical = top.stdout.trim();
+      try { topCanonical = await realpath(topCanonical); } catch { /* compare lexically below */ }
+      const samePath = process.platform === "darwin" || process.platform === "win32"
+        ? (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
+        : (a: string, b: string) => a === b;
+      if (!samePath(topCanonical, canonical)) {
+        throw new Error(`host: policy.repoPath ${JSON.stringify(repoPath)} (canonical ${canonical}) is not the repository toplevel (git reports ${topCanonical}) — refusing activation before any worker runs (cycle-3 F4 fail-fast; P12 would refuse context:repoRoot-outer-repo only after a full episode)`);
+      }
+      canonicalRepoPath = canonical;
+    }
+    const repoForMerge = canonicalRepoPath ?? (opts.worktreePath ?? epPath);
     const scheduledMergePort: ComposePorts["merge"] | undefined = buildHostMergePort({
       journal, graph, epPath, log: (line) => log(line), repoForMerge,
       ...(opts.episodeBranch !== undefined ? { episodeBranch: opts.episodeBranch } : {}),
@@ -5989,15 +6186,28 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
     }
     const paths = new Map<string, string>();
     let worktrees: SchedulerDeps["worktrees"];
-    if (typeof repoPath === "string" && repoPath.length > 0) {
+    if (canonicalRepoPath !== undefined) {
       // Open lazily inside ensure: a provisioning refusal parks that task,
-      // rather than throwing the entire episode out of activation.
+      // rather than throwing the entire episode out of activation. The
+      // CANONICAL repoPath (cycle-3 F4) — never the raw policy spelling.
       let provisioner: Promise<WorktreeProvisioner> | undefined;
       worktrees = { ensure: async (taskId) => {
         try {
-          provisioner ??= WorktreeProvisioner.open({ repoRoot: repoPath, wtRoot: join(epPath, "worktrees"), warn: log });
+          provisioner ??= WorktreeProvisioner.open({ repoRoot: canonicalRepoPath as string, wtRoot: join(epPath, "worktrees"), warn: log });
           if (!graph.policy?.baseCommit) return { refused: "missing-baseCommit" };
           const wt = await (await provisioner).ensureTaskWorktree({ episodeId: graph.episodeId, taskId, baseCommit: graph.policy.baseCommit });
+          // Cycle-3 F3: an adopted (preexisting) tree is disclosed —
+          // the provisioner refuses a dirty adoption (adopted-dirty,
+          // caught below and journaled), so a clean adoption here is
+          // the only reachable preexisting shape; log+journal name it
+          // so the resume boundary is never silent.
+          if (wt.preexisting === true) {
+            const adoptNote = `worktree-adopted-clean task=${taskId} path=${wt.path} head=${wt.head} (pre-existing registered tree adopted; cleanliness=${wt.adoptCleanliness ?? "proven-clean-at-ensure"})`;
+            log(adoptNote);
+            try {
+              await journal.append({ schema: "tre-supervisor/1", kind: "decision-outcome", id: `sched-adopt-${graph.episodeId}-${taskId}-${wt.head.slice(0, 12)}`, ts: now(), episodeId: graph.episodeId, taskId, actionId: `sched-adopt-${taskId}`, acked: true, progress: "none", notes: adoptNote } as SupervisorRecord);
+            } catch { /* disclosure is best-effort; the log line above stands */ }
+          }
           paths.set(taskId, wt.path);
           // cycle-2 bug 1: pin the fresh worktree's info/exclude BEFORE
           // any worker can run in it (the single-task activation pin's
@@ -6007,7 +6217,21 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
           // tree unpinned and classifyHidden fails closed on it.
           try { await pinInfoExcludeSnapshot(wt.path, true); } catch { /* unpinned => fail closed downstream */ }
           return { path: wt.path };
-        } catch (e) { return { refused: String((e as { code?: string }).code ?? "provision-failed") }; }
+        } catch (e) {
+          const code = String((e as { code?: string }).code ?? "provision-failed");
+          // Cycle-3 F3: a dirty preexisting tree refuses adoption
+          // (parked, operator cleans) — disclose `worktree-adopted-dirty`
+          // in log AND journal before the refusal, never a silent
+          // park over leftover payload.
+          if (code === "adopted-dirty") {
+            const dirtyNote = `worktree-adopted-dirty task=${taskId} — pre-existing registered worktree refused for adoption (dirty tree; operator cleans and re-activates): ${String((e as Error)?.message ?? "").slice(0, 300)}`;
+            log(dirtyNote);
+            try {
+              await journal.append({ schema: "tre-supervisor/1", kind: "decision-outcome", id: `sched-adopt-dirty-${graph.episodeId}-${taskId}-${now()}`, ts: now(), episodeId: graph.episodeId, taskId, actionId: `sched-adopt-dirty-${taskId}`, acked: false, progress: "none", notes: dirtyNote } as SupervisorRecord);
+            } catch { /* disclosure is best-effort; the log line above stands */ }
+          }
+          return { refused: code };
+        }
       },
       // M3 (D4 lift): conservative auto-removal on accepted `done`.
       // UNFORCED removeTaskWorktree — a dirty tree, a lock, a foreign

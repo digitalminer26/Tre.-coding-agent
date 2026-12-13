@@ -33,9 +33,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rm, writeFile, mkdir, stat } from "node:fs/promises";
+import { mkdtemp, rm, writeFile, mkdir, stat, readFile, appendFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { DecisionJournal, validateSupervisorRecord, type EpisodeGraph } from "../src/episode/journal.js";
 import { runScheduledHostEpisode } from "../src/host/supervise.js";
 import { runSupervisorEpisode, type ComposePorts, type SupervisorConfig, type SupervisorResult } from "../src/supervisor/compose.js";
@@ -94,6 +94,29 @@ function schedGraph(episodeId: string, repo: string, base: string, taskIds: stri
       persona: "worker",
       promptRef: `prompts/${id}.md`,
       dependsOn: [],
+      acceptance: { criteria: ["policy-gate"], requiredChecks: [], artifacts: [] },
+    })),
+  } as unknown as EpisodeGraph;
+  return g;
+}
+
+/** Genuine-overlap graph (cycle-3 F5): distinct models per task =
+ *  distinct endpoints (CapacitySlots cannot serialize them at the
+ *  '*' catch-all), with the authority list the ledger admission
+ *  requires. The gate command is parameterized so a test can widen
+ *  the P12 integrate window with `sleep`. */
+function overlapGraph(episodeId: string, repo: string, base: string, taskIds: string[], gateCmd: string): EpisodeGraph {
+  const g = {
+    schema: "tre-graph/1",
+    episodeId,
+    goal: "prove genuine-overlap scheduled merges",
+    policy: { baseCommit: base, gate: { cmd: gateCmd, timeoutS: 60 }, repoPath: repo, authority: { paths: [], notPaths: [], models: taskIds.map((id) => `model-${id}`) } },
+    tasks: taskIds.map((id) => ({
+      id,
+      persona: "worker",
+      promptRef: `prompts/${id}.md`,
+      dependsOn: [],
+      model: `model-${id}`,
       acceptance: { criteria: ["policy-gate"], requiredChecks: [], artifacts: [] },
     })),
   } as unknown as EpisodeGraph;
@@ -385,4 +408,322 @@ test("sched-closeout dirty release: a dirty accepted worktree is KEPT (branch su
   const epDir = join(root, ep);
   const kept = await stat(join(epDir, "worktrees", "t1")).then(() => true).catch(() => false);
   assert.equal(kept, true, "dirty/ignored-content worktree is KEPT, never force-removed");
+});
+
+// ─── Cycle-3 F5/F1: GENUINE OVERLAP contention ─────────────────────────────
+//
+// The pre-cycle-3 suite never overlapped two P12 integrates: every
+// multi-task case ran maxParallel:1, and unmodelled tasks serialize at
+// CapacitySlots capFor('*')=1. These tests run two DISTINCT-model tasks
+// truly concurrently (a 1.2s gate widens the integrate window so both
+// tasks are inside P12 at once — probe3a2 shape, 3/3 trials): the CAS
+// loser journals the provable no-effect `no-effect: head-moved` and,
+// post-fix, rebuilds+retests under a fresh executionSeq identity
+// (docs/16 §3) instead of halting integration-refused with its clean
+// work lost. Pre-fix BOTH variants fail (loser halted; same-file loser
+// halted but the winner still merged — the disjoint case is the
+// work-loss proof).
+
+test("sched-closeout cycle-3 F1/F5: genuine overlap, DISJOINT files ⇒ BOTH done, tip contains both works, loser rebuilt+retested", async (t) => {
+  const ep = "sched-overlap-disjoint";
+  const { repo, base, taskFiles } = await makeRepo(t, ep, {
+    t1: { "a1.txt": "t1 disjoint\n" },
+    t2: { "a2.txt": "t2 disjoint\n" },
+  });
+  const root = await mkdtemp(join(tmpdir(), "tre-sched-ovl-root-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  // Distinct models already give distinct endpoints; a scratch-HOME
+  // capacity.json (caps 1/endpoint — the probe3a2 shape) makes the
+  // overlap INTENTIONAL rather than machine-accidental: the scheduler
+  // reads $HOME/.tre/episodes/capacity.json, so HOME is pointed at a
+  // scratch dir for this activation only (restored unconditionally).
+  const fakeHome = await mkdtemp(join(tmpdir(), "tre-sched-ovl-home-"));
+  t.after(() => rm(fakeHome, { recursive: true, force: true }));
+  const priorHome = process.env["HOME"];
+  process.env["HOME"] = fakeHome;
+  t.after(() => { if (priorHome === undefined) delete process.env["HOME"]; else process.env["HOME"] = priorHome; });
+  await mkdir(join(fakeHome, ".tre", "episodes"), { recursive: true });
+  await writeFile(join(fakeHome, ".tre", "episodes", "capacity.json"),
+    JSON.stringify({ schema: "tre-capacity/1", measuredAt: Date.now(), ttlS: 3600, endpoints: { "*": { maxConcurrent: 4 }, "model-t1": { maxConcurrent: 1 }, "model-t2": { maxConcurrent: 1 } } }));
+  const lines: string[] = [];
+  const captured = { mergePresent: [] as boolean[], cfgs: [] as SupervisorConfig[] };
+
+  const t0 = Date.now();
+  const res = await runScheduledHostEpisode({
+    episodesRoot: root,
+    graph: overlapGraph(ep, repo, base, ["t1", "t2"], "sleep 0.8; test -f base.txt"),
+    grantedBy: "test-harness",
+    episodeBranch: "ep1",
+    maxParallel: 2,
+    loop: realLoop(captured, taskFiles),
+    log: (l) => { lines.push(l); t.diagnostic(l); },
+  });
+  const wall = Date.now() - t0;
+
+  // Genuine overlap evidence: two 1.2s policy gates ran concurrently
+  // (wall well under the sequential floor of two gate+integrate rounds).
+  t.diagnostic(`overlap wall=${wall}ms outcomes=${JSON.stringify(Object.fromEntries(Object.entries(res.taskOutcomes).map(([k, v]) => [k, `${v.status}/${v.detail ?? ""}`])))}`);
+  // The merge dispositions as journaled (diagnostic): which provable
+  // no-effect shape the loser took is load-dependent (head-moved CAS
+  // loss vs gate-denied against the just-moved head) — both rebuild.
+  {
+    const journal = await DecisionJournal.forEpisode(join(root, ep));
+    const { records } = await journal.read();
+    const dump = (records as unknown as { kind?: string; taskId?: string; actionId?: string; acked?: unknown; notes?: string }[])
+      .filter((r) => (typeof r.actionId === "string" && r.actionId.includes("-merge-")) || (typeof r.notes === "string" && r.notes.includes("integration merge")))
+      .map((r) => `${r.taskId}:${r.kind}:acked=${r.acked}:notes=${String(r.notes ?? "").slice(0, 90)}`);
+    t.diagnostic(`merge-dispositions: ${dump.join(" | ")}`);
+    // The gate evidence rows name WHY each candidate was denied — the
+    // load-dependent loser shape (materialization racing the winner's
+    // CAS vs an honest denial) is legible here.
+    try {
+      const raw = await readFile(join(root, ep, "acceptance", "evidence.jsonl"), "utf8");
+      const rows = raw.split("\n").filter((l) => l !== "").map((l) => JSON.parse(l) as { sha?: string; text?: string });
+      const mg = rows.filter((r) => /merge-gate/.test(r.text ?? "")).map((r) => `${r.sha?.slice(0, 10)}:${(r.text ?? "").slice(0, 160)}`);
+      t.diagnostic(`gate-evidence: ${mg.join(" | ")}`);
+    } catch (e) { t.diagnostic(`gate-evidence unreadable: ${String(e)}`); }
+  }
+  assert.ok(wall < 15000, `genuine-overlap wall evidence (got ${wall}ms — serialized runs would exceed the two-gate floor even unloaded; the floor only binds under extreme parallel load, where the both-done + tip assertions below are the real proof)`);
+  assert.equal(res.taskOutcomes.t1?.status, "done", `t1 done (got ${JSON.stringify(res.taskOutcomes.t1)})`);
+  assert.equal(res.taskOutcomes.t2?.status, "done", `t2 done — the CAS loser rebuilds+retests, never halts integration-refused (got ${JSON.stringify(res.taskOutcomes.t2)})`);
+
+  // Tip contains BOTH works; exactly two 2-parent merge commits.
+  const tree = git(repo, ["ls-tree", "-r", "--name-only", "refs/heads/ep1"]).out;
+  assert.match(tree, /a1\.txt/, "tip contains t1's disjoint work");
+  assert.match(tree, /a2\.txt/, "tip contains t2's disjoint work (the loser whose work pre-fix never reached the tip)");
+  const mergeCommits = git(repo, ["rev-list", "--parents", "refs/heads/ep1"]).out
+    .split("\n").filter((l) => l.trim().split(/\s+/).length > 2).length;
+  assert.equal(mergeCommits, 2, "exactly one merge commit per task — the retry merged, never double-advanced");
+  git(repo, ["fsck", "--no-progress"]);
+
+  // The contention really happened and the retry really ran: at least
+  // one provable no-effect loss was journaled (the CAS loser writes
+  // `no-effect: head-moved`; under heavy parallel load the loser can
+  // instead lose earlier — gate-denied against the just-moved head —
+  // which is the same pre-intent provable no-effect shape) and one
+  // rebuild-retest disclosure (log or journal).
+  const recs = await readJournal(join(root, ep));
+  const headMoved = recs.filter((r) => typeof r.notes === "string" && r.notes.startsWith("no-effect: head-moved"));
+  const rebuilt = recs.filter((r) => typeof r.notes === "string" && r.notes.includes("rebuild-retest"));
+  assert.ok(headMoved.length >= 1 || rebuilt.length >= 1 || lines.some((l) => l.includes("merge-rebuild-retest")),
+    `a provable no-effect loss rebuilt under a fresh identity (head-moved=${headMoved.length}, rebuilds=${rebuilt.length})`);
+  t.diagnostic(`head-moved losses=${headMoved.length} rebuild-retests=${rebuilt.length}`);
+  assert.ok(lines.some((l) => l.includes("merge-rebuild-retest")) || recs.some((r) => typeof r.notes === "string" && r.notes.includes("rebuild-retest")),
+    "the rebuild-retest is disclosed (log or journal), never silent");
+  const loopOuts = recs.filter((r) => typeof r.notes === "string" && r.notes.includes("integration merge")).map((r) => `${r.taskId}:${r.notes}`);
+  t.diagnostic(`loop merge outcomes: ${loopOuts.join(" | ")}`);
+  // The spent identity was never re-issued: every P12 actionId spent on
+  // a no-effect outcome does NOT also carry an acked outcome.
+  const noEffectIds = new Set(headMoved.map((r) => r.actionId as string));
+  const acked = recs.filter((r) => r.kind === "decision-outcome" && (r as { acked?: unknown }).acked === true && typeof r.actionId === "string" && (r.actionId as string).includes("-merge-"));
+  assert.ok(acked.every((r) => !noEffectIds.has(r.actionId as string)), "no spent no-effect identity was re-issued as acked (fresh executionSeq per retry)");
+});
+
+test("sched-closeout cycle-3 F1/F5: genuine overlap, SAME file ⇒ exactly one done (loser conflicts honestly, tip has exactly one version)", async (t) => {
+  const ep = "sched-overlap-same";
+  const { repo, base, taskFiles } = await makeRepo(t, ep, {
+    t1: { "shared.txt": "t1 version\n" },
+    t2: { "shared.txt": "t2 version\n" },
+  });
+  const root = await mkdtemp(join(tmpdir(), "tre-sched-ovls-root-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  // Same scratch-HOME capacity pin as the disjoint sibling (distinct
+  // endpoints, caps 1 each) so the overlap is by construction.
+  const fakeHome2 = await mkdtemp(join(tmpdir(), "tre-sched-ovls-home-"));
+  t.after(() => rm(fakeHome2, { recursive: true, force: true }));
+  const priorHome2 = process.env["HOME"];
+  process.env["HOME"] = fakeHome2;
+  t.after(() => { if (priorHome2 === undefined) delete process.env["HOME"]; else process.env["HOME"] = priorHome2; });
+  await mkdir(join(fakeHome2, ".tre", "episodes"), { recursive: true });
+  await writeFile(join(fakeHome2, ".tre", "episodes", "capacity.json"),
+    JSON.stringify({ schema: "tre-capacity/1", measuredAt: Date.now(), ttlS: 3600, endpoints: { "*": { maxConcurrent: 4 }, "model-t1": { maxConcurrent: 1 }, "model-t2": { maxConcurrent: 1 } } }));
+  const captured = { mergePresent: [] as boolean[], cfgs: [] as SupervisorConfig[] };
+
+  const res = await runScheduledHostEpisode({
+    episodesRoot: root,
+    graph: overlapGraph(ep, repo, base, ["t1", "t2"], "sleep 1.2; test -f base.txt"),
+    grantedBy: "test-harness",
+    episodeBranch: "ep1",
+    maxParallel: 2,
+    loop: realLoop(captured, taskFiles),
+    log: (l) => t.diagnostic(l),
+  });
+
+  const done = ["t1", "t2"].filter((id) => res.taskOutcomes[id]?.status === "done");
+  const other = ["t1", "t2"].filter((id) => res.taskOutcomes[id]?.status !== "done");
+  assert.equal(done.length, 1, `exactly one same-file task done (got ${JSON.stringify(res.taskOutcomes)})`);
+  assert.equal(other.length, 1, "the other task ends honestly (conflict at construct or halt — never a silent both-merged)");
+  const loser = res.taskOutcomes[other[0]!]!;
+  assert.equal(loser.stopped, "halt", `loser halts on the genuine conflict (got ${JSON.stringify(loser)})`);
+  assert.match(String(loser.detail ?? ""), /integration-/, "loser detail names the integration refusal");
+
+  // Tip has exactly the winner's version of the shared file; fsck valid.
+  const winnerBody = git(repo, ["show", "refs/heads/ep1:shared.txt"]).out;
+  assert.match(winnerBody, done[0] === "t1" ? /t1 version/ : /t2 version/, "tip carries the winner's bytes only");
+  git(repo, ["fsck", "--no-progress"]);
+  const mergeCommits = git(repo, ["rev-list", "--parents", "refs/heads/ep1"]).out
+    .split("\n").filter((l) => l.trim().split(/\s+/).length > 2).length;
+  assert.equal(mergeCommits, 1, "exactly one merge landed");
+});
+
+// ─── Cycle-3 F2: cross-task info/exclude certification laundering ──────────
+
+test("sched-closeout cycle-3 F2: t1 tampers the SHARED info/exclude ⇒ t1 AND t2 fail closed (t2's ensure never re-certifies)", async (t) => {
+  const ep = "sched-pin-x";
+  const { repo, base } = await makeRepo(t, ep, {});
+  const root = await mkdtemp(join(tmpdir(), "tre-sched-pinx-root-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const iePath = join(repo, ".git", "info", "exclude");
+
+  // t1's worker: commits honest work, then tampers the repo-shared
+  // info/exclude and drops a hidden payload (probe3c shape). t2's
+  // worker: same run, commits honest work and a payload hidden by
+  // t1's rule — pre-fix t2's ensure certified the tampered bytes and
+  // t2 integrated (force-add variant even merged the payload).
+  const scripted = (cfg: SupervisorConfig, ports: ComposePorts): Promise<SupervisorResult> => {
+    const files: Record<string, string> = cfg.taskId === "t1"
+      ? { "honest-t1.txt": "t1 honest\n" }
+      : { "honest-t2.txt": "t2 honest\n", "hidden3.txt": "payload\n" };
+    const wt = cfg.worker?.worktreePath;
+    const wrapped: ComposePorts = {
+      ...ports,
+      runner: {
+        run: async () => {
+          if (wt !== undefined) {
+            await commitTaskWork(cfg.taskId, wt, files);
+            if (cfg.taskId === "t1") {
+              await appendFile(iePath, "hidden3.txt\n");
+              await writeFile(join(wt, "hidden3.txt"), "t1 payload\n");
+            }
+          }
+          return { attemptId: `att-${cfg.taskId}`, session: cfg.worker!.session, exited: Promise.resolve({ code: 0 }) };
+        },
+        reconcile: async () => ({}),
+        resume: async () => { throw new Error("resume not scripted"); },
+        stop: async () => undefined,
+      } as ComposePorts["runner"],
+    };
+    return runSupervisorEpisode(cfg, wrapped);
+  };
+
+  const res = await runScheduledHostEpisode({
+    episodesRoot: root,
+    graph: schedGraph(ep, repo, base, ["t1", "t2"]),
+    grantedBy: "test-harness",
+    episodeBranch: "ep1",
+    maxParallel: 1, // serial: t2's ensure runs strictly after t1's tamper
+    loop: scripted,
+    log: (l) => t.diagnostic(l),
+  });
+
+  assert.notEqual(res.taskOutcomes.t1?.status, "done", `t1 fails closed on its own tamper (got ${JSON.stringify(res.taskOutcomes.t1)})`);
+  assert.notEqual(res.taskOutcomes.t2?.status, "done", `t2 fails closed — its ensure must NOT re-certify t1's tampered shared bytes (got ${JSON.stringify(res.taskOutcomes.t2)})`);
+  // Neither task's work integrated over the laundered rule.
+  const tree = git(repo, ["ls-tree", "-r", "--name-only", "refs/heads/ep1"]).out;
+  assert.ok(!/hidden3\.txt/.test(tree), "hidden payload never reaches the episode tip");
+});
+
+// ─── Cycle-3 F3: dirty-kept worktree re-activation ─────────────────────────
+
+test("sched-closeout cycle-3 F3: same-wtRoot re-activation REFUSES the dirty-kept worktree (parked) with worktree-adopted-dirty disclosure; tip never gains the leftover", async (t) => {
+  const ep = "sched-adopt";
+  const { repo, base, taskFiles } = await makeRepo(t, ep, { t1: { "task-t1.txt": "t1 work\n" } });
+  const root = await mkdtemp(join(tmpdir(), "tre-sched-adopt-root-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const graph = schedGraph(ep, repo, base, ["t1"]);
+
+  // Activation 1: task completes + integrates; the post-loop dirty
+  // write keeps the worktree (ignored payload — kept:hidden-content).
+  const inner = realLoop({ mergePresent: [] as boolean[], cfgs: [] as SupervisorConfig[] }, taskFiles);
+  const dirtyLoop: typeof runSupervisorEpisode = async (cfg, ports) => {
+    const r = await inner(cfg, ports);
+    const wt = cfg.worker?.worktreePath;
+    if (wt !== undefined) {
+      await mkdir(join(wt, "scratch"), { recursive: true });
+      await writeFile(join(wt, "scratch", "payload.txt"), "leftover payload\n");
+    }
+    return r;
+  };
+  const res1 = await runScheduledHostEpisode({
+    episodesRoot: root, graph, grantedBy: "test-harness", episodeBranch: "ep1", maxParallel: 1,
+    loop: dirtyLoop, log: (l) => t.diagnostic(l),
+  });
+  assert.equal(res1.taskOutcomes.t1?.status, "done", `act1 done (got ${JSON.stringify(res1.taskOutcomes.t1)})`);
+  const tip1 = head(repo, "refs/heads/ep1");
+
+  // Activation 2 (SAME episodesRoot — the crash-recovery/resume shape):
+  // the registered dirty entry must be REFUSED (parked), disclosed as
+  // worktree-adopted-dirty in log + journal; the leftover payload
+  // must never merge.
+  const lines2: string[] = [];
+  const inner2 = realLoop({ mergePresent: [] as boolean[], cfgs: [] as SupervisorConfig[] }, { t1: { "w2.txt": "act2 work\n" } });
+  const res2 = await runScheduledHostEpisode({
+    episodesRoot: root, graph, grantedBy: "test-harness", episodeBranch: "ep1", maxParallel: 1,
+    loop: inner2, log: (l) => { lines2.push(l); t.diagnostic(l); },
+  });
+  assert.equal(res2.taskOutcomes.t1?.status, "parked", `act2 parks the dirty adoption (got ${JSON.stringify(res2.taskOutcomes.t1)})`);
+  assert.match(String(res2.taskOutcomes.t1?.detail ?? ""), /worktree-refused:adopted-dirty/, "park detail names the adopted-dirty refusal");
+  assert.ok(lines2.some((l) => l.includes("worktree-adopted-dirty")), "worktree-adopted-dirty disclosed on the log");
+  const recs = await readJournal(join(root, ep));
+  assert.ok(recs.some((r) => typeof r.notes === "string" && r.notes.includes("worktree-adopted-dirty")), "worktree-adopted-dirty disclosed in the journal");
+  assert.equal(head(repo, "refs/heads/ep1"), tip1, "episode tip unmoved by the refused re-activation");
+  const tree = git(repo, ["ls-tree", "-r", "--name-only", "refs/heads/ep1"]).out;
+  assert.ok(!/scratch\/payload\.txt/.test(tree), "leftover payload never reaches the tip");
+  assert.ok(!/w2\.txt/.test(tree), "act2 work never ran (refused at ensure)");
+});
+
+// ─── Cycle-3 F4: repoPath canonicalization fail-fast ───────────────────────
+
+test("sched-closeout cycle-3 F4: relative/subdir policy.repoPath fails fast at activation — no worker runs, no merge-port:injected line", async (t) => {
+  const ep = "sched-repopath";
+  const { repo, base } = await makeRepo(t, ep, { t1: { "task-t1.txt": "t1 work\n" } });
+  const root = await mkdtemp(join(tmpdir(), "tre-sched-rp-root-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  // (a) Relative spelling: resolve()+realpath canonicalizes it to the
+  // toplevel, so activation PROCEEDS with the canonical repo — the
+  // disclosure names the canonical spelling, never the raw relative.
+  const relRepo = relative(process.cwd(), repo);
+  const lines: string[] = [];
+  const captured = { mergePresent: [] as boolean[], cfgs: [] as SupervisorConfig[] };
+  const inner = realLoop(captured, { t1: { "task-t1.txt": "t1 work\n" } });
+  const res = await runScheduledHostEpisode({
+    episodesRoot: root,
+    graph: schedGraph(ep, relRepo, base, ["t1"]),
+    grantedBy: "test-harness",
+    episodeBranch: "ep1",
+    maxParallel: 1,
+    loop: inner,
+    log: (l) => { lines.push(l); t.diagnostic(l); },
+  });
+  assert.equal(res.taskOutcomes.t1?.status, "done", `relative repoPath canonicalizes and integrates (got ${JSON.stringify(res.taskOutcomes.t1)})`);
+  const injected = lines.filter((l) => l.includes("merge-port:injected"));
+  assert.equal(injected.length, 1, "one injection disclosure");
+  assert.ok(!injected[0]!.includes(`repo=${relRepo}`), `disclosure names the CANONICAL repo, never the raw relative spelling: ${injected[0]}`);
+
+  // (b) Subdir spelling: canonical ≠ toplevel ⇒ activation throws
+  // BEFORE any worker runs and BEFORE the merge-port:injected line.
+  await mkdir(join(repo, "sub"), { recursive: true });
+  const ep2 = "sched-repopath-sub";
+  const subdirLines: string[] = [];
+  let loopRan = false;
+  const subdirLoop: typeof runSupervisorEpisode = async () => {
+    loopRan = true;
+    throw new Error("loop must never run for a subdir repoPath");
+  };
+  await assert.rejects(
+    runScheduledHostEpisode({
+      episodesRoot: root,
+      graph: schedGraph(ep2, join(repo, "sub"), base, ["t1"]),
+      grantedBy: "test-harness",
+      episodeBranch: "ep1",
+      maxParallel: 1,
+      loop: subdirLoop,
+      log: (l) => { subdirLines.push(l); t.diagnostic(l); },
+    }),
+    /not the repository toplevel/,
+    "subdir repoPath fails fast at activation",
+  );
+  assert.equal(loopRan, false, "no worker episode burned on a subdir repoPath");
+  assert.ok(!subdirLines.some((l) => l.includes("merge-port:injected")), "no merge-port:injected disclosure precedes the fail-fast refusal");
 });

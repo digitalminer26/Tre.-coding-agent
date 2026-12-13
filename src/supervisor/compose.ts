@@ -145,7 +145,7 @@ export interface ComposePorts {
    *  executor call, and the port result is treated as port-returned
    *  DATA, sanitized to the closed ExecResultLike shape). Absent = the
    *  executor refusal remains the behavior. */
-  merge?: { integrate(req: { episodeId: string; taskId: string; grantedBy: string; now: number }): Promise<unknown> };
+  merge?: { integrate(req: { episodeId: string; taskId: string; grantedBy: string; now: number; retryOf?: string }): Promise<unknown> };
   journal: JournalPort;
   steer?: SteerPort;
   now: () => number;
@@ -156,6 +156,11 @@ export interface ExecResultLike {
   actionId?: string;
   action?: string;
   status?: string;
+  /** Raw producer status when it differs from the mapped `status`
+   *  (P12's `conflict`/`gate-failed` survive the loop's mapping). */
+  p12Status?: string;
+  /** Episode-head parent the merge candidate was built on (sha). */
+  episodeHead?: string;
   stage?: string;
   reason?: string;
   denials?: { code: string; detail: string }[];
@@ -359,16 +364,161 @@ export async function runSupervisorEpisode(cfg: SupervisorConfig, ports: Compose
     await journalAppend({ ...envelope(), kind: 'decision-outcome', actionId: id, acked, progress: 'none', notes: notes.slice(0, 4096) });
   };
 
+  // Sched-closeout cycle 3 F1 (docs/16 §3, docs/20 §7): replay IS the §5
+  // rebuild-and-retest — a PROVABLY effect-free P12 refusal (its own
+  // journaled `no-effect:` outcome: CAS lost to a concurrent integrate,
+  // gate threw on a candidate the race just invalidated, conflict at
+  // construct against the head we resolved) loses nothing but the
+  // candidate: the episode ref simply moved. The caller rebuilds under
+  // a FRESH identity (retryOf → the host bumps its executionSeq; the
+  // spent identity is NEVER re-issued) and retests, bounded to
+  // `MAX_MERGE_RETRIES` retries past the initial dispatch. The proof
+  // is journaled, not port-returned: the result must carry the spent
+  // actionId AND the journal's tight window (intended-outcome first,
+  // decision-intent never silently) must show `no-effect:` for THAT
+  // identity AND the outcome's evidenceRefs must pin the SAME parents
+  // the retry re-resolves against (a conflict/gate candidate built on
+  // parents the race has since moved is a NEW candidate, not a replay
+  // of a provable no-op). act-unknown / not-replayable / dedup-terminal
+  // outcomes journal NO `no-effect:` (merge.ts) and halt honestly.
+  const MAX_MERGE_RETRIES = 3;
+  const REBUILD_REASONS = new Set(['head-moved', 'advance-failed', 'gate-failed', 'gate-denied', 'gate-timeout', 'gate-sha-mismatch', 'gate-runid-invalid']);
+  const journaledNoEffectParents = async (actionId: string | undefined): Promise<string[] | undefined> => {
+    if (actionId === undefined) return undefined;
+    try {
+      if (typeof ports.journal.read !== 'function') return undefined;
+      const read = await ports.journal.read();
+      const recs = (read as { records?: unknown })?.records;
+      if (!Array.isArray(recs)) return undefined;
+      const MAX_SCAN = 4096;
+      for (let i = recs.length - 1, seen = 0; i >= 0 && seen < MAX_SCAN; i -= 1, seen += 1) {
+        const r = recs[i] as Record<string, unknown> | undefined;
+        if (r?.actionId !== actionId) continue;
+        if (r.kind === 'decision-outcome') {
+          // The loop's OWN closeIntent outcome for THIS dispatch is
+          // journaled under the SUP-… id, never the P12 seed, so a
+          // notes-bearing outcome under the seed is P12's — except a
+          // prior retry's loop-side close written under a retried
+          // identity carries the P12 seed in `spent …` text only, not
+          // as its actionId. Any non-`no-effect:` outcome here is
+          // P12's territory (act-unknown / recovered): not provable.
+          if (typeof r.notes === 'string' && r.notes.startsWith('supervisor:')) continue;
+          if (!(typeof r.notes === 'string' && /(^| )no-effect:/.test(r.notes))) return undefined;
+          const refs = Array.isArray(r.evidenceRefs) ? (r.evidenceRefs as unknown[]).filter((x): x is string => typeof x === 'string') : [];
+          const parents = refs.find((x) => x.startsWith('parents:'));
+          if (parents !== undefined) return parents.slice('parents:'.length).split(',').map((s) => s.trim()).filter((s) => /^[0-9a-f]{40,64}$/.test(s));
+          return [];
+        }
+        if (r.kind === 'decision-intent') return undefined;
+      }
+      return undefined;
+    } catch { return undefined; }
+  };
+  const mergeRetryParents = (res: ExecResultLike): string[] | undefined => {
+    const refs = Array.isArray(res.evidenceRefs) ? res.evidenceRefs : [];
+    const parents = refs.find((x) => typeof x === 'string' && x.startsWith('parents:'));
+    if (parents !== undefined) return parents.slice('parents:'.length).split(',').map((s) => s.trim()).filter((s) => /^[0-9a-f]{40,64}$/.test(s));
+    return undefined;
+  };
+  const mergeRetryable = async (res: ExecResultLike): Promise<boolean> => {
+    if (res.status !== 'refused' && res.status !== 'failed' && res.status !== 'conflict' && res.status !== 'gate-failed') return false;
+    const reason = str(res.reason, 240);
+    if (reason === undefined) return false;
+    if (!REBUILD_REASONS.has(reason) && !reason.startsWith('gate-threw:') && !(res.status === 'conflict' && reason.startsWith('conflict:paths:'))) return false;
+    const seed = str(res.actionId, 256);
+    if (seed === undefined) return false;
+    const journaled = await journaledNoEffectParents(seed);
+    if (journaled !== undefined) {
+      // Parents must be pinned by BOTH the port result and the journaled
+      // outcome (or by neither, for the head-moved/advance-failed shape
+      // whose journaled refs carry only head+candidate — the CAS loser
+      // IS the provable no-effect; the retry resolves fresh parents).
+      const fromRes = mergeRetryParents(res);
+      if (fromRes !== undefined && journaled.length > 0) {
+        if (fromRes.length !== journaled.length || fromRes.some((p, i) => p !== journaled[i])) return false;
+      }
+      return true;
+    }
+    // No journaled `no-effect:` — the POST-intent CAS-loss proof is
+    // absent. A PRE-intent P12 outcome is still provably effect-free
+    // BY CONSTRUCTION (merge.ts journals nothing before the intent:
+    // construct conflicts never touched a ref or a journal row —
+    // "everything before the CAS is observation"), so a result
+    // carrying the P12 construct shape (raw status + stage) rebuilds
+    // under a fresh identity exactly like the CAS loser.
+    //
+    // GATE outcomes (cycle-3 F1 correction, audit-round2 A1b): a
+    // `gate-denied` candidate may carry a LIVE gate attack (layout
+    // drift, tracked mutation, conversion flip) whose effect is
+    // idempotent across retries — re-running the gate would re-test
+    // a candidate the attack just vacated and integrate it (proven:
+    // A1b flipped to accepted-finish under a blanket gate retry).
+    // BUT a gate verdict against parents the race has since MOVED is
+    // contention collateral, not a verdict on the retry's candidate:
+    // the denial was measured on a stale tree (e.g. a slow gate under
+    // parallel load whose worktree materialization raced the winner's
+    // CAS) and says nothing about the fresh candidate. The
+    // discriminator is the episode-head parent: if the result's
+    // `episodeHead` DIFFERS from the head the retry would resolve
+    // against now... the loop cannot resolve heads itself — the
+    // journal is the authority it reads. What the loop CAN prove from
+    // the journal: a concurrent acked merge outcome for this episode
+    // landed BETWEEN this dispatch's P12 intent window and now (the
+    // winner's acked `#o` record sits after this actionId's first
+    // record), i.e. the parents moved under this candidate. That
+    // shape rebuilds; a gate denial with NO intervening acked merge
+    // (A1b: single task, no concurrent winner) halts honestly.
+    // `gate-threw`/`gate-timeout` need no such proof — the adapter
+    // produced no verdict at all (docs/16 §2 step 5: "gate threw:
+    // nothing happened → replayable with a new candidate identity").
+    // `gate-sha-mismatch`/`gate-runid-invalid` are verdict-integrity
+    // failures — halt. Anything that reached (or may have reached)
+    // the CAS without the journaled proof — advance/verify/outcome
+    // shapes, act-unknown, not-replayable, dedup terminals — is NOT
+    // retryable here and halts honestly.
+    const p12 = str(res.p12Status, 32);
+    const stage = str(res.stage, 32);
+    if (p12 === 'conflict' && stage === 'construct') return true;
+    if (p12 === 'gate-failed' && stage === 'gate' && (reason === 'gate-timeout' || reason.startsWith('gate-threw:'))) return true;
+    if (p12 === 'gate-failed' && stage === 'gate' && reason === 'gate-denied') {
+      try {
+        if (typeof ports.journal.read !== 'function') return false;
+        const read = await ports.journal.read();
+        const recs = (read as { records?: unknown })?.records;
+        if (!Array.isArray(recs)) return false;
+        // A gate denial is PRE-intent (no journal footprint under the
+        // seed), so "after the seed" cannot order the window. The
+        // discriminator is existence: a concurrent acked merge outcome
+        // (winner's `#o`, same episode, NOT this seed) anywhere in the
+        // journal at retry-decision time proves the parents moved under
+        // this candidate. A1b (single task) has no such record → false.
+        // A stale acked record from a PRIOR activation of this task
+        // cannot satisfy this either: its actionId differs but its
+        // episodeId matches — the seed exclusion plus the same-
+        // activation retry bound (≤3, all within this loop's dispatch
+        // sequence) keep the window to this activation's dispatches.
+        let winnerAcked = false;
+        for (const raw of recs) {
+          const r = raw as Record<string, unknown> | undefined;
+          if (r?.actionId === seed) continue;
+          if (r?.kind === 'decision-outcome' && r.acked === true && typeof r.actionId === 'string' && (r.actionId as string).includes('-merge-') && r.episodeId === cfg.episodeId) { winnerAcked = true; break; }
+        }
+        return winnerAcked;
+      } catch { return false; }
+    }
+    return false;
+  };
+
   // P9 audit cycle-1 F5: the merge ACT, extracted from the intercept so
   // the planner route AND the operator's integration trigger share ONE
   // body. The port result stays port-returned DATA: only re-sanitized
   // values reach the journal. A throwing port closes the pending intent
   // and stops the loop (returned as { stopped }); the caller pairs the
   // outcome via closeIntent when this returns a result.
-  const doMergeAct = async (): Promise<{ res: ExecResultLike } | { stopped: SupervisorResult }> => {
+  const doMergeAct = async (retryOf?: string): Promise<{ res: ExecResultLike } | { stopped: SupervisorResult }> => {
     let mergeRes: unknown;
     try {
-      mergeRes = await ports.merge!.integrate({ episodeId: cfg.episodeId, taskId: cfg.taskId, grantedBy: cfg.grantedBy, now: safeNow() });
+      mergeRes = await ports.merge!.integrate({ episodeId: cfg.episodeId, taskId: cfg.taskId, grantedBy: cfg.grantedBy, now: safeNow(), ...(retryOf !== undefined ? { retryOf } : {}) });
     } catch (e) {
       // A throwing host merge port is a host-contract failure, not
       // a merge outcome: the intent closes, the loop stops. (The
@@ -389,6 +539,16 @@ export async function runSupervisorEpisode(cfg: SupervisorConfig, ports: Compose
         ...(str(isObj(mergeRes) ? mergeRes['actionId'] : undefined) !== undefined ? { actionId: str(isObj(mergeRes) ? mergeRes['actionId'] : undefined) } : {}),
         action: 'merge', status: mapped, stage: str(isObj(mergeRes) ? mergeRes['stage'] : undefined, 32),
         ...(mReason !== undefined ? { reason: mReason } : {}),
+        // Raw P12 status preserved (sanitized) so the rebuild-retest
+        // classifier distinguishes a P12 outcome from an executor-shaped
+        // refusal; `status` stays the mapped value.
+        ...(mStatusRaw !== undefined && mStatusRaw !== mapped ? { p12Status: mStatusRaw } : {}),
+        // The episode-head parent the candidate was built on (sanitized
+        // sha only) — the retry classifier's contention-collateral test:
+        // a gate verdict against parents the race has since moved is a
+        // stale-candidate loss; against unchanged parents it is the
+        // gate's own verdict (attack or honest denial) and halts.
+        ...(/^[0-9a-f]{40,64}$/.test(str(isObj(mergeRes) ? mergeRes['episodeHead'] : undefined, 64) ?? "") ? { episodeHead: str(isObj(mergeRes) ? mergeRes['episodeHead'] : undefined, 64) } : {}),
         evidenceRefs: isObj(mergeRes) && Array.isArray(mergeRes['evidenceRefs']) ? (mergeRes['evidenceRefs'] as unknown[]).filter((r): r is string => typeof r === 'string').slice(0, 32) : [],
       },
     };
@@ -772,12 +932,39 @@ export async function runSupervisorEpisode(cfg: SupervisorConfig, ports: Compose
               observation: { signals: [{ kind: signal.kind }], context: {} },
               authority: { grantedBy: cfg.grantedBy, sideEffect: 'external' },
             });
-            const m = await doMergeAct();
+            let m = await doMergeAct();
             if ('stopped' in m) return m.stopped;
+            // Cycle-3 F1: a provable no-effect refusal is a lost
+            // candidate, not a lost task — rebuild+retest under a fresh
+            // identity (bounded; the spent identity is never re-issued).
+            // Each retry journals its OWN sup-… intent/outcome pair
+            // under a fresh mergeIntentId; the preceding pair is closed
+            // BEFORE the retry dispatches (I2 pairing, one open at a
+            // time). act-unknown / not-replayable / dedup-terminal
+            // journal no `no-effect:` and halt honestly below.
+            let retries = 0;
+            while (m.res.status !== 'executed' && retries < MAX_MERGE_RETRIES && await mergeRetryable(m.res)) {
+              await closeIntent(false, `supervisor: integration merge ${str(m.res.status, 32) ?? 'unknown'}${m.res.reason !== undefined ? ` (${m.res.reason})` : ''} — no-effect: rebuild-retest ${retries + 1}/${MAX_MERGE_RETRIES} under fresh identity (spent ${str(m.res.actionId, 128) ?? 'identity'} never re-issued)`);
+              const spent = str(m.res.actionId, 256);
+              retries += 1;
+              log(`merge-rebuild-retest: attempt=${retries}/${MAX_MERGE_RETRIES} spent=${spent ?? 'unknown'} reason=${m.res.reason ?? 'unknown'}`);
+              pendingIntentId = `sup-${idScope}${cfg.episodeId}-${cfg.taskId}-i${seq}m${retries}`;
+              await journalAppend({
+                ...envelope(), kind: 'decision-intent',
+                actionId: pendingIntentId, rung: 4, action: 'merge',
+                strategyId: 'integration:on-finish:v1',
+                rationale: `rebuild-retest ${retries}/${MAX_MERGE_RETRIES} after provable no-effect (${m.res.reason ?? 'unknown'}) — fresh executionSeq identity, spent identity never re-issued`,
+                observation: { signals: [{ kind: signal.kind }], context: {} },
+                authority: { grantedBy: cfg.grantedBy, sideEffect: 'external' },
+              });
+              const next = await doMergeAct(spent);
+              if ('stopped' in next) return next.stopped;
+              m = next;
+            }
             const merged = m.res.status === 'executed';
-            await closeIntent(merged, `supervisor: integration merge ${str(m.res.status, 32) ?? 'unknown'}${m.res.reason !== undefined ? ` (${m.res.reason})` : ''}`);
+            await closeIntent(merged, `supervisor: integration merge ${str(m.res.status, 32) ?? 'unknown'}${m.res.reason !== undefined ? ` (${m.res.reason})` : ''}${retries > 0 ? ` (after ${retries} rebuild-retest${retries === 1 ? '' : 's'})` : ''}`);
             if (!merged) return await finish('halt', `integration-${m.res.status ?? 'unknown'}`);
-            return await finish('accepted-finish', 'integrated');
+            return await finish('accepted-finish', retries > 0 ? `integrated-after-rebuild-retest:${retries}` : 'integrated');
           }
           return await finish('accepted-finish');
         }
@@ -874,8 +1061,31 @@ export async function runSupervisorEpisode(cfg: SupervisorConfig, ports: Compose
           // values re-sanitized in doMergeAct reach the journal pairing
           // below (audit cycle-1 F5: the SAME body the integration
           // trigger dispatches).
-          const m = await doMergeAct();
+          // Cycle-3 F1 (planner route): same bounded rebuild-retest as
+          // the on-finish trigger — a provable no-effect outcome
+          // rebuilds under a fresh identity; anything else flows
+          // through the ordinary pairing/signal path below exactly once.
+          let m = await doMergeAct();
           if ('stopped' in m) return m.stopped;
+          let mergeRetries = 0;
+          while (m.res.status !== 'executed' && mergeRetries < MAX_MERGE_RETRIES && await mergeRetryable(m.res)) {
+            await closeIntent(false, `supervisor: merge ${str(m.res.status, 32) ?? 'unknown'}${m.res.reason !== undefined ? ` (${m.res.reason})` : ''} — no-effect: rebuild-retest ${mergeRetries + 1}/${MAX_MERGE_RETRIES} under fresh identity (spent ${str(m.res.actionId, 128) ?? 'identity'} never re-issued)`);
+            const spent = str(m.res.actionId, 256);
+            mergeRetries += 1;
+            log(`merge-rebuild-retest: attempt=${mergeRetries}/${MAX_MERGE_RETRIES} spent=${spent ?? 'unknown'} reason=${m.res.reason ?? 'unknown'} (planner route)`);
+            pendingIntentId = `sup-${idScope}${cfg.episodeId}-${cfg.taskId}-merge-retry-${mergeRetries}`;
+            await journalAppend({
+              ...envelope(), kind: 'decision-intent',
+              actionId: pendingIntentId, rung: 4, action: 'merge',
+              strategyId,
+              rationale: `rebuild-retest ${mergeRetries}/${MAX_MERGE_RETRIES} after provable no-effect (${m.res.reason ?? 'unknown'}) — fresh executionSeq identity, spent identity never re-issued`,
+              observation: { signals: [{ kind: signal.kind }], context: {} },
+              authority: { grantedBy: cfg.grantedBy, sideEffect: 'external' },
+            });
+            const next = await doMergeAct(spent);
+            if ('stopped' in next) return next.stopped;
+            m = next;
+          }
           res = m.res;
         } else {
         res = await ports.executor.executeRecoveryAction(plan, { episodeId: cfg.episodeId, taskId: cfg.taskId, now: safeNow(), authority: { grantedBy: cfg.grantedBy }, ...(lastAttemptId !== undefined ? { attemptId: lastAttemptId } : {}), ...(lastSession !== undefined ? { session: lastSession } : {}) }, { ...ports.executorPorts, journal: ports.journal, ...(execRunner !== undefined ? { runner: execRunner } : {}), ...(execGate !== undefined ? { gate: execGate } : {}) });
