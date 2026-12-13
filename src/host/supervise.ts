@@ -4465,6 +4465,635 @@ export function workerPromptDeliveryEnv(
   return { TRE_WORKER_PROMPT_PATH: promptPath, TRE_WORKER_PROMPT_DIGEST: digest };
 }
 
+/**
+ * buildHostMergePort — the ONE P12 merge-port construction shared by the
+ * single-task host (runHostEpisode) and the scheduled host
+ * (runScheduledHostEpisode, loopPorts). Extracted verbatim from the
+ * single-task wiring (2026-12-13 scheduled close-out): the gate adapter
+ * and the executionSeq allocator below are byte-identical to the
+ * pre-extraction closure — P12 dedup / seq-high-water / act-unknown
+ * semantics, the exact `a-<taskId>-merge-<16 hex>` actionId grammar,
+ * consumed-vs-held seq accounting, remedy disclosure, and log-then-act
+ * are preserved EXACTLY; only the captured bindings are parameters.
+ *
+ *   journal          the episode DecisionJournal both paths append to
+ *                    (P12 records mirror P4 §14.3 and validate there)
+ *   graph            supplies policy.gate (cmd/timeout) for the
+ *                    candidate gate
+ *   epPath           episode dir: evidence + merge-gate worktrees land
+ *                    under it
+ *   log              host disclosure sink
+ *   repoForMerge     the repo holding BOTH refs (caller's resolution)
+ *   episodeBranch    operator-declared integration branch
+ *   integrationSeqBump  operator-raised allocation baseline (remedy)
+ *
+ * Returns undefined when episodeBranch is absent — the executor's
+ * `merge-unwired` refusal stays the behavior (docs/15 §3).
+ */
+function buildHostMergePort(args: {
+  journal: DecisionJournal;
+  graph: EpisodeGraph;
+  epPath: string;
+  log: (line: string) => void;
+  repoForMerge: string;
+  episodeBranch?: string;
+  integrationSeqBump?: number;
+}): ComposePorts["merge"] | undefined {
+  const { journal, graph, epPath, log, repoForMerge, episodeBranch, integrationSeqBump } = args;
+  const integrationJournal: IntegrationJournalPort = {
+    append: async (record) => { await journal.append(record as SupervisorRecord); },
+    read: async () => journal.read(),
+  };
+  const integrationGate: IntegrationGatePort = {
+    run: async (greq) => {
+      const runId = `host-gate:${greq.actionId}`.slice(0, 256);
+      const shaOk = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(greq.candidateSha);
+      const gateCmd = graph.policy?.gate?.cmd;
+      if (!shaOk) return { pass: false, runId, sha: "", detail: "candidate-sha-invalid" };
+      if (typeof gateCmd !== "string" || gateCmd.trim() === "") return { pass: false, runId, sha: greq.candidateSha, detail: "no-gate-cmd" };
+      const rawT = graph.policy?.gate?.timeoutS;
+      const timeoutS = typeof rawT === "number" && Number.isSafeInteger(rawT) && rawT >= 1 && rawT <= 3600 ? rawT : 120;
+      // P9 audit cycle-1 F3: the directory is UNIQUE per invocation (was
+      // actionId-derived: a failed/partial `worktree add` left a
+      // deterministic path behind and the RETRY collided with its own
+      // residue instead of starting clean). mkdir with the exclusive
+      // default (no recursive) proves we own the directory BEFORE git
+      // ever sees it, and the retry loop re-rolls on the (astronomical)
+      // name collision.
+      // F3 (audit round 2 follow-up): every PRE-GATE refusal is decided
+      // BEFORE a gate directory is allocated, so a refusal can never leak
+      // an empty merge-gate/g-* directory. The attributes check is pure
+      // (no writes), and the filter-neutralize check likewise.
+      const preGateFilterArgs = await filterNeutralizeArgs(repoForMerge);
+      if (preGateFilterArgs === null) {
+        return { pass: false, runId, sha: greq.candidateSha, detail: "filter-neutralize-unobservable-pre-gate" };
+      }
+      if (!(await attributesObservable(repoForMerge))) {
+        return { pass: false, runId, sha: greq.candidateSha, detail: "attributes-source-not-empty-pre-gate" };
+      }
+      const parent = join(epPath, "merge-gate");
+      await mkdir(parent, { recursive: true });
+      let dir = "";
+      for (let attempt = 0; attempt < 8 && dir === ""; attempt++) {
+        const cand = join(parent, `g-${greq.actionId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64)}-${process.pid}-${Math.random().toString(36).slice(2, 10)}`);
+        try { await mkdir(cand); dir = cand; } catch (e) {
+          if ((e as NodeJS.ErrnoException)?.code !== "EEXIST") {
+            return { pass: false, runId, sha: greq.candidateSha, detail: `gate-dir:${(e as NodeJS.ErrnoException)?.code ?? "mkdir-error"}`.slice(0, 512) };
+          }
+        }
+      }
+      if (dir === "") return { pass: false, runId, sha: greq.candidateSha, detail: "gate-dir:collision-exhausted" };
+      // OWNERSHIP-COVERED CLEANUP (F3): the add attempt itself is inside
+      // the try — git can register a worktree and fail DURING checkout,
+      // and a timeout/kill after successful add leaves the same residue.
+      // The first `git worktree add` into a mkdir-owned empty dir fails
+      // if a registration for that path exists (fresh unique names make
+      // that impossible in the normal case), so cleanup is ours on EVERY
+      // path: removal is best-effort (a half-added path may answer neither
+      // `remove` nor need it) and prune closes the registration window.
+      let added = false;
+      // p12c5 cycle-1 audit F2: a clean filter that maps altered bytes
+      // back to the committed blob makes a REWRITTEN worktree read clean
+      // (and a pre-existing smudge driver would convert the checkout
+      // itself). The candidate is defined by RAW blob content (merge-tree/
+      // commit-tree never applied filters), so the gate worktree is
+      // materialized with every conversion neutralized — the on-disk
+      // bytes are the candidate's bytes. An unobservable driver set
+      // fails closed BEFORE the worktree is even added (checked above,
+      // before the gate directory is allocated — F3).
+      // MG-C5-F1: the attributes-source refusal is also decided above.
+      try {
+        // The candidate objects exist in the repo (P12 commit-tree'd them
+        // moments ago) even though no ref names them — a detached worktree
+        // materializes them without touching the task's tree.
+        // MG-C4-A3 (A3 BUG-tracked-eol): a CANDIDATE COMMIT containing a
+        // .gitattributes with a conversion rule (e.g. `text eol=crlf`)
+        // bends the materialization itself — the commit-tree'd blob is
+        // raw, checkout would apply the rule and write CRLF bytes, so
+        // the bytes under the gate ≠ the candidate's bytes BEFORE the
+        // gate even runs (probe git 2.54). GIT_ATTR_SOURCE pins the
+        // attribute interpreter to the empty tree (see EMPTY_TREE_OID).
+        const add = await runObservedGit(repoForMerge, [...preGateFilterArgs, "worktree", "add", "--detach", dir, greq.candidateSha], Math.min(timeoutS, 120), { envExtra: { GIT_ATTR_SOURCE: EMPTY_TREE_OID } });
+        added = add.code === 0;
+        if (!added) {
+          return { pass: false, runId, sha: greq.candidateSha, detail: `worktree-add:${(add.stderr.trim() !== "" ? add.stderr : add.stdout).slice(-384)}`.slice(0, 512) };
+        }
+        const head = await runObservedGit(dir, ["rev-parse", "HEAD"], 30);
+        const tested = head.code === 0 ? head.stdout.trim().toLowerCase() : "";
+        if (tested !== greq.candidateSha) return { pass: false, runId, sha: tested, detail: "identity-mismatch-materialized" };
+        // MG-C3-1 (cycle-3 audit): snapshot the gitdir IDENTITY and the
+        // object-store layout (alternates/commondir/gitdir files) BEFORE
+        // the command runs — any change during the gate disqualifies the
+        // verdict post-run.
+        const gitDirBefore = await runObservedGit(dir, ["rev-parse", "--absolute-git-dir"], 10, { maxBytes: 4096 });
+        const commonDirBefore = await runObservedGit(dir, ["rev-parse", "--git-common-dir"], 10, { maxBytes: 4096 });
+        let layoutBefore = "";
+        if (gitDirBefore.code === 0 && gitDirBefore.stdout.trim() !== "" && commonDirBefore.code === 0 && commonDirBefore.stdout.trim() !== "") {
+          const gdRaw = gitDirBefore.stdout.trim();
+          const cdRaw = commonDirBefore.stdout.trim();
+          const gdAbs = resolve(dir, gdRaw);
+          const cdAbs = resolve(dir, cdRaw);
+          let gdReal = "";
+          let cdReal = "";
+          try { gdReal = await realpath(gdAbs); } catch { /* fail closed below */ }
+          try { cdReal = await realpath(cdAbs); } catch { /* fail closed below */ }
+          if (gdReal !== "" && cdReal !== "") layoutBefore = `${gdReal}\n${cdReal}\n${await gitLayoutDigest(gdReal, cdReal, dir)}`;
+        }
+        if (layoutBefore === "") return { pass: false, runId, sha: greq.candidateSha, detail: "git-layout-unobservable-pre-gate" };
+        const r = await runShell(gateCmd, dir, timeoutS, { env: GIT_ENV });
+        // P9 audit cycle-1 F2: a PASSING command only measures the
+        // candidate if what was tested IS the candidate. `rev-parse HEAD`
+        // is a commit POINTER, not the bytes under it: a gate that mutates
+        // tracked content, restages, or checks out a different commit
+        // before exiting zero would have its verdict stamped on a sha it
+        // never tested. Re-observe AFTER the command: HEAD must still be
+        // the candidate, and the tracked state must still be the
+        // candidate's checkout. UNTRACKED additions are tolerated — the
+        // integration candidate is built from COMMITTED content, so files
+        // a build step created (dist/) do not change what merges — but a
+        // modified/staged/deleted TRACKED path (or any other state we
+        // cannot read) fails closed: the tested bytes are no longer the
+        // candidate's bytes.
+        let mutated = "";
+        if (r.cause === "exit" && r.code === 0) {
+          const headAfter = await runObservedGit(dir, ["rev-parse", "HEAD"], 30);
+          const shaAfter = headAfter.code === 0 ? headAfter.stdout.trim().toLowerCase() : "";
+          if (shaAfter !== greq.candidateSha) {
+            mutated = `head-moved-post-gate:${shaAfter.slice(0, 12) || "unreadable"}`;
+          } else {
+            // p12c5 cycle-1 audit F2: a gate can DEFINE a clean filter
+            // during its own run (the linked worktree shares the common
+            // .git/config), map rewritten bytes back to the committed
+            // blob, assign it via .git/info/attributes, and exit 0 with
+            // UNSAFE bytes on disk while `status` reads clean — the exact
+            // W11-A4 class observeIdentity already neutralizes for its
+            // diff. So the re-observation enumerates the driver set
+            // FRESH (the config may have changed during the gate — a
+            // pre-gate enumeration would be stale) and runs `status`
+            // with every conversion pinned to identity: a rewrite can
+            // only hide behind a filter, and a neutralized status can
+            // only report clean when the ON-DISK bytes really are the
+            // candidate's blobs. Unobservable driver set → fail closed.
+            const postFilterArgs = await filterNeutralizeArgs(dir);
+            if (postFilterArgs === null) {
+              mutated = "filter-neutralize-unobservable-post-gate";
+            } else {
+            // MG-C3-2 (cycle-3 audit): overriding the drivers is NOT
+            // enough — cleanliness is also CACHED in the index stat
+            // entries. Probe on real git 2.54: a gate defines clean
+            // filter mapping altered bytes to the committed blob,
+            // rewrites a tracked file, runs a plain `git status` INSIDE
+            // the gate (refreshing the stat cache under the poison), and
+            // exits 0 — our NEUTRALIZED `update-index --really-refresh`
+            // + `status` then still reported the tree CLEAN (empty
+            // tracked output) while raw bytes differed. The refresh
+            // busted the cache but git re-stamped the entries from
+            // on-disk size+mtime without re-converting in the
+            // status's window. Fix: a FRESH INDEX BUILT DURING THE
+            // OBSERVATION CANNOT CARRY POISON — `read-tree HEAD` into a
+            // throwaway GIT_INDEX_FILE materializes pristine stat data,
+            // so the following status re-reads and re-converts every
+            // tracked file with the pinned identity drivers; altered
+            // raw bytes can only report as modified. Verified on the
+            // exact reproduction: fresh-index status reports the mutated
+            // file (" M base.txt") where the old chain said clean.
+            // Unobservable build → fail closed.
+            const idxDir = await mkdtemp(join(tmpdir(), "tre-gate-idx-"));
+            const idxPath = join(idxDir, "idx");
+            try {
+              const tree = await runObservedGit(dir, [...postFilterArgs, "read-tree", "HEAD"], 30, { maxBytes: 4 * 1024 * 1024, envExtra: { GIT_INDEX_FILE: idxPath, GIT_ATTR_SOURCE: EMPTY_TREE_OID } });
+              if (tree.code !== 0 || tree.truncated) {
+                mutated = "fresh-index-build-failed-post-gate";
+              } else {
+                let idxStat: Awaited<ReturnType<typeof lstat>> | null = null;
+                try { idxStat = await lstat(idxPath); } catch { /* fail closed below */ }
+                if (idxStat === null || idxStat.size === 0) {
+                  mutated = "fresh-index-unwritten-post-gate";
+                } else {
+                // R5-B1: command-line --ignore-submodules=none — repo-local
+                // submodule.<name>.ignore=all must not hide child dirt here
+                // either (cmd-line beats config; quiet on uninitialized subs).
+                const st = await runObservedGit(dir, [...postFilterArgs, "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"], 10, { maxBytes: 4 * 1024 * 1024, envExtra: { GIT_INDEX_FILE: idxPath, GIT_ATTR_SOURCE: EMPTY_TREE_OID } });
+                if (st.code !== 0 || st.truncated) {
+                  mutated = "tree-state-unreadable-post-gate";
+                } else {
+                  for (const entry of st.stdout.split("\0")) {
+                    if (entry === "") continue;
+                    const xy = entry.slice(0, 2);
+                    // MG-C4-2 (cycle-2 verifier, repros/A2/eol): "??"
+                    // entries are tolerated as CONTENT additions, but
+                    // NOT when the path is an ATTRIBUTES file: the gate
+                    // materializes exactly the candidate commit, so a
+                    // .gitattributes present as untracked was CREATED
+                    // during the gate — and attributes files feed git's
+                    // BUILT-IN text/eol/ident conversions that no
+                    // filter pin can neutralize (probe: `base.txt text
+                    // eol=crlf` + rewritten CRLF bytes read clean).
+                    // Same class: .gitmodules (submodule interpretation).
+                    // MG-C4-A3 (A3 BUG-ignored-staged/ignored-attrs):
+                    // the check above is blind to an interpretation file
+                    // that the CANDIDATE'S OWN .gitignore excludes (e.g.
+                    // a pattern matching `.gitattributes` hides the
+                    // gate-written poison from `??`) — `--ignored`
+                    // without a value does not consult gitignore-style
+                    // patterns at all, so require `--ignored=matching`
+                    // and police the `!!` entries by the same segment
+                    // rule. Names only are ever read/disclosed here.
+                    const p = entry.slice(3);
+                    const seg = p.split("/").pop() ?? "";
+                    if (xy === "??" || xy === "!!") {
+                      if (seg === ".gitattributes" || seg === ".gitmodules" || seg === ".gitignore") { mutated = `untracked-attributes-post-gate:${p.slice(0, 128)}`; break; }
+                      continue;
+                    }
+                    // "!!" with any other name is a gate-created file the
+                    // merge never consumes (the CAS moves COMMIT objects,
+                    // not the worktree) — tolerated as content.
+                    // MG-C4-A3 (A3 BUG-staged-divergence): ANY other
+                    // status code means the staged tree or the on-disk
+                    // tracked content diverged from HEAD during the gate.
+                    mutated = `tracked-mutation-post-gate:${xy}`; break;
+                  }
+                }
+                }
+              }
+            } finally {
+              await rm(idxDir, { recursive: true, force: true }).catch(() => undefined);
+            }
+            // P9 audit cycle-2 F1: `git status` is BLIND to on-disk deltas
+            // of entries flagged `--assume-unchanged` (tag h) or
+            // `--skip-worktree` (tag S) — probe: a gate that flags the
+            // file, rewrites it, and exits 0 had its PASS stamped on the
+            // candidate (accepted-finish/integrated with forged content
+            // NEVER tested). Same blindness observeIdentity already fails
+            // closed on (W11-A1/A3): read the index tags straight off with
+            // `ls-files -v`; any non-`H` entry means the tested bytes are
+            // not the candidate's bytes. The read itself failing or
+            // truncating is the same blindness class — fail closed.
+            if (mutated === "") {
+              const flags = await runObservedGit(dir, ["ls-files", "-v", "-z"], 10, { maxBytes: 4 * 1024 * 1024 });
+              if (flags.code !== 0 || flags.truncated) {
+                mutated = `index-flags-unreadable-post-gate:${flags.code}`;
+              } else {
+                for (const rec of flags.stdout.split("\0")) {
+                  if (rec === "") continue;
+                  if ((rec[0] ?? "?") !== "H") { mutated = `index-flag-post-gate:${rec[0]}:${rec.slice(2, 128)}`; break; }
+                }
+              }
+            }
+            // MG-C4-A3 (A3 BUG-staged-divergence): the fresh-index
+            // status above proves ON-DISK bytes match HEAD, but the
+            // gate worktree's OWN index is a second tree the audit
+            // showed could diverge while every status stayed clean
+            // (the gate `git add`s altered content, then restores the
+            // worktree file — status clean, staged tree forged). A
+            // staged-vs-HEAD comparison goes straight through the
+            // INDEX ENTRIES' content (the stat cache plays no part in
+            // a --cached tree comparison): any difference fails the
+            // verdict closed. --quiet: exit 0 identical, 1 differs,
+            // ≥128 unreadable — all three handled.
+            if (mutated === "") {
+              // --quiet (= --exit-code, no output): exit 1 means the
+              // index differs from HEAD. Without it diff-index exits 0
+              // even when entries differ — the staged-only fixture
+              // integrated under exactly that (audit finding 1).
+              const staged = await runObservedGit(dir, ["--no-optional-locks", "diff-index", "--cached", "--quiet", "--ignore-submodules=none", "--no-ext-diff", "HEAD", "--"], 15, { maxBytes: 1024 * 1024 });
+              if (staged.code !== 0 || staged.truncated) {
+                mutated = `staged-tree-divergence-post-gate:exit=${staged.code}${staged.truncated ? "+truncated" : ""}`;
+              }
+            }
+            // MG-C4-A3 (A3 BUG-blob-overwrite class): the object store's
+            // INTERNAL consistency is part of what the candidate IS. A
+            // gate that overwrites a loose object at its hash path (or
+            // prunes/grafts the store) makes the SAME sha resolve to
+            // different bytes for the next reader while every PATH-level
+            // digest stays silent. Empirical (git 2.54, this cycle):
+            // `--connectivity-only` EXITED 0 on an overwritten loose
+            // blob — it never re-hashes object CONTENT — so the check
+            // must be the FULL fsck, which reports "hash-path mismatch"
+            // + "missing blob" and exits 1. Run ONCE post-gate (the
+            // verdict only needs to prove the store the merge will
+            // consume is self-consistent NOW); --no-dangling/--no-root
+            // keep the noise down and no path content is read or
+            // disclosed (hashes only). Cost: a full store walk per
+            // gate — accepted as the price of closing the
+            // reinterpretation-at-identity class; a walk that CANNOT
+            // finish inside the cap is an unknown, so truncation/
+            // timeout fails closed like every other unobservability.
+            if (mutated === "") {
+              const fs = await runObservedGit(dir, ["fsck", "--no-progress", "--no-dangling", "--"], 300, { maxBytes: 512 * 1024 });
+              if (fs.code !== 0 || fs.truncated) {
+                mutated = `object-store-fsck-post-gate:exit=${fs.code}${fs.truncated ? "+truncated" : ""}:${fs.stdout.slice(0, 180).replace(/\s+/g, " ")}`;
+              }
+            }
+            // P9 audit cycle-2 F1: replacement refs survive EVERY
+            // observation honest-looking if the objects are substituted
+            // (proven: HEAD, status, and ls-files all described the
+            // SAFE substitute while the raw candidate stayed UNSAFE).
+            // --no-replace-objects pins our OWN reads to raw objects, but
+            // the refs' mere existence means the repository's shared
+            // state was tampered with during the gate — any consumer
+            // without the pin (a later operator, a tool on the repo)
+            // resolves the substitute. Fail CLOSED: the presence of ANY
+            // refs/replace entry after a candidate gate disqualifies it.
+            if (mutated === "") {
+              const rep = await runObservedGit(repoForMerge, ["for-each-ref", "--format=%(refname)%09%(objectname)", "refs/replace"], 10, { maxBytes: 256 * 1024 });
+              if (rep.code !== 0 || rep.truncated) {
+                mutated = "replace-refs-unreadable-post-gate";
+              } else if (rep.stdout.trim() !== "") {
+                mutated = "replacement-refs-post-gate";
+              }
+            }
+            // MG-C3-1 (cycle-3 audit): the gate runs with write access
+            // to its own worktree's .git — `git worktree move` or
+            // `mv .git <evil> && ln -s <evil> .git` (or rewriting the
+            // gitdir/commondir pointers) makes every post-gate read
+            // describe a DIFFERENT repository while HEAD still resolves
+            // to the candidate sha (the evil repo is an identical clone
+            // — probe: post-gate status passed while the real worktree
+            // held UNSAFE bytes). Re-check the gitdir identity
+            // (realpath'd) AND the object-store layout digest taken
+            // pre-gate: any drift fails the verdict closed.
+            if (mutated === "") {
+              const gitDirAfter = await runObservedGit(dir, ["rev-parse", "--absolute-git-dir"], 10, { maxBytes: 4096 });
+              const commonDirAfter = await runObservedGit(dir, ["rev-parse", "--git-common-dir"], 10, { maxBytes: 4096 });
+              if (gitDirAfter.code !== 0 || gitDirAfter.stdout.trim() === "" || commonDirAfter.code !== 0 || commonDirAfter.stdout.trim() === "") {
+                mutated = "git-layout-unobservable-post-gate";
+              } else {
+                let gdRealAfter = "";
+                let cdRealAfter = "";
+                try { gdRealAfter = await realpath(resolve(dir, gitDirAfter.stdout.trim())); } catch { /* mismatch below */ }
+                try { cdRealAfter = await realpath(resolve(dir, commonDirAfter.stdout.trim())); } catch { /* mismatch below */ }
+                const beforeLines = layoutBefore.split("\n");
+                if (gdRealAfter === "" || cdRealAfter === "" || gdRealAfter !== beforeLines[0] || cdRealAfter !== beforeLines[1]) {
+                  mutated = "gitdir-relocated-post-gate";
+                } else {
+                  const layoutAfter = await gitLayoutDigest(gdRealAfter, cdRealAfter, dir);
+                  if (layoutAfter !== (beforeLines[2] ?? "")) mutated = "git-layout-drift-post-gate";
+                }
+              }
+            }
+            }
+          }
+        }
+        // MG-C4-A3 (A3 BUG timing-status residual) — KNOWN LIMITATION,
+        // not closed. The chain above is a sequence of observations taken
+        // while a gate-escaped writer (setsid) can still run. A writer
+        // that rewrites tracked bytes after the fresh-index status and
+        // before this verdict is accepted: reproduced on this build
+        // (trace: status END #2 → MUTATE → verdict accepted; the final
+        // scan below ran BEFORE the write). Re-running the observation
+        // here narrows nothing it cannot prove — only preventing
+        // concurrent writes (an enforced isolation boundary or an
+        // immutable snapshot) closes it. The merged blob is object-
+        // fetched and was proven original in that fixture, so the
+        // impact is stale certification of the worktree, not a
+        // changed merged tree. Tracked as the deferred enforcement item.
+        if (mutated === "") {
+          const postFilterArgsFinal = await filterNeutralizeArgs(dir);
+          if (postFilterArgsFinal === null) {
+            mutated = "filter-neutralize-unobservable-final-quiescence";
+          } else {
+            const idxDirF = await mkdtemp(join(tmpdir(), "tre-gate-idx-f-"));
+            const idxPathF = join(idxDirF, "idx");
+            try {
+              const treeF = await runObservedGit(dir, [...postFilterArgsFinal, "read-tree", "HEAD"], 30, { maxBytes: 4 * 1024 * 1024, envExtra: { GIT_INDEX_FILE: idxPathF, GIT_ATTR_SOURCE: EMPTY_TREE_OID } });
+              let idxStatF: Awaited<ReturnType<typeof lstat>> | null = null;
+              try { idxStatF = await lstat(idxPathF); } catch { /* fail closed below */ }
+              if (treeF.code !== 0 || treeF.truncated || idxStatF === null || idxStatF.size === 0) {
+                mutated = "final-quiescence-index-unobservable";
+              } else {
+                // R5-B1: same cmd-line submodule pin as the post-gate status.
+                const stF = await runObservedGit(dir, [...postFilterArgsFinal, "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"], 10, { maxBytes: 4 * 1024 * 1024, envExtra: { GIT_INDEX_FILE: idxPathF, GIT_ATTR_SOURCE: EMPTY_TREE_OID } });
+                if (stF.code !== 0 || stF.truncated) {
+                  mutated = "final-quiescence-status-unreadable";
+                } else {
+                  for (const entry of stF.stdout.split("\0")) {
+                    if (entry === "") continue;
+                    const xy = entry.slice(0, 2);
+                    const p = entry.slice(3);
+                    const seg = p.split("/").pop() ?? "";
+                    if (xy === "??" || xy === "!!") {
+                      if (seg === ".gitattributes" || seg === ".gitmodules" || seg === ".gitignore") { mutated = `untracked-attributes-final-quiescence:${p.slice(0, 128)}`; break; }
+                      continue;
+                    }
+                    mutated = `tracked-mutation-final-quiescence:${xy}`; break;
+                  }
+                }
+              }
+            } finally {
+              await rm(idxDirF, { recursive: true, force: true }).catch(() => undefined);
+            }
+          }
+        }
+        const pass = r.cause === "exit" && r.code === 0 && mutated === "";
+        try {
+          const ref = await appendEvidence(epPath, greq.candidateSha, `merge-gate ${JSON.stringify(gateCmd)} exit=${r.cause === "exit" ? r.code : r.cause}${mutated !== "" ? ` [${mutated}]` : ""}\n${r.stdout.slice(-2048)}\n${r.stderr.slice(-2048)}`);
+          return { pass, runId, sha: tested, detail: `exit=${r.cause === "exit" ? r.code : r.cause}${mutated !== "" ? `;${mutated}` : ""}; evidence=${ref}`.slice(0, 512) };
+        } catch {
+          // Evidence append failed — the verdict stands (the sha binding
+          // is the worktree identity, not the evidence file), disclosed.
+          return { pass, runId, sha: tested, detail: `exit=${r.cause === "exit" ? r.code : r.cause}${mutated !== "" ? `;${mutated}` : ""}; evidence-append-failed`.slice(0, 512) };
+        }
+      } finally {
+        // NEVER leave a worktree registration or directory behind on ANY
+        // path — including a failed or half-completed add (F3).
+        if (added) await runObservedGit(repoForMerge, ["worktree", "remove", "--force", dir], 60).catch(() => undefined);
+        try { await rm(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+        await runObservedGit(repoForMerge, ["worktree", "prune"], 60).catch(() => undefined);
+      }
+    },
+  };
+  const mergePort: ComposePorts["merge"] | undefined = episodeBranch !== undefined
+    ? {
+        integrate: async (mreq) => {
+          // P12's dedup identity is (repoRoot, episodeId, taskId,
+          // episodeBranch, executionSeq) — WITHOUT a bumped seq a second
+          // activation replays the first's terminal identity and P12
+          // honestly answers already-executed (docs/16 §2: "recovery is a
+          // NEW identity (bumped executionSeq)"). The host derives the
+          // seq from the journal: the count of ACKED merge outcomes is
+          // exactly the number of terminal identities already spent, so
+          // the next integration gets the next unused seq — and a
+          // restart with an OPEN (unacked) intent recomputes the SAME
+          // seq the open intent carries, keeping recovery reachable.
+          // P9 audit cycle-2 F2: the OLD count matched actionId by
+          // PREFIX `a-${taskId}-merge-` — `t1-merge-x` outcomes embed
+          // that prefix and bumped `t1`'s seq (skipping its recovery
+          // identity). Count now requires the EXACT P12 action-id
+          // grammar (`a-<taskId>-merge-<16 hex>`, the idDigest width)
+          // AND the record's OWN episodeId/taskId identity — never
+          // another task's terminal.
+          // P9 audit cycle-2 F3: a terminal act-unknown outcome spends
+          // the seq forever (never counted: counting it would authorize
+          // a second external act under a fresh identity blindly). The
+          // documented recovery is a NEW identity after reconciliation —
+          // so the operator can raise the baseline explicitly via
+          // integrationSeqBump, and every act-unknown terminal is
+          // DISCLOSED with that remedy on every activation.
+          let executionSeq = integrationSeqBump ?? 0;
+          // p12c5 cycle-1 audit F3 (durable allocation): the count alone
+          // LOSES spent seqs — a merge that ran under an operator-raised
+          // bump leaves its terminal ABOVE the count, and the next plain
+          // activation re-derives that spent identity: P12 honestly answers
+          // already-executed and the task can never integrate new work.
+          // Two-part fix: (a) the allocator takes max(bump, count, every
+          // persisted seq-high-water record) — a LOWER bump can no longer
+          // re-expose a spent seq; (b) each allocation at a NEW high-water
+          // appends a seq-high-water record BEFORE the act (log-then-act),
+          // so recovery no longer depends on the operator remembering the
+          // historical bump flag. Re-deriving the SAME seq across a restart
+          // stays reachable (max is idempotent): open-intent recovery under
+          // an unchanged journal head computes the identical seq.
+          let highWater = 0;
+          try {
+            const { records } = await integrationJournal.read();
+            const exactMergeId = new RegExp(`^a-${(mreq.taskId as string).replace(/[^A-Za-z0-9._-]/g, "\\$&")}-merge-[0-9a-f]{16}$`);
+            let actUnknown = 0;
+            for (const r of records) {
+              if (typeof r !== "object" || r === null) continue;
+              const rec = r as { kind?: unknown; acked?: unknown; actionId?: unknown; episodeId?: unknown; taskId?: unknown; notes?: unknown };
+              if (rec.kind !== "decision-outcome" || typeof rec.actionId !== "string" || !exactMergeId.test(rec.actionId)) continue;
+              if (rec.episodeId !== mreq.episodeId || rec.taskId !== mreq.taskId) continue;
+              // P9 audit cycle-3 F2: mirror P12's OWN sticky rule
+              // (merge.ts dedup scan): an unacked outcome is a terminal
+              // act-unknown ONLY when its notes do not start with
+              // "no-effect:" — a PROVABLY effect-free refusal (clean CAS
+              // rejection, stale-lock refusal) stays replayable under the
+              // SAME identity and must never be announced as stranded.
+              if (rec.acked === true) executionSeq++;
+              else if (typeof rec.notes !== "string" || !rec.notes.startsWith("no-effect:")) actUnknown++;
+            }
+            // MG-C5-A3 (round-2 audit): the remedy hint is NOT emitted
+            // here any more — see the post-derivation block below. The
+            // bump recommendation must exceed the FINAL seq (count AND
+            // held high-water); advising before the high-water is folded
+            // in recommended a bump that the same journal still refused.
+            // F3 (a): a persisted high-water beats a stale/lower bump —
+            // spent seqs are remembered DURABLY, not by operator flag.
+            // p12c5 cycle-2 audit C2-F3: a high-water record only
+            // PROVES its seq was SPENT when the identity reached an
+            // ACKED terminal outcome. The old unconditional
+            // `rec.seq + 1` advanced past a CRASHED allocation (intent
+            // appended, no outcome) — the next activation derived a
+            // NEW actionId and P12's open-intent recovery could never
+            // see the stranded intent; an act-unknown terminal likewise
+            // got advanced past, executing a fresh identity WITHOUT
+            // the reconciliation + explicit operator bump the contract
+            // requires (the act-unknown terminal lives on the OLD seq,
+            // so P12 cannot refuse the new one). Terminal facts are
+            // read from the outcome's OWN identity: the record id
+            // embeds the allocation seq (`<actionId>#o<seq>[r<k>][f]`
+            // — the exact suffix grammar merge.ts lines pin); an
+            // unparseable id consumes nothing (fail toward holding,
+            // never toward a blind new identity).
+            const consumedSeq = new Set<number>();
+            for (const r of records) {
+              if (typeof r !== "object" || r === null) continue;
+              const rec = r as { kind?: unknown; acked?: unknown; actionId?: unknown; episodeId?: unknown; taskId?: unknown; id?: unknown };
+              if (rec.kind !== "decision-outcome" || rec.acked !== true) continue;
+              if (typeof rec.actionId !== "string" || !exactMergeId.test(rec.actionId)) continue;
+              if (rec.episodeId !== mreq.episodeId || rec.taskId !== mreq.taskId) continue;
+              if (typeof rec.id !== "string") continue;
+              const tail = rec.id.slice(`${rec.actionId}#o`.length);
+              const m = /^(\d+)(?:r\d+)?f?$/.exec(tail);
+              const allocated = m?.[1] === undefined ? Number.NaN : Number.parseInt(m[1], 10);
+              if (Number.isSafeInteger(allocated) && allocated >= 0) consumedSeq.add(allocated);
+            }
+            for (const r of records) {
+              if (typeof r !== "object" || r === null) continue;
+              const rec = r as { kind?: unknown; episodeId?: unknown; taskId?: unknown; seq?: unknown };
+              if (rec.kind !== "seq-high-water" || rec.episodeId !== mreq.episodeId || rec.taskId !== mreq.taskId) continue;
+              if (typeof rec.seq !== "number" || !Number.isSafeInteger(rec.seq) || rec.seq < 0) continue;
+              // C2-F3: advance ONLY past CONSUMED allocations (acked
+              // terminal observed for that identity). An open intent
+              // or an act-unknown/no-effect terminal holds the line:
+              // the next activation re-derives the SAME seq, where
+              // P12 either recovers the intent on observed reality,
+              // replays a provable no-effect, or refuses
+              // not-replayable with the operator-bump remedy disclosed
+              // above — the three dispositions the contract names.
+              // Audit finding 3: an UNRESOLVED allocation (no acked
+              // outcome) must still be HELD, not skipped. Skipping it
+              // let a restart re-derive seq 0 while the open intent
+              // (or act-unknown terminal) lived at the bumped seq,
+              // bypassing its recovery. Hold = the allocator must not
+              // go BELOW the highest persisted allocation: an
+              // unresolved seq is re-derived (executionSeq = seq), so
+              // P12 recovers it; a consumed seq advances past it.
+              if (consumedSeq.has(rec.seq)) {
+                if (rec.seq + 1 > highWater) highWater = rec.seq + 1;
+              } else if (rec.seq > highWater) {
+                highWater = rec.seq;
+              }
+            }
+            if (highWater > executionSeq) executionSeq = highWater;
+            // MG-C5-A3 (round-2 audit): emit the act-unknown remedy ONLY
+            // after the final seq is derived (count AND held high-water).
+            // Seeding an act-unknown terminal at seq7 + high-water7 made
+            // the old pre-derivation hint advise `--integration-seq-bump
+            // 1` (count was 0): following it re-derived seq 7 — under the
+            // held high-water — and P12 refused AGAIN, one bump short.
+            // The remedy must EXCEED the derivation the same journal
+            // produces, so a fresh actUnknown set recomputes the advice
+            // from the completed state: max(executionSeq, seq of each
+            // act-unknown terminal) + 1.
+            if (actUnknown > 0) {
+              let strandedSeq = executionSeq;
+              try {
+                for (const r of records) {
+                  if (typeof r !== "object" || r === null) continue;
+                  const rec = r as { kind?: unknown; acked?: unknown; actionId?: unknown; episodeId?: unknown; taskId?: unknown; id?: unknown; notes?: unknown };
+                  if (rec.kind !== "decision-outcome" || rec.acked === true) continue;
+                  if (typeof rec.actionId !== "string" || !exactMergeId.test(rec.actionId)) continue;
+                  if (rec.episodeId !== mreq.episodeId || rec.taskId !== mreq.taskId) continue;
+                  if (typeof rec.notes === "string" && rec.notes.startsWith("no-effect:")) continue;
+                  const m = typeof rec.id === "string" ? /^(\d+)(?:r\d+)?f?$/.exec(rec.id.slice(`${rec.actionId}#o`.length)) : null;
+                  const seqOfTerminal = m?.[1] === undefined ? Number.NaN : Number.parseInt(m[1], 10);
+                  if (Number.isSafeInteger(seqOfTerminal) && seqOfTerminal > strandedSeq) strandedSeq = seqOfTerminal;
+                }
+              } catch { /* hint degrades to executionSeq+1 */ }
+              log(`integration-act-unknown: ${actUnknown} merge terminal(s) with unverified side effect at/below the current seq — P12 refuses replay (not-replayable, docs/16 §2); after RECONCILING observed reality (did the CAS land?), an operator-authorized recovery runs with --integration-seq-bump ${String(strandedSeq + 1)}`);
+            }
+            // F3 (b): log-then-act. Record the allocation BEFORE the
+            // merge runs (id-stable per (episode, task, seq), so a retry
+            // after a failed append re-records the same tuple). An append
+            // failure DEGRADES to the pre-fix derivation — the CAS and
+            // P12's dedup still refuse a double act — and is disclosed.
+            // Re-deriving the SAME seq across a restart re-appends the
+            // same value: max is idempotent, open-intent recovery under
+            // an unchanged journal head still computes the identical seq.
+            if (executionSeq >= highWater) {
+              try {
+                await integrationJournal.append({
+                  schema: "tre-supervisor/1", kind: "seq-high-water",
+                  id: `seqhw-${mreq.episodeId}-${mreq.taskId}-${String(executionSeq)}`,
+                  ts: Math.floor(mreq.now), episodeId: mreq.episodeId, taskId: mreq.taskId,
+                  seq: executionSeq,
+                });
+              } catch (e) {
+                log(`integration-seq-high-water:append-failed seq=${String(executionSeq)} ${(e as Error)?.name ?? "error"} (spent-seq memory degraded for this allocation)`);
+              }
+            }
+          } catch { /* a read failure falls back to the bumped baseline;
+                      P12's own journal guards still refuse a replay honestly */ }
+          return integrateTestedCandidate(
+            {
+              repoRoot: repoForMerge,
+              episodeId: mreq.episodeId,
+              taskId: mreq.taskId,
+              episodeBranch: episodeBranch as string,
+              now: mreq.now,
+              grantedBy: mreq.grantedBy,
+              executionSeq,
+            },
+            { journal: integrationJournal, gate: integrationGate },
+          );
+        },
+      }
+    : undefined;
+  return mergePort;
+}
+
 export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpisodeResult> {
   const log = opts.log ?? ((line: string) => { process.stderr.write(`supervisor-host: ${line}\n`); });
   const episodeId = opts.graph?.episodeId ?? "unknown";
@@ -5020,613 +5649,15 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
 
   // ── P9 merge port (docs/16 §0.6 seam — "nothing outside … imports
   // [merge] UNTIL P9 wires the merge port"; the host is that wiring) ────
-  // Injected ONLY when the operator declared the integration branch:
-  // absent, the executor's `merge-unwired` refusal stays the whole story
-  // (docs/15 §3). The journal adapter feeds the SAME DecisionJournal the
-  // loop appends to (P12's record shapes mirror P4 §14.3 and validate),
-  // so dedup and the sticky terminals are durable across restarts.
-  // The gate adapter must test the EXACT candidate (M2): P12 builds a
-  // merge commit that no ref points at yet, so the honest way to run the
-  // graph gate on it is to materialize the candidate in a detached git
-  // worktree under the episode dir, run the gate command THERE under the
-  // same minimal env the acceptance gate uses, and report the sha the
-  // worktree actually checked out — never the requested one unchecked.
-  // The repo the merge acts on: the SAME tree the worker runs in must
-  // hold both refs/heads/<episodeBranch> and the agent/** task branch —
-  // P12's resolve stage re-verifies this per call and refuses honestly
-  // when the cwd fallback is not a git repo (never a silent elsewhere).
+  // Sched-closeout (2026-12-13): the construction lives in
+  // buildHostMergePort (shared with scheduled mode); this call site
+  // keeps the single-task repo resolution exactly as before — the
+  // task's worktree, else the episode dir (P12's resolve stage refuses
+  // honestly (never a silent elsewhere) when that is not a git repo).
   const repoForMerge = opts.worktreePath ?? epPath;
-  const integrationJournal: IntegrationJournalPort = {
-    append: async (record) => { await journal.append(record as SupervisorRecord); },
-    read: async () => journal.read(),
-  };
-  const integrationGate: IntegrationGatePort = {
-    run: async (greq) => {
-      const runId = `host-gate:${greq.actionId}`.slice(0, 256);
-      const shaOk = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(greq.candidateSha);
-      const gateCmd = graph.policy?.gate?.cmd;
-      if (!shaOk) return { pass: false, runId, sha: "", detail: "candidate-sha-invalid" };
-      if (typeof gateCmd !== "string" || gateCmd.trim() === "") return { pass: false, runId, sha: greq.candidateSha, detail: "no-gate-cmd" };
-      const rawT = graph.policy?.gate?.timeoutS;
-      const timeoutS = typeof rawT === "number" && Number.isSafeInteger(rawT) && rawT >= 1 && rawT <= 3600 ? rawT : 120;
-      // P9 audit cycle-1 F3: the directory is UNIQUE per invocation (was
-      // actionId-derived: a failed/partial `worktree add` left a
-      // deterministic path behind and the RETRY collided with its own
-      // residue instead of starting clean). mkdir with the exclusive
-      // default (no recursive) proves we own the directory BEFORE git
-      // ever sees it, and the retry loop re-rolls on the (astronomical)
-      // name collision.
-      // F3 (audit round 2 follow-up): every PRE-GATE refusal is decided
-      // BEFORE a gate directory is allocated, so a refusal can never leak
-      // an empty merge-gate/g-* directory. The attributes check is pure
-      // (no writes), and the filter-neutralize check likewise.
-      const preGateFilterArgs = await filterNeutralizeArgs(repoForMerge);
-      if (preGateFilterArgs === null) {
-        return { pass: false, runId, sha: greq.candidateSha, detail: "filter-neutralize-unobservable-pre-gate" };
-      }
-      if (!(await attributesObservable(repoForMerge))) {
-        return { pass: false, runId, sha: greq.candidateSha, detail: "attributes-source-not-empty-pre-gate" };
-      }
-      const parent = join(epPath, "merge-gate");
-      await mkdir(parent, { recursive: true });
-      let dir = "";
-      for (let attempt = 0; attempt < 8 && dir === ""; attempt++) {
-        const cand = join(parent, `g-${greq.actionId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64)}-${process.pid}-${Math.random().toString(36).slice(2, 10)}`);
-        try { await mkdir(cand); dir = cand; } catch (e) {
-          if ((e as NodeJS.ErrnoException)?.code !== "EEXIST") {
-            return { pass: false, runId, sha: greq.candidateSha, detail: `gate-dir:${(e as NodeJS.ErrnoException)?.code ?? "mkdir-error"}`.slice(0, 512) };
-          }
-        }
-      }
-      if (dir === "") return { pass: false, runId, sha: greq.candidateSha, detail: "gate-dir:collision-exhausted" };
-      // OWNERSHIP-COVERED CLEANUP (F3): the add attempt itself is inside
-      // the try — git can register a worktree and fail DURING checkout,
-      // and a timeout/kill after successful add leaves the same residue.
-      // The first `git worktree add` into a mkdir-owned empty dir fails
-      // if a registration for that path exists (fresh unique names make
-      // that impossible in the normal case), so cleanup is ours on EVERY
-      // path: removal is best-effort (a half-added path may answer neither
-      // `remove` nor need it) and prune closes the registration window.
-      let added = false;
-      // p12c5 cycle-1 audit F2: a clean filter that maps altered bytes
-      // back to the committed blob makes a REWRITTEN worktree read clean
-      // (and a pre-existing smudge driver would convert the checkout
-      // itself). The candidate is defined by RAW blob content (merge-tree/
-      // commit-tree never applied filters), so the gate worktree is
-      // materialized with every conversion neutralized — the on-disk
-      // bytes are the candidate's bytes. An unobservable driver set
-      // fails closed BEFORE the worktree is even added (checked above,
-      // before the gate directory is allocated — F3).
-      // MG-C5-F1: the attributes-source refusal is also decided above.
-      try {
-        // The candidate objects exist in the repo (P12 commit-tree'd them
-        // moments ago) even though no ref names them — a detached worktree
-        // materializes them without touching the task's tree.
-        // MG-C4-A3 (A3 BUG-tracked-eol): a CANDIDATE COMMIT containing a
-        // .gitattributes with a conversion rule (e.g. `text eol=crlf`)
-        // bends the materialization itself — the commit-tree'd blob is
-        // raw, checkout would apply the rule and write CRLF bytes, so
-        // the bytes under the gate ≠ the candidate's bytes BEFORE the
-        // gate even runs (probe git 2.54). GIT_ATTR_SOURCE pins the
-        // attribute interpreter to the empty tree (see EMPTY_TREE_OID).
-        const add = await runObservedGit(repoForMerge, [...preGateFilterArgs, "worktree", "add", "--detach", dir, greq.candidateSha], Math.min(timeoutS, 120), { envExtra: { GIT_ATTR_SOURCE: EMPTY_TREE_OID } });
-        added = add.code === 0;
-        if (!added) {
-          return { pass: false, runId, sha: greq.candidateSha, detail: `worktree-add:${(add.stderr.trim() !== "" ? add.stderr : add.stdout).slice(-384)}`.slice(0, 512) };
-        }
-        const head = await runObservedGit(dir, ["rev-parse", "HEAD"], 30);
-        const tested = head.code === 0 ? head.stdout.trim().toLowerCase() : "";
-        if (tested !== greq.candidateSha) return { pass: false, runId, sha: tested, detail: "identity-mismatch-materialized" };
-        // MG-C3-1 (cycle-3 audit): snapshot the gitdir IDENTITY and the
-        // object-store layout (alternates/commondir/gitdir files) BEFORE
-        // the command runs — any change during the gate disqualifies the
-        // verdict post-run.
-        const gitDirBefore = await runObservedGit(dir, ["rev-parse", "--absolute-git-dir"], 10, { maxBytes: 4096 });
-        const commonDirBefore = await runObservedGit(dir, ["rev-parse", "--git-common-dir"], 10, { maxBytes: 4096 });
-        let layoutBefore = "";
-        if (gitDirBefore.code === 0 && gitDirBefore.stdout.trim() !== "" && commonDirBefore.code === 0 && commonDirBefore.stdout.trim() !== "") {
-          const gdRaw = gitDirBefore.stdout.trim();
-          const cdRaw = commonDirBefore.stdout.trim();
-          const gdAbs = resolve(dir, gdRaw);
-          const cdAbs = resolve(dir, cdRaw);
-          let gdReal = "";
-          let cdReal = "";
-          try { gdReal = await realpath(gdAbs); } catch { /* fail closed below */ }
-          try { cdReal = await realpath(cdAbs); } catch { /* fail closed below */ }
-          if (gdReal !== "" && cdReal !== "") layoutBefore = `${gdReal}\n${cdReal}\n${await gitLayoutDigest(gdReal, cdReal, dir)}`;
-        }
-        if (layoutBefore === "") return { pass: false, runId, sha: greq.candidateSha, detail: "git-layout-unobservable-pre-gate" };
-        const r = await runShell(gateCmd, dir, timeoutS, { env: GIT_ENV });
-        // P9 audit cycle-1 F2: a PASSING command only measures the
-        // candidate if what was tested IS the candidate. `rev-parse HEAD`
-        // is a commit POINTER, not the bytes under it: a gate that mutates
-        // tracked content, restages, or checks out a different commit
-        // before exiting zero would have its verdict stamped on a sha it
-        // never tested. Re-observe AFTER the command: HEAD must still be
-        // the candidate, and the tracked state must still be the
-        // candidate's checkout. UNTRACKED additions are tolerated — the
-        // integration candidate is built from COMMITTED content, so files
-        // a build step created (dist/) do not change what merges — but a
-        // modified/staged/deleted TRACKED path (or any other state we
-        // cannot read) fails closed: the tested bytes are no longer the
-        // candidate's bytes.
-        let mutated = "";
-        if (r.cause === "exit" && r.code === 0) {
-          const headAfter = await runObservedGit(dir, ["rev-parse", "HEAD"], 30);
-          const shaAfter = headAfter.code === 0 ? headAfter.stdout.trim().toLowerCase() : "";
-          if (shaAfter !== greq.candidateSha) {
-            mutated = `head-moved-post-gate:${shaAfter.slice(0, 12) || "unreadable"}`;
-          } else {
-            // p12c5 cycle-1 audit F2: a gate can DEFINE a clean filter
-            // during its own run (the linked worktree shares the common
-            // .git/config), map rewritten bytes back to the committed
-            // blob, assign it via .git/info/attributes, and exit 0 with
-            // UNSAFE bytes on disk while `status` reads clean — the exact
-            // W11-A4 class observeIdentity already neutralizes for its
-            // diff. So the re-observation enumerates the driver set
-            // FRESH (the config may have changed during the gate — a
-            // pre-gate enumeration would be stale) and runs `status`
-            // with every conversion pinned to identity: a rewrite can
-            // only hide behind a filter, and a neutralized status can
-            // only report clean when the ON-DISK bytes really are the
-            // candidate's blobs. Unobservable driver set → fail closed.
-            const postFilterArgs = await filterNeutralizeArgs(dir);
-            if (postFilterArgs === null) {
-              mutated = "filter-neutralize-unobservable-post-gate";
-            } else {
-            // MG-C3-2 (cycle-3 audit): overriding the drivers is NOT
-            // enough — cleanliness is also CACHED in the index stat
-            // entries. Probe on real git 2.54: a gate defines clean
-            // filter mapping altered bytes to the committed blob,
-            // rewrites a tracked file, runs a plain `git status` INSIDE
-            // the gate (refreshing the stat cache under the poison), and
-            // exits 0 — our NEUTRALIZED `update-index --really-refresh`
-            // + `status` then still reported the tree CLEAN (empty
-            // tracked output) while raw bytes differed. The refresh
-            // busted the cache but git re-stamped the entries from
-            // on-disk size+mtime without re-converting in the
-            // status's window. Fix: a FRESH INDEX BUILT DURING THE
-            // OBSERVATION CANNOT CARRY POISON — `read-tree HEAD` into a
-            // throwaway GIT_INDEX_FILE materializes pristine stat data,
-            // so the following status re-reads and re-converts every
-            // tracked file with the pinned identity drivers; altered
-            // raw bytes can only report as modified. Verified on the
-            // exact reproduction: fresh-index status reports the mutated
-            // file (" M base.txt") where the old chain said clean.
-            // Unobservable build → fail closed.
-            const idxDir = await mkdtemp(join(tmpdir(), "tre-gate-idx-"));
-            const idxPath = join(idxDir, "idx");
-            try {
-              const tree = await runObservedGit(dir, [...postFilterArgs, "read-tree", "HEAD"], 30, { maxBytes: 4 * 1024 * 1024, envExtra: { GIT_INDEX_FILE: idxPath, GIT_ATTR_SOURCE: EMPTY_TREE_OID } });
-              if (tree.code !== 0 || tree.truncated) {
-                mutated = "fresh-index-build-failed-post-gate";
-              } else {
-                let idxStat: Awaited<ReturnType<typeof lstat>> | null = null;
-                try { idxStat = await lstat(idxPath); } catch { /* fail closed below */ }
-                if (idxStat === null || idxStat.size === 0) {
-                  mutated = "fresh-index-unwritten-post-gate";
-                } else {
-                // R5-B1: command-line --ignore-submodules=none — repo-local
-                // submodule.<name>.ignore=all must not hide child dirt here
-                // either (cmd-line beats config; quiet on uninitialized subs).
-                const st = await runObservedGit(dir, [...postFilterArgs, "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"], 10, { maxBytes: 4 * 1024 * 1024, envExtra: { GIT_INDEX_FILE: idxPath, GIT_ATTR_SOURCE: EMPTY_TREE_OID } });
-                if (st.code !== 0 || st.truncated) {
-                  mutated = "tree-state-unreadable-post-gate";
-                } else {
-                  for (const entry of st.stdout.split("\0")) {
-                    if (entry === "") continue;
-                    const xy = entry.slice(0, 2);
-                    // MG-C4-2 (cycle-2 verifier, repros/A2/eol): "??"
-                    // entries are tolerated as CONTENT additions, but
-                    // NOT when the path is an ATTRIBUTES file: the gate
-                    // materializes exactly the candidate commit, so a
-                    // .gitattributes present as untracked was CREATED
-                    // during the gate — and attributes files feed git's
-                    // BUILT-IN text/eol/ident conversions that no
-                    // filter pin can neutralize (probe: `base.txt text
-                    // eol=crlf` + rewritten CRLF bytes read clean).
-                    // Same class: .gitmodules (submodule interpretation).
-                    // MG-C4-A3 (A3 BUG-ignored-staged/ignored-attrs):
-                    // the check above is blind to an interpretation file
-                    // that the CANDIDATE'S OWN .gitignore excludes (e.g.
-                    // a pattern matching `.gitattributes` hides the
-                    // gate-written poison from `??`) — `--ignored`
-                    // without a value does not consult gitignore-style
-                    // patterns at all, so require `--ignored=matching`
-                    // and police the `!!` entries by the same segment
-                    // rule. Names only are ever read/disclosed here.
-                    const p = entry.slice(3);
-                    const seg = p.split("/").pop() ?? "";
-                    if (xy === "??" || xy === "!!") {
-                      if (seg === ".gitattributes" || seg === ".gitmodules" || seg === ".gitignore") { mutated = `untracked-attributes-post-gate:${p.slice(0, 128)}`; break; }
-                      continue;
-                    }
-                    // "!!" with any other name is a gate-created file the
-                    // merge never consumes (the CAS moves COMMIT objects,
-                    // not the worktree) — tolerated as content.
-                    // MG-C4-A3 (A3 BUG-staged-divergence): ANY other
-                    // status code means the staged tree or the on-disk
-                    // tracked content diverged from HEAD during the gate.
-                    mutated = `tracked-mutation-post-gate:${xy}`; break;
-                  }
-                }
-                }
-              }
-            } finally {
-              await rm(idxDir, { recursive: true, force: true }).catch(() => undefined);
-            }
-            // P9 audit cycle-2 F1: `git status` is BLIND to on-disk deltas
-            // of entries flagged `--assume-unchanged` (tag h) or
-            // `--skip-worktree` (tag S) — probe: a gate that flags the
-            // file, rewrites it, and exits 0 had its PASS stamped on the
-            // candidate (accepted-finish/integrated with forged content
-            // NEVER tested). Same blindness observeIdentity already fails
-            // closed on (W11-A1/A3): read the index tags straight off with
-            // `ls-files -v`; any non-`H` entry means the tested bytes are
-            // not the candidate's bytes. The read itself failing or
-            // truncating is the same blindness class — fail closed.
-            if (mutated === "") {
-              const flags = await runObservedGit(dir, ["ls-files", "-v", "-z"], 10, { maxBytes: 4 * 1024 * 1024 });
-              if (flags.code !== 0 || flags.truncated) {
-                mutated = `index-flags-unreadable-post-gate:${flags.code}`;
-              } else {
-                for (const rec of flags.stdout.split("\0")) {
-                  if (rec === "") continue;
-                  if ((rec[0] ?? "?") !== "H") { mutated = `index-flag-post-gate:${rec[0]}:${rec.slice(2, 128)}`; break; }
-                }
-              }
-            }
-            // MG-C4-A3 (A3 BUG-staged-divergence): the fresh-index
-            // status above proves ON-DISK bytes match HEAD, but the
-            // gate worktree's OWN index is a second tree the audit
-            // showed could diverge while every status stayed clean
-            // (the gate `git add`s altered content, then restores the
-            // worktree file — status clean, staged tree forged). A
-            // staged-vs-HEAD comparison goes straight through the
-            // INDEX ENTRIES' content (the stat cache plays no part in
-            // a --cached tree comparison): any difference fails the
-            // verdict closed. --quiet: exit 0 identical, 1 differs,
-            // ≥128 unreadable — all three handled.
-            if (mutated === "") {
-              // --quiet (= --exit-code, no output): exit 1 means the
-              // index differs from HEAD. Without it diff-index exits 0
-              // even when entries differ — the staged-only fixture
-              // integrated under exactly that (audit finding 1).
-              const staged = await runObservedGit(dir, ["--no-optional-locks", "diff-index", "--cached", "--quiet", "--ignore-submodules=none", "--no-ext-diff", "HEAD", "--"], 15, { maxBytes: 1024 * 1024 });
-              if (staged.code !== 0 || staged.truncated) {
-                mutated = `staged-tree-divergence-post-gate:exit=${staged.code}${staged.truncated ? "+truncated" : ""}`;
-              }
-            }
-            // MG-C4-A3 (A3 BUG-blob-overwrite class): the object store's
-            // INTERNAL consistency is part of what the candidate IS. A
-            // gate that overwrites a loose object at its hash path (or
-            // prunes/grafts the store) makes the SAME sha resolve to
-            // different bytes for the next reader while every PATH-level
-            // digest stays silent. Empirical (git 2.54, this cycle):
-            // `--connectivity-only` EXITED 0 on an overwritten loose
-            // blob — it never re-hashes object CONTENT — so the check
-            // must be the FULL fsck, which reports "hash-path mismatch"
-            // + "missing blob" and exits 1. Run ONCE post-gate (the
-            // verdict only needs to prove the store the merge will
-            // consume is self-consistent NOW); --no-dangling/--no-root
-            // keep the noise down and no path content is read or
-            // disclosed (hashes only). Cost: a full store walk per
-            // gate — accepted as the price of closing the
-            // reinterpretation-at-identity class; a walk that CANNOT
-            // finish inside the cap is an unknown, so truncation/
-            // timeout fails closed like every other unobservability.
-            if (mutated === "") {
-              const fs = await runObservedGit(dir, ["fsck", "--no-progress", "--no-dangling", "--"], 300, { maxBytes: 512 * 1024 });
-              if (fs.code !== 0 || fs.truncated) {
-                mutated = `object-store-fsck-post-gate:exit=${fs.code}${fs.truncated ? "+truncated" : ""}:${fs.stdout.slice(0, 180).replace(/\s+/g, " ")}`;
-              }
-            }
-            // P9 audit cycle-2 F1: replacement refs survive EVERY
-            // observation honest-looking if the objects are substituted
-            // (proven: HEAD, status, and ls-files all described the
-            // SAFE substitute while the raw candidate stayed UNSAFE).
-            // --no-replace-objects pins our OWN reads to raw objects, but
-            // the refs' mere existence means the repository's shared
-            // state was tampered with during the gate — any consumer
-            // without the pin (a later operator, a tool on the repo)
-            // resolves the substitute. Fail CLOSED: the presence of ANY
-            // refs/replace entry after a candidate gate disqualifies it.
-            if (mutated === "") {
-              const rep = await runObservedGit(repoForMerge, ["for-each-ref", "--format=%(refname)%09%(objectname)", "refs/replace"], 10, { maxBytes: 256 * 1024 });
-              if (rep.code !== 0 || rep.truncated) {
-                mutated = "replace-refs-unreadable-post-gate";
-              } else if (rep.stdout.trim() !== "") {
-                mutated = "replacement-refs-post-gate";
-              }
-            }
-            // MG-C3-1 (cycle-3 audit): the gate runs with write access
-            // to its own worktree's .git — `git worktree move` or
-            // `mv .git <evil> && ln -s <evil> .git` (or rewriting the
-            // gitdir/commondir pointers) makes every post-gate read
-            // describe a DIFFERENT repository while HEAD still resolves
-            // to the candidate sha (the evil repo is an identical clone
-            // — probe: post-gate status passed while the real worktree
-            // held UNSAFE bytes). Re-check the gitdir identity
-            // (realpath'd) AND the object-store layout digest taken
-            // pre-gate: any drift fails the verdict closed.
-            if (mutated === "") {
-              const gitDirAfter = await runObservedGit(dir, ["rev-parse", "--absolute-git-dir"], 10, { maxBytes: 4096 });
-              const commonDirAfter = await runObservedGit(dir, ["rev-parse", "--git-common-dir"], 10, { maxBytes: 4096 });
-              if (gitDirAfter.code !== 0 || gitDirAfter.stdout.trim() === "" || commonDirAfter.code !== 0 || commonDirAfter.stdout.trim() === "") {
-                mutated = "git-layout-unobservable-post-gate";
-              } else {
-                let gdRealAfter = "";
-                let cdRealAfter = "";
-                try { gdRealAfter = await realpath(resolve(dir, gitDirAfter.stdout.trim())); } catch { /* mismatch below */ }
-                try { cdRealAfter = await realpath(resolve(dir, commonDirAfter.stdout.trim())); } catch { /* mismatch below */ }
-                const beforeLines = layoutBefore.split("\n");
-                if (gdRealAfter === "" || cdRealAfter === "" || gdRealAfter !== beforeLines[0] || cdRealAfter !== beforeLines[1]) {
-                  mutated = "gitdir-relocated-post-gate";
-                } else {
-                  const layoutAfter = await gitLayoutDigest(gdRealAfter, cdRealAfter, dir);
-                  if (layoutAfter !== (beforeLines[2] ?? "")) mutated = "git-layout-drift-post-gate";
-                }
-              }
-            }
-            }
-          }
-        }
-        // MG-C4-A3 (A3 BUG timing-status residual) — KNOWN LIMITATION,
-        // not closed. The chain above is a sequence of observations taken
-        // while a gate-escaped writer (setsid) can still run. A writer
-        // that rewrites tracked bytes after the fresh-index status and
-        // before this verdict is accepted: reproduced on this build
-        // (trace: status END #2 → MUTATE → verdict accepted; the final
-        // scan below ran BEFORE the write). Re-running the observation
-        // here narrows nothing it cannot prove — only preventing
-        // concurrent writes (an enforced isolation boundary or an
-        // immutable snapshot) closes it. The merged blob is object-
-        // fetched and was proven original in that fixture, so the
-        // impact is stale certification of the worktree, not a
-        // changed merged tree. Tracked as the deferred enforcement item.
-        if (mutated === "") {
-          const postFilterArgsFinal = await filterNeutralizeArgs(dir);
-          if (postFilterArgsFinal === null) {
-            mutated = "filter-neutralize-unobservable-final-quiescence";
-          } else {
-            const idxDirF = await mkdtemp(join(tmpdir(), "tre-gate-idx-f-"));
-            const idxPathF = join(idxDirF, "idx");
-            try {
-              const treeF = await runObservedGit(dir, [...postFilterArgsFinal, "read-tree", "HEAD"], 30, { maxBytes: 4 * 1024 * 1024, envExtra: { GIT_INDEX_FILE: idxPathF, GIT_ATTR_SOURCE: EMPTY_TREE_OID } });
-              let idxStatF: Awaited<ReturnType<typeof lstat>> | null = null;
-              try { idxStatF = await lstat(idxPathF); } catch { /* fail closed below */ }
-              if (treeF.code !== 0 || treeF.truncated || idxStatF === null || idxStatF.size === 0) {
-                mutated = "final-quiescence-index-unobservable";
-              } else {
-                // R5-B1: same cmd-line submodule pin as the post-gate status.
-                const stF = await runObservedGit(dir, [...postFilterArgsFinal, "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"], 10, { maxBytes: 4 * 1024 * 1024, envExtra: { GIT_INDEX_FILE: idxPathF, GIT_ATTR_SOURCE: EMPTY_TREE_OID } });
-                if (stF.code !== 0 || stF.truncated) {
-                  mutated = "final-quiescence-status-unreadable";
-                } else {
-                  for (const entry of stF.stdout.split("\0")) {
-                    if (entry === "") continue;
-                    const xy = entry.slice(0, 2);
-                    const p = entry.slice(3);
-                    const seg = p.split("/").pop() ?? "";
-                    if (xy === "??" || xy === "!!") {
-                      if (seg === ".gitattributes" || seg === ".gitmodules" || seg === ".gitignore") { mutated = `untracked-attributes-final-quiescence:${p.slice(0, 128)}`; break; }
-                      continue;
-                    }
-                    mutated = `tracked-mutation-final-quiescence:${xy}`; break;
-                  }
-                }
-              }
-            } finally {
-              await rm(idxDirF, { recursive: true, force: true }).catch(() => undefined);
-            }
-          }
-        }
-        const pass = r.cause === "exit" && r.code === 0 && mutated === "";
-        try {
-          const ref = await appendEvidence(epPath, greq.candidateSha, `merge-gate ${JSON.stringify(gateCmd)} exit=${r.cause === "exit" ? r.code : r.cause}${mutated !== "" ? ` [${mutated}]` : ""}\n${r.stdout.slice(-2048)}\n${r.stderr.slice(-2048)}`);
-          return { pass, runId, sha: tested, detail: `exit=${r.cause === "exit" ? r.code : r.cause}${mutated !== "" ? `;${mutated}` : ""}; evidence=${ref}`.slice(0, 512) };
-        } catch {
-          // Evidence append failed — the verdict stands (the sha binding
-          // is the worktree identity, not the evidence file), disclosed.
-          return { pass, runId, sha: tested, detail: `exit=${r.cause === "exit" ? r.code : r.cause}${mutated !== "" ? `;${mutated}` : ""}; evidence-append-failed`.slice(0, 512) };
-        }
-      } finally {
-        // NEVER leave a worktree registration or directory behind on ANY
-        // path — including a failed or half-completed add (F3).
-        if (added) await runObservedGit(repoForMerge, ["worktree", "remove", "--force", dir], 60).catch(() => undefined);
-        try { await rm(dir, { recursive: true, force: true }); } catch { /* best effort */ }
-        await runObservedGit(repoForMerge, ["worktree", "prune"], 60).catch(() => undefined);
-      }
-    },
-  };
-  const mergePort: ComposePorts["merge"] | undefined = opts.episodeBranch !== undefined
-    ? {
-        integrate: async (mreq) => {
-          // P12's dedup identity is (repoRoot, episodeId, taskId,
-          // episodeBranch, executionSeq) — WITHOUT a bumped seq a second
-          // activation replays the first's terminal identity and P12
-          // honestly answers already-executed (docs/16 §2: "recovery is a
-          // NEW identity (bumped executionSeq)"). The host derives the
-          // seq from the journal: the count of ACKED merge outcomes is
-          // exactly the number of terminal identities already spent, so
-          // the next integration gets the next unused seq — and a
-          // restart with an OPEN (unacked) intent recomputes the SAME
-          // seq the open intent carries, keeping recovery reachable.
-          // P9 audit cycle-2 F2: the OLD count matched actionId by
-          // PREFIX `a-${taskId}-merge-` — `t1-merge-x` outcomes embed
-          // that prefix and bumped `t1`'s seq (skipping its recovery
-          // identity). Count now requires the EXACT P12 action-id
-          // grammar (`a-<taskId>-merge-<16 hex>`, the idDigest width)
-          // AND the record's OWN episodeId/taskId identity — never
-          // another task's terminal.
-          // P9 audit cycle-2 F3: a terminal act-unknown outcome spends
-          // the seq forever (never counted: counting it would authorize
-          // a second external act under a fresh identity blindly). The
-          // documented recovery is a NEW identity after reconciliation —
-          // so the operator can raise the baseline explicitly via
-          // opts.integrationSeqBump, and every act-unknown terminal is
-          // DISCLOSED with that remedy on every activation.
-          let executionSeq = opts.integrationSeqBump ?? 0;
-          // p12c5 cycle-1 audit F3 (durable allocation): the count alone
-          // LOSES spent seqs — a merge that ran under an operator-raised
-          // bump leaves its terminal ABOVE the count, and the next plain
-          // activation re-derives that spent identity: P12 honestly answers
-          // already-executed and the task can never integrate new work.
-          // Two-part fix: (a) the allocator takes max(bump, count, every
-          // persisted seq-high-water record) — a LOWER bump can no longer
-          // re-expose a spent seq; (b) each allocation at a NEW high-water
-          // appends a seq-high-water record BEFORE the act (log-then-act),
-          // so recovery no longer depends on the operator remembering the
-          // historical bump flag. Re-deriving the SAME seq across a restart
-          // stays reachable (max is idempotent): open-intent recovery under
-          // an unchanged journal head computes the identical seq.
-          let highWater = 0;
-          try {
-            const { records } = await integrationJournal.read();
-            const exactMergeId = new RegExp(`^a-${(mreq.taskId as string).replace(/[^A-Za-z0-9._-]/g, "\\$&")}-merge-[0-9a-f]{16}$`);
-            let actUnknown = 0;
-            for (const r of records) {
-              if (typeof r !== "object" || r === null) continue;
-              const rec = r as { kind?: unknown; acked?: unknown; actionId?: unknown; episodeId?: unknown; taskId?: unknown; notes?: unknown };
-              if (rec.kind !== "decision-outcome" || typeof rec.actionId !== "string" || !exactMergeId.test(rec.actionId)) continue;
-              if (rec.episodeId !== mreq.episodeId || rec.taskId !== mreq.taskId) continue;
-              // P9 audit cycle-3 F2: mirror P12's OWN sticky rule
-              // (merge.ts dedup scan): an unacked outcome is a terminal
-              // act-unknown ONLY when its notes do not start with
-              // "no-effect:" — a PROVABLY effect-free refusal (clean CAS
-              // rejection, stale-lock refusal) stays replayable under the
-              // SAME identity and must never be announced as stranded.
-              if (rec.acked === true) executionSeq++;
-              else if (typeof rec.notes !== "string" || !rec.notes.startsWith("no-effect:")) actUnknown++;
-            }
-            // MG-C5-A3 (round-2 audit): the remedy hint is NOT emitted
-            // here any more — see the post-derivation block below. The
-            // bump recommendation must exceed the FINAL seq (count AND
-            // held high-water); advising before the high-water is folded
-            // in recommended a bump that the same journal still refused.
-            // F3 (a): a persisted high-water beats a stale/lower bump —
-            // spent seqs are remembered DURABLY, not by operator flag.
-            // p12c5 cycle-2 audit C2-F3: a high-water record only
-            // PROVES its seq was SPENT when the identity reached an
-            // ACKED terminal outcome. The old unconditional
-            // `rec.seq + 1` advanced past a CRASHED allocation (intent
-            // appended, no outcome) — the next activation derived a
-            // NEW actionId and P12's open-intent recovery could never
-            // see the stranded intent; an act-unknown terminal likewise
-            // got advanced past, executing a fresh identity WITHOUT
-            // the reconciliation + explicit operator bump the contract
-            // requires (the act-unknown terminal lives on the OLD seq,
-            // so P12 cannot refuse the new one). Terminal facts are
-            // read from the outcome's OWN identity: the record id
-            // embeds the allocation seq (`<actionId>#o<seq>[r<k>][f]`
-            // — the exact suffix grammar merge.ts lines pin); an
-            // unparseable id consumes nothing (fail toward holding,
-            // never toward a blind new identity).
-            const consumedSeq = new Set<number>();
-            for (const r of records) {
-              if (typeof r !== "object" || r === null) continue;
-              const rec = r as { kind?: unknown; acked?: unknown; actionId?: unknown; episodeId?: unknown; taskId?: unknown; id?: unknown };
-              if (rec.kind !== "decision-outcome" || rec.acked !== true) continue;
-              if (typeof rec.actionId !== "string" || !exactMergeId.test(rec.actionId)) continue;
-              if (rec.episodeId !== mreq.episodeId || rec.taskId !== mreq.taskId) continue;
-              if (typeof rec.id !== "string") continue;
-              const tail = rec.id.slice(`${rec.actionId}#o`.length);
-              const m = /^(\d+)(?:r\d+)?f?$/.exec(tail);
-              const allocated = m?.[1] === undefined ? Number.NaN : Number.parseInt(m[1], 10);
-              if (Number.isSafeInteger(allocated) && allocated >= 0) consumedSeq.add(allocated);
-            }
-            for (const r of records) {
-              if (typeof r !== "object" || r === null) continue;
-              const rec = r as { kind?: unknown; episodeId?: unknown; taskId?: unknown; seq?: unknown };
-              if (rec.kind !== "seq-high-water" || rec.episodeId !== mreq.episodeId || rec.taskId !== mreq.taskId) continue;
-              if (typeof rec.seq !== "number" || !Number.isSafeInteger(rec.seq) || rec.seq < 0) continue;
-              // C2-F3: advance ONLY past CONSUMED allocations (acked
-              // terminal observed for that identity). An open intent
-              // or an act-unknown/no-effect terminal holds the line:
-              // the next activation re-derives the SAME seq, where
-              // P12 either recovers the intent on observed reality,
-              // replays a provable no-effect, or refuses
-              // not-replayable with the operator-bump remedy disclosed
-              // above — the three dispositions the contract names.
-              // Audit finding 3: an UNRESOLVED allocation (no acked
-              // outcome) must still be HELD, not skipped. Skipping it
-              // let a restart re-derive seq 0 while the open intent
-              // (or act-unknown terminal) lived at the bumped seq,
-              // bypassing its recovery. Hold = the allocator must not
-              // go BELOW the highest persisted allocation: an
-              // unresolved seq is re-derived (executionSeq = seq), so
-              // P12 recovers it; a consumed seq advances past it.
-              if (consumedSeq.has(rec.seq)) {
-                if (rec.seq + 1 > highWater) highWater = rec.seq + 1;
-              } else if (rec.seq > highWater) {
-                highWater = rec.seq;
-              }
-            }
-            if (highWater > executionSeq) executionSeq = highWater;
-            // MG-C5-A3 (round-2 audit): emit the act-unknown remedy ONLY
-            // after the final seq is derived (count AND held high-water).
-            // Seeding an act-unknown terminal at seq7 + high-water7 made
-            // the old pre-derivation hint advise `--integration-seq-bump
-            // 1` (count was 0): following it re-derived seq 7 — under the
-            // held high-water — and P12 refused AGAIN, one bump short.
-            // The remedy must EXCEED the derivation the same journal
-            // produces, so a fresh actUnknown set recomputes the advice
-            // from the completed state: max(executionSeq, seq of each
-            // act-unknown terminal) + 1.
-            if (actUnknown > 0) {
-              let strandedSeq = executionSeq;
-              try {
-                for (const r of records) {
-                  if (typeof r !== "object" || r === null) continue;
-                  const rec = r as { kind?: unknown; acked?: unknown; actionId?: unknown; episodeId?: unknown; taskId?: unknown; id?: unknown; notes?: unknown };
-                  if (rec.kind !== "decision-outcome" || rec.acked === true) continue;
-                  if (typeof rec.actionId !== "string" || !exactMergeId.test(rec.actionId)) continue;
-                  if (rec.episodeId !== mreq.episodeId || rec.taskId !== mreq.taskId) continue;
-                  if (typeof rec.notes === "string" && rec.notes.startsWith("no-effect:")) continue;
-                  const m = typeof rec.id === "string" ? /^(\d+)(?:r\d+)?f?$/.exec(rec.id.slice(`${rec.actionId}#o`.length)) : null;
-                  const seqOfTerminal = m?.[1] === undefined ? Number.NaN : Number.parseInt(m[1], 10);
-                  if (Number.isSafeInteger(seqOfTerminal) && seqOfTerminal > strandedSeq) strandedSeq = seqOfTerminal;
-                }
-              } catch { /* hint degrades to executionSeq+1 */ }
-              log(`integration-act-unknown: ${actUnknown} merge terminal(s) with unverified side effect at/below the current seq — P12 refuses replay (not-replayable, docs/16 §2); after RECONCILING observed reality (did the CAS land?), an operator-authorized recovery runs with --integration-seq-bump ${String(strandedSeq + 1)}`);
-            }
-            // F3 (b): log-then-act. Record the allocation BEFORE the
-            // merge runs (id-stable per (episode, task, seq), so a retry
-            // after a failed append re-records the same tuple). An append
-            // failure DEGRADES to the pre-fix derivation — the CAS and
-            // P12's dedup still refuse a double act — and is disclosed.
-            // Re-deriving the SAME seq across a restart re-appends the
-            // same value: max is idempotent, open-intent recovery under
-            // an unchanged journal head still computes the identical seq.
-            if (executionSeq >= highWater) {
-              try {
-                await integrationJournal.append({
-                  schema: "tre-supervisor/1", kind: "seq-high-water",
-                  id: `seqhw-${mreq.episodeId}-${mreq.taskId}-${String(executionSeq)}`,
-                  ts: Math.floor(mreq.now), episodeId: mreq.episodeId, taskId: mreq.taskId,
-                  seq: executionSeq,
-                });
-              } catch (e) {
-                log(`integration-seq-high-water:append-failed seq=${String(executionSeq)} ${(e as Error)?.name ?? "error"} (spent-seq memory degraded for this allocation)`);
-              }
-            }
-          } catch { /* a read failure falls back to the bumped baseline;
-                      P12's own journal guards still refuse a replay honestly */ }
-          return integrateTestedCandidate(
-            {
-              repoRoot: repoForMerge,
-              episodeId: mreq.episodeId,
-              taskId: mreq.taskId,
-              episodeBranch: opts.episodeBranch as string,
-              now: mreq.now,
-              grantedBy: mreq.grantedBy,
-              executionSeq,
-            },
-            { journal: integrationJournal, gate: integrationGate },
-          );
-        },
-      }
-    : undefined;
+  const mergePort = buildHostMergePort({ journal, graph, epPath, log, repoForMerge,
+    ...(opts.episodeBranch !== undefined ? { episodeBranch: opts.episodeBranch } : {}),
+    ...(opts.integrationSeqBump !== undefined ? { integrationSeqBump: opts.integrationSeqBump } : {}) });
   if (mergePort !== undefined) {
     // Disclosure, not policy: the operator sees WHAT the merge acts on.
     // Without an explicit worktree the declared repo is the process cwd
@@ -5887,9 +5918,14 @@ export interface HostScheduleEpisodeResult {
 }
 
 /** M2 admission + supervision slice. Deliberately separate from M1's
- * closure-heavy wiring. Merge, repair, and revision rewrite are NOT wired:
- * requested integration remains an on-finish trigger and therefore fails
- * closed through merge-unwired, never reports an unintegrated success.
+ * closure-heavy wiring. Close-out (sched-closeout, 2026-12-13): with
+ * episodeBranch declared, the SAME P12 merge port the single-task host
+ * builds (buildHostMergePort) is injected into every task's loopPorts,
+ * and loopConfig's on-finish trigger stays wired — a complete verdict
+ * dispatches P12 integration in the loop, never an unintegrated
+ * success. Without episodeBranch the port is absent and requested
+ * integration fails closed through merge-unwired (docs/15 §3).
+ * Repair and revision rewrite remain unwired in scheduled mode.
  * Without policy.repoPath no isolation is promised (shared cwd, disclosed).
  * Shutdown source: <episode>/shutdown marker; sticky until operator removes
  * it. Both scheduler admission and task steer boundaries observe it.
@@ -5902,6 +5938,15 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
   assertId(opts.grantedBy, "grantedBy");
   for (const task of graph.tasks) assertId(task.id, "taskId");
   if (opts.maxParallel !== undefined && (!Number.isSafeInteger(opts.maxParallel) || opts.maxParallel < 1)) throw new Error("host: maxParallel must be a positive integer");
+  // Sched-closeout: same fail-fast episodeBranch grammar as the
+  // single-task host (P12's SAFE_ID) — a name P12 would refuse at
+  // integration must not burn a whole scheduled episode first.
+  if (opts.episodeBranch !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(opts.episodeBranch)) {
+    throw new Error(`host: episodeBranch must match ^[A-Za-z0-9][A-Za-z0-9._-]*$ (P12's SAFE_ID grammar — a single git branch-name element, e.g. "episode-${graph.episodeId}")`);
+  }
+  if (opts.integrationSeqBump !== undefined && (!Number.isSafeInteger(opts.integrationSeqBump) || opts.integrationSeqBump < 0)) {
+    throw new Error("host: integrationSeqBump must be a non-negative safe integer");
+  }
   const root = opts.episodesRoot ?? join(process.env["HOME"] ?? "/tmp", ".tre", "episodes");
   const epPath = episodeDir(root, graph.episodeId);
   const epId = await epPathIdentity(epPath);
@@ -5911,10 +5956,38 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
     const journal = await DecisionJournal.forEpisode(epPath);
     const ledger = await BudgetLedger.forEpisode(epPath);
     const policy = gatePolicyFromGraph(graph, epPath);
-    const disclosures = ["merge/repair/rewrite ports unwired in schedule mode; requested integration fails closed"];
-    const paths = new Map<string, string>();
     // Additive graph policy extension; P4 preserves unknown policy fields.
     const repoPath = (graph.policy as { repoPath?: unknown } | undefined)?.repoPath;
+    // Sched-closeout (2026-12-13): merge is wired when episodeBranch is
+    // declared (split disclosure — repair/rewrite stay unwired; merge
+    // is NOT claimed unwired when it is in fact injected below). Without
+    // episodeBranch the negative half holds: no port, no trigger, and
+    // requested integration fails closed through merge-unwired.
+    const disclosures: string[] = opts.episodeBranch !== undefined
+      ? ["repair/rewrite ports unwired in scheduled mode"]
+      : ["merge/repair/rewrite ports unwired in scheduled mode; requested integration fails closed"];
+    // Merge repo resolution (sched-closeout): the repo must hold BOTH
+    // the episode branch and the agent/<episodeId>/<taskId> refs.
+    // Preference: (1) graph.policy.repoPath — the provisioning repo
+    // that created the task branches, so it holds both by construction;
+    // (2) opts.worktreePath — the single-task precedent; (3) epPath —
+    // the honest cwd fallback: P12's resolve stage refuses there when
+    // it is not a git repo holding the refs (context:repoRoot-* /
+    // resolve:episodeBranch-missing), never a silent merge elsewhere.
+    const repoForMerge = (typeof repoPath === "string" && repoPath.length > 0)
+      ? repoPath
+      : (opts.worktreePath ?? epPath);
+    const scheduledMergePort: ComposePorts["merge"] | undefined = buildHostMergePort({
+      journal, graph, epPath, log: (line) => log(line), repoForMerge,
+      ...(opts.episodeBranch !== undefined ? { episodeBranch: opts.episodeBranch } : {}),
+      ...(opts.integrationSeqBump !== undefined ? { integrationSeqBump: opts.integrationSeqBump } : {}),
+    });
+    if (scheduledMergePort !== undefined) {
+      // Once per activation (not per task): the operator sees WHAT the
+      // scheduled merges act on. Mirrors the single-task disclosure.
+      log(`merge-port:injected branch=${String(opts.episodeBranch)} repo=${repoForMerge}`);
+    }
+    const paths = new Map<string, string>();
     let worktrees: SchedulerDeps["worktrees"];
     if (typeof repoPath === "string" && repoPath.length > 0) {
       // Open lazily inside ensure: a provisioning refusal parks that task,
@@ -6231,6 +6304,12 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
             log(`${t.id}: ${r.channel.startsWith("escalation:") ? "question NOT delivered" : "question dispatched"} (${r.channel})`);
           };
           return {
+            // Sched-closeout (2026-12-13): the shared P12 merge port
+            // (built once per activation above) rides every task's
+            // loopPorts when episodeBranch is declared — loopConfig's
+            // on-finish trigger dispatches it in-loop on a complete
+            // verdict. Absent episodeBranch: no port (negative half).
+            ...(scheduledMergePort !== undefined ? { merge: scheduledMergePort } : {}),
             planner: { planRecovery: (input) => planRecovery(input as Parameters<typeof planRecovery>[0]) },
             executor: { executeRecoveryAction: (plan, ctx, ports) => executeRecoveryAction(plan, ctx as never, ports as never) },
             executorPorts: { journal: journalPort, gate: executorGate,

@@ -1,3 +1,40 @@
+## 2026-12-13 — scheduled-mode worktree close-out via P12 (sched-closeout imeplement-audit increment)
+
+Scheduled mode now closes out through the EXISTING P12 merge port:
+the single-task host's ~600-line gate+seq construction was extracted
+VERBATIM into `buildHostMergePort` in `src/host/supervise.ts` (journal/
+graph/epPath/log/repo/branch/bump parameterized; P12 dedup, durable
+executionSeq derivation, seq-high-water log-then-act, act-unknown
+remedy disclosure, exact `a-<taskId>-merge-<16 hex>` grammar preserved
+byte-for-byte) and is called from BOTH `runHostEpisode` (repo =
+`opts.worktreePath ?? epPath`, disclosure unchanged) and
+`runScheduledHostEpisode` (built once per activation, injected into
+every task's `loopPorts`; `loopConfig`'s on-finish trigger already
+wired). **Repo resolution (scheduled):** `graph.policy.repoPath` (the
+provisioning repo — holds both episodeBranch and agent/** refs by
+construction) → `opts.worktreePath` → `epPath` fallback with the
+existing honest P12 resolve-refuse (never a silent cwd merge). A
+once-per-activation `sched: merge-port:injected branch=<b> repo=<r>`
+disclosure fires only when the port is built; without
+`episodeBranch` there is no port/disclosure/trigger (negative half)
+and the blanket fail-closed disclosure is retained. With
+`episodeBranch` the disclosure splits honestly: merge wired,
+repair/rewrite still unwired (`repair/rewrite ports unwired in
+scheduled mode` — executor dispatch stubs unchanged). Fail-fast
+SAFE_ID validation of `episodeBranch`/`integrationSeqBump` added to
+the scheduled entry (mirrors single-task). **Tests:**
+`test/host-schedule-merge.test.ts` (5, network-free, opts.loop seam =
+real loop + scripted committing runner over the provisioned worktree):
+positive (2-parent merge, task work at head, loop sup-… + P12
+a-…-merge-… journaled P4-valid, clean release keeps branch),
+negative (no port/trigger, branch untouched, evidence kept),
+cross-task serial (both works at tip, exactly 2 merge commits,
+distinct P12 identities), repo resolution (policy.repoPath beats
+decoy worktreePath; missing episodeBranch refuses honestly, never
+created), dirty-worktree kept on release. Fixture note: task branches
+are created by provisioning at base — pre-existing moved branches are
+`branch-conflict` by design, so scripted work is committed in-tree.
+
 ## 2026-12-13 — accept-identity cycle 2 (audit c1 fixes): scheduled-path pin, explained-bytes binding, full disclosure
 
 Audit c1 (`FINDINGS`: 2 bugs + 1 minor) closed in `src/host/supervise.ts`.
