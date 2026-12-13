@@ -1,3 +1,57 @@
+## 2026-12-13 — tre-release 0.4.10 (worker prep, NO push/publish): release.sh idempotent-resume fix + install-tre.sh canonical-DEST fix; dry-run + resume-run + HOME-sandboxed extract smoke test all green
+
+Baseline `cd5d15d` (0.4.9, 21 ahead of origin). Orchestrator cuts the real
+release (`sh scripts/release.sh 0.4.10`, push+publish) after audit. Status:
+`.tre/implement-audit/tre-release-0.4.10/logs/worker-c0.status`.
+
+- **Defect 1 (fixed `95dab54`) — `scripts/release.sh` re-run contract.** Re-running
+  after a prior run died past the bump commit exited 1 ("already at X.Y.Z
+  (nothing to bump)"), contradicting the skill's documented "re-run re-pushes
+  and re-publishes" and blocking the recovery path. Now: when package.json is
+  already at the requested version, verifies a `Bump version to X.Y.Z` commit
+  touching package.json is an ancestor of HEAD (fail-closed on empty SHA via
+  `[ -z "$BUMP_SHA" ]` guard; verified empty + non-ancestor both refuse), skips
+  bump+commit, still runs gate -> push -> tarball -> publish. Fresh-bump path
+  unchanged (single gate+commit block). `sh -n` clean.
+- **Defect 2 (fixed `755e745`) — `scripts/install-tre.sh` self-destruct on
+  `..`-HOMEs.** `HERE` is canonicalized (`cd`+`pwd`) but `DEST`
+  (`$HOME/.tre/tre`) was compared lexically; a HOME with `..`/symlink parts
+  (e.g. mktemp `$TMPDIR/../T`) made `HERE != DEST` for the same directory ->
+  `rm -rf`'d the tree onto itself, `mv` failed, install destroyed. Latent on
+  normal machines. Fix: canonicalize DEST's parent the same way before the
+  comparison. Reproduced + verified in the smoke test below.
+- **Dry run** `TRE_PUSH=0 TRE_PUBLISH=0 sh scripts/release.sh 0.4.10` (prefix
+  `PYTHONPYCACHEPREFIX=$TMPDIR/pycache-fix` — without it, the one
+  `findings-mutate` compile test fails under the sandbox on
+  `~/Library/Caches/com.apple.python/...` EPERM; environmental, passes 65/65
+  with the prefix): gate 4745/4731/0/14, bump commit `4c826fe`, tarball built.
+- **Resume run** (same command again): "already bumped — resuming, skipping
+  bump+commit", gate 4745/4731/0/14, tarball rebuilt, no duplicate bump —
+  regression proof for defect 1. Final tarball rebuilt once more after
+  defect-2 fix (resume path again).
+- **Payload**: `.tre/deploy-out/tre-coding-agent-0.4.10-offline.tgz`, 5.8MB,
+  6029 entries, sha256 `d1ff2cdffcb546809a50a4bf7d2823c7e5f39e00006f2990ce5ba9be49884df5`.
+  Top level: `package/{dist,node_modules,package.json,package-lock.json,install-tre.sh}`.
+  No repo `src/` (only `dist/**.d.ts` + es-toolkit's own `.ts` in node_modules),
+  no `.git`/tokens/secrets (listing scan clean; the only "secret" hits are the
+  `secret-mode` source files). Staged `package.json`: version 0.4.10, **no
+  `scripts.prepare`**. `dist/test` = 12.4MB of 21.6MB `dist` (57% — known,
+  harmless, not fixed). `release-publish.py`'s `sha256_of`/`tarball_version`
+  agree with `shasum`/`tar xzOf`.
+- **Extract smoke test** (HOME=`mktemp -d` sandbox, `..` components — the
+  defect-2 repro): extract exit 0; `install-tre.sh` show-mode exit 0;
+  `install` (no DEST arg) exit 0 — symlink `~/.local/bin/tre.` -> canonical
+  `.../home/.tre/tre/dist/src/cli/main.js`, sandbox `.zshrc` written, real rc
+  untouched; `tre. --help` exit 0 via symlink AND `node dist/src/cli/main.js`;
+  no-config onboarding guide prints. Move-path (HERE!=DEST) install also
+  verified exit 0.
+- **Installer artifact** (no publish): ran `release-publish.py` with a fake
+  token + bogus repo, then with the real repo — dies 401 at the API after
+  writing `.tre/deploy-out/install-tre-0.4.10.sh` (real repo name now in it);
+  `sh -n` clean; `release_body()` carries sha256 + both download URLs.
+- **Not done (orchestrator)**: push + GitHub Release publish. Tree clean at
+  `755e745` -> `4c826fe` (bump) -> `95dab54` (fix), 24 ahead of origin.
+
 ## 2026-12-13 — telegram-contention round-2 cycle 1 (worker): audit minors F1–F4 — 409-wording + chatids-SH hermetic tests, wait-probe de-flake, stale out.txt removed
 - **Round-2 audit baseline `89f1884` (FINDINGS, 0 bugs, 4 minors — all test-coverage/hygiene; runtime behaviour verified correct).** Test-only changes + one file removal; zero runtime edits.
   - **F1**: new hermetic test — python probe stubs `urllib.request.urlopen` to raise method-aware HTTPError 409 (getUpdates vs sendMessage shaped bodies), `runpy` runs the REAL helper; asserts getUpdates stderr carries "another getUpdates consumer owns this bot" + "terminate the other consumer", sendMessage stderr gives the generic "409 conflict" WITHOUT the terminate advice, both exit 1. No network.
