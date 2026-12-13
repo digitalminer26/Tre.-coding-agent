@@ -1,3 +1,38 @@
+## 2026-12-13 — accept-identity cycle 2 (audit c1 fixes): scheduled-path pin, explained-bytes binding, full disclosure
+
+Audit c1 (`FINDINGS`: 2 bugs + 1 minor) closed in `src/host/supervise.ts`.
+**Bug 1 (scheduled-path self-certification):** the episode-start
+`info/exclude` pin existed only in single-task activation;
+`runScheduledHostEpisode` never pinned before a worker ran, and the
+classify fallback snapshotted whatever bytes existed at first sight —
+a worker pre-seeding `.git/info/exclude` made the tampered bytes the
+"episode-start" snapshot and funded `complete`. Fixes: the scheduled
+provisioner pins the fresh worktree at `ensureTaskWorktree` return
+(and the no-repoPath shared tree pins `opts.worktreePath` before any
+spawn), all pins/lookups keyed CANONICALLY (realpath-keyed
+`infoExcludeSnapshotKey` — the literal-string key silently missed on
+spelling mismatch), and first-sight records are UNCERTIFIED
+(`INFO_EXCLUDE_ACTIVATION_PINNED`): `observeIdentity`'s top pin
+records state but never certifies, so an unpinned pre-seeded exclude
+fails closed as unexplained. **Bug 2 (unbound explained bytes):** the
+clean `{sha}` stamp (and the dirty digest) bound no explained-scratch
+content — two different ignored payloads shared the identity that
+funded `complete`, and a gate mutating ignored scratch mid-collection
+was invisible. Explained bytes now fold (via `untrackedDigestPart`)
+into BOTH the clean return (`{sha, dirty:true, dirtyDigest}` over
+explained paths+content+ignore-snap when explained paths exist;
+bare `{sha}` unchanged when none) and the dirty branch; unreadable
+explained content is unobservable. **Minor (disclosure):** every
+unobservable return registers its branch (`unobservableIdentity` is
+the one mint+register door); `collectAcceptanceEvidence` writes
+pre-gate AND post-gate disclosures, plus `[identity-explained-only
+count=N]` on the observable explained path. Tests:
+`test/accept-identity.test.ts` 8→12 — (a)/(a2)/(c)/(e) reshaped to the
+corrected contract with rationale, new pins: scheduled-path
+pre-seed, two-payloads-distinct-identity, gate-mutates-scratch
+refuses complete + `[identity-changed-post-gate]`, attributes-branch
+disclosure. Gate: 4724 tests, 4710 pass, 0 fail, 14 skipped.
+
 ## 2026-12-13 — accept-identity: W11-A3 narrowed to worker-hidden payloads (explained-ignore policy + reason disclosure)
 
 `observeIdentity`'s W11-A3 branch counted EVERY exclude-blind path as

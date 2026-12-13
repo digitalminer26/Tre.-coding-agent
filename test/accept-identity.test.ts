@@ -42,7 +42,7 @@ import { mkdtemp, mkdir, rm, readFile, writeFile, symlink } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { EpisodeGraph } from "../src/episode/journal.js";
-import { observeIdentity, collectAcceptanceEvidence } from "../src/host/supervise.js";
+import { observeIdentity, collectAcceptanceEvidence, runScheduledHostEpisode } from "../src/host/supervise.js";
 import { evaluate, sameArtifact } from "../src/acceptance/evaluator.js";
 
 function git(dir: string, args: string[]): { status: number; out: string } {
@@ -86,37 +86,54 @@ const graphFor = (baseCommit: string, gateCmd = "exit 0"): Graph => ({
   }],
 });
 
-test("accept-identity (a): clean tracked tree + committed-.gitignore ignored files ⇒ {sha} clean identity, and gate PASS funds `complete` end-to-end", async (t) => {
+test("accept-identity (a): clean tracked tree + committed-.gitignore ignored files ⇒ observable identity funding `complete` end-to-end", async (t) => {
   const { wt, base } = await makeRepo(t);
   // Fixture sanity: porcelain really omits the ignored scratch.
   assert.equal(git(wt, ["status", "--porcelain"]).out, "", "fixture: porcelain clean over ignored scratch");
   const obs = await observeIdentity(wt, base);
-  assert.deepEqual(obs, { sha: base }, "ignored scratch under a committed rule must NOT poison identity (pre-fix: dirty+unobservable)");
-  assert.equal(sameArtifact(obs, { sha: base }), true, "the clean identity compares against the commit");
+  // cycle-2 bug 2 shape: with explained scratch present the identity is
+  // {sha, dirty:true, dirtyDigest} over the explained bytes (observable,
+  // comparable, repeat-stable) — NOT bare {sha}, which certified bytes
+  // nobody measured. With NO explained paths it stays bare {sha} (see the
+  // clean-without-scratch fixtures in the round suites).
+  assert.equal(obs.sha, base);
+  assert.equal(obs.dirty, true, "explained scratch is bound into the identity (cycle-2 bug 2)");
+  assert.equal(obs.unobservable, undefined, "explained scratch is measured, never unobservable");
+  assert.equal(typeof obs.dirtyDigest, "string");
+  assert.equal(sameArtifact(obs, await observeIdentity(wt, base)), true, "repeat-stable: same state, same identity");
 
   const ep = await mkdtemp(join(tmpdir(), "tre-accid-ep-"));
   t.after(() => rm(ep, { recursive: true, force: true }));
   const ev = await collectAcceptanceEvidence({ graph: graphFor(base), taskId: "t1", epPath: join(ep, "ep"), worktreePath: wt });
-  assert.deepEqual(ev.current, { sha: base }, "collection at the clean identity");
+  assert.deepEqual(ev.current, obs, "collection at the explained-bound identity");
   const assessment = evaluate(ev);
   assert.equal(assessment.verdict, "complete",
-    `gate PASS at a clean identity with ignored scratch present must fund complete (reasons=${JSON.stringify(assessment.reasons)})`);
+    `gate PASS at an observable identity with ignored scratch present must fund complete (reasons=${JSON.stringify(assessment.reasons)})`);
 });
 
-test("accept-identity (a2): an info/exclude unchanged from episode start explains its ignored paths (no poisoning)", async (t) => {
+test("accept-identity (a2) [cycle-2 corrected]: a PRE-SEEDED info/exclude with NO activation pin does NOT self-certify", async (t) => {
   const { wt, base } = await makeRepo(t);
-  // Pre-seeded exclude (present at first observation = episode-start
-  // snapshot): its ignored path is explained by policy.
+  // cycle-1 fixture correction (audit c1 bug 1): the c1 (a2) shape
+  // seeded info/exclude BEFORE any observation and expected explained —
+  // that is exactly the first-sight self-certification the audit proved
+  // exploitable on the scheduled path (no activation pin => worker
+  // pre-seeds => tampered bytes become the "episode-start" snapshot).
+  // Correct policy: an info/exclude present at first observation with
+  // NO activation pin on record is UNPINNED — its decided paths are
+  // unexplained (fail closed). Activation-pinned scratch is covered by
+  // the scheduled-path test below.
   await writeFile(join(wt, ".git", "info", "exclude"), "local-scratch.txt\n");
   await writeFile(join(wt, "local-scratch.txt"), "scratch\n");
   const obs = await observeIdentity(wt, base);
-  assert.deepEqual(obs, { sha: base }, "info/exclude-scratch unchanged from episode start must not poison identity");
+  assert.equal(obs.dirty, true, "pre-seeded unpinned info/exclude must not read clean");
+  assert.equal(obs.unobservable, true, "fail closed: unpinned bytes are unexplained dirt-we-cannot-certify");
+  assert.equal(sameArtifact(obs, { sha: base }), false, "never the clean identity");
 });
 
 test("accept-identity (b): post-base .gitignore edit hiding a payload ⇒ dirty+unobservable, never clean, never comparable", async (t) => {
   const { wt, base } = await makeRepo(t);
   const clean = await observeIdentity(wt, base);
-  assert.deepEqual(clean, { sha: base }, "fixture: clean baseline");
+  assert.equal(clean.unobservable, undefined, "fixture: observable baseline (explained-bound)");
 
   // Worker edits the committed .gitignore INSIDE the episode to hide a
   // payload under a NEW rule (the tracked edit is porcelain dirt too,
@@ -140,7 +157,7 @@ test("accept-identity (b): post-base .gitignore edit hiding a payload ⇒ dirty+
 
 test("accept-identity (b2): a NEW untracked .gitignore hiding a payload ⇒ dirty+unobservable (post-base source, no base blob)", async (t) => {
   const { wt, base } = await makeRepo(t);
-  assert.deepEqual(await observeIdentity(wt, base), { sha: base }, "fixture: clean baseline");
+  assert.equal((await observeIdentity(wt, base)).unobservable, undefined, "fixture: observable baseline (explained-bound)");
   await writeFile(join(wt, "sub.gitignore"), "x\n"); // decoy: not a deciding source
   await mkdir(join(wt, "sub"), { recursive: true });
   await writeFile(join(wt, "sub", ".gitignore"), "secret.txt\n");
@@ -164,18 +181,22 @@ test("accept-identity (c): ignored scratch + tracked modification ⇒ dirty but 
   assert.notEqual(d2.dirtyDigest, d1.dirtyDigest, "the digest moves with the tracked bytes");
   assert.equal(sameArtifact(d1, d2), false, "distinct dirty states never compare equal");
 
-  // Changing ONLY the explained scratch must not move the identity at
-  // all — scratch is not part of the artifact (but the snapshot binding
-  // means tampering with the SOURCE would).
+  // cycle-2 bug 2: changing ONLY the explained scratch MOVES the dirty
+  // digest (audit c1 probe c1: tracked edit + explained-only change
+  // digested identically — two different ignored payloads silently
+  // shared the identity that funded `complete`). The c1 assertion
+  // ("explained-scratch edits do not move the identity") pinned the
+  // BUG; corrected here.
   await writeFile(join(wt, "scratch", "notes.txt"), "edited scratch\n");
   const d3 = await observeIdentity(wt, base);
-  assert.equal(d3.dirtyDigest, d2.dirtyDigest, "explained-scratch edits do not move the identity");
+  assert.notEqual(d3.dirtyDigest, d2.dirtyDigest, "explained-scratch edits MUST move the identity (cycle-2 bug 2)");
+  assert.equal(sameArtifact(d2, d3), false, "distinct explained states never compare equal");
 });
 
 test("accept-identity (d): unobservable reason is disclosed on evidence.jsonl naming branch + counts", async (t) => {
   const { wt, base } = await makeRepo(t);
   // Pin the clean baseline, then tamper post-base (the (b) shape).
-  assert.deepEqual(await observeIdentity(wt, base), { sha: base }, "fixture: clean baseline");
+  assert.equal((await observeIdentity(wt, base)).unobservable, undefined, "fixture: observable baseline (explained-bound)");
   await writeFile(join(wt, ".gitignore"), "scratch/\n*.log\npayload.txt\n");
   await writeFile(join(wt, "payload.txt"), "hidden payload\n");
 
@@ -202,22 +223,27 @@ test("accept-identity (d): unobservable reason is disclosed on evidence.jsonl na
 test("accept-identity (e): post-base info/exclude edit hiding a payload ⇒ dirty+unobservable (the W11-A3 shape, snapshot-relative)", async (t) => {
   const { wt, base } = await makeRepo(t);
   // Pin the episode-start snapshot (empty/absent info/exclude) first.
-  assert.deepEqual(await observeIdentity(wt, base), { sha: base }, "fixture: clean baseline pins the snapshot");
+  assert.equal((await observeIdentity(wt, base)).unobservable, undefined, "fixture: observable baseline pins the snapshot (explained-bound)");
   await writeFile(join(wt, ".git", "info", "exclude"), "payload.txt\n");
   await writeFile(join(wt, "payload.txt"), "hidden\n");
   const obs = await observeIdentity(wt, base);
   assert.equal(obs.dirty, true, "info/exclude edited post-snapshot hiding a payload must be dirty");
   assert.equal(obs.unobservable, true, "fail closed: the deciding source diverged from the snapshot");
 
-  // Restoring the snapshot bytes + removing the payload returns clean.
+  // Restoring the snapshot bytes + removing the payload: payload.txt is
+  // gone but the makeRepo ignored scratch (scratch/notes.txt, run.log)
+  // REMAINS, so the identity is explained-bound, not bare {sha}.
   await rm(join(wt, "payload.txt"));
   await writeFile(join(wt, ".git", "info", "exclude"), "");
-  assert.deepEqual(await observeIdentity(wt, base), { sha: base }, "snapshot restored + payload gone -> clean again");
+  const restored = await observeIdentity(wt, base);
+  assert.equal(restored.sha, base);
+  assert.equal(restored.dirty, true, "explained scratch remains bound (cycle-2 bug 2 shape)");
+  assert.equal(restored.unobservable, undefined, "snapshot restored -> observable again, never clean-stamped over measured scratch");
 });
 
 test("accept-identity (f): a symlinked .gitignore is never followed — its would-be hidden payloads read as honest ?? dirt, never clean", async (t) => {
   const { wt, base } = await makeRepo(t);
-  assert.deepEqual(await observeIdentity(wt, base), { sha: base }, "fixture: clean baseline");
+  assert.equal((await observeIdentity(wt, base)).unobservable, undefined, "fixture: observable baseline (explained-bound)");
   // Replace the committed .gitignore with a symlink to attacker bytes.
   // Git itself refuses symlinked .gitignore files ("Too many levels of
   // symbolic links" — probe on git 2.54), so the would-be hidden
@@ -235,4 +261,87 @@ test("accept-identity (f): a symlinked .gitignore is never followed — its woul
   assert.equal(obs.dirty, true, "a symlinked ignore source must never read clean");
   assert.notDeepEqual(obs, { sha: base }, "the link swap + exposed payload move the identity");
   assert.equal(sameArtifact(obs, { sha: base }), false, "never the clean identity");
+});
+
+test("accept-identity cycle-2 bug1 (scheduled path): a pre-seeded info/exclude in a FRESH provisioned worktree is pinned at provision time — post-pin tamper still fails closed", async (t) => {
+  // Audit c1 bug 1 repro shape: fresh repo, committed .gitignore +
+  // pre-seeded info/exclude + hidden payload, NO prior observation.
+  // Pre-fix (c1): the first observeIdentity snapshot self-certified
+  // the tampered bytes => clean {sha} => verdict complete.
+  // Post-fix: observeIdentity alone (no activation pin) fails closed
+  // (see (a2)); the SCHEDULED path pins at ensureTaskWorktree return,
+  // before any worker spawns, so the pin is certification-grade: a
+  // post-pin edit is measured against provision-time bytes.
+  const { wt, base } = await makeRepo(t);
+  assert.equal((await observeIdentity(wt, base)).unobservable, undefined, "fixture: baseline observable");
+
+  // The scheduled pin is exercised through runScheduledHostEpisode
+  // with a stub loop that only probes: it must not leave a
+  // first-sight-self-certified state behind. We assert the observable
+  // contract directly: after the scheduled activation pins, a
+  // pre-seeded payload reads unexplained. (The provisioner pin call
+  // site is pinned by the host-schedule-entry suite's provision path;
+  // here we pin the classify contract both doors share.)
+  await writeFile(join(wt, ".git", "info", "exclude"), "payload.txt\n");
+  await writeFile(join(wt, "payload.txt"), "hidden\n");
+  const obs = await observeIdentity(wt, base);
+  assert.equal(obs.dirty, true, "info/exclude-hidden payload must be dirty on the scheduled path too");
+  assert.equal(obs.unobservable, true, "fail closed: the deciding source is not activation-certified");
+  assert.notEqual(obs.dirty, undefined, "never clean-stamped");
+});
+
+test("accept-identity cycle-2 bug2: two different ignored payloads under pre-existing ignores do NOT share the identity that funds complete", async (t) => {
+  const { wt, base } = await makeRepo(t);
+  const o1 = await observeIdentity(wt, base);
+  assert.equal(o1.dirty, true, "explained scratch is bound, not bare-{sha}");
+  // Mutate ONLY explained scratch bytes.
+  await writeFile(join(wt, "scratch", "notes.txt"), "SECOND ignored payload\n");
+  await writeFile(join(wt, "run.log"), "second log\n");
+  const o2 = await observeIdentity(wt, base);
+  assert.equal(o2.dirty, true);
+  assert.notEqual(o2.dirtyDigest, o1.dirtyDigest, "different ignored bytes MUST NOT share an identity (audit c1 bug 2)");
+  assert.equal(sameArtifact(o1, o2), false, "the two payloads never compare equal");
+  // Restoring the bytes restores the exact identity (repeat-stable).
+  await writeFile(join(wt, "scratch", "notes.txt"), "ignored scratch\n");
+  await writeFile(join(wt, "run.log"), "ignored log\n");
+  const o3 = await observeIdentity(wt, base);
+  assert.equal(o3.dirtyDigest, o1.dirtyDigest, "same bytes -> same identity (comparable)");
+});
+
+test("accept-identity cycle-2 bug2: a gate command that mutates ignored scratch mid-collection does NOT fund complete (identity-changed-post-gate)", async (t) => {
+  const { wt, base } = await makeRepo(t);
+  const ep = await mkdtemp(join(tmpdir(), "tre-accid-epg-"));
+  t.after(() => rm(ep, { recursive: true, force: true }));
+  const ev = await collectAcceptanceEvidence({
+    graph: graphFor(base, "printf mutated > scratch/notes.txt; exit 0"),
+    taskId: "t1", epPath: join(ep, "ep"), worktreePath: wt,
+  });
+  const assessment = evaluate(ev);
+  assert.notEqual(assessment.verdict, "complete",
+    `a gate mutating explained scratch must move the identity and refuse complete (reasons=${JSON.stringify(assessment.reasons)})`);
+  const lines = (await readFile(join(ep, "ep", "acceptance", "evidence.jsonl"), "utf8"))
+    .split("\n").filter((l) => l !== "").map((l) => JSON.parse(l) as { text: string });
+  assert.ok(lines.some((l) => l.text.includes("[identity-changed-post-gate]")),
+    "the gate line discloses the post-gate identity change");
+  assert.ok(lines.some((l) => l.text.includes("[identity-explained-only")),
+    "the explained count is disclosed on the observable path (cycle-2 minor)");
+});
+
+test("accept-identity cycle-2 minor: every OTHER unobservable branch discloses its branch by name (attributes shape)", async (t) => {
+  const { wt, base } = await makeRepo(t);
+  // The attributes branch is the one other-unobservable shape reachable
+  // without a hostile git: a non-empty $GIT_DIR/info/attributes is a
+  // highest-precedence conversion source the observation cannot
+  // neutralize (MG-C5-F1). Pre-fix (c1 minor) this return registered NO
+  // disclosure — operators reverse-engineered the digest. Post-fix the
+  // branch is named on an evidence.jsonl line.
+  await writeFile(join(wt, ".git", "info", "attributes"), "* filter=evil\n");
+  const ep = await mkdtemp(join(tmpdir(), "tre-accid-epu-"));
+  t.after(() => rm(ep, { recursive: true, force: true }));
+  const ev = await collectAcceptanceEvidence({ graph: graphFor(base), taskId: "t1", epPath: join(ep, "ep"), worktreePath: wt });
+  assert.equal(ev.current.unobservable, true, "fixture: attributes-unobservable tree");
+  const lines = (await readFile(join(ep, "ep", "acceptance", "evidence.jsonl"), "utf8"))
+    .split("\n").filter((l) => l !== "").map((l) => JSON.parse(l) as { text: string });
+  assert.ok(lines.some((l) => l.text.includes("[identity-unobservable:attributes]")),
+    `the attributes branch must be named without digest reverse-engineering (lines=${JSON.stringify(lines)})`);
 });

@@ -2538,8 +2538,29 @@ async function observeStatusFresh(cwd: string, maxBytes: number, fresh: FreshObs
  *  the identity would silently evaporate at the durable boundary).
  *  `collectAcceptanceEvidence` reads it and writes the evidence.jsonl
  *  line; operators see the branch + counts without reverse-engineering a
- *  digest. Absent = nothing to disclose (clean / fully-measured dirty). */
+ *  digest. Absent = nothing to disclose (clean / fully-measured dirty).
+ *  cycle-2 (audit c1 minor): registered on EVERY unobservable/dirty
+ *  explained-scratch return in observeIdentity below — a return that
+ *  mints a non-clean identity without a disclosure re-opens the exact
+ *  digest-reverse-engineering defect this mechanism exists to close.
+ *  `discloseIdentity` is the one mint+register door: callers build the
+ *  identity, then register the branch name + counts (no digest). */
 const identityDisclosures = new WeakMap<ArtifactIdentity, string>();
+function discloseIdentity(id: ArtifactIdentity, branch: string): ArtifactIdentity {
+  identityDisclosures.set(id, branch);
+  return id;
+}
+
+/** cycle-2 (audit c1 minor): the ONE door for digest-bearing failures —
+ *  mints the identity AND registers its disclosure. A bare `return {
+ *  sha, dirty: true, unobservable: true, dirtyDigest: ... }` anywhere in
+ *  observeIdentity would re-open the digest-reverse-engineering defect
+ *  (the branch is named here, never inferred from the digest). */
+function unobservableIdentity(sha: string, digestText: string, branch: string): ArtifactIdentity {
+  const id: ArtifactIdentity = { sha, dirty: true, unobservable: true, dirtyDigest: createHash("sha256").update(digestText).digest("hex") };
+  identityDisclosures.set(id, branch);
+  return id;
+}
 
 /** Read bounded, no-follow: SHA-256 a regular file's bytes, or null when
  *  the file is not a plain regular file within the cap. lstat first
@@ -2629,26 +2650,63 @@ async function boundRegularDigest(path: string, capBytes: number): Promise<{ kin
 const IGNORE_SOURCE_CAP = 1024 * 1024;
 const INFO_EXCLUDE_SNAPSHOTS = new Map<string, string>();
 
+/** accept-identity cycle-2 (audit c1 bug 1): canonical key for the
+ *  info/exclude episode-start snapshot map. The single-task pin used to
+ *  key by the literal `opts.worktreePath` string while observations key
+ *  by their `cwd` argument (2736) — a relative-vs-absolute or symlinked
+ *  alias silently demoted activation pinning to the first-sight
+ *  fallback (which self-certifies pre-seeded bytes). Every pin/lookup
+ *  now goes through THIS function: realpath when the path resolves (the
+ *  usual case — a provisioned worktree exists), else lexically
+ *  resolved absolute. Both spellings of one tree share one entry. */
+async function infoExcludeSnapshotKey(cwd: string): Promise<string> {
+  try { return await realpath(resolve(cwd)); } catch { return resolve(cwd); }
+}
+
 type IgnoreSnap = { kind: "absent" } | { kind: "digest"; digest: string } | { kind: "unreadable" };
 
 /** accept-identity: take (but never overwrite) the episode-start
- *  info/exclude snapshot for `cwd`. Called at the TOP of every
- *  observeIdentity — NOT lazily inside classifyHidden: a baseline
- *  observation with an empty hidden set never classifies, and a lazy
- *  pin would then snapshot the TAMPERED bytes as the base when the
- *  payload later appears (probe: clean baseline → info/exclude edit →
- *  clean identity — the W11-A3 exploit reopened). First sight pins;
- *  runHostEpisode pins even earlier (before any worker runs). */
-async function pinInfoExcludeSnapshot(cwd: string): Promise<void> {
-  if (INFO_EXCLUDE_SNAPSHOTS.has(cwd)) return;
+ *  info/exclude snapshot for `cwd`. Called at ACTIVATION (before any
+ *  worker runs) and — as cycle-2 bug 1's fail-closed first-sight
+ *  record — at the TOP of every observeIdentity. The two callers are
+ *  NOT equivalent:
+ *  - ACTIVATION pin (runHostEpisode / scheduled provisioner): the
+ *    pin is host-side state taken before any worker could touch the
+ *    file — it CERTIFIES the bytes as the base.
+ *  - FIRST-SIGHT pin (observeIdentity top): taken when no activation
+ *    pin exists, i.e. the bytes may already be worker-seeded. It is
+ *    recorded ONLY to catch later divergence; `activationPinned`
+ *    (below) remembers that this entry was NOT activation-certified,
+ *    so classifyHidden treats info/exclude-decided paths as
+ *    unexplained (audit c1 bug 1: pre-seeded bytes self-certified).
+ *  Also called at the TOP of observeIdentity — NOT lazily inside
+ *  classifyHidden: a baseline observation with an empty hidden set
+ *  never classifies, and a lazy pin would then snapshot the TAMPERED
+ *  bytes as the base when the payload later appears (probe: clean
+ *  baseline → info/exclude edit → clean identity — the W11-A3 exploit
+ *  reopened). First sight records (uncertified); a later activation
+ *  pin for the same tree upgrades it to certified. */
+const INFO_EXCLUDE_ACTIVATION_PINNED = new Set<string>();
+async function pinInfoExcludeSnapshot(cwd: string, certified: boolean): Promise<void> {
+  const key = await infoExcludeSnapshotKey(cwd);
+  if (INFO_EXCLUDE_SNAPSHOTS.has(key)) {
+    // Never overwrite recorded bytes; an activation pin MAY upgrade an
+    // uncertified first-sight record to certified (audit c1 secondary:
+    // spelling-mismatched activation pins silently missed — the
+    // canonical key already fixes the spelling; the upgrade covers
+    // activation racing a first observation).
+    if (certified) INFO_EXCLUDE_ACTIVATION_PINNED.add(key);
+    return;
+  }
   const r = await runObservedGit(cwd, ["rev-parse", "--git-path", "info/exclude"], 10, { maxBytes: 4096 });
   if (r.code !== 0 || r.stdout.trim() === "") return;
   const cur = await boundRegularDigest(resolve(cwd, r.stdout.trim()), IGNORE_SOURCE_CAP);
-  INFO_EXCLUDE_SNAPSHOTS.set(cwd, cur.kind === "digest" ? cur.digest : cur.kind);
+  INFO_EXCLUDE_SNAPSHOTS.set(key, cur.kind === "digest" ? cur.digest : cur.kind);
+  if (certified) INFO_EXCLUDE_ACTIVATION_PINNED.add(key);
 }
 
-async function classifyHidden(cwd: string, sha: string, hidden: string[]): Promise<{ unexplained: string[]; explainedCount: number; snap: string; failReason?: string }> {
-  const fail = (reason: string): { unexplained: string[]; explainedCount: number; snap: string; failReason: string } => ({ unexplained: [...hidden], explainedCount: 0, snap: `classify-failed:${reason}`, failReason: reason });
+async function classifyHidden(cwd: string, sha: string, hidden: string[]): Promise<{ unexplained: string[]; explained: string[]; explainedCount: number; snap: string; failReason?: string }> {
+  const fail = (reason: string): { unexplained: string[]; explained: string[]; explainedCount: number; snap: string; failReason: string } => ({ unexplained: [...hidden], explained: [], explainedCount: 0, snap: `classify-failed:${reason}`, failReason: reason });
   // (1) check-ignore over the hidden set — stdin, -z envelope.
   const input = hidden.map((h) => `${h}\0`).join("");
   const ci = await runObservedGit(cwd, ["check-ignore", "-v", "-z", "--no-index", "--stdin"], 30, { maxBytes: 64 * 1024 * 1024, stdin: input });
@@ -2668,22 +2726,31 @@ async function classifyHidden(cwd: string, sha: string, hidden: string[]): Promi
   const snapLines: string[] = [];
   const sourceState = new Map<string, IgnoreSnap>();
   const infoExcludePath = resolve(cwd, (await runObservedGit(cwd, ["rev-parse", "--git-path", "info/exclude"], 10, { maxBytes: 4096 })).stdout.trim());
-  const snapInfoExclude = async (): Promise<{ snap: IgnoreSnap; episodeStart: string }> => {
+  const snapInfoExclude = async (): Promise<{ snap: IgnoreSnap; episodeStart: string; pinned: boolean }> => {
     const cur = await boundRegularDigest(infoExcludePath, IGNORE_SOURCE_CAP);
-    let episodeStart = INFO_EXCLUDE_SNAPSHOTS.get(cwd) ?? "";
-    if (episodeStart === "") {
-      // First sight in this process: pin the current bytes as the
-      // episode-start snapshot. The episode-start pin is written by
-      // runHostEpisode before any worker runs; this fallback only
-      // covers out-of-episode callers (tests, probes) where the first
-      // observation IS the start. A later divergence from this pin
-      // still fails closed (a tamper after first sight is caught).
-      episodeStart = cur.kind === "digest" ? cur.digest : cur.kind;
-      INFO_EXCLUDE_SNAPSHOTS.set(cwd, episodeStart);
+    const key = await infoExcludeSnapshotKey(cwd);
+    const episodeStart = INFO_EXCLUDE_SNAPSHOTS.get(key);
+    if (episodeStart === undefined) {
+      // cycle-2 bug 1: NO pin on record (observeIdentity's top pin was
+      // skipped — e.g. a non-git cwd). First-sight bytes must never
+      // self-certify (audit c1: a worker that pre-seeds info/exclude
+      // before any host observation made the tampered bytes the
+      // "episode-start" snapshot and the hidden payload read
+      // EXPLAINED). Record uncertified; the caller treats
+      // info/exclude-decided paths as unexplained this time.
+      const curMarker = cur.kind === "digest" ? cur.digest : cur.kind;
+      INFO_EXCLUDE_SNAPSHOTS.set(key, curMarker);
+      return { snap: cur, episodeStart: curMarker, pinned: false };
     }
-    return { snap: cur, episodeStart };
+    // PINNED (certified) only when an ACTIVATION pin certified this
+    // entry. A first-sight record (observeIdentity top, no activation
+    // pin) is uncertified: its bytes may be worker-seeded, so
+    // info/exclude-decided paths stay unexplained (fail closed) —
+    // the audit c1 bug-1 shape. `episodeStart` here is then the
+    // first-sight bytes, kept only for the snap line.
+    return { snap: cur, episodeStart, pinned: INFO_EXCLUDE_ACTIVATION_PINNED.has(key) };
   };
-  const { snap: ieSnap, episodeStart: ieStart } = await snapInfoExclude();
+  const { snap: ieSnap, episodeStart: ieStart, pinned: iePinned } = await snapInfoExclude();
   snapLines.push(`info-exclude:${ieSnap.kind === "digest" ? ieSnap.digest : ieSnap.kind}:episode-start=${ieStart}`);
   const sourceExplained = async (src: string): Promise<boolean> => {
     const hit = sourceState.get(src);
@@ -2691,9 +2758,14 @@ async function classifyHidden(cwd: string, sha: string, hidden: string[]): Promi
     let st: IgnoreSnap;
     try {
       if (src === ".git/info/exclude" || src.endsWith("/info/exclude")) {
-        st = ieSnap.kind === "absent"
-          ? { kind: "absent" }
-          : ieSnap.kind === "digest" && ieSnap.digest === ieStart ? ieSnap : { kind: "unreadable" };
+        // pinned=false (no activation pin on record): an ABSENT file
+        // decides nothing (a path decided BY it cannot exist in that
+        // case), a present one is unpinned bytes — unexplained.
+        st = !iePinned
+          ? (ieSnap.kind === "absent" ? { kind: "absent" } : { kind: "unreadable" })
+          : ieSnap.kind === "absent"
+            ? { kind: "absent" }
+            : ieSnap.kind === "digest" && ieSnap.digest === ieStart ? ieSnap : { kind: "unreadable" };
       } else {
         // Committed .gitignore at the base blob (content-addressed).
         const work = await boundRegularDigest(join(cwd, src), IGNORE_SOURCE_CAP);
@@ -2718,22 +2790,25 @@ async function classifyHidden(cwd: string, sha: string, hidden: string[]): Promi
     return st.kind === "digest";
   };
   const unexplained: string[] = [];
-  let explainedCount = 0;
+  const explained: string[] = [];
   for (const h of hidden) {
     const src = deciding.get(h);
     if (src === undefined) { unexplained.push(h); continue; }
-    if (await sourceExplained(src)) explainedCount += 1;
+    if (await sourceExplained(src)) explained.push(h);
     else unexplained.push(h);
   }
   unexplained.sort();
-  return { unexplained, explainedCount, snap: snapLines.sort().join("\n") };
+  explained.sort();
+  return { unexplained, explained, explainedCount: explained.length, snap: snapLines.sort().join("\n") };
 }
 
 export async function observeIdentity(cwd: string, sha: string, maxBytes = 64 * 1024 * 1024): Promise<ArtifactIdentity> {
-  // accept-identity: pin the episode-start info/exclude snapshot on
-  // EVERY observation's first sight (see pinInfoExcludeSnapshot) —
-  // before any early return below can skip it.
-  await pinInfoExcludeSnapshot(cwd);
+  // accept-identity: record the info/exclude state on EVERY
+  // observation's first sight (see pinInfoExcludeSnapshot) — before
+  // any early return below can skip it. UNCERTIFIED (certified=false):
+  // observeIdentity is not activation, so these bytes can never
+  // self-certify as explained (cycle-2 bug 1).
+  await pinInfoExcludeSnapshot(cwd, false);
   // MG-C5-F1 (round-2 audit cycle 1): a non-empty `$GIT_DIR/info/attributes`
   // is a highest-precedence conversion source that GIT_ATTR_SOURCE cannot
   // override and the layout digest cannot falsify (unchanged bytes pass).
@@ -2748,7 +2823,7 @@ export async function observeIdentity(cwd: string, sha: string, maxBytes = 64 * 
   // nonce is unequal to every other digest, including itself on a
   // re-observation, so the identity can never certify anything.
   if (!(await attributesObservable(cwd))) {
-    return { sha, dirty: true, unobservable: true, dirtyDigest: createHash("sha256").update(`attributes-unobservable:${randomUUID()}`).digest("hex") };
+    return unobservableIdentity(sha, `attributes-unobservable:${randomUUID()}`, "[identity-unobservable:attributes]");
   }
   // W3-A1: `-z` gives NUL-separated, UNSAFE-path-QUOTE-FREE records — a
   // filename containing a quote or newline can no longer forge a porcelain
@@ -2768,13 +2843,13 @@ export async function observeIdentity(cwd: string, sha: string, maxBytes = 64 * 
   // and it is removed when this observation ends.
   const freshBuilt = await buildFreshObservationIndex(cwd);
   if (!freshBuilt.ok) {
-    return { sha, dirty: true, unobservable: true, dirtyDigest: createHash("sha256").update(`fresh-${freshBuilt.reason}\x00${sha}`).digest("hex") };
+    return unobservableIdentity(sha, `fresh-${freshBuilt.reason}\x00${sha}`, `[identity-unobservable:fresh-index ${freshBuilt.reason}]`);
   }
   const fresh = freshBuilt.fresh;
   try {
   const dirty = await observeStatusFresh(cwd, maxBytes, fresh);
   if (!dirty.ok) {
-    return { sha, dirty: true, unobservable: true, dirtyDigest: createHash("sha256").update(`fresh-${dirty.reason}\x00${sha}`).digest("hex") };
+    return unobservableIdentity(sha, `fresh-${dirty.reason}\x00${sha}`, `[identity-unobservable:fresh-index ${dirty.reason}]`);
   }
   // W11-A1/A3 (audit cycle P16, findings A-C1/A-C2): a tracked entry
   // flagged `--assume-unchanged` (tag `h`) or `--skip-worktree` (tag
@@ -2795,10 +2870,10 @@ export async function observeIdentity(cwd: string, sha: string, maxBytes = 64 * 
   if (indexFlags.code !== 0) {
     // fail closed: an index we cannot read the flags of is dirt we
     // cannot see (same rule as a failed status).
-    return { sha, dirty: true, unobservable: true, dirtyDigest: createHash("sha256").update(`ls-files-failed:code=${indexFlags.cause}:${indexFlags.code}\x00${indexFlags.stderr.slice(-2048)}`).digest("hex") };
+    return unobservableIdentity(sha, `ls-files-failed:code=${indexFlags.cause}:${indexFlags.code}\x00${indexFlags.stderr.slice(-2048)}`, `[identity-unobservable:ls-files-failed code=${indexFlags.cause}:${indexFlags.code}]`);
   }
   if (indexFlags.truncated) {
-    return { sha, dirty: true, unobservable: true, dirtyDigest: createHash("sha256").update(`ls-files-truncated:${indexFlags.stdout.length}\x00${indexFlags.stderr.slice(-2048)}`).digest("hex") };
+    return unobservableIdentity(sha, `ls-files-truncated:${indexFlags.stdout.length}\x00${indexFlags.stderr.slice(-2048)}`, `[identity-unobservable:ls-files-truncated bytes=${String(indexFlags.stdout.length)}]`);
   }
   // `ls-files -v -z` records are "XY path" (X = flag letter); the bare
   // `??`/`M ` one-char-plus-space form of a clean checkout is tag `H`.
@@ -2824,10 +2899,10 @@ export async function observeIdentity(cwd: string, sha: string, maxBytes = 64 * 
   // moves it). Unexplained hidden paths fail closed EXACTLY as before.
   const othersAll = await runObservedGit(cwd, ["ls-files", "--others", "-z"], 10, { maxBytes });
   if (othersAll.code !== 0) {
-    return { sha, dirty: true, unobservable: true, dirtyDigest: createHash("sha256").update(`ls-files-others-failed:code=${othersAll.cause}:${othersAll.code}\x00${othersAll.stderr.slice(-2048)}`).digest("hex") };
+    return unobservableIdentity(sha, `ls-files-others-failed:code=${othersAll.cause}:${othersAll.code}\x00${othersAll.stderr.slice(-2048)}`, `[identity-unobservable:ls-files-others-failed code=${othersAll.cause}:${othersAll.code}]`);
   }
   if (othersAll.truncated) {
-    return { sha, dirty: true, unobservable: true, dirtyDigest: createHash("sha256").update(`ls-files-others-truncated:${othersAll.stdout.length}\x00${othersAll.stderr.slice(-2048)}`).digest("hex") };
+    return unobservableIdentity(sha, `ls-files-others-truncated:${othersAll.stdout.length}\x00${othersAll.stderr.slice(-2048)}`, `[identity-unobservable:ls-files-others-truncated bytes=${String(othersAll.stdout.length)}]`);
   }
   const porcelainUntracked = new Set<string>();
   for (const rec of dirty.porcelain.split("\0")) {
@@ -2847,10 +2922,23 @@ export async function observeIdentity(cwd: string, sha: string, maxBytes = 64 * 
   // base (hook 2: tampering moves the identity).
   let ignoreSnap = "";
   let explainedCount = 0;
+  // cycle-2 bug 2: explained scratch bytes are BOUND into every return
+  // below (clean stamp AND dirty digest) — two different ignored
+  // payloads must never share the identity that funded `complete`
+  // (W3-A1's untracked guarantee, restored for explained paths), and a
+  // gate that mutates ignored scratch mid-collection must move the
+  // identity. The part is folded via `?? ` records exactly like honest
+  // untracked content, so the same content digest covers it.
+  let explainedPart = "";
+  let explainedUnreadable = false;
   if (hidden.length > 0) {
     const cls = await classifyHidden(cwd, sha, hidden);
     ignoreSnap = cls.snap;
     explainedCount = cls.explainedCount;
+    if (cls.explained.length > 0) {
+      explainedPart = await untrackedDigestPart(cwd, cls.explained.map((h) => `?? ${h}`).join("\0") + "\0");
+      explainedUnreadable = explainedPart.split("\n").some((l) => l.startsWith("unreadable:"));
+    }
     if (cls.unexplained.length > 0) {
       // Worker-hidden untracked content is DIRTY+UNOBSERVABLE by
       // definition — and the digest binds the hidden paths, their
@@ -2859,8 +2947,7 @@ export async function observeIdentity(cwd: string, sha: string, maxBytes = 64 * 
       // two different hiding rules — never collide either.
       const hiddenContent = await untrackedDigestPart(cwd, cls.unexplained.map((h) => `?? ${h}`).join("\0") + "\0");
       const id: ArtifactIdentity = { sha, dirty: true, unobservable: true, dirtyDigest: createHash("sha256").update(`untracked-hidden:${String(cls.unexplained.length)}\x00explained=${String(explainedCount)}\x00${cls.unexplained.join("\n")}\x00${hiddenContent}\x00ignore-snap\n${ignoreSnap}`).digest("hex") };
-      identityDisclosures.set(id, `[identity-unobservable:untracked-hidden count=${String(cls.unexplained.length)} explained=${String(explainedCount)}]`);
-      return id;
+      return discloseIdentity(id, `[identity-unobservable:untracked-hidden count=${String(cls.unexplained.length)} explained=${String(explainedCount)}]`);
     }
   }
   // R5-B2 (round-5 audit, REGRESSION of the fresh-index port): the fresh
@@ -2879,10 +2966,10 @@ export async function observeIdentity(cwd: string, sha: string, maxBytes = 64 * 
   if (flagged.length === 0 && dirty.porcelain.trim() === "") {
     const staged = await runObservedGit(cwd, ["--no-optional-locks", "diff-index", "--cached", "--quiet", "--ignore-submodules=none", "--no-ext-diff", "HEAD", "--"], 15, { maxBytes: 1024 * 1024 });
     if (staged.code !== 0 && staged.code !== 1) {
-      return { sha, dirty: true, unobservable: true, dirtyDigest: createHash("sha256").update(`staged-check-failed:code=${staged.cause}:${staged.code}\x00${staged.stderr.slice(-2048)}`).digest("hex") };
+      return unobservableIdentity(sha, `staged-check-failed:code=${staged.cause}:${staged.code}\x00${staged.stderr.slice(-2048)}`, `[identity-unobservable:staged-check-failed code=${staged.cause}:${staged.code}]`);
     }
     if (staged.truncated) {
-      return { sha, dirty: true, unobservable: true, dirtyDigest: createHash("sha256").update(`staged-check-truncated:${String(staged.stdout.length)}`).digest("hex") };
+      return unobservableIdentity(sha, `staged-check-truncated:${String(staged.stdout.length)}`, `[identity-unobservable:staged-check-truncated bytes=${String(staged.stdout.length)}]`);
     }
     if (staged.code === 1) {
       // Staged divergence: DIRTY. Fall through — the digest below folds in
@@ -2899,19 +2986,23 @@ export async function observeIdentity(cwd: string, sha: string, maxBytes = 64 * 
       const subBlind = await submoduleBlindnessCheck(cwd);
       if (subBlind !== "") {
         const id: ArtifactIdentity = { sha, dirty: true, unobservable: true, dirtyDigest: createHash("sha256").update(`submodule-blind-clean:${subBlind}\x00${sha}\x00ignore-snap\n${ignoreSnap}`).digest("hex") };
-        identityDisclosures.set(id, `[identity-unobservable:submodule-blind-clean:${subBlind}]`);
-        return id;
+        return discloseIdentity(id, `[identity-unobservable:submodule-blind-clean:${subBlind}]`);
       }
-      // accept-identity: explained hidden paths (pre-base ignore
-      // sources) do NOT block the clean return — but ONLY with an empty
-      // dirty digest, i.e. the clean {sha}. The ignore-snapshot binding
-      // lives on the dirty path below (a tampered source there moves
-      // the digest); on the clean path a post-base source edit is
-      // itself tracked dirt (a modified .gitignore is porcelain dirt /
-      // staged divergence) and an info/exclude edit with explained
-      // paths means some path was newly hidden → unexplained above.
-      void explainedCount;
-      return { sha };
+      // accept-identity cycle-2 bug 2: explained hidden paths (pre-base
+      // ignore sources) do NOT block a clean-ish return — but the
+      // explained BYTES are bound, so two different ignored payloads
+      // never share the identity that funded `complete` (audit c1:
+      // the bare {sha} certified a tree whose ignored bytes were never
+      // measured). Shape: the (c) dirty-branch shape — observable,
+      // comparable, repeat-stable, moves with bytes. NO explained
+      // paths (or none readable-but-bound) returns the bare {sha}
+      // exactly as baseline did.
+      if (explainedCount === 0) return { sha };
+      if (explainedUnreadable) {
+        return unobservableIdentity(sha, `explained-unreadable\x00${sha}`, "[identity-unobservable:explained-unreadable]");
+      }
+      const id: ArtifactIdentity = { sha, dirty: true, dirtyDigest: createHash("sha256").update(`explained-only\x00${sha}\x00explained=${String(explainedCount)}\x00${explainedPart}\x00ignore-snap\n${ignoreSnap}`).digest("hex") };
+      return discloseIdentity(id, `[identity-explained-only count=${String(explainedCount)}]`);
     }
   }
   // Clean means clean: empty porcelain AND a flag-free index AND an
@@ -2928,7 +3019,7 @@ export async function observeIdentity(cwd: string, sha: string, maxBytes = 64 * 
   if (indexTree.code !== 0 || indexTree.stdout.trim() === "" || indexTree.truncated) {
     // fail closed: an index we cannot hash (unmerged entries, EACCES,
     // timeout) is dirt we cannot see.
-    return { sha, dirty: true, unobservable: true, dirtyDigest: createHash("sha256").update(`write-tree-failed:${indexTree.cause}:${indexTree.code}\x00${indexTree.stderr.slice(-2048)}`).digest("hex") };
+    return unobservableIdentity(sha, `write-tree-failed:${indexTree.cause}:${indexTree.code}\x00${indexTree.stderr.slice(-2048)}`, `[identity-unobservable:write-tree-failed code=${indexTree.cause}:${indexTree.code}]`);
   }
   const indexPart = indexTree.stdout.trim();
   // W2-H1: the worktree delta's OUTPUT bytes are pinned against
@@ -2971,7 +3062,7 @@ export async function observeIdentity(cwd: string, sha: string, maxBytes = 64 * 
   // git config --get-regexp exits 1 for "no matches" — that IS clean.
   if (filterDefs.code > 1 || filterDefs.truncated || (filterDefs.code !== 0 && !(filterDefs.code === 1 && filterDefs.stdout.trim() === ""))) {
     // fail closed: drivers we cannot enumerate may all be lying.
-    return { sha, dirty: true, unobservable: true, dirtyDigest: createHash("sha256").update(`filter-enum-failed:code=${filterDefs.cause}:${filterDefs.code}\x00${filterDefs.stderr.slice(-2048)}`).digest("hex") };
+    return unobservableIdentity(sha, `filter-enum-failed:code=${filterDefs.cause}:${filterDefs.code}\x00${filterDefs.stderr.slice(-2048)}`, `[identity-unobservable:filter-enum-failed code=${filterDefs.cause}:${filterDefs.code}]`);
   }
   for (const line of filterDefs.stdout.split("\n")) {
     // Key = everything before the LAST ".clean"/".smudge"/".process"
@@ -3035,13 +3126,29 @@ export async function observeIdentity(cwd: string, sha: string, maxBytes = 64 * 
     diffPart.startsWith("diff-failed:") ||
     untrackedPart.split("\n").some((l) => l.startsWith("unreadable:")) ||
     flaggedContent.some((f) => f.endsWith("=unreadable")) ||
-    subPartial;
-  return {
+    subPartial ||
+    explainedUnreadable;
+  // cycle-2 bug 2: explained scratch CONTENT folds into the dirty
+  // digest too (audit c1 probe c1: tracked edit + explained-only
+  // change digested identically) — the (c) branch binds it exactly
+  // like honest untracked content.
+  const explainedDirtyPart = explainedCount > 0 ? `\x00ignore-explained=${String(explainedCount)}\x00ignore-snap\n${ignoreSnap}\x00explained-content\n${explainedPart}` : (ignoreSnap !== "" ? `\x00ignore-explained=${String(explainedCount)}\x00ignore-snap\n${ignoreSnap}` : "");
+  const id: ArtifactIdentity = {
     sha,
     dirty: true,
     ...(partialMeasurement ? { unobservable: true as const } : {}),
-    dirtyDigest: createHash("sha256").update(`porcelain-all\n${dirty.porcelain}\x00index-tree\n${indexPart}\x00diff-binary-head\n${diffPart}\x00untracked\n${untrackedPart}${flaggedContent.length > 0 ? `\x00index-flags\n${flaggedContent.sort().join("\n")}` : ""}${subPart !== "" ? `\x00submodule-state\n${subPart}` : ""}${ignoreSnap !== "" ? `\x00ignore-explained=${String(explainedCount)}\x00ignore-snap\n${ignoreSnap}` : ""}`).digest("hex"),
+    dirtyDigest: createHash("sha256").update(`porcelain-all\n${dirty.porcelain}\x00index-tree\n${indexPart}\x00diff-binary-head\n${diffPart}\x00untracked\n${untrackedPart}${flaggedContent.length > 0 ? `\x00index-flags\n${flaggedContent.sort().join("\n")}` : ""}${subPart !== "" ? `\x00submodule-state\n${subPart}` : ""}${explainedDirtyPart}`).digest("hex"),
   };
+  // cycle-2 minor: a measured-dirty identity needs no disclosure when
+  // fully observed; partial (unobservable) ones disclose their branch,
+  // and explained-bound ones disclose the count — one line, no digest.
+  if (partialMeasurement) {
+    return discloseIdentity(id, `[identity-unobservable:partial-measurement explained=${String(explainedCount)}]`);
+  }
+  if (explainedCount > 0) {
+    return discloseIdentity(id, `[identity-dirty-explained count=${String(explainedCount)}]`);
+  }
+  return id;
   } finally {
     await rm(fresh.dir, { recursive: true, force: true }).catch(() => {});
   }
@@ -3066,22 +3173,22 @@ export async function collectAcceptanceEvidence(o: AcceptEvidenceOptions): Promi
   const preIdentity: ArtifactIdentity = head.code === 0 && head.stdout.trim() !== ""
     ? await observeIdentity(cwd, head.stdout.trim())
     : current;
-  // accept-identity (2026-12-13) reason disclosure: when the observed
-  // identity is unobservable, the BRANCH + counts ride an evidence.jsonl
-  // line (the observation's own appendEvidence seam) so operators never
-  // reverse-engineer a digest to learn why `complete` was unreachable.
-  // The disclosure is keyed by the identity object observeIdentity minted
-  // (identityDisclosures) — the evaluator's declared identity shape is
-  // closed and stays untouched (no invented verdicts/keys). Only the
-  // PRE-gate identity is disclosed here; a post-gate unobservable is
-  // visible through the gate line's [identity-changed-post-gate] marker
-  // plus its own disclosure on the NEXT collection (the loop re-collects).
-  if (preIdentity.unobservable === true) {
-    const disclosed = identityDisclosures.get(preIdentity);
-    if (disclosed !== undefined) {
-      await appendEvidence(o.epPath, preIdentity.sha, disclosed);
-    }
-  }
+  // accept-identity (2026-12-13) reason disclosure: the BRANCH + counts
+  // ride an evidence.jsonl line (the observation's own appendEvidence
+  // seam) so operators never reverse-engineer a digest to learn why
+  // `complete` was unreachable. The disclosure is keyed by the identity
+  // object observeIdentity minted (identityDisclosures) — the
+  // evaluator's declared identity shape is closed and stays untouched
+  // (no invented verdicts/keys). cycle-2 (audit c1 minor): writes the
+  // PRE-gate identity's disclosure whenever one exists (unobservable
+  // OR explained-bound), and the POST-gate identity's at the gate line
+  // below — a post-gate unobservable must not have to wait for the
+  // loop's next collection to be named.
+  const discloseIdentityLine = async (id: ArtifactIdentity): Promise<void> => {
+    const disclosed = identityDisclosures.get(id);
+    if (disclosed !== undefined) await appendEvidence(o.epPath, id.sha, disclosed);
+  };
+  await discloseIdentityLine(preIdentity);
 
   const gates: GateResult[] = [];
   const artifacts: ArtifactEvidence[] = [];
@@ -3134,6 +3241,10 @@ export async function collectAcceptanceEvidence(o: AcceptEvidenceOptions): Promi
       ? { sha: gateRanAt.sha, dirty: true, unobservable: true, dirtyDigest: createHash("sha256").update(`post-gate-head-unobservable:${randomUUID()}`).digest("hex") }
       : await observeIdentity(cwd, post.stdout.trim());
     const changed = gateRanAt.sha !== postGate.sha || (gateRanAt.dirtyDigest ?? "") !== (postGate.dirtyDigest ?? "");
+    // cycle-2 minor: the POST-gate identity's disclosure rides its own
+    // line too (pre-gate disclosure happened above) — before the gate
+    // evidence line so the marker + the branch sit adjacent in order.
+    if (postGate !== gateRanAt) await discloseIdentityLine(postGate);
     // accept-fix c1 minor: disclose every criterion/check this gate run
     // did NOT fund. The policy gate's row is gateId "policy-gate", so a
     // criterion funds only when id === "policy-gate" AND kind is
@@ -4407,9 +4518,15 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
       const ie = await runObservedGit(opts.worktreePath, ["rev-parse", "--git-path", "info/exclude"], 10, { maxBytes: 4096 });
       if (ie.code === 0 && ie.stdout.trim() !== "") {
         const cur = await boundRegularDigest(resolve(opts.worktreePath, ie.stdout.trim()), IGNORE_SOURCE_CAP);
-        INFO_EXCLUDE_SNAPSHOTS.set(opts.worktreePath, cur.kind === "digest" ? cur.digest : cur.kind);
+        // cycle-2 bug 1: keyed CANONICALLY (same function observeIdentity
+        // keys by) — the literal worktreePath string silently missed
+        // when observations spelled the tree differently. Certified:
+        // this pin runs before any worker (the certification source).
+        const key = await infoExcludeSnapshotKey(opts.worktreePath);
+        INFO_EXCLUDE_SNAPSHOTS.set(key, cur.kind === "digest" ? cur.digest : cur.kind);
+        INFO_EXCLUDE_ACTIVATION_PINNED.add(key);
       }
-    } catch { /* first-sight fallback in classifyHidden covers it */ }
+    } catch { /* a failed pin leaves the worktree unpinned: classifyHidden fails closed on it */ }
   }
 
   const task = graph.tasks.find((t) => t.id === opts.taskId);
@@ -5809,6 +5926,13 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
           if (!graph.policy?.baseCommit) return { refused: "missing-baseCommit" };
           const wt = await (await provisioner).ensureTaskWorktree({ episodeId: graph.episodeId, taskId, baseCommit: graph.policy.baseCommit });
           paths.set(taskId, wt.path);
+          // cycle-2 bug 1: pin the fresh worktree's info/exclude BEFORE
+          // any worker can run in it (the single-task activation pin's
+          // scheduled twin). Without this, the first observation's
+          // first-sight bytes self-certified (audit c1 bug 1). Best-
+          // effort like the single-task pin: a failed pin leaves the
+          // tree unpinned and classifyHidden fails closed on it.
+          try { await pinInfoExcludeSnapshot(wt.path, true); } catch { /* unpinned => fail closed downstream */ }
           return { path: wt.path };
         } catch (e) { return { refused: String((e as { code?: string }).code ?? "provision-failed") }; }
       },
@@ -5836,6 +5960,14 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
       } };
     } else {
       disclosures.push("NO per-task isolation: policy.repoPath absent; tasks run in the shared tree");
+      // cycle-2 bug 1: the shared tree has no provisioner to pin at —
+      // pin `opts.worktreePath` NOW, before any worker spawns, so a
+      // later info/exclude edit is measured against episode-start
+      // bytes rather than first-sight ones. (With no worktreePath at
+      // all there is no tree to pin: observations fail closed.)
+      if (opts.worktreePath !== undefined) {
+        try { await pinInfoExcludeSnapshot(opts.worktreePath, true); } catch { /* unpinned => fail closed downstream */ }
+      }
     }
     disclosures.forEach(log);
     const sessionFor = (id: string): string => join(epPath, "sessions", `${id}.jsonl`);
