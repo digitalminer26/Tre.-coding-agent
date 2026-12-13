@@ -138,7 +138,12 @@ install() {
       ;;
   esac
   mkdir -p "$DEST"
-  DEST=$(cd "$DEST" && pwd)
+  # Physical resolution (pwd -P): logical pwd preserves the caller's
+  # spelling, so a case-alias (APFS/Windows) or symlink path naming the
+  # SAME directory as HERE compares unequal and the move below would
+  # rm -rf the live tree (audit-c2 bug, empirically reproduced).
+  DEST=$(cd "$DEST" && pwd -P)
+  HERE=$(cd "$HERE" && pwd -P)
   # Post-resolution guards (same hazard class): DEST must not be the
   # filesystem root, an ancestor of the extracted tree (e.g. a trailing
   # "/.." — resolving it would make the move below rm -rf HERE's parent),
@@ -156,6 +161,13 @@ install() {
       exit 1
       ;;
   esac
+  # DEST must not be tre.'s own machine config dir: never replace a tree
+  # carrying a live models.json (the catalog deleted itself this way once —
+  # a smoke test with the real default DEST rm -rf'd ~/.tre/tre).
+  if [ -f "$DEST/models.json" ] && [ "$DEST" != "$HERE" ]; then
+    echo "ERROR: refusing DEST $DEST: it contains a live models.json (tre. would lose its model catalog)" >&2
+    exit 1
+  fi
   case "$DEST" in
     "$HERE"/*)
       echo "ERROR: refusing DEST $DEST: it is inside the extracted bundle tree ($HERE)" >&2
@@ -164,7 +176,10 @@ install() {
   esac
 
   # --- if the caller passed a different DEST, move the tree there ---
-  if [ "$HERE" != "$DEST" ]; then
+  # -ef is the filesystem-identity backstop: same inode => same directory
+  # no matter how it was spelled (case alias, symlink). Only equal paths
+  # declared above may skip the move; identity-equal paths skip it too.
+  if [ "$HERE" != "$DEST" ] && ! [ "$HERE" -ef "$DEST" ]; then
     echo "==> moving extracted tree: $HERE -> $DEST"
     mkdir -p "$(dirname "$DEST")"
     if [ -e "$DEST" ]; then
