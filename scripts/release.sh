@@ -42,10 +42,22 @@ fi
 
 OLD_VERSION=$(node -p 'require("./package.json").version')
 if [ "$NEW_VERSION" = "$OLD_VERSION" ]; then
-  echo "release: package.json is already at $NEW_VERSION (nothing to bump)" >&2
-  exit 1
+  # Idempotent resume: the bump to this version already landed (a prior run
+  # died after step 3 — e.g. push/publish). Verify the version-only "Bump
+  # version to X.Y.Z" commit is an ancestor of HEAD, then continue with the
+  # remaining steps instead of failing — the skill contract is that
+  # re-running release.sh X.Y.Z re-pushes and re-publishes.
+  BUMP_SHA=$(git log -1 --format=%H --grep="^Bump version to $NEW_VERSION\$" -- package.json)
+  if [ -z "$BUMP_SHA" ] || ! git merge-base --is-ancestor "$BUMP_SHA" HEAD 2>/dev/null; then
+    echo "release: package.json is already at $NEW_VERSION, but no 'Bump version to $NEW_VERSION' commit for package.json is an ancestor of HEAD — refusing to guess; inspect HEAD history" >&2
+    exit 1
+  fi
+  echo "==> version: $NEW_VERSION already bumped (commit exists) — resuming, skipping bump+commit"
+  SKIP_BUMP=1
+else
+  SKIP_BUMP=
 fi
-if ! node -e '
+if [ -z "$SKIP_BUMP" ] && ! node -e '
   const a = process.argv[1].split(".").map(Number);
   const b = process.argv[2].split(".").map(Number);
   process.exit((a[0] > b[0]) || (a[0] === b[0] && a[1] > b[1]) ||
@@ -56,23 +68,28 @@ if ! node -e '
 fi
 
 # --- 1. bump the version (round-trips the 2-space JSON style) ---
-node -e '
-  const fs = require("fs");
-  const p = "package.json";
-  const j = JSON.parse(fs.readFileSync(p, "utf8"));
-  j.version = process.argv[1];
-  fs.writeFileSync(p, JSON.stringify(j, null, 2) + "\n");
-' "$NEW_VERSION"
-echo "==> version: $OLD_VERSION -> $NEW_VERSION"
-
 # --- 2. quality gate (quality-check + tsc + full test suite) ---
-echo "==> quality gate: npm test"
-npm test
-
 # --- 3. commit the bump ---
-echo "==> committing: $MSG"
-git add package.json
-git commit -m "$MSG"
+if [ -z "$SKIP_BUMP" ]; then
+  node -e '
+    const fs = require("fs");
+    const p = "package.json";
+    const j = JSON.parse(fs.readFileSync(p, "utf8"));
+    j.version = process.argv[1];
+    fs.writeFileSync(p, JSON.stringify(j, null, 2) + "\n");
+  ' "$NEW_VERSION"
+  echo "==> version: $OLD_VERSION -> $NEW_VERSION"
+
+  echo "==> quality gate: npm test"
+  npm test
+
+  echo "==> committing: $MSG"
+  git add package.json
+  git commit -m "$MSG"
+else
+  echo "==> resume: running quality gate before push/publish"
+  npm test
+fi
 
 # --- 4. push (plain push first; then the token file; then the keychain) ---
 # Push using a token file via a ONE-SHOT credential helper — the token is
