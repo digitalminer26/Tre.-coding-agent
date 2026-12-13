@@ -52,8 +52,14 @@ export interface TelegramBridge {
    * (the driver logs and retries on the next tick).
    */
   poll(): Promise<[string, string, string][] | null>;
-  /** Send `text` to the configured chat (chunked by the helper). */
-  send(text: string): Promise<void>;
+  /**
+   * Send `text` to the configured chat (chunked by the helper).
+   * C3-8: `{ force: true }` bypasses the helper's duplicate guard
+   * (identical content within the 600s cooldown is skipped) — used ONLY
+   * by the degraded-session refusal reply, where every per-message
+   * refusal must deliver even when its text repeats verbatim.
+   */
+  send(text: string, opts?: { force?: boolean }): Promise<void>;
 }
 
 /**
@@ -132,7 +138,7 @@ export function makeTelegramBridge(
       const msgs = parseTelegramPollOutput(out, allowedChats);
       return msgs.length > 0 ? msgs : null;
     },
-    async send(text: string) {
+    async send(text: string, opts?: { force?: boolean }) {
       // Per-send EXCLUSIVE file (mirrors src/telegram/bridge.ts sendImpl,
       // the P18-C2 F6 fix the TUI path missed): a fresh
       // `wx` pid+seq+random name in the state dir, removed in finally.
@@ -159,7 +165,7 @@ export function makeTelegramBridge(
       }
       if (file === "") throw new Error("telegram: could not create an exclusive send file");
       try {
-        await run(["send", file]);
+        await run(opts?.force === true ? ["send", file, "--force"] : ["send", file]);
       } finally {
         try {
           rmSync(file, { force: true });

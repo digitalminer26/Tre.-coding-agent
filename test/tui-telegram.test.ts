@@ -607,3 +607,44 @@ test("helper chatids holds a SHARED lease across api(): a poller starting mid-ch
     assert.doesNotMatch(r.stdout, /PROBE BAD/, "no lease-contract violation");
   } finally { cleanup(); }
 });
+
+// F-C3-8 — the degraded-refusal reply must BYPASS the helper's 600s
+// duplicate guard (identical DEGRADED_REFUSAL texts would otherwise be
+// suppressed after the first within the cooldown). Pin at the bridge
+// seam with a fake helper that appends one line per invocation to a
+// counter file (its argv), so the test asserts exactly what each send
+// passed: forced sends carry --force (both identical sends reach the
+// helper); normal sends carry none (the helper's own guard is the only
+// suppressor — bridges must never add --force themselves).
+test("F-C3-8 force-send: identical forced sends both reach the helper with --force; identical normal sends reach it without --force", async () => {
+  const { cwd, home, cleanup } = setup();
+  try {
+    const counter = path.join(cwd, "send-calls.log");
+    const counterLit = counter.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+    fs.writeFileSync(
+      path.join(cwd, ".tre", "skills", "telegram", "telegram.py"),
+      "#!/usr/bin/env python3\nimport sys\n" +
+        "if sys.argv[1] == 'send':\n" +
+        "    open('" + counterLit + "', 'a').write(' '.join(sys.argv[1:]) + chr(10))\n" +
+        "    print('telegram: sent 1 message(s) to chat 0')\n" +
+        "    sys.exit(0)\n" +
+        "print('telegram: no new messages')\n",
+    );
+    const bridge = makeTelegramBridge(cwd, home);
+    assert.equal(bridge.enabled, true);
+    const REFUSAL = "degraded refusal text (identical every time)";
+    await bridge.send(REFUSAL, { force: true });
+    await bridge.send(REFUSAL, { force: true });
+    const forced = fs.readFileSync(counter, "utf8").trim().split("\n");
+    assert.equal(forced.length, 2, "both identical forced sends reached the helper");
+    assert.ok(forced.every((l) => l.includes("--force")), `forced sends carry --force: ${JSON.stringify(forced)}`);
+    fs.rmSync(counter);
+    await bridge.send(REFUSAL);
+    await bridge.send(REFUSAL);
+    const normal = fs.readFileSync(counter, "utf8").trim().split("\n");
+    assert.equal(normal.length, 2, "helper invoked twice (its internal duplicate guard suppresses the 2nd without --force)");
+    assert.ok(normal.every((l) => !l.includes("--force")), `normal sends carry no --force: ${JSON.stringify(normal)}`);
+  } finally {
+    cleanup();
+  }
+});

@@ -49,6 +49,7 @@ import { loadTuiConfig, resolveBottomFields, saveTuiConfig, tuiConfigPath } from
 import { makeElapsedTicker } from "./elapsed-ticker.js";
 import {
   approvalAnswer,
+  DEGRADED_REFUSAL,
   applyEvent,
   bottomFieldsClose,
   bottomFieldsConfirm,
@@ -67,7 +68,16 @@ import {
   modelPickerClose,
   modelPickerConfirm,
   modelPickerNav,
+  MODELS_SETUP_FIELDS,
+  applyModelSwitch,
+  modelsSetupOpen,
   noteError,
+  setupBackspace,
+  setupCancel,
+  setupChar,
+  setupConfirmField,
+  setupNav,
+  setupSubmit,
   pushUser,
   scrollBy,
   scrollToBottom,
@@ -79,6 +89,7 @@ import {
   submitSlashBusy,
   subtasksBusyArmed,
   subtasksPollTick,
+  type ModelsSetup,
   type TuiItem,
   type TuiState,
 } from "./state.js";
@@ -92,7 +103,7 @@ import { ActiveWork } from "./active-work.js";
 import { estimatePromptOverheadTokens } from "../context/compact.js";
 import { pruneWorkerDir, readWorkerStatuses } from "../cli/workers.js";
 import { canonicalSessionPath, readSubtasks, subtaskDir, subtaskKey } from "../tools/subtask.js";
-import { resolveModel, type ModelsFile } from "../config/models.js";
+import { loadModelsFile, parseModelsFile, readActiveModelLenient, resolveModel, saveModelsFileAtomic, validateModelForSave, type ModelsFile } from "../config/models.js";
 import { makeTelegramBridge, TELEGRAM_POLL_MS } from "./telegram.js";
 import type { SteeringQueue } from "../loop/agent-loop.js";
 import type { SteerEntry } from "../types.js";
@@ -524,6 +535,22 @@ export interface TuiRunOptions {
    */
   rebuildSystemPrompt?: (modelId: string) => string;
   /**
+   * docs/24 §2.1/§2.3: degraded boot — main.ts started the TUI with the
+   * placeholder model (`<not configured>`) + an empty catalog because no
+   * endpoint is configured. Seeds `state.degraded`; the state machine's
+   * turn guard (`submitInput`) refuses every LLM prompt while true (no
+   * stream call is ever attempted), and the startup banner points at
+   * `/models-setup` (wave 2). Absent/false (every configured launch) →
+   * the TUI behaves exactly as before.
+   */
+  degraded?: boolean;
+  /**
+   * docs/24 §2.1 (wave 2): the resolved models.json target path (explicit
+   * `--models` wins, else `~/.tre/tre/models.json`) the `/models-setup`
+   * form will write. Threaded now so wave 2 needs no driver change here.
+   */
+  modelsPath?: string;
+  /**
    * docs/07 §7 F2: the STARTUP prompt's variable-section char counts
    * (project-context files = `ctx`, skills index = `skills`) — the driver
    * measures them once at build time (systemPromptSectionChars). Converted
@@ -573,6 +600,318 @@ export interface TuiRunOptions {
   teardownMcp?: () => Promise<void>;
   /** Notify main when the interactive driver acquires/releases SIGINT. */
   onSigintOwnership?: (owned: boolean) => void;
+}
+
+/**
+ * F1/F6 + C2 (docs/24 §2.5) — merge a validated form candidate into the
+ * on-disk catalog WITHOUT ever silently deleting — or rewriting —
+ * unrelated entries.
+ *
+ * `existingRaw` is the raw file text (undefined = no file). Rules:
+ *  (a) no file / unparseable JSON -> fresh catalog {default:id, models:[m]}
+ *      (the form showed the parse banner — docs/24 §2.5 opt-in overwrite).
+ *  (b) parseable but NOT an object with a `models` array of objects ->
+ *      throw (caller refuses the save, form stays) — cannot establish
+ *      preservation.
+ *  (c) C2-2: EVERY unrelated entry round-trips RAW untouched — valid and
+ *      invalid alike. The pre-write gate (C2-3, `strictValidateMerged`)
+ *      is what decides whether the merged file may be written at all;
+ *      entries are never normalized-on-preserve (that silently dropped
+ *      loader-unretained fields such as unknown keys). The entry being
+ *      replaced is replaced by the (validated) candidate; on INSERT the
+ *      candidate is appended.
+ *  (d) apiKey: maskedKey -> raw ORIGINAL entry's apiKey (even if that
+ *      entry fails strict validation, e.g. blank baseUrl); typedKey
+ *      (driver holder, F2) -> attached; blank candidate key -> omitted.
+ *  (e) C2-7 inherit-on-replace: ONLY the UNEDITABLE fields (headers,
+ *      compat) are inherited from the replaced entry when blank in the
+ *      candidate. Editable optionals (auth/temperature/
+ *      compactionReserve — form rows) follow the candidate EXACTLY:
+ *      blank = omitted (clearing a field in the form clears it on disk;
+ *      it must NOT resurrect the old value). C3-4: inheritance is
+ *      per-field VALIDATED — an inherited field that fails validation
+ *      REFUSES the save (see (g)); only fields the CANDIDATE itself
+ *      supplied get the candidate-validation path (the final core
+ *      check below).
+ *  (f) C2-5 rename: `originalId` is the entry the form was OPENED
+ *      against. When provided and found, THAT entry is replaced (masked
+ *      key + inheritance read from it) even if the candidate id differs
+ *      (a rename replaces in place — never duplicates). If the candidate
+ *      id differs from `originalId` AND another entry already carries
+ *      the candidate id -> throw (collision refusal; the caller restores
+ *      the form with the error). Without `originalId`, the candidate id
+ *      identifies the entry (legacy behavior).
+ *  (g) C3-3/C3-4 refusals: (C3-3) `originalId` supplied but NO entry
+ *      carries it at save time -> throw (stale form — the entry was
+ *      deleted/renamed on disk since open; never fall back to the
+ *      candidate-id entry, never insert silently). (C4-3) the whole
+ *      catalog is gone (`existingRaw===undefined`) or unparseable at
+ *      save time with an `originalId` -> the same stale refusal,
+ *      raised BEFORE the fresh-catalog returns below (without an
+ *      originalId both paths keep their legacy semantics — missing =
+ *      fresh insert, unparseable = banner opt-in overwrite, §2.5).
+ *      (C3-4) an INHERITED
+ *      headers/compat present on the replaced entry but invalid ->
+ *      throw with the loader's message: silently dropping it would
+ *      destroy that config on a save the user believes preserved it.
+ */
+export function mergeModelsForSave(args: {
+  existingRaw: string | undefined;
+  candidate: ModelConfig;
+  maskedKey: boolean;
+  typedKey?: string | null;
+  originalId?: string;
+  originalEntryIdless?: boolean;
+}): ModelsFile {
+  // C5-1: the form was OPENED against an existing catalog entry that
+  // carries no usable id. Without a marker, the candidate-id lookup
+  // below would replace whichever SIBLING carries the entered id
+  // (silent overwrite of a different model) — refuse instead, before
+  // ANY file-shape return (missing/unparseable included: the opened
+  // entry is unrepairable via the form). The fresh-insert path (no
+  // entry prefilled at all) never sets the marker and is unaffected.
+  if (args.originalEntryIdless === true) {
+    throw new Error(
+      'models-setup: the catalog entry this form was opened against has no id — repair models.json (every entry needs an "id") or remove it, then reopen /models-setup',
+    );
+  }
+  const cand: ModelConfig = { ...args.candidate };
+  if (args.maskedKey) delete cand.apiKey;
+  else if (args.typedKey) cand.apiKey = args.typedKey;
+  else if (cand.apiKey === undefined || cand.apiKey === "") delete cand.apiKey;
+
+  // C4-3: with an originalId the form was OPENED against a real catalog
+  // entry — it must neither vanish nor turn unparseable under the form.
+  // Both are STALE-form refusals (nothing written; the masked key lives
+  // only on the replaced entry, so a fresh single-candidate catalog
+  // would silently destroy it + every sibling entry). Without
+  // originalId today's semantics stand: missing file = fresh insert,
+  // unparseable = banner opt-in overwrite (docs/24 §2.5; a form opened
+  // against an unparseable file has originalId===undefined by
+  // construction — its prefill was null via readActiveModelLenient).
+  if (args.existingRaw === undefined) {
+    if (args.originalId !== undefined) {
+      throw new Error(
+        "models-setup: the catalog this form was opened against no longer exists — reopen /models-setup",
+      );
+    }
+    return { default: cand.id, models: [cand] };
+  }
+  let parsed: unknown;
+  try { parsed = JSON.parse(args.existingRaw); }
+  catch (err) {
+    if (args.originalId !== undefined) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `models-setup: the catalog this form was opened against is no longer parseable (${msg}) — reopen /models-setup`,
+      );
+    }
+    return { default: cand.id, models: [cand] }; // F1(d) banner opt-in
+  }
+  const root = (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed))
+    ? parsed as Record<string, unknown> : null;
+  if (root === null || !Array.isArray(root.models) ||
+      !root.models.every((m) => m !== null && typeof m === "object" && !Array.isArray(m))) {
+    throw new Error("models-setup: existing models.json is not an object with a models array — refusing to overwrite (fix or remove the file, then retry)");
+  }
+  const rawEntries = root.models as Record<string, unknown>[];
+  // C2-5/C3-3: resolve the replaced entry by ORIGINAL id when known
+  // (rename-aware). C3-3: a supplied originalId with NO matching entry
+  // is a STALE form (the entry was deleted on disk since open) — REFUSE;
+  // never fall back to the candidate-id entry (which would overwrite a
+  // different model) and never insert silently. Without originalId, the
+  // candidate id identifies the entry (legacy INSERT/no-open-id path).
+  let replacedIdx = -1;
+  if (args.originalId !== undefined) {
+    replacedIdx = rawEntries.findIndex((m) => m.id === args.originalId);
+    if (replacedIdx < 0) {
+      throw new Error(
+        `models-setup: the model "${args.originalId}" this form was opened against no longer exists — reopen /models-setup`,
+      );
+    }
+  } else {
+    replacedIdx = rawEntries.findIndex((m) => m.id === cand.id);
+  }
+  const existingRawEntry = replacedIdx >= 0 ? rawEntries[replacedIdx]! : undefined;
+
+  // C2-5(c): a rename onto an id ANOTHER entry already owns is refused —
+  // replacing originalId's entry must never silently overwrite the other.
+  if (args.originalId !== undefined && cand.id !== args.originalId) {
+    const clashIdx = rawEntries.findIndex((m) => m.id === cand.id);
+    if (clashIdx >= 0 && clashIdx !== replacedIdx) {
+      throw new Error(
+        `models-setup: cannot rename "${args.originalId}" to "${cand.id}" — another model already uses id "${cand.id}" (pick a different id)`,
+      );
+    }
+  }
+
+  // (d) masked-preserve from the RAW parse of the ORIGINAL entry (strict
+  // load may fail on it, e.g. blank baseUrl) — C2-5: read it from the
+  // entry being replaced, not the candidate-id entry.
+  if (args.maskedKey) {
+    const k = existingRawEntry?.apiKey;
+    if (typeof k === "string" && k !== "") cand.apiKey = k; else delete cand.apiKey;
+  }
+  // (e) C2-7 + C3-4: inherit ONLY uneditable fields (headers, compat).
+  // A field ABSENT on the replaced entry is skipped; a field PRESENT but
+  // INVALID refuses the save with the loader's message (C3-4: silently
+  // dropping it destroyed that config — the old C2-6 per-field drop).
+  // Fields the CANDIDATE itself supplied are covered by the final core
+  // check below (candidate validation path), never by this refusal.
+  // Editable optionals (auth/temperature/compactionReserve) follow the
+  // candidate exactly — blank = omitted.
+  if (existingRawEntry !== undefined) {
+    for (const k of ["headers", "compat"] as const) {
+      if ((cand as unknown as Record<string, unknown>)[k] !== undefined) continue;
+      const inherited = existingRawEntry[k];
+      if (inherited === undefined) continue;
+      (cand as unknown as Record<string, unknown>)[k] = inherited as never;
+      try { validateModelForSave(cand); }
+      catch (err) {
+        const loaderMsg = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `models-setup: existing "${k}" for "${cand.id}" is invalid (${loaderMsg}) — fix models.json or remove the field, then retry`,
+        );
+      }
+    }
+  }
+  // The candidate core must validate (the form already validated it; this
+  // re-check covers the apiKey attach + inheritance above).
+  try { validateModelForSave(cand); }
+  catch { throw new Error("models-setup: candidate failed validation after merge"); }
+
+  // C2-2: unrelated entries round-trip RAW untouched (valid AND invalid);
+  // the replaced entry becomes the validated candidate; INSERT appends.
+  const out: unknown[] = rawEntries.slice();
+  if (replacedIdx >= 0) out[replacedIdx] = cand;
+  else out.push(cand);
+  return { default: cand.id, models: out as ModelConfig[] };
+}
+
+/**
+ * C2-3 — strict pre-write validation of the FULL merged catalog, exactly
+ * as the loader would see it on restart: serialize with the same JSON
+ * shape the atomic writer uses (2-space indent + trailing newline) and
+ * run `parseModelsFile` over it. Preserved RAW entries that the loader
+ * rejects (e.g. an unrelated entry with a blank baseUrl, or one carrying
+ * a non-boolean `compat.promptCaching`) therefore REFUSE the save here —
+ * before anything is written and before `degraded` is cleared — instead
+ * of silently persisting a catalog that fails to load on restart.
+ * Pure: no I/O. Returns the parsed file on success; throws the loader's
+ * own message on failure.
+ */
+export function strictValidateMerged(merged: ModelsFile): ModelsFile {
+  return parseModelsFile(JSON.stringify(merged, null, 2) + "\n");
+}
+
+/**
+ * C2-1 — read the existing catalog for the merge. Distinguishes a MISSING
+ * file (ENOENT → `undefined`, the merge's fresh-catalog semantics) from
+ * any other read error (EACCES, EISDIR, …): an unreadable-but-existing
+ * catalog must NEVER be treated as absent — overwriting it would destroy
+ * the user's models. On a non-ENOENT error this throws an Error whose
+ * message names the path and the underlying failure; the caller restores
+ * the form and writes nothing. `readFn` is injectable for tests.
+ */
+export function readExistingForSave(
+  path: string,
+  readFn: (p: string) => string = (p) => readFileSync(p, "utf8"),
+): string | undefined {
+  try {
+    return readFn(path);
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code;
+    if (code === "ENOENT") return undefined;
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`could not read ${path}: ${msg}`);
+  }
+}
+
+/**
+ * C3-7 — degraded-session episode guard (docs/24 §2.7: "A degraded
+ * interactive session must never be usable as an episode worker (the
+ * placeholder model is not a real endpoint)"). Pure predicate, exported
+ * for the truth-table pin: returns the refusal text when a worker-launch
+ * action must be refused, else null. Wire at EVERY action that spawns/
+ * scaffolds a worker (`start` — before ANY artifact creation or
+ * supervisor spawn — and `launch`); `bind`/`stop`/`steer` create no
+ * worker and are deliberately NOT guarded here (a stale `steer` append
+ * to a bound episode that never launched is a harmless orphan file, and
+ * `stop` must stay available).
+ */
+export function episodeStartRefusal(degraded: boolean): string | null {
+  return degraded
+    ? "episode: start refused — no model configured (degraded session; run /models-setup first)"
+    : null;
+}
+
+/**
+ * C3-6 — byte-compare predicate for the write->reload verification: the
+ * post-write on-disk content must equal the exact body the atomic writer
+ * wrote. Pure, exported for the helper-level pin.
+ */
+export function verifyWrittenBytes(onDisk: string, writtenBody: string): boolean {
+  return onDisk === writtenBody;
+}
+
+/**
+ * C3-5+C4-4 — which catalog entry the /models-setup form opens against.
+ * The form must edit the LIVE active model (`--model` / `/models`
+ * switch), NOT the catalog default (`readActiveModelLenient`'s pick).
+ * `rawEntries` are the on-disk catalog's raw `models[]` entries (parsed
+ * leniently by the caller from the raw file text — a strict-invalid entry,
+ * e.g. blank baseUrl, is still prefillable). Resolution is DEGRADED-GATED
+ * (C4-4): `degraded=true` (the placeholder boot) keeps the old chain —
+ * active, else the catalog default `fallbackDefaultId`, else the first
+ * entry, else undefined (empty form). `degraded=false` resolves the
+ * ACTIVE entry ONLY: a configured live model removed from disk
+ * mid-session must never silently open against the default/first entry
+ * (saving would then edit THAT model) — instead the result carries
+ * `missingActiveId`, the distinct refusal signal the caller surfaces as
+ * an opener error and opens NOTHING. A blank active id or an empty
+ * catalog yields `{entry: undefined}` with no signal (nothing to
+ * mis-edit; the caller falls through). Pure: no I/O. Truth-table pin in
+ * test/models-setup.test.ts (F-C3-5 updated + F-C4-4).
+ *
+ * NOTE (disk vs memory): the caller raw-reads the FILE, deliberately —
+ * the in-memory `liveModelsFile` may diverge from disk if the user
+ * edited models.json externally mid-session, and the entry the form
+ * edits (and later replaces by originalId) must be the one ON DISK.
+ */
+export function prefillEntryForActive(
+  rawEntries: readonly Record<string, unknown>[],
+  activeId: string,
+  fallbackDefaultId: string | undefined,
+  degraded: boolean,
+): { entry: Record<string, unknown> | undefined; missingActiveId?: string } {
+  const byId = (id: string | undefined): Record<string, unknown> | undefined =>
+    id !== undefined && id !== "" ? rawEntries.find((m) => m.id === id) : undefined;
+  const active = byId(activeId);
+  if (active !== undefined) return { entry: active };
+  if (degraded) {
+    // Degraded placeholder: the live "model" is `<not configured>`,
+    // which matches nothing — open against the catalog default (the
+    // first entry when no default resolves). `entry` may still be
+    // undefined (empty catalog -> empty form).
+    return { entry: byId(fallbackDefaultId) ?? rawEntries[0] };
+  }
+  // Configured session: the live model was removed from disk
+  // mid-session (or the active id never matched). NEVER silently open
+  // another entry — saving would edit THAT model. A blank/placeholder
+  // active id carries nothing to refuse on (empty form; the caller
+  // falls through to the lenient read). An empty catalog has no entry
+  // to mis-edit either.
+  if (activeId !== "" && rawEntries.length > 0) return { entry: undefined, missingActiveId: activeId };
+  return { entry: undefined };
+}
+
+/**
+ * C4-4 — the opener error text for the prefill refusal above (the form
+ * must open NOTHING; the caller surfaces this as an item). Pure,
+ * exported for the helper-level pin.
+ */
+export function prefillRefusalText(activeId: string, modelsPath: string): string {
+  return `models-setup: the active model "${activeId}" is not in ${modelsPath} (removed externally?) — reopen after fixing the catalog`;
 }
 
 export async function runTui(opts: TuiRunOptions): Promise<number> {
@@ -633,14 +972,16 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
   // set before the await; cleared on ANY settle.
   let episodeStartInFlight = false;
   // The light catalog the TUI renders (/models list) — id + the fields the
-  // context field uses. The full ModelConfigs stay in opts.modelsFile.
-  const catalog: ModelOption[] = (opts.modelsFile?.models ?? []).map((m) => ({
+  // context field uses. The full ModelConfigs stay in the LIVE modelsFile
+  // below (mutable: a /models-setup save rebuilds it — docs/24 §2.5).
+  const toCatalog = (f: ModelsFile | undefined): ModelOption[] => (f?.models ?? []).map((m) => ({
     id: m.id,
     provider: m.provider,
     contextWindow: m.contextWindow,
     maxTokens: m.maxTokens,
     compactionReserve: m.compactionReserve,
   }));
+  let liveModelsFile: ModelsFile | undefined = opts.modelsFile;
   let state: TuiState = makeInitialState(
     model.id,
     info,
@@ -648,11 +989,13 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
     model.maxTokens,
     bottomFields,
     systemPromptTokens,
-    catalog,
+    toCatalog(liveModelsFile),
     systemPromptSectionTokens,
     // Preserve `undefined` (unset → TUI defaults to DEFAULT_COMPACTION_RESERVE);
     // a legitimate 0 must NOT be mapped to "unset" here.
     model.compactionReserve,
+    // docs/24 §2.1: degraded boot seeds the turn guard (default false).
+    opts.degraded === true,
   );
   state = { ...state, modelUsage: opts.historicalModelUsage ?? {} };
   // OpenRouter pricing for the /models picker + list (model-prices.ts):
@@ -675,6 +1018,23 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
   // first prompt. It scrolls away with the rest of the history.
   if (opts.startupInfo !== undefined && opts.startupInfo !== "") {
     state = { ...state, items: [startupInfoItem(opts.startupInfo)] };
+  }
+  // docs/24 §2.1/§2.3 — the degraded banner: an ERROR-style item (red ⚠,
+  // not the ℹ startup block) stating no model is configured and pointing
+  // at `/models-setup` (wave 2 adds the command; the banner points at it
+  // now). Appended after any startup-info item so it stays visible at the
+  // seeded bottom; the turn guard refuses prompts with the same text.
+  if (opts.degraded === true) {
+    state = {
+      ...state,
+      items: [
+        ...state.items,
+        {
+          kind: "error" as const,
+          text: `no model configured — configure an endpoint with /models-setup${opts.modelsPath !== undefined ? ` (writes ${opts.modelsPath})` : ""}; prompts are refused while degraded so the placeholder model never reaches the wire.`,
+        },
+      ],
+    };
   }
   let context: AgentMessage[] = opts.context;
   // A1: session-lifetime calibrated chars-per-token (runTurn refines it
@@ -756,6 +1116,30 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
       // poll's await can land in that window. The messages are dropped (the
       // user is mid-restart); a re-send after the restart is the recovery.
       if (restartInFlight || restartFailed) return;
+      // docs/24 §2.3 — degraded turn guard (Telegram path): while degraded,
+      // the placeholder model must never be called. C2-10: the poll above
+      // ALREADY CONSUMED these messages (poll advances the helper's offset
+      // destructively — there is no peek), so they will NOT survive in the
+      // bot's buffer for a later session. Instead of silently eating them,
+      // reply to the bot with the refusal via the SAME send path the idle
+      // branch uses (`telegram.send`), surface the refusal locally as an
+      // ERROR item, and stop: no run starts, no steer is queued. Checked
+      // on the LIVE state (post-await), like busy.
+      if (state.degraded === true) {
+        setStateNow({
+          ...state,
+          items: [...state.items, { kind: "error" as const, text: DEGRADED_REFUSAL }],
+        });
+        if (!telegramStopped) {
+          try {
+            await telegram.send(DEGRADED_REFUSAL, { force: true });
+            telegramInfo("telegram: degraded refusal sent via the bot");
+          } catch (err) {
+            telegramInfo(`telegram degraded-refusal send error: ${String(err)}`);
+          }
+        }
+        return;
+      }
       // Re-check after the await: a run may be in flight either because it
       // was already running when the tick fired (D25: the tick no longer
       // early-returns on busy, so mid-turn messages are picked up here) or
@@ -1180,7 +1564,7 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
       grantedBy: "tui",
       worktreeSteerPath: join(episodeDir(root, boundId), "worker-steer.jsonl"),
     });
-    const res = episodeController.launch(spec);
+    const res = episodeController.launch(spec); // C3-7: callers refuse while degraded BEFORE reaching here (start/launch guards)
     if (!res.ok) {
       episodeInfo(`episode: launch refused — ${res.reason}`);
       return false;
@@ -1237,6 +1621,14 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
       return;
     }
     if (action.kind === "start") {
+      // C3-7 (docs/24 §2.7): a degraded session must never scaffold or
+      // spawn an episode worker with the placeholder model. Live state
+      // at action time, before ANY artifact creation or supervisor spawn.
+      const startRefusal = episodeStartRefusal(state.degraded === true);
+      if (startRefusal !== null) {
+        episodeInfo(startRefusal);
+        return;
+      }
       if (episodeStartInFlight) {
         episodeInfo("episode: start refused — a previous /episode start is still scaffolding (wait for it to settle)");
         return;
@@ -1312,6 +1704,13 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
       return;
     }
     // launch (legacy explicit-graph path)
+    // C3-7 (§2.7): same degraded guard as `start` — `launch` spawns a
+    // supervisor whose workers would run on the placeholder model.
+    const launchRefusal = episodeStartRefusal(state.degraded === true);
+    if (launchRefusal !== null) {
+      episodeInfo(launchRefusal.replace("episode: start refused", "episode: launch refused"));
+      return;
+    }
     if (boundEpisodeId === undefined) {
       episodeInfo("episode: no episode bound — /episode bind <id> (or pass --episode <id>) before launch");
       return;
@@ -1324,6 +1723,17 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
   };
 
   const manualCompact = (s: TuiState): void => {
+    // docs/24 §2.3 — `/compact` is a slash line that makes an LLM call in
+    // disguise; while degraded the placeholder must never be called, so
+    // refuse with the same guard text before any summarizer call.
+    if (s.degraded === true) {
+      setStateNow({
+        ...s,
+        busy: false,
+        items: [...s.items, { kind: "error" as const, text: DEGRADED_REFUSAL }],
+      });
+      return;
+    }
     if (opts.noCompact) {
       setStateNow({
         ...s,
@@ -1392,6 +1802,236 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
    * scroll; Esc clears it). Never throws (I3): a clipboard failure is a
    * reported info item, not a crash.
    */
+  // ── docs/24 §2.2/§2.5 — /models-setup driver helpers ──────────────────
+  // Open: prefill from the lenient read (driver passes readActiveModelLenient
+  // through modelsSetupOpen; numbers→String, absent→""). Unparseable file →
+  // empty prefill + the strict loader's parse error quoted as the banner.
+  // Absent modelsPath → report and open nothing.
+  const openModelsSetup = (base: TuiState): TuiState => {
+    if (opts.modelsPath === undefined) {
+      return { ...base, items: [...base.items, { kind: "info", text: "models-setup: no models target configured for this launch" }] };
+    }
+    // C3-5: prefill from the LIVE active model's entry, not the catalog
+    // default. Raw-read the file (honest source — liveModelsFile may
+    // diverge from disk after an external edit mid-session; see
+    // prefillEntryForActive's NOTE) and resolve: entry by the live
+    // model id (`model.id` — the --model / /models-switched model);
+    // a degraded placeholder id (`<not configured>`) matches nothing ->
+    // the catalog default fallback. Missing/unreadable/unparseable file
+    // -> the lenient read (empty/banners as before).
+    // C4-4: the default/first fallback is DEGRADED-ONLY (`base.degraded`
+    // — the session flag threaded everywhere via state; opts.degraded
+    // was the boot seed). A CONFIGURED live model removed from disk
+    // mid-session refuses the open with an error item and opens NOTHING
+    // (saving a silently-fallback form would edit the wrong model).
+    let rawEntries: Record<string, unknown>[] | undefined;
+    let catalogDefault: string | undefined;
+    try {
+      const rawText = readFileSync(opts.modelsPath, "utf8");
+      const parsedJson: unknown = JSON.parse(rawText);
+      if (parsedJson !== null && typeof parsedJson === "object" && !Array.isArray(parsedJson)) {
+        const root = parsedJson as Record<string, unknown>;
+        if (Array.isArray(root.models)) {
+          rawEntries = root.models.filter(
+            (m): m is Record<string, unknown> => m !== null && typeof m === "object" && !Array.isArray(m),
+          );
+          if (typeof root.default === "string") catalogDefault = root.default;
+        }
+      }
+    } catch { rawEntries = undefined; }
+    const { entry: picked, missingActiveId } = rawEntries !== undefined
+      ? prefillEntryForActive(rawEntries, model.id, catalogDefault, base.degraded === true)
+      : { entry: undefined, missingActiveId: undefined };
+    if (missingActiveId !== undefined) {
+      return {
+        ...base,
+        items: [...base.items, { kind: "error", text: prefillRefusalText(missingActiveId, opts.modelsPath) }],
+      };
+    }
+    let prefill: Partial<ModelConfig> | null;
+    if (picked !== undefined) {
+      // The picked raw entry, projected like readActiveModelLenient does
+      // (REQUIRED+OPTIONAL fields only — mergeModelsForSave re-reads the
+      // raw entry for masked-key/inherit at save time; unknown keys on an
+      // unrelated entry are preserved by the merge either way).
+      prefill = picked as Partial<ModelConfig>;
+    } else {
+      prefill = readActiveModelLenient(opts.modelsPath);
+    }
+    let banner: string | undefined;
+    if (prefill === null) {
+      try { loadModelsFile(opts.modelsPath); }
+      catch (err) { banner = err instanceof Error ? err.message : String(err); }
+    }
+    typedSetupKey = null;
+    // C2-5/C3-5: thread the PREFILLED entry's id as the ORIGINAL id (the
+    // entry this form edits) so a rename replaces THAT entry.
+    // C5-1: distinguish the three open states — (a) prefilled entry with
+    // a usable (non-blank string) id -> originalId; (b) prefilled entry
+    // EXISTS but its id is missing/blank/non-string -> the idless marker
+    // (the merge refuses; a candidate-id lookup would overwrite a
+    // sibling); (c) no entry at all -> neither (fresh insert). The
+    // picked-entry existence (not the lenient fallback's shape) decides
+    // (b): `picked !== undefined` is the existing-entry witness.
+    const usableId = typeof prefill?.id === "string" && prefill.id.trim() !== "" ? prefill.id : undefined;
+    const originalId = usableId;
+    const originalEntryIdless = picked !== undefined && usableId === undefined;
+    return modelsSetupOpen(base, prefill, banner, originalId, originalEntryIdless);
+  };
+
+  // Submit: merge-preserve against the on-disk catalog (parseable →
+  // replace/insert by id, default := model; unparseable/missing → empty
+  // catalog). apiKey: masked → existing entry's key; else the validated
+  // candidate's key (blank was omitted by the candidate builder). Save
+  // atomically, then hot-swap via the EXISTING switch application (the
+  // three resolveSwitchedModel sites below): rebuild liveModelsFile +
+  // state.models, resolveSwitchedModel, rebuildSystemPrompt, and
+  // applyModelSwitch (re-seed + degraded:false). Save failure → error
+  // item, form REOPENS with fields intact, degraded unchanged.
+  // F2: driver-side holder for the RAW typed apiKey. Single form instance.
+  // C2-4 INVARIANT: the holder is cleared ONLY on a SUCCESSFUL save (after
+  // write + reload) or on cancel/close — NOT at save start. A failed save
+  // restores the form with hasTypedKey=true, and the holder must still hold
+  // the key so a retry saves WITH it (never silently without). Conversely,
+  // a restored form claiming hasTypedKey=true while the holder is null is a
+  // DESYNC (e.g. a crash path dropped the holder): the save is refused and
+  // the restored form clears hasTypedKey (see saveModelsSetup).
+  let typedSetupKey: string | null = null;
+
+  const saveModelsSetup = (
+    save: { model: ModelConfig; maskedKey: boolean; hasTypedKey: boolean; originalId?: string; originalEntryIdless?: boolean },
+    priorForm: ModelsSetup | null | undefined,
+  ): void => {
+    const path = opts.modelsPath!;
+    // C2-4 desync guard: the restored form claims a typed key but the
+    // holder is empty (crash path / stale form) — refuse rather than save
+    // silently WITHOUT the key, and clear the claim in the restored form
+    // so the user sees the key is gone and re-enters it.
+    if (save.hasTypedKey && typedSetupKey === null) {
+      const msg = "typed key no longer available — re-enter it";
+      const restored = priorForm ? { ...priorForm, error: msg, hasTypedKey: false, typedKeyLen: 0 } : priorForm;
+      setStateNow({
+        ...state,
+        modelsSetup: restored ?? state.modelsSetup,
+        items: [...state.items, { kind: "error", text: `models-setup: ${msg}` }],
+      });
+      return;
+    }
+    const typedKey = typedSetupKey; // retained across failures (C2-4)
+    // C2-1: a MISSING file (ENOENT) merges as a fresh catalog; any OTHER
+    // read error (EACCES, EISDIR, …) refuses the save WITHOUT writing —
+    // an unreadable-but-existing catalog must never be overwritten with a
+    // single-model file. The prior form is restored with the error inline.
+    let existingRaw: string | undefined;
+    try {
+      existingRaw = readExistingForSave(path);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const restored = priorForm ? { ...priorForm, error: msg } : priorForm;
+      setStateNow({
+        ...state,
+        modelsSetup: restored ?? state.modelsSetup,
+        items: [...state.items, { kind: "error", text: `models-setup: ${msg}` }],
+      });
+      return;
+    }
+    let merged: ModelsFile;
+    try {
+      merged = mergeModelsForSave({
+        existingRaw, candidate: save.model, maskedKey: save.maskedKey,
+        typedKey: save.hasTypedKey ? typedKey : null,
+        originalId: save.originalId,
+        originalEntryIdless: save.originalEntryIdless,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const restored = priorForm ? { ...priorForm, error: msg } : priorForm;
+      setStateNow({
+        ...state,
+        modelsSetup: restored ?? state.modelsSetup,
+        items: [...state.items, { kind: "error", text: `models-setup: ${msg}` }],
+      });
+      return;
+    }
+    // C2-3: strictly validate the FULL merged file as the loader would,
+    // BEFORE writing. A preserved RAW entry the loader rejects refuses
+    // the save here — nothing written, degraded unchanged.
+    try {
+      strictValidateMerged(merged);
+    } catch (err) {
+      const loaderMsg = err instanceof Error ? err.message : String(err);
+      const msg = `merged catalog would not load: ${loaderMsg}`;
+      const restored = priorForm ? { ...priorForm, error: msg } : priorForm;
+      setStateNow({
+        ...state,
+        modelsSetup: restored ?? state.modelsSetup,
+        items: [...state.items, { kind: "error", text: `models-setup: ${msg}` }],
+      });
+      return;
+    }
+    let writtenBody: string;
+    try {
+      writtenBody = saveModelsFileAtomic(path, merged);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const restored = priorForm ? { ...priorForm, error: `failed to write ${path}: ${msg}` } : priorForm;
+      setStateNow({
+        ...state,
+        modelsSetup: restored ?? state.modelsSetup,
+        items: [...state.items, { kind: "error", text: `models-setup: failed to write ${path}: ${msg}` }],
+      });
+      return;
+    }
+    // C3-6: verify the post-write bytes BEFORE reloading — `loadModelsFile`
+    // alone would accept ANY concurrent replacement that landed in the
+    // write->reload window and hot-swap from it. Byte-compare the on-disk
+    // content against the exact body the writer wrote (saveModelsFileAtomic
+    // returns it); mismatch -> refusal, form restored, holder RETAINED
+    // (C2-4), degraded unchanged, liveModelsFile untouched. Match -> parse
+    // from the verified bytes (never a second, racy disk read).
+    let reloaded: ModelsFile;
+    try {
+      const onDisk = readFileSync(path, "utf8");
+      if (!verifyWrittenBytes(onDisk, writtenBody)) {
+        const msg = "file changed on disk during save — reopen /models-setup";
+        const restored = priorForm ? { ...priorForm, error: msg } : priorForm;
+        setStateNow({
+          ...state,
+          modelsSetup: restored ?? state.modelsSetup,
+          items: [...state.items, { kind: "error", text: `models-setup: ${msg}` }],
+        });
+        return;
+      }
+      reloaded = parseModelsFile(onDisk);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const restored = priorForm ? { ...priorForm, error: `saved file would not reload: ${msg}` } : priorForm;
+      setStateNow({
+        ...state,
+        modelsSetup: restored ?? state.modelsSetup,
+        items: [...state.items, { kind: "error", text: `models-setup: saved file would not reload: ${msg}` }],
+      });
+      return;
+    }
+    // Success (write + reload): only NOW is the holder cleared (C2-4).
+    typedSetupKey = null;
+    liveModelsFile = reloaded;
+    const switched = applyModelSwitch(
+      { ...state, modelsSetup: null, models: toCatalog(reloaded) },
+      reloaded.default,
+    );
+    const next = switched ?? { ...state, modelsSetup: null, models: toCatalog(reloaded) };
+    setStateNow({
+      ...next,
+      items: [...next.items, { kind: "info", text: `models-setup: saved ${reloaded.default} to ${path} (active)` }],
+    });
+    const nm = resolveSwitchedModel(reloaded, reloaded.default);
+    if (nm !== null) {
+      model = nm;
+      if (opts.rebuildSystemPrompt !== undefined) systemPrompt = opts.rebuildSystemPrompt(nm.id);
+    }
+  };
+
   const copySelection = makeCopySelection({
     getState: () => state,
     setStateNow,
@@ -1520,6 +2160,10 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
               return;
             }
           }
+          if (slashBusy.line.trim() === "/models-setup") {
+            setStateNow(openModelsSetup(slashBusy.state));
+            return;
+          }
           const prevBottom = state.bottom;
           const slash = handleSlashCommand(slashBusy.state, slashBusy.line, sessionSizeBytes(opts.sessionPath), mcpStatusText(opts.mcpStatus), episodeStatusText(opts.episodesRoot, boundEpisodeId), fleetStatusFor(slashBusy.line));
           setStateNow(slash.handled ? slash.state : slashBusy.state);
@@ -1542,7 +2186,7 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
           // state machine only re-seeded the label + context field). The
           // running turn keeps the old model; the NEXT run uses the new one.
           if (slash.handled && slash.state.modelLabel !== slashBusy.state.modelLabel) {
-            const nm = resolveSwitchedModel(opts.modelsFile, slash.state.modelLabel);
+            const nm = resolveSwitchedModel(liveModelsFile, slash.state.modelLabel);
             if (nm !== null) {
               model = nm;
               if (opts.rebuildSystemPrompt !== undefined) systemPrompt = opts.rebuildSystemPrompt(nm.id);
@@ -1565,6 +2209,15 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
         return;
       }
       const prompt = r.prompt;
+      // docs/24 §2.3 — degraded turn guard (driver sentinel): `submitInput`
+      // returns prompt:"" for a refused non-slash line while degraded (the
+      // refusal ERROR item is already in r.state — no stream call, no turn
+      // increment). Publish that state and stop BEFORE any prompt handling
+      // ("/quit" etc. cannot be "" so slash/home paths are unaffected).
+      if (prompt === "") {
+        setStateNow(r.state);
+        return;
+      }
       if (prompt === "/quit" || prompt === "/exit") {
         quitWithEpisodeReap(0);
         return;
@@ -1610,6 +2263,10 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
       // pure handler, then clear the busy flag submitInput raised. The
       // driver measures the session file (I/O) for /stats and the MCP
       // handles for /mcp.
+      if (prompt.trim() === "/models-setup") {
+        setStateNow({ ...openModelsSetup(r.state), busy: false });
+        return;
+      }
       const prevBottom = state.bottom;
       const slash = handleSlashCommand(r.state, prompt, sessionSizeBytes(opts.sessionPath), mcpStatusText(opts.mcpStatus), episodeStatusText(opts.episodesRoot, boundEpisodeId), fleetStatusFor(prompt));
       if (slash.handled) {
@@ -1636,7 +2293,7 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
         // the system prompt (it embeds the model name) so the next run is
         // fully consistent.
         if (slash.state.modelLabel !== r.state.modelLabel) {
-          const nm = resolveSwitchedModel(opts.modelsFile, slash.state.modelLabel);
+          const nm = resolveSwitchedModel(liveModelsFile, slash.state.modelLabel);
           if (nm !== null) {
             model = nm;
             if (opts.rebuildSystemPrompt !== undefined) systemPrompt = opts.rebuildSystemPrompt(nm.id);
@@ -1688,7 +2345,7 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
       if (confirmed === null) return; // picker closed — nothing to do
       setStateNow(confirmed);
       if (confirmed.modelLabel !== prevLabel) {
-        const nm = resolveSwitchedModel(opts.modelsFile, confirmed.modelLabel);
+        const nm = resolveSwitchedModel(liveModelsFile, confirmed.modelLabel);
         if (nm !== null) {
           model = nm;
           if (opts.rebuildSystemPrompt !== undefined) systemPrompt = opts.rebuildSystemPrompt(nm.id);
@@ -1734,6 +2391,69 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
         bottomPickerBaseline = null;
         setStateNow(closed);
       }
+    },
+    // docs/24 §2.2 — the /models-setup form (app.tsx routes the keys here
+    // while open, mirroring the picker routing). Nav moves rows (or cycles
+    // an open api/auth picker); enter on api/auth toggles its picker, on
+    // any other row advances, on the LAST row submits; a validation
+    // rejection keeps the form open (error in state); a save hands the
+    // validated model to saveModelsSetup (merge + atomic write + hot-swap).
+    onModelsSetupNav: (dir: -1 | 1): void => {
+      const nav = setupNav(state, dir);
+      if (nav !== null) setStateNow(nav);
+    },
+    onModelsSetupChar: (ch: string): void => {
+      const ms = state.modelsSetup;
+      if (ms && MODELS_SETUP_FIELDS[Math.min(ms.cursor, MODELS_SETUP_FIELDS.length - 1)] === "apiKey") {
+        if (ms.maskedKey) typedSetupKey = ch;
+        else typedSetupKey = (typedSetupKey ?? "") + ch;
+        setStateNow(setupChar(state, ch));
+        return;
+      }
+      setStateNow(setupChar(state, ch));
+    },
+    onModelsSetupBackspace: (): void => {
+      const ms = state.modelsSetup;
+      if (ms && MODELS_SETUP_FIELDS[Math.min(ms.cursor, MODELS_SETUP_FIELDS.length - 1)] === "apiKey") {
+        if (ms.maskedKey) typedSetupKey = null;
+        else typedSetupKey = typedSetupKey ? typedSetupKey.slice(0, -1) : typedSetupKey;
+        setStateNow(setupBackspace(state));
+        return;
+      }
+      setStateNow(setupBackspace(state));
+    },
+    onModelsSetupConfirm: (): void => {
+      const ms = state.modelsSetup;
+      if (!ms) return;
+      const field = MODELS_SETUP_FIELDS[Math.min(ms.cursor, MODELS_SETUP_FIELDS.length - 1)]!;
+      if (field === "api" || field === "auth") {
+        const c = setupConfirmField(state);
+        if (c !== null) setStateNow(c);
+        return;
+      }
+      if (ms.cursor >= MODELS_SETUP_FIELDS.length - 1) {
+        const res = setupSubmit(state);
+        if (res === null) return;
+        if (res.save === null) { setStateNow(res.state); return; } // validation: stays open
+        const priorForm = state.modelsSetup; // F3: capture BEFORE close
+        setStateNow(res.state);
+        saveModelsSetup(res.save, priorForm);
+        return;
+      }
+      setStateNow({ ...state, modelsSetup: { ...ms, cursor: ms.cursor + 1, error: null } });
+    },
+    onModelsSetupSubmit: (): void => {
+      const res = setupSubmit(state);
+      if (res === null) return;
+      if (res.save === null) { setStateNow(res.state); return; }
+      const priorForm = state.modelsSetup;
+      setStateNow(res.state);
+      saveModelsSetup(res.save, priorForm);
+    },
+    onModelsSetupClose: (): void => {
+      typedSetupKey = null;
+      const closed = setupCancel(state);
+      if (closed !== null) setStateNow(closed);
     },
     // C28: output scrollback — pure state transitions (see state.ts).
     onScrollBy: (delta: number, maxScroll: number): void =>

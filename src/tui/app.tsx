@@ -14,6 +14,7 @@ import { isSgrMouse, parseSgrMouse } from "./mouse.js";
 import {
   BOTTOM_FIELDS,
   FIXED_NON_ITEM_LINES,
+  MODELS_SETUP_FIELDS,
   RESERVED_BOTTOM_LINES,
   approvalLine,
   bottomFieldsMenu,
@@ -24,11 +25,116 @@ import {
   formatElapsedMs,
   inputWrap,
   modelPickerMenu,
+  modelsSetupMenu,
   selectedRanges,
   subtasksLineAnsi,
   suggestMenu,
   workersLineAnsi,
 } from "./state.js";
+
+/**
+ * C4-5: window the /models-setup form rows to `budget` lines (the
+ * height the frame can reserve for the form — rows − FIXED −
+ * otherExtra). The SELECTED field row and the trailing error line (when
+ * `hasError`) are always kept visible; overflow scrolls around them
+ * (rows just above/below the selected field, error pinned last). The
+ * `modelsSetupMenu` row SHAPE is mirrored here (banner? then one row per
+ * MODELS_SETUP_FIELDS entry, with the api/auth picker sub-rows inlined
+ * right after their field row, then the error row) so the windowing
+ * needs no per-row kind tag from state.ts. Pure; exported for the
+ * F-C4-5/F-C5-2 helper pins. The form open is ONE field row + ≤2 picker
+ * sub-rows, so the window only bites on terminals shorter than the
+ * (FIXED + form) frame.
+ *
+ * C5-2 priority (when the pinned rows alone exceed the budget): error
+ * line > selected field row > picker-expansion rows > neighbours. The
+ * item area floors at 1 row via itemAreaBudget, so with budget ≤ 0 the
+ * documented floor case renders error + selected (2 rows — the pinned
+ * frame then exceeds `rows` by that 1 row, the same documented
+ * behaviour as fitItems' pad=0 overflow); picker rows are the first
+ * pinned rows dropped, and neighbours fill only leftover slots.
+ */
+export function windowSetupFormRows(
+  rowsIn: readonly { line: string; selected: boolean }[],
+  hasError: boolean,
+  budget: number,
+): { line: string; selected: boolean }[] {
+  if (rowsIn.length === 0) return [];
+  const haveError = hasError && rowsIn.length > 0;
+  const body = haveError ? rowsIn.slice(0, -1) : rowsIn;
+  const err = haveError ? rowsIn[rowsIn.length - 1] : undefined;
+  const b = Math.max(1, Math.floor(budget));
+  if (body.length + (err !== undefined ? 1 : 0) <= b) return [...rowsIn];
+  // The selected FIELD row: index of the first selected row that is a
+  // field row — picker sub-rows render right after their field and
+  // carry `selected` too, so the field row is the selected row whose
+  // preceding row (if any) is not a picker sub-row of the same field.
+  // The body skips the optional banner (index 0, `models-setup: `).
+  let sel = -1;
+  for (let i = 0; i < body.length; i++) {
+    if (!body[i]!.selected) continue;
+    const prev = body[i - 1];
+    if (prev === undefined || (prev.selected && /^ {2,}\S/.test(prev.line) && !/^ {4}[> ] /.test(prev.line))) sel = i;
+  }
+  if (sel < 0) sel = body.findIndex((r) => r.selected);
+  if (sel < 0) sel = 0;
+  // Body indices == rowsIn indices (the body only drops the trailing
+  // error row). `up` never crosses into the banner row (index 0 when
+  // present): the banner is not a field row.
+  const firstField = hasErrorRowBanner(rowsIn) ? 1 : 0;
+  const pick = new Set<number>([sel]);
+  // Picker sub-rows belong to the selected field: extend forward while
+  // the rows are indented picker rows (`    > <choice>` / `    <choice>`).
+  for (let i = sel + 1; i < body.length; i++) {
+    if (/^ {4}[> ] /.test(body[i]!.line)) pick.add(i);
+    else break;
+  }
+  // C5-2 priority: error > selected field row > picker expansion >
+  // neighbours. With a budget too small for the whole expansion, keep
+  // the selected field row + as many picker rows as fit (error first);
+  // picker rows beyond that are dropped before any neighbour is added.
+  const keep = new Set<number>([sel]);
+  if (err !== undefined) keep.add(rowsIn.length - 1);
+  // C6-1: when only SOME picker rows fit, prefer the SELECTED choice row
+  // (marked `> `) over earlier unselected ones — a window that shows only
+  // the first choice while the second is selected misrepresents state.
+  {
+    const pickerRows: number[] = [];
+    for (let i = sel + 1; i < body.length; i++) {
+      if (!/^ {4}[> ] /.test(body[i]!.line)) break;
+      pickerRows.push(i);
+    }
+    const selectedRow = pickerRows.find((i) => /^ {4}> /.test(body[i]!.line));
+    const ordered = selectedRow !== undefined
+      ? [selectedRow, ...pickerRows.filter((i) => i !== selectedRow)]
+      : pickerRows;
+    for (const i of ordered) {
+      if (keep.size >= b) break;
+      keep.add(i);
+    }
+  }
+  const bodySlots = b - (err !== undefined ? 1 : 0);
+  let up = sel - 1;
+  let down = sel + pick.size;
+  while (keep.size - (err !== undefined ? 1 : 0) < bodySlots) {
+    let added = false;
+    if (up >= firstField && !keep.has(up)) { keep.add(up); up -= 1; added = true; }
+    if (keep.size - (err !== undefined ? 1 : 0) < bodySlots && down < (err !== undefined ? rowsIn.length - 1 : rowsIn.length) && !keep.has(down)) { keep.add(down); down += 1; added = true; }
+    if (!added) break;
+  }
+  return rowsIn.filter((_, i) => keep.has(i));
+}
+
+function hasErrorRowBanner(rowsIn: readonly { line: string }[]): boolean {
+  return (
+    rowsIn.length > MODELS_SETUP_FIELDS.length &&
+    rowsIn[0] !== undefined &&
+    rowsIn[0]!.line.startsWith("models-setup: ") &&
+    FIELD_ROW_RE.test(rowsIn[1]?.line ?? "")
+  );
+}
+
+const FIELD_ROW_RE = /^(?:> | {2})(\S+): /;
 
 /** Truncate a line to at most `w` display columns (ellipsis at the end). */
 const oneLine = (s: string, w: number): string => cliTruncate(s, w, { position: "end" });
@@ -141,6 +247,18 @@ export interface AppProps {
   onBottomFieldsConfirm: () => void;
   /** The field picker: esc — close, discarding the pending toggles. */
   onBottomFieldsClose: () => void;
+  /** docs/24 §2.2: the /models-setup form is open — ↑/↓ move rows. */
+  onModelsSetupNav?: (dir: -1 | 1) => void;
+  /** Form open: typed chars edit the current field. */
+  onModelsSetupChar?: (ch: string) => void;
+  /** Form open: backspace edits the current field. */
+  onModelsSetupBackspace?: () => void;
+  /** Form open: enter toggles api/auth picker / advances / submits. */
+  onModelsSetupConfirm?: () => void;
+  /** Form open: explicit submit (enter on the last row). */
+  onModelsSetupSubmit?: () => void;
+  /** Form open: esc — close without saving. */
+  onModelsSetupClose?: () => void;
   /** Mouse selection: a left-button PRESS in the item viewport (the App
    * mapped the terminal cell to a content anchor). */
   onSelectStart: (anchor: SelectionAnchor) => void;
@@ -183,6 +301,27 @@ export function App(props: AppProps): React.ReactElement {
   // The /display-bottom field picker lines (empty when closed) — the same
   // modal treatment as the model picker, one row per field.
   const fieldPicker = bottomFieldsMenu(state, width);
+  const setupForm = modelsSetupMenu(state, width);
+  // C4-5: window the form rows to the frame's height budget so a tiny
+  // terminal can never un-pin the frame (the same `extra` reservation
+  // the fit below uses: rows − FIXED_NON_ITEM_LINES − the other
+  // reserved lines). The SELECTED field row + the error line (when
+  // present) are always visible; overflow scrolls around them. With
+  // headroom (the normal case) every row renders unchanged. (`inputLines`
+  // is declared just below — the wrap count is recomputed inline here.)
+  // C5-2: reserve the item area's mandatory minimum row —
+  // itemAreaBudget/fitItems floor the item budget at 1 via
+  // Math.max(1, ...) (state.ts), so the form budget must leave that 1
+  // row for items or the pinned frame overflows by one on tiny
+  // terminals. At 24 rows with headroom the reservation changes nothing.
+  const otherExtra =
+    (state.approval !== null ? 1 : 0) + menu.length + picker.length + fieldPicker.length +
+    (inputWrap(state.input, state.cursorPos, width).length - 1);
+  const setupFormRows = windowSetupFormRows(
+    setupForm,
+    state.modelsSetup?.error != null,
+    rows - FIXED_NON_ITEM_LINES - otherExtra - 1,
+  );
   // The input WRAPS at the terminal width (inputWrap): the extra lines beyond
   // the one the pinned block reserves steal item budget, exactly like the
   // approval line and the menu do — the frame stays exactly `rows` tall.
@@ -192,7 +331,7 @@ export function App(props: AppProps): React.ReactElement {
   // the item area (approval, menu, picker, wrapped input) — the SAME
   // reservation the fit math uses.
   const extra =
-    (state.approval !== null ? 1 : 0) + menu.length + picker.length + fieldPicker.length + (inputLines.length - 1);
+    (state.approval !== null ? 1 : 0) + menu.length + picker.length + fieldPicker.length + setupFormRows.length + (inputLines.length - 1);
   const layout = fitItemsScrollable(state.items, width, rows, extra, state.viewTop);
   // A page = one item-area budget (Shift halves it) — sized in the SAME
   // rows the fit uses, so PgUp/PgDn move exactly one window of content.
@@ -314,6 +453,23 @@ export function App(props: AppProps): React.ReactElement {
       else if (key.downArrow) props.onModelPickerNav(1);
       else if (key.return) props.onModelPickerConfirm();
       else if (key.escape) props.onModelPickerClose();
+      return;
+    }
+    if (state.modelsSetup) {
+      // docs/24 §2.2: the /models-setup form is open — the input is locked
+      // (as with the pickers): ↑/↓ move rows (or cycle an open api/auth
+      // picker), enter toggles/advances/submits, esc closes, typing edits
+      // the current field, backspace deletes. Optional callbacks default
+      // to no-ops so bare renders/tests without them stay safe.
+      const nav = props.onModelsSetupNav ?? (() => undefined);
+      const confirm = props.onModelsSetupConfirm ?? (() => undefined);
+      const close = props.onModelsSetupClose ?? (() => undefined);
+      if (key.upArrow) nav(-1);
+      else if (key.downArrow) nav(1);
+      else if (key.return) confirm();
+      else if (key.escape) close();
+      else if (key.backspace || key.delete) (props.onModelsSetupBackspace ?? (() => undefined))();
+      else if (input !== "" && !key.ctrl && !key.meta) (props.onModelsSetupChar ?? ((_ch: string) => undefined))(input);
       return;
     }
     if (state.bottomFields !== null) {
@@ -510,7 +666,9 @@ export function App(props: AppProps): React.ReactElement {
         {oneLine(
           state.approval !== null
             ? "y approve · n/esc deny"
-            : state.modelPicker !== null
+            : state.modelsSetup
+              ? "↑/↓ fields · type to edit · enter next/submit · esc close"
+              : state.modelPicker !== null
               ? "↑/↓ select · enter switch model · esc close"
               : layout.eff > 0
               ? `↑${layout.eff}/${layout.maxScroll} scrolled — PgDn${wheel} ↓ to bottom · Home top · /quit exit`
@@ -543,6 +701,11 @@ export function App(props: AppProps): React.ReactElement {
           which clears the input). */}
       {fieldPicker.map((m, i) => (
         <Text key={`fieldpicker-${i}`} dimColor={!m.selected} color={m.selected ? "yellow" : undefined}>
+          {m.line}
+        </Text>
+      ))}
+      {setupFormRows.map((m, i) => (
+        <Text key={`setup-${i}`} dimColor={!m.selected} color={m.selected ? "yellow" : undefined}>
           {m.line}
         </Text>
       ))}

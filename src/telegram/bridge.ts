@@ -118,10 +118,10 @@ export interface TelegramBridge {
   /** Send `text` to the configured chat (chunked by the helper). Resolves
    *  void for driver compatibility; `sendResult` carries the classified
    *  outcome (P18-A1) for delivery-claiming callers. */
-  send(text: string): Promise<void>;
+  send(text: string, opts?: { force?: boolean }): Promise<void>;
   /** Send AND report the classified helper outcome (P18-A1). Throws only
    *  when the helper itself failed (non-zero exit / spawn failure). */
-  sendResult?(text: string): Promise<TelegramSendOutcome>;
+  sendResult?(text: string, opts?: { force?: boolean }): Promise<TelegramSendOutcome>;
 }
 
 /**
@@ -179,7 +179,7 @@ export function makeTelegramBridge(
   // human never received. `wx` proves the name is fresh; the file is
   // removed once the helper has returned.
   let sendSeq = 0;
-  const sendImpl = async (text: string): Promise<TelegramSendOutcome> => {
+  const sendImpl = async (text: string, opts?: { force?: boolean }): Promise<TelegramSendOutcome> => {
     // The write tool is workspace-confined, but this is the driver (not the
     // agent under test) — a direct fs write of the message body is the same
     // boundary the skill's send flow uses.
@@ -201,7 +201,7 @@ export function makeTelegramBridge(
     try {
       // P18-A1: capture the helper's stdout — exit 0 alone is NOT a send
       // (the duplicate guard prints and exits 0 without the API).
-      const out = await run(["send", file], 60_000);
+      const out = await run(opts?.force === true ? ["send", file, "--force"] : ["send", file], 60_000);
       return classifyTelegramSendOutput(out);
     } finally {
       try { rmSync(file, { force: true }); } catch { /* best effort */ }
@@ -219,11 +219,11 @@ export function makeTelegramBridge(
       );
       return parse(out);
     },
-    async send(text) {
-      await sendImpl(text);
+    async send(text, opts) {
+      await sendImpl(text, opts);
     },
-    async sendResult(text) {
-      return sendImpl(text);
+    async sendResult(text, opts) {
+      return sendImpl(text, opts);
     },
   };
 }

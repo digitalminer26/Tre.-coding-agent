@@ -6,10 +6,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import React from "react";
 import { render } from "ink-testing-library";
-import { App } from "../src/tui/app.js";
+import { App, windowSetupFormRows } from "../src/tui/app.js";
 import {
   applyEvent,
   makeInitialState,
+  modelsSetupMenu,
+  modelsSetupOpen,
+  setupNav,
   setApproval,
   type SelectionAnchor,
   type TuiItem,
@@ -746,4 +749,122 @@ test("mouse: Esc with NO selection keeps its current behavior (no clear)", async
   assert.equal(cbs.clears, 0);
   assert.deepEqual(cbs.chars, []);
   app.unmount();
+});
+
+// ── C4-5: the /models-setup form is windowed to the frame height ──────────
+
+test("F-C4-5 windowSetupFormRows: tiny budget keeps the selected field row + error line, length <= budget", () => {
+  const base = makeInitialState("m");
+  const opened = modelsSetupOpen(base, null);
+  const st = { ...opened, modelsSetup: { ...opened.modelsSetup!, cursor: 2, error: "boom-err" } };
+  const rows = modelsSetupMenu(st, 100);
+  const out = windowSetupFormRows(rows, true, 4);
+  assert.ok(out.length <= 4, `windowed to budget (got ${out.length})`);
+  assert.ok(out.some((r) => r.line.includes("baseUrl")), "selected field row (baseUrl, cursor 2) always visible");
+  assert.ok(out.some((r) => r.line.includes("boom-err")), "error line always visible");
+  // Degenerate budget 1: selected + error still both shown (frame item
+  // area floors at 1 row, so the pinned frame cannot exceed `rows`).
+  const tiny = windowSetupFormRows(rows, true, 1);
+  assert.ok(tiny.some((r) => r.line.includes("baseUrl")), "budget 1: selected field still visible");
+  assert.ok(tiny.some((r) => r.line.includes("boom-err")), "budget 1: error still visible");
+  // Banner present (unparseable file): the window must still key on the
+  // FIELD row, not the banner-shifted index.
+  const bannerOpened = modelsSetupOpen(base, null, "parse broke");
+  const bst = { ...bannerOpened, modelsSetup: { ...bannerOpened.modelsSetup!, cursor: 9, error: "boom-err" } };
+  const brows = modelsSetupMenu(bst, 100);
+  const bout = windowSetupFormRows(brows, true, 3);
+  assert.ok(bout.length <= 3, `banner case windowed to budget (got ${bout.length})`);
+  assert.ok(bout.some((r) => r.line.includes("> compactionReserve")), "banner case: selected field row visible");
+  assert.ok(bout.some((r) => r.line.includes("boom-err")), "banner case: error visible");
+  // Headroom: every row renders unchanged.
+  assert.deepEqual(windowSetupFormRows(rows, true, 99), rows);
+});
+
+test("F-C4-5 render: with the form open (last field + error) the frame stays exactly `rows` tall and shows both", () => {
+  const base = makeInitialState("small", {}, 32768, 4096);
+  const idle = makeApp(base);
+  const idleFrame = idle.lastFrame() ?? "";
+  idle.unmount();
+  const opened = modelsSetupOpen(base, null);
+  const formState = { ...opened, modelsSetup: { ...opened.modelsSetup!, cursor: 9, error: "boom-err" } };
+  const app = makeApp(formState);
+  const frame = app.lastFrame() ?? "";
+  app.unmount();
+  const strip = (s: string) => s.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "");
+  const lineCount = (f: string) => strip(f).replace(/\n$/, "").split("\n").length;
+  assert.equal(lineCount(frame), lineCount(idleFrame), "form-open frame is the same height as idle (pinned)");
+  assert.ok(strip(frame).includes("compactionReserve"), "selected (last) field label rendered");
+  assert.ok(strip(frame).includes("boom-err"), "error text rendered");
+});
+
+// ── C5-2: budget reserve + helper priority ────────────────────────────────
+
+test("F-C5-2 windowSetupFormRows priority truth table: budgets 0/1/2/3 keep error > selected > picker > neighbours; never exceeds budget except the documented budget-0 floor", () => {
+  const base = makeInitialState("m");
+  const opened = modelsSetupOpen(base, null);
+  // api field (cursor 3) with its picker OPEN (2 sub-rows) + error line.
+  const st = { ...opened, modelsSetup: { ...opened.modelsSetup!, cursor: 3, apiPick: true, error: "boom-err" } };
+  const rows = modelsSetupMenu(st, 100);
+  const has = (out: { line: string }[], sub: string) => out.some((r) => r.line.includes(sub));
+  // budget 0 → documented floor case: error + selected (2 rows; the
+  // item area floors at 1, so the pinned frame exceeds `rows` by 1 —
+  // the fitItems pad=0 overflow behaviour). Picker rows dropped first.
+  const out0 = windowSetupFormRows(rows, true, 0);
+  assert.equal(out0.length, 2, "budget 0 floor: error + selected = 2 rows");
+  assert.ok(has(out0, "boom-err") && has(out0, "> api:"), "budget 0: error + selected kept");
+  assert.ok(!has(out0, "openai-completions"), "budget 0: picker rows dropped before neighbours");
+  // budget 1 → same documented floor (error + selected; budget < 2
+  // cannot hold both pinned levels). Never exceeds 2.
+  const out1 = windowSetupFormRows(rows, true, 1);
+  assert.equal(out1.length, 2);
+  assert.ok(has(out1, "boom-err") && has(out1, "> api:"), "budget 1 floor: error + selected");
+  // budget 2 → error + selected exactly; picker dropped.
+  const out2 = windowSetupFormRows(rows, true, 2);
+  assert.equal(out2.length, 2);
+  assert.ok(has(out2, "boom-err") && has(out2, "> api:") && !has(out2, "openai-completions"), "budget 2: error + selected, picker dropped");
+  // budget 3 → error + selected + ONE picker row (the in-budget picker row wins over any neighbour).
+  const out3 = windowSetupFormRows(rows, true, 3);
+  assert.equal(out3.length, 3);
+  assert.ok(has(out3, "boom-err") && has(out3, "> api:"), "budget 3: error + selected kept");
+  assert.equal(out3.filter((r) => r.line.includes("openai-")).length, 1, "budget 3: exactly one picker row");
+  assert.ok(!has(out3, "baseUrl") && !has(out3, "contextWindow"), "budget 3: no neighbours while picker rows remain");
+  // budget 4 → error + selected + both picker rows; still no neighbours.
+  const out4 = windowSetupFormRows(rows, true, 4);
+  assert.equal(out4.length, 4);
+  assert.equal(out4.filter((r) => r.line.includes("openai-")).length, 2, "budget 4: both picker rows");
+  assert.ok(!has(out4, "baseUrl"), "budget 4: neighbours only after the full expansion");
+  // No-error variant: budget 1 → selected only (no floor overflow needed).
+  const stNoErr = { ...opened, modelsSetup: { ...opened.modelsSetup!, cursor: 3, apiPick: true } };
+  const rowsNoErr = modelsSetupMenu(stNoErr, 100);
+  const outNE1 = windowSetupFormRows(rowsNoErr, false, 1);
+  assert.ok(outNE1.length <= 1 && has(outNE1, "> api:"), "no-error budget 1: selected only, within budget");
+});
+
+// ── C6-1: tight-budget picker windowing prefers the SELECTED choice ───────
+
+test("F-C6-1 windowSetupFormRows: one picker slot keeps the SELECTED choice row, not the first", () => {
+  const base = makeInitialState("m");
+  const opened = modelsSetupOpen(base, null);
+  // api field (cursor 3), picker OPEN, error present. Default selection
+  // is the first choice; setupNav(+1) cycles to the second
+  // (openai-responses) — its menu row is the `> `-marked one.
+  const st0 = { ...opened, modelsSetup: { ...opened.modelsSetup!, cursor: 3, apiPick: true, error: "boom-err" } };
+  const st1 = setupNav(st0, 1) ?? st0;
+  const rows1 = modelsSetupMenu(st1, 100);
+  const has = (out: { line: string }[], sub: string) => out.some((r) => r.line.includes(sub));
+  const selectedRow = rows1.find((r) => /^ {4}> /.test(r.line) && r.line.includes("openai-responses"));
+  assert.ok(selectedRow !== undefined && /^ {4}> /.test(selectedRow.line),
+    `precondition: second choice is the selected (marked) row (rows: ${JSON.stringify(rows1.map((r) => r.line).filter((l) => l.includes("openai-")))})`);
+  // budget 3 = error + selected field + ONE picker slot: the slot must
+  // keep the SELECTED row (responses), not the first (completions).
+  // NB: the field row itself (`> api: openai-responses`) also contains
+  // "openai-" — count only indented picker sub-rows.
+  const pickerRows = (out: { line: string }[]) => out.filter((r) => /^ {4}[> ] /.test(r.line));
+  const out3 = windowSetupFormRows(rows1, true, 3);
+  assert.equal(pickerRows(out3).length, 1, "budget 3: exactly one picker row");
+  assert.ok(has(out3, "    > openai-responses"), "budget 3: the SELECTED picker row is kept");
+  assert.ok(!has(out3, "openai-completions"), "budget 3: the unselected first row is dropped");
+  // budget 4 = error + selected + BOTH picker rows (unchanged).
+  const out4 = windowSetupFormRows(rows1, true, 4);
+  assert.equal(pickerRows(out4).length, 2, "budget 4: both picker rows");
 });

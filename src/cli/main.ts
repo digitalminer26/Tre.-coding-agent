@@ -1583,6 +1583,31 @@ export function behaviorSettingsLines(
 // previous in-process main() invocation whose teardown ended unconfirmed.
 let sigintInteractiveOwners = 0;
 
+/**
+ * F7/F4 (docs/24 §2.1/§2.4) — degraded-boot predicate, factored pure for
+ * unit tests (no TTY harness in-repo). Degrade ONLY for an interactive
+ * TUI launch: TTY stdin, ui tui (or auto with no prompt), not one-shot,
+ * no subcommand. `run`/piped/`--plain` never degrade.
+ */
+export function wouldDegradeToTui(a: {
+  stdinIsTTY: boolean; ui?: string; oneShot?: boolean; command?: string; prompt?: string;
+}): boolean {
+  return !a.oneShot && a.command === undefined && a.stdinIsTTY === true &&
+    (a.ui === "tui" || (a.ui === "auto" && a.prompt === undefined));
+}
+
+/**
+ * F4 — models target path for the /models-setup writer: explicit
+ * --models wins, else the DISCOVERED catalog path (the file that was
+ * actually read), else the home target. Writing to home when a catalog
+ * was discovered elsewhere would silently create a second catalog.
+ */
+export function modelsTargetFor(a: {
+  explicit?: string; discovered?: string | null; home: string;
+}): string {
+  return a.explicit ?? a.discovered ?? path.join(a.home, ".tre", "tre", "models.json");
+}
+
 export async function main(argv: string[], deps: MainDeps = {}): Promise<number> {
   // Owns the MCP lifecycle for this invocation. Every return path of the body
   // (early refusals included) funnels through this finally, so a session-open
@@ -1837,35 +1862,104 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
   // placeholder) — whenever there is NO endpoint configuration populated
   // (no models.json, or the active model's baseUrl is blank).
   const modelsPath = args.modelsPath ?? findModelsFile(undefined, path.resolve(process.cwd()));
-  let model: ModelConfig;
+  // docs/24 §2.1/§2.4 — degraded boot predicate (BEFORE the models block):
+  // an interactive-TUI launch only — stdin is a TTY, the ui resolves to
+  // "tui" (explicit `tui`, or auto-on-TTY), and NOT one-shot `run` (the
+  // prompt-bearing path — `tre. run "…"` with a prompt must stay
+  // guide+exit-2 bit-identically; a bare `run tui`-argv shape is refused
+  // earlier by parseArgs when it carries a prompt, and `tui` + prompt is
+  // refused there too). `--plain`, piped stdin and `run` NEVER degrade.
+  const wouldBeTuiDegraded = wouldDegradeToTui({
+    stdinIsTTY: process.stdin.isTTY === true,
+    ui: args.ui,
+    oneShot: args.oneShot,
+    command: args.command,
+    prompt: args.prompt,
+  });
+  // Resolved target for the wave-2 `/models-setup` writer: explicit
+  // --models wins; otherwise the installation catalog path (honoring the
+  // test-injected home). Threaded into the TUI opts below.
+  const modelsTargetPath = modelsTargetFor({
+    explicit: args.modelsPath,
+    discovered: modelsPath,
+    home: deps.home ?? homedir(),
+  });
+  // docs/24 §2.4: the ONLY guide change — when stderr is a TTY, append the
+  // hint that an interactive TUI now opens degraded with a setup form.
+  // Built once here; moved to a helper so all three exit-2 sites append it
+  // identically (non-TTY stderr → undefined → bit-identical guide).
+  const ttyGuideHint =
+    process.stderr.isTTY === true
+      ? "note: on an interactive terminal, `tre.` now opens with a setup form — run `/models-setup` (degraded boot); non-interactive launches keep this guide + exit 2.\n"
+      : undefined;
+  // Definite-assignment (`!`): every path below assigns both before use —
+  // the configured load/resolve, or `enterDegraded` — and every other path
+  // returns 2. TS cannot see through the closure assignment, hence `!`.
+  let model!: ModelConfig;
   // C34: the full catalog (all models, not just the active one) — the TUI's
   // /models lists + switches across it. Loaded once; the active model is
   // resolved from it below.
-  let modelsFile: ReturnType<typeof loadModelsFile>;
-  if (modelsPath === null) {
+  let modelsFile!: ReturnType<typeof loadModelsFile>;
+  // docs/24 §2.1: set only on the degraded-boot path below.
+  let degraded = false;
+  const enterDegraded = (): boolean => {
+    model = {
+      id: "<not configured>",
+      provider: "tre.",
+      baseUrl: "",
+      api: "openai-completions" as const,
+      contextWindow: 131072,
+      maxTokens: 32768,
+    };
+    modelsFile = { default: "<not configured>", models: [] };
+    degraded = true;
     sinks.err.write(
-      buildModelsSetupGuide({}, "~/.tre/tre/models.json (or pass --models <file>)") + "\n",
+      `note: no model configured — starting degraded; configure ${modelsTargetPath} with /models-setup in the TUI\n`,
     );
-    return 2;
-  }
-  // A file that does not even parse (or has no models) cannot be strict-
-  // loaded; the lenient reader still tells the guide what is populated.
-  const lenient = readActiveModelLenient(modelsPath);
-  if (lenient === null || !hasEndpoint(lenient)) {
-    sinks.err.write(buildModelsSetupGuide(lenient ?? {}, modelsPath) + "\n");
-    return 2;
-  }
-  try {
-    modelsFile = loadModelsFile(modelsPath);
-    model = resolveModel(modelsFile, args.modelId);
-  } catch (err) {
-    sinks.err.write(`error: cannot load ${modelsPath}: ${String(err)}\n`);
-    return 2;
+    return true;
+  };
+  if (modelsPath === null) {
+    if (wouldBeTuiDegraded && enterDegraded()) {
+      // degraded boot — fall through to the configured startup path
+    } else {
+      sinks.err.write(
+        buildModelsSetupGuide({}, "~/.tre/tre/models.json (or pass --models <file>)") + "\n",
+      );
+      if (ttyGuideHint !== undefined) sinks.err.write(ttyGuideHint);
+      return 2;
+    }
+  } else {
+    // A file that does not even parse (or has no models) cannot be strict-
+    // loaded; the lenient reader still tells the guide what is populated.
+    const lenient = readActiveModelLenient(modelsPath);
+    if (lenient === null || !hasEndpoint(lenient)) {
+      if (!(wouldBeTuiDegraded && enterDegraded())) {
+        sinks.err.write(buildModelsSetupGuide(lenient ?? {}, modelsPath) + "\n");
+        if (ttyGuideHint !== undefined) sinks.err.write(ttyGuideHint);
+        return 2;
+      }
+    } else {
+      try {
+        modelsFile = loadModelsFile(modelsPath);
+        model = resolveModel(modelsFile, args.modelId);
+      } catch (err) {
+        // F7: a strict-load/resolve failure with a usable endpoint present
+        // (unknown explicit --model id, bad headers, bad default pointer …)
+        // is a CONFIG error — fail closed exit 2 even on a TTY. Degrade
+        // only on no-file / lenient-null-or-no-endpoint (cases i+ii above).
+        sinks.err.write(`error: cannot load ${modelsPath}: ${String(err)}\n`);
+        if (ttyGuideHint !== undefined) sinks.err.write(ttyGuideHint);
+        return 2;
+      }
+    }
   }
   // Review R4: endpoint provenance — the assignment's declared endpoint
   // must be the endpoint the resolved model actually calls. Env/meta
   // agreeing with each other proves nothing about the model catalog.
-  if (auditorEnvPresent && auditorMetaForEndpoint !== null && auditorMetaForEndpoint !== undefined) {
+  // SKIPPED in degraded mode (docs/24 §2.1): there is no endpoint to bind
+  // (the placeholder's baseUrl is "" by construction) — the check is
+  // meaningless without one.
+  if (!degraded && auditorEnvPresent && auditorMetaForEndpoint !== null && auditorMetaForEndpoint !== undefined) {
     const expected = String(auditorMetaForEndpoint);
     if (expected === "" || model.baseUrl !== expected) {
       sinks.err.write(`error: auditor endpoint binding refused: assignment endpoint ${JSON.stringify(expected)} != resolved model endpoint ${JSON.stringify(model.baseUrl)}\n`);
@@ -2387,6 +2481,11 @@ async function mainBody(argv: string[], deps: MainDeps, mcpHolder: McpHolder): P
       // C34: the full catalog + a prompt rebuild for /models switches (the
       // system prompt embeds the model name, so a switch must rebuild it).
       modelsFile,
+      // docs/24 §2.1 (wave 2): degraded boot + the resolved models target
+      // path for the `/models-setup` writer. Absent (configured launches)
+      // → undefined/false → the TUI behaves exactly as before.
+      degraded,
+      modelsPath: modelsTargetPath,
       rebuildSystemPrompt: (modelId: string) =>
         buildSystemPrompt({ cwd: root, tools: wiredTools, model: modelId, skills, extraRoots }),
       // docs/07 §7 F2: the startup prompt's variable-section char counts

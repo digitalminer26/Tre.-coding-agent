@@ -13,7 +13,7 @@
  * Swapping endpoints = editing models.json; the wire layer stays one code
  * path (per-model quirks live in `compat`).
  */
-import { existsSync, readFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import type { ModelConfig } from "../types.js";
@@ -41,18 +41,41 @@ export function parseModelsFile(raw: string): ModelsFile {
   return { default: def ?? models[0]!.id, models };
 }
 
-function normalizeModel(m: unknown, i: number): ModelConfig {
-  const o = m as Record<string, unknown>;
+/**
+ * Shared core of `normalizeModel` (loader) and `validateModelForSave`
+ * (the `/models-setup` form). `opts.cfgIndex` decorates messages the
+ * loader way (`models[0].…`); `opts.cfgLabel` replaces the prefix for
+ * the form (e.g. `model.…`). Numeric rule (§3.4): contextWindow /
+ * maxTokens must be finite numbers > 0 in SAVE validation; in the
+ * LOADER they are required-but-unchecked today (`need()` only rejects
+ * absent/null/""), so a 0/negative loaded value keeps its old behavior
+ * (only the form rejects it — the form cannot produce JSON the loader
+ * would reject, and the loader stays bit-identical).
+ */
+function normalizeModelCore(
+  m: unknown,
+  i: number,
+  opts: { strictNumeric: boolean; cfgPrefix: string },
+): ModelConfig {
+  const o = (m !== null && typeof m === "object" ? m : {}) as Record<string, unknown>;
+  const prefix = opts.cfgPrefix;
   const need = (k: string): unknown => {
     if (o[k] === undefined || o[k] === null || o[k] === "") {
-      throw new Error(`models.json: models[${i}].${k} is required`);
+      throw new Error(`${prefix}.${k} is required`);
     }
     return o[k];
+  };
+  const needNum = (k: string): number => {
+    const v = need(k);
+    if (opts.strictNumeric && (typeof v !== "number" || !Number.isFinite(v) || v <= 0)) {
+      throw new Error(`${prefix}.${k} must be a positive number (got ${JSON.stringify(v)})`);
+    }
+    return v as number;
   };
   const apiRaw = need("api") as string;
   if (apiRaw !== "openai-completions" && apiRaw !== "openai-responses") {
     throw new Error(
-      `models.json: models[${i}].api must be "openai-completions" or "openai-responses" (got "${apiRaw}")`,
+      `${prefix}.api must be "openai-completions" or "openai-responses" (got "${apiRaw}")`,
     );
   }
   const model: ModelConfig = {
@@ -60,8 +83,8 @@ function normalizeModel(m: unknown, i: number): ModelConfig {
     provider: need("provider") as string,
     baseUrl: need("baseUrl") as string,
     api: apiRaw as ModelConfig["api"],
-    contextWindow: need("contextWindow") as number,
-    maxTokens: need("maxTokens") as number,
+    contextWindow: needNum("contextWindow"),
+    maxTokens: needNum("maxTokens"),
   };
   if (typeof o.apiKey === "string") model.apiKey = o.apiKey;
   // headers: a plain object of valid HTTP header name → value. Names must be
@@ -83,7 +106,7 @@ function normalizeModel(m: unknown, i: number): ModelConfig {
       );
     if (!ok) {
       throw new Error(
-        `models.json: models[${i}].headers must be an object of valid HTTP header name → value (non-empty strings, no control characters)`,
+        `${prefix}.headers must be an object of valid HTTP header name → value (non-empty strings, no control characters)`,
       );
     }
     model.headers = o.headers as Record<string, string>;
@@ -109,12 +132,84 @@ function normalizeModel(m: unknown, i: number): ModelConfig {
     const pc = (o.compat as Record<string, unknown>).promptCaching;
     if (pc !== undefined && typeof pc !== "boolean") {
       throw new Error(
-        `models.json: models[${i}].compat.promptCaching must be a boolean (got ${JSON.stringify(pc)})`,
+        `${prefix}.compat.promptCaching must be a boolean (got ${JSON.stringify(pc)})`,
       );
     }
     model.compat = o.compat as ModelConfig["compat"];
   }
   return model;
+}
+
+/** Loader path — messages are `models.json: models[i].…` (bit-identical). */
+function normalizeModel(m: unknown, i: number): ModelConfig {
+  return normalizeModelCore(m, i, {
+    strictNumeric: false,
+    cfgPrefix: `models.json: models[${i}]`,
+  });
+}
+
+/**
+ * docs/24 §2.2 — save-path validation for the `/models-setup` form: runs
+ * the SAME checks as `normalizeModel` (required fields, api enum, headers
+ * shape, promptCaching boolean, compactionReserve rule) and returns the
+ * normalized ModelConfig, or throws the loader's own message (with a
+ * `models.json: models[0].…` prefix — IDENTICAL to the loader (F11)). Save-validation additionally
+ * requires contextWindow/maxTokens to be finite numbers > 0 (§3.4) — the
+ * form parses numbers itself, so a non-numeric/≤0 entry is refused HERE
+ * with nothing written. Pure: no I/O, no side effects.
+ */
+export function validateModelForSave(m: unknown): ModelConfig {
+  return normalizeModelCore(m, 0, { strictNumeric: true, cfgPrefix: "models.json: models[0]" });
+}
+
+/**
+ * docs/24 §2.2 — atomic models.json writer. Builds the JSON (2-space
+ * indent + trailing newline), writes `<path>.tmp-<pid>` in the SAME
+ * directory, fsyncs, then renameSync over the target. Creates the parent
+ * directory if missing (first-run: `~/.tre/tre/` may not exist yet). On
+ * any failure: best-effort unlink of the temp THIS invocation created
+ * (C2-11: a `wx` EEXIST means the temp pre-existed — a foreign file this
+ * invocation must never unlink), rethrow; the ORIGINAL target remains
+ * byte-intact (rename is the only step that touches it). Returns the
+ * exact body string written (C3-6: the caller byte-compares the
+ * post-write on-disk content against it before reloading, so a
+ * concurrent replacement during the write window is refused rather
+ * than silently adopted).
+ */
+export function saveModelsFileAtomic(path: string, file: ModelsFile): string {
+  const dir = dirname(path);
+  mkdirSync(dir, { recursive: true });
+  const tmp = `${path}.tmp-${process.pid}`;
+  const body = JSON.stringify(file, null, 2) + "\n";
+  // F5: preserve an existing target's mode (e.g. a restrictive 0o600);
+  // fresh files are 0o600 (apiKeys live here). `wx` refuses to truncate a
+  // stale temp. Note: if chmod fails we still write, but at 0o600 temp mode.
+  let mode = 0o600;
+  try { mode = statSync(path).mode & 0o777; } catch { /* fresh create */ }
+  let fd: number | undefined;
+  // C2-11: only unlink a temp this invocation actually created. `wx`
+  // failing with EEXIST means the path belongs to someone else (a stale
+  // or foreign file) — deleting it would destroy data we never wrote.
+  let created = false;
+  try {
+    fd = openSync(tmp, "wx", 0o600);
+    created = true;
+    writeFileSync(fd, body);
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+    try { chmodSync(tmp, mode); } catch { /* keep 0o600 */ }
+    renameSync(tmp, path);
+  } catch (err) {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* best-effort */ }
+    }
+    if (created) {
+      try { unlinkSync(tmp); } catch { /* best-effort */ }
+    }
+    throw err;
+  }
+  return body;
 }
 
 /** Read + parse a models.json from disk. */

@@ -9,6 +9,7 @@
  */
 import { QUIET_ON_SUCCESS_TOOLS, guardEvidenceNote, guardRetryNote, lengthEndNote, loopStopNote, type AgentEvent, type AgentMessage, type ModelConfig, type ProgressKind, type SubtaskInfo, type Usage, type WorkerStatus } from "../types.js";
 import { SUMMARY_MARKER, defaultCompactionReserve, estimateMessageTokens } from "../context/compact.js";
+import { validateModelForSave } from "../config/models.js";
 import { renderEditDiff } from "./diff.js";
 import { itemLines } from "./lines.js";
 import { OPENROUTER_PROVIDER } from "./model-prices.js";
@@ -121,6 +122,16 @@ export interface TuiState {
    * routes the next y/n key to `resolve`.
    */
   approval: { question: string; resolve: (ok: boolean) => void } | null;
+  /**
+   * docs/24 §2.1/§2.3 — degraded boot: the TUI started without a configured
+   * endpoint (placeholder model + empty catalog). While true, the turn
+   * guard in `submitInput` refuses every LLM turn (no stream call is ever
+   * attempted against the placeholder); non-LLM slash commands still work.
+   * Wave 2's `/models-setup` hot-swap clears it (via `applyModelSwitch`).
+   * Optional — absent/false = a configured endpoint (the pre-feature
+   * default); `makeInitialState` always seeds it explicitly.
+   */
+  degraded?: boolean;
   modelLabel: string;
   /**
    * C34: the model catalog (light: id + the fields the TUI shows/switches)
@@ -166,6 +177,18 @@ export interface TuiState {
    * leading `*` on the row the current selection starts with.
    */
   bottomFields: number | null;
+  /**
+   * docs/24 §2.2 — the `/models-setup` form (null = closed). While open the
+   * input is locked like a picker (submitInput refuses; app.tsx routes the
+   * keys to the `setup*` functions). `maskedKey` is true while `apiKey` is
+   * the untouched prefill — the field then shows `•`s, the raw prefill key
+   * NEVER enters this state (only `maskedLast4` for display linking), and
+   * submit preserves the on-disk key (the driver merges it back). Typing in
+   * the apiKey field flips maskedKey=false; the typed value lives in
+   * `fields.apiKey` transiently (cleared on close) and is handed to the
+   * driver via `modelsSetupSave` — never persisted to items/session/tui.json.
+   */
+  modelsSetup?: ModelsSetup | null;
   /**
    * The `subtasks` field's EXPIRED flag (the settle-to-"none" behavior —
    * see subtasksExpired): true when the list has gone quiet within the
@@ -446,6 +469,10 @@ export function makeInitialState(
    *  defaultCompactionReserve(window)); a legitimate `0` is preserved, not
    *  conflated with unset. */
   compactionReserve?: number,
+  /** docs/24 §2.1/§2.3: degraded boot (no endpoint configured) — seeds
+   *  `state.degraded`; default false keeps every existing call site's
+   *  behavior identical. */
+  degraded: boolean = false,
 ): TuiState {
   return {
     items: [],
@@ -457,12 +484,14 @@ export function makeInitialState(
     runStartedAt: null,
     turn: 0,
     approval: null,
+    degraded,
     modelLabel,
     bottom,
     suggestIdx: null,
     modelPicker: null,
     modelPrices: {},
     bottomFields: null,
+    modelsSetup: null,
     totalTokens: 0,
     modelUsage: {},
     toolCalls: 0,
@@ -1243,6 +1272,7 @@ export function inputChar(s: TuiState, ch: string): TuiState {
   if (s.approval) return s; // input locked while an approval is pending
   if (s.modelPicker !== null) return s; // C38: input locked while the model picker is open
   if (s.bottomFields !== null) return s; // input locked while the display-bottom picker is open
+  if (s.modelsSetup) return s; // input locked while the models-setup form is open (keys route to setup* in app.tsx)
   const pos = clampCursor(s.cursorPos, s.input.length);
   const input = s.input.slice(0, pos) + ch + s.input.slice(pos);
   return { ...s, input, cursorPos: pos + ch.length, historyIdx: null };
@@ -1252,6 +1282,7 @@ export function inputBackspace(s: TuiState): TuiState {
   if (s.approval) return s;
   if (s.modelPicker !== null) return s; // C38: input locked while the model picker is open
   if (s.bottomFields !== null) return s; // input locked while the display-bottom picker is open
+  if (s.modelsSetup) return s; // input locked while the models-setup form is open (keys route to setup* in app.tsx)
   const pos = clampCursor(s.cursorPos, s.input.length);
   if (pos === 0) return s; // nothing before the cursor to delete
   const input = s.input.slice(0, pos - 1) + s.input.slice(pos);
@@ -1268,6 +1299,7 @@ export function inputMove(s: TuiState, dir: -1 | 1): TuiState {
   if (s.approval) return s;
   if (s.modelPicker !== null) return s; // C38: input locked while the model picker is open
   if (s.bottomFields !== null) return s; // input locked while the display-bottom picker is open
+  if (s.modelsSetup) return s; // input locked while the models-setup form is open (keys route to setup* in app.tsx)
   const pos = clampCursor(s.cursorPos, s.input.length) + dir;
   if (pos < 0 || pos > s.input.length) return s;
   return { ...s, cursorPos: pos };
@@ -1293,10 +1325,45 @@ export function inputHistory(s: TuiState, dir: -1 | 1): TuiState {
  * The DRIVER routes busy submits to `steerInput` (steering) — this function
  * only handles the idle case (a fresh prompt starts a new run).
  */
+/**
+ * docs/24 §2.3 — the degraded-turn-guard refusal text. Exported so the
+ * driver (the Telegram/compact paths in run.tsx, which cannot go through
+ * `submitInput`) refuses with the identical wording; wave-3 tests pin the
+ * "no model configured" + "/models-setup" substrings against this constant.
+ */
+export const DEGRADED_REFUSAL =
+  "no model configured — configure an endpoint with /models-setup (or edit models.json and restart): prompts are refused while degraded so the placeholder model never reaches the wire.";
+
+/**
+ * docs/24 §2.3 — the degraded turn guard, a pure state-machine property:
+ * while `state.degraded` (no endpoint configured — the placeholder model),
+ * a non-slash submit is REFUSED here: the line is cleared exactly like a
+ * normal submit (history kept), an ERROR item carries the refusal, `busy`
+ * stays false and NO prompt is returned — the driver never calls the
+ * stream, so the placeholder can never reach the wire. Slash lines return
+ * `null` (fall through to the driver's `handleSlashCommand` path) — the
+ * guard blocks ONLY the LLM turn path; `/stats`, `/help`, `/models`, …
+ * keep working while degraded. `/compact` is a slash line too, but it is a
+ * model call in disguise — the driver refuses it separately (run.tsx).
+ */
 export function submitInput(s: TuiState): { state: TuiState; prompt: string } | null {
-  if (s.approval !== null || s.modelPicker !== null || s.bottomFields !== null || s.busy) return null; // C38: picker open = enter confirms the picker, not a submit
+  if (s.approval !== null || s.modelPicker !== null || s.bottomFields !== null || s.modelsSetup || s.busy) return null; // C38: picker/form open = enter confirms it, not a submit
   const prompt = s.input.trim();
   if (prompt === "") return null;
+  if (s.degraded === true && !prompt.startsWith("/")) {
+    return {
+      state: {
+        ...s,
+        input: "",
+        cursorPos: 0,
+        historyIdx: null,
+        history: [...s.history, prompt],
+        items: [...s.items, { kind: "error" as const, text: DEGRADED_REFUSAL }],
+        viewTop: null,
+      },
+      prompt: "",
+    };
+  }
   return {
     state: {
       ...s,
@@ -1388,6 +1455,310 @@ export function approvalAnswer(s: TuiState, ok: boolean): TuiState {
   const resolve = s.approval.resolve;
   resolve(ok);
   return { ...s, approval: null };
+}
+
+// ── docs/24 §2.2 — the /models-setup form ────────────────────────────────
+// A pure single-model form (state machine only — the multi-model merge +
+// disk write + hot-swap are the driver's, run.tsx §C). Field order is the
+// docs/24 §2.2 order (required first, then optionals). The api/auth fields
+// edit via two-row pickers (apiPick / authPick in ModelsSetup). Secret
+// hygiene (§2.6): an untouched prefill key is NEVER stored here — maskedKey
+// + maskedLast4 only; a typed key lives in fields.apiKey transiently and is
+// cleared on close (never an item, never tui.json, never the session).
+
+/** The form's fields, in docs/24 §2.2 order. */
+export const MODELS_SETUP_FIELDS = [
+  "id", "provider", "baseUrl", "api", "contextWindow", "maxTokens",
+  "apiKey", "auth", "temperature", "compactionReserve",
+] as const;
+export type ModelsSetupField = (typeof MODELS_SETUP_FIELDS)[number];
+
+/** The `api` picker's rows. */
+export const MODELS_SETUP_APIS = ["openai-completions", "openai-responses"] as const;
+/** The `auth` picker's rows: "" = unset, then chatgpt-oauth. */
+export const MODELS_SETUP_AUTHS = ["", "chatgpt-oauth"] as const;
+
+export interface ModelsSetup {
+  fields: Record<ModelsSetupField, string>;
+  cursor: number;
+  /** True while the `api` row shows its two-row picker (enter opens/confirms). */
+  apiPick: boolean;
+  /** True while the `auth` row shows its two-row picker. */
+  authPick: boolean;
+  /** True while fields.apiKey is the untouched (masked) prefill placeholder. */
+  maskedKey: boolean;
+  /** F2: a key was typed into the apiKey field. The RAW chars live ONLY in
+   *  the driver holder (run.tsx) — never here. State carries just this flag
+   *  + `typedKeyLen` (bullet echo). docs/24 §2.6 criterion 6. */
+  hasTypedKey: boolean;
+  /** Length of the driver-held typed key (bullet echo only). */
+  typedKeyLen: number;
+  /** Last-4 of the prefill key for display (`sk-or-…1234`); "" when none. */
+  maskedLast4: string;
+  /** C2-5: the id of the catalog entry this form was OPENED against
+   *  (the lenient active model's id), or undefined when opened fresh.
+   *  The save merge replaces THIS entry (rename-aware) — never the
+   *  candidate-id entry — so a rename keeps the masked key + inherited
+   *  fields with the renamed entry instead of following the new id. */
+  originalId?: string;
+  /** C5-1: the entry this form was OPENED against EXISTS but carries no
+   *  usable (non-blank string) id. Distinct from BOTH originalId-set (a)
+   *  and no-entry-at-all (c, fresh insert): the merge REFUSES any save
+   *  under this marker (a candidate-id lookup would overwrite whichever
+   *  sibling carries the entered id) — the user must repair/remove the
+   *  id-less entry in models.json and reopen. */
+  originalEntryIdless?: boolean;
+  /** Inline validation/save error (the loader's own message); null = none. */
+  error: string | null;
+  /** Parse-error banner shown when the on-disk file was unparseable. */
+  banner?: string;
+}
+
+const msField = (s: TuiState): ModelsSetupField => MODELS_SETUP_FIELDS[Math.min(s.modelsSetup?.cursor ?? 0, MODELS_SETUP_FIELDS.length - 1)]!;
+
+function msWith(s: TuiState, patch: Partial<ModelsSetup>): TuiState {
+  if (!s.modelsSetup) return s;
+  return { ...s, modelsSetup: { ...s.modelsSetup, ...patch } };
+}
+
+/**
+ * Map a lenient prefill (readActiveModelLenient's result, or null) to form
+ * field strings: numbers → String(n), strings verbatim, absent → "". A
+ * present apiKey is MASKED here — only its length/last-4 reach the state;
+ * the raw key is dropped at this boundary. `banner` (the strict loader's
+ * parse error) is shown verbatim when the file was unparseable.
+ */
+export function modelsSetupPrefill(
+  prefill: Partial<ModelConfig> | null,
+  banner?: string,
+): { fields: Record<ModelsSetupField, string>; maskedKey: boolean; maskedLast4: string; hasTypedKey: boolean; typedKeyLen: number } {
+  const fields = Object.fromEntries(MODELS_SETUP_FIELDS.map((f) => [f, ""])) as Record<ModelsSetupField, string>;
+  const p = prefill ?? {};
+  for (const f of MODELS_SETUP_FIELDS) {
+    const v = (p as Record<string, unknown>)[f];
+    if (typeof v === "number" && Number.isFinite(v)) fields[f] = String(v);
+    else if (typeof v === "string") fields[f] = v;
+  }
+  let maskedKey = false;
+  let maskedLast4 = "";
+  if (fields.apiKey !== "") {
+    maskedKey = true;
+    maskedLast4 = fields.apiKey.length <= 4 ? "…" : `…${fields.apiKey.slice(-4)}`;
+    fields.apiKey = "•".repeat(Math.max(1, Math.min(fields.apiKey.length, 16)));
+  }
+  void banner;
+  return { fields, maskedKey, maskedLast4, hasTypedKey: false, typedKeyLen: 0 };
+}
+
+/** Open the form (the driver calls this with the lenient prefill). Zeroes
+ *  the transient secret state; `banner` carries the on-disk parse error.
+ *  C2-5: `originalId` records the prefill entry's id (the entry being
+ *  edited) — defaults to the prefill's own id when the driver does not
+ *  pass one explicitly (undefined when the prefill has no id / is null). */
+export function modelsSetupOpen(
+  s: TuiState,
+  prefill: Partial<ModelConfig> | null,
+  banner?: string,
+  originalId?: string,
+  originalEntryIdless?: boolean,
+): TuiState {
+  const p = modelsSetupPrefill(prefill, banner);
+  const orig = originalId !== undefined ? originalId : (typeof prefill?.id === "string" && prefill.id !== "" ? prefill.id : undefined);
+  return {
+    ...s,
+    modelsSetup: {
+      fields: p.fields, cursor: 0, apiPick: false, authPick: false,
+      maskedKey: p.maskedKey, maskedLast4: p.maskedLast4,
+      hasTypedKey: p.hasTypedKey, typedKeyLen: p.typedKeyLen,
+      ...(orig !== undefined ? { originalId: orig } : {}),
+      ...(originalEntryIdless === true ? { originalEntryIdless: true } : {}),
+      error: null, banner,
+    },
+  };
+}
+
+/** ↑/↓ (or an open picker row): move the field cursor (wrap-around).
+ *  In a picker, ↑/↓ move the picker row instead. Null when closed. */
+export function setupNav(s: TuiState, dir: -1 | 1): TuiState | null {
+  const ms = s.modelsSetup;
+  if (!ms) return null;
+  const f = msField(s);
+  if (ms.apiPick && f === "api") return setupPick(s, dir);
+  if (ms.authPick && f === "auth") return setupPick(s, dir);
+  const n = MODELS_SETUP_FIELDS.length;
+  const cur = Math.min(ms.cursor, n - 1);
+  return msWith(s, { cursor: (cur + dir + n) % n, error: null });
+}
+
+/** ↑/↓ inside an open two-row picker: cycle the value. */
+export function setupPick(s: TuiState, dir: -1 | 1): TuiState | null {
+  const ms = s.modelsSetup;
+  if (!ms) return null;
+  const f = msField(s);
+  if (f === "api") {
+    const cur = Math.max(0, MODELS_SETUP_APIS.indexOf(ms.fields.api as (typeof MODELS_SETUP_APIS)[number]));
+    const next = MODELS_SETUP_APIS[(cur + dir + MODELS_SETUP_APIS.length) % MODELS_SETUP_APIS.length]!;
+    return msWith(s, { fields: { ...ms.fields, api: next }, error: null });
+  }
+  if (f === "auth") {
+    const cur = Math.max(0, MODELS_SETUP_AUTHS.indexOf(ms.fields.auth as (typeof MODELS_SETUP_AUTHS)[number]));
+    const next = MODELS_SETUP_AUTHS[(cur + dir + MODELS_SETUP_AUTHS.length) % MODELS_SETUP_AUTHS.length]!;
+    return msWith(s, { fields: { ...ms.fields, auth: next }, error: null });
+  }
+  return null;
+}
+
+/**
+ * Enter while the form is open: on an `api`/`auth` row, first enter OPENS
+ * its picker (and confirm-ing an open picker closes it) — submit is the
+ * LAST row's enter (see setupSubmit). Null when the form is closed.
+ */
+export function setupConfirmField(s: TuiState): TuiState | null {
+  const ms = s.modelsSetup;
+  if (!ms) return null;
+  const f = msField(s);
+  if (f === "api") return msWith(s, { apiPick: !ms.apiPick });
+  if (f === "auth") return msWith(s, { authPick: !ms.authPick });
+  return s; // plain row: enter advances (the app routes enter here)
+}
+
+/** Typing in the current field. On `apiKey`, any char flips maskedKey=false
+ *  (the typed value replaces the mask wholesale on the first char). */
+export function setupChar(s: TuiState, ch: string): TuiState {
+  const ms = s.modelsSetup;
+  if (!ms || ch === "") return s;
+  const f = msField(s);
+  if (f === "api" || f === "auth") return s; // picker rows edit via ↑/↓ only
+  if (f === "apiKey") {
+    // F2: raw char goes to the driver holder (run.tsx onModelsSetupChar
+    // signals it from this transition's hasTypedKey/fields delta); state
+    // keeps only flag+len+bullets. fields.apiKey = bullets (mask semantics
+    // for tests/render; menu echoes typedKeyLen when hasTypedKey).
+    const len = ms.maskedKey ? ch.length : ms.typedKeyLen + ch.length;
+    return msWith(s, {
+      fields: { ...ms.fields, apiKey: "•".repeat(Math.min(len, 64)) },
+      maskedKey: false, hasTypedKey: len > 0, typedKeyLen: len, error: null,
+    });
+  }
+  return msWith(s, { fields: { ...ms.fields, [f]: ms.fields[f] + ch }, error: null });
+}
+
+/** Backspace in the current field (mask clears to empty on first press). */
+export function setupBackspace(s: TuiState): TuiState {
+  const ms = s.modelsSetup;
+  if (!ms) return s;
+  const f = msField(s);
+  if (f === "api" || f === "auth") return s;
+  if (f === "apiKey" && ms.maskedKey) {
+    return msWith(s, { fields: { ...ms.fields, apiKey: "" }, maskedKey: false, hasTypedKey: false, typedKeyLen: 0, error: null });
+  }
+  if (f === "apiKey") {
+    const len = Math.max(0, ms.typedKeyLen - 1);
+    return msWith(s, { fields: { ...ms.fields, apiKey: "•".repeat(len) }, hasTypedKey: len > 0, typedKeyLen: len, error: null });
+  }
+  const cur = ms.fields[f];
+  if (cur === "") return s;
+  return msWith(s, { fields: { ...ms.fields, [f]: cur.slice(0, -1) }, error: null });
+}
+
+/** Left/right within the current field value (no-op here: fields append at
+ *  the end; the app still routes the keys so the form owns them). */
+export function setupMove(s: TuiState, _dir: -1 | 1): TuiState {
+  void _dir;
+  return s;
+}
+
+/** Esc: close without saving — the transient secret is dropped here. */
+export function setupCancel(s: TuiState): TuiState | null {
+  if (!s.modelsSetup) return null;
+  return { ...s, modelsSetup: null };
+}
+
+/** Build the candidate model object from the fields: blank optionals are
+ *  OMITTED (never ""/undefined keys); numbers are parsed (NaN passes
+ *  through so the validator rejects it with the loader message). */
+export function modelsSetupCandidate(ms: ModelsSetup): Record<string, unknown> {
+  const f = ms.fields;
+  const out: Record<string, unknown> = {};
+  const str = (k: ModelsSetupField) => { const v = f[k].trim(); if (v !== "") out[k] = v; };
+  const num = (k: ModelsSetupField) => { const v = f[k].trim(); if (v !== "") out[k] = Number(v); };
+  str("id"); str("provider"); str("baseUrl"); str("api");
+  num("contextWindow"); num("maxTokens");
+  // F2: a typed key is NOT in state — the driver attaches its holder
+  // value at save time. Never read a key out of fields here.
+  str("auth");
+  num("temperature"); num("compactionReserve");
+  return out;
+}
+
+/**
+ * Submit (enter on the last row, or Ctrl+Enter-equivalent via the app's
+ * enter routing on the last field): build + validate with the loader's
+ * own validator. On throw → `error` set, form STAYS OPEN, nothing
+ * written. On success → the validated ModelConfig + masked flag hand to
+ * the driver as `modelsSetupSave` (the form closes; the driver merges,
+ * writes atomically, hot-swaps — see run.tsx). Null when closed.
+ */
+export function setupSubmit(s: TuiState): { state: TuiState; save: { model: ModelConfig; maskedKey: boolean; hasTypedKey: boolean; originalId?: string; originalEntryIdless?: boolean } | null } | null {
+  const ms = s.modelsSetup;
+  if (!ms) return null;
+  let model: ModelConfig;
+  try {
+    model = validateModelForSave(modelsSetupCandidate(ms));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { state: msWith(s, { error: msg }), save: null };
+  }
+  return {
+    state: { ...s, modelsSetup: null },
+    // C2-5: thread the opened-against entry id so the driver's merge
+    // replaces THAT entry (rename-aware), not the candidate-id entry.
+    save: { model, maskedKey: ms.maskedKey, hasTypedKey: ms.hasTypedKey, ...(ms.originalId !== undefined ? { originalId: ms.originalId } : {}), ...(ms.originalEntryIdless === true ? { originalEntryIdless: true as const } : {}) },
+  };
+}
+
+/**
+ * The form lines the frame renders above the top separator ("" → no form).
+ * One row per field in §2.2 order: `> field: value` with the cursor row
+ * yellow. The apiKey row echoes `•` per char (masked while maskedKey);
+ * the api/auth rows expand to their two-row picker while open. A
+ * `banner` (unparseable on-disk file) and the inline `error` lead the
+ * block. Hidden while an approval is pending.
+ */
+export function modelsSetupMenu(state: TuiState, width: number): { line: string; selected: boolean }[] {
+  const ms = state.modelsSetup;
+  if (!ms || state.approval !== null) return [];
+  const rows: { line: string; selected: boolean }[] = [];
+  if (ms.banner) rows.push({ line: cliTruncate(`models-setup: ${ms.banner}`, Math.max(1, width), { position: "end" }), selected: false });
+  const disp = (f: ModelsSetupField): string => {
+    if (f === "apiKey") {
+      if (ms.maskedKey) return ms.maskedLast4 !== "" ? `••••${ms.maskedLast4}` : "••••";
+      return "•".repeat(ms.hasTypedKey ? ms.typedKeyLen : ms.fields.apiKey.length);
+    }
+    return ms.fields[f];
+  };
+  for (let i = 0; i < MODELS_SETUP_FIELDS.length; i++) {
+    const f = MODELS_SETUP_FIELDS[i]!;
+    const sel = i === Math.min(ms.cursor, MODELS_SETUP_FIELDS.length - 1);
+    rows.push({
+      line: cliTruncate(`${sel ? "> " : "  "}${f}: ${disp(f)}`, Math.max(1, width), { position: "end" }),
+      selected: sel,
+    });
+    if (f === "api" && ms.apiPick && sel) {
+      for (const a of MODELS_SETUP_APIS) {
+        rows.push({ line: cliTruncate(`    ${ms.fields.api === a ? ">" : " "} ${a}`, Math.max(1, width), { position: "end" }), selected: ms.fields.api === a });
+      }
+    }
+    if (f === "auth" && ms.authPick && sel) {
+      for (const a of MODELS_SETUP_AUTHS) {
+        rows.push({ line: cliTruncate(`    ${ms.fields.auth === a ? ">" : " "} ${a === "" ? "(unset)" : a}`, Math.max(1, width), { position: "end" }), selected: ms.fields.auth === a });
+      }
+    }
+  }
+  if (ms.error !== null) {
+    rows.push({ line: cliTruncate(`models-setup: ${ms.error}`, Math.max(1, width), { position: "end" }), selected: false });
+  }
+  return rows;
 }
 
 // ---------------------------------------------------------------------------
@@ -2057,6 +2428,7 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   { name: "exit", summary: "end the session (alias of /quit)" },
   { name: "fleet", summary: "supervised fleet: live episodes, per-task worker state (§14.8) / all / <episodeId>" },
   { name: "models", summary: "pick the active model (↑/↓ + enter) / /models <id> switches" },
+  { name: "models-setup", summary: "configure a model endpoint (first-run setup) — writes models.json" },
   { name: "mcp", summary: "MCP server status: one line per server (ready/starting/failed/disabled)" },
   { name: "usage", summary: "historical token totals by model across local sessions" },
   { name: "quit", summary: "end the session" },
@@ -2485,7 +2857,11 @@ export function bottomValue(state: TuiState, field: BottomField): string {
       // one-liner stays short enough to fit a bottom line. "—" marks an
       // unknown side.
       const win = state.contextWindow > 0 ? fmtTokens(state.contextWindow) : "—";
-      if (state.contextTokens <= 0) return `${win === "—" ? "—" : `${win} window (no usage yet)`}`;
+      // F12 (docs/24 §2.1): persistent degraded marker in the bottom
+      // context field — always visible while degraded, gone after
+      // applyModelSwitch clears it. Least invasive: prefix the value.
+      const deg = state.degraded === true ? "(no model) · " : "";
+      if (state.contextTokens <= 0) return `${deg}${win === "—" ? "—" : `${win} window (no usage yet)`}`;
       const bd = contextBreakdown(state);
       const pct = state.contextWindow > 0 ? ` (${Math.round((bd.total / state.contextWindow) * 100)}%)` : "";
       const parts = [
@@ -2519,7 +2895,7 @@ export function bottomValue(state: TuiState, field: BottomField): string {
       // docs/07 item 2: how much the context changed on the last turn
       // (`+820` / ` −170k`) — omitted on the first turn (no prior size).
       if (state.contextDelta !== null) parts.push(fmtDelta(state.contextDelta));
-      return parts.join(" · ");
+      return deg + parts.join(" · ");
     }
     case "cache": {
       // docs/07 item 1: the last call's prompt-cache hit rate — how much of
@@ -3306,6 +3682,11 @@ export function applyModelSwitch(state: TuiState, modelId: string): TuiState | n
     maxTokens: m.maxTokens,
     // Preserve `undefined` (unset) — a legitimate 0 must not become "unset".
     compactionReserve: m.compactionReserve,
+    // docs/24 §2.3: a successful switch to a REAL catalog model ends the
+    // degraded boot — the turn guard lifts with it (the wave-2 hot-swap
+    // rides this same machinery). A switch settles on a real endpoint by
+    // construction (the id was found in the catalog).
+    degraded: false,
   };
 }
 
