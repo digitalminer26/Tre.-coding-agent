@@ -1,3 +1,60 @@
+## 2026-12-13 — scheduled-closeout cycle 4 (ember implement-audit fixes): sup-intent-windowed gate-denied discriminator, diverged info/exclude binds every identity, construct-conflict retry branch revived
+
+Cycle-4 audit (`audit-closeout-c4.md`: 2 bugs + 1 minor, all reproduced
+against dist/) closed against baseline `013aa80`. Gate:
+`PYTHONPYCACHEPREFIX=$TMPDIR/pycache-fix npm test` — 4740 tests, 4725
+pass, 1 fail (worktree-provision "clean filter mapped to committed
+blob" load flake — 68/68 isolated, the same flake the c4 audit logged
+in a file untouched by this diff), 14 skipped (baseline 4734/4719/14;
++6 new tests).
+
+**F1 [bug] gate-denied retry discriminator was bare existence.**
+`mergeRetryable`'s gate-denied arm scanned the WHOLE journal for any
+acked `-merge-` outcome: a pre-seeded/stale sibling merge (prior
+activation, earlier task) re-armed rebuild-retest after a bare gate
+denial — the audit-round2 A1b live-attack surface in every
+multi-task/resumed episode. The scan is now bounded to acked merge
+outcomes appended AFTER this dispatch's own sup-intent record
+(`pendingIntentId` index window): only a winner that landed INSIDE
+this dispatch proves the parents moved under this candidate. No
+journaled sup-intent ⇒ no provable window ⇒ halt. Pinned at compose
+level (test/supervisor-compose.test.ts): pre-seeded stale acked +
+gate-denied ⇒ halt 1 dispatch; in-window concurrent acked + denied ⇒
+rebuild-retest; bare denial ⇒ halt (A1b). Audit probe C2 now halts,
+C3 still retries (12/12).
+
+**F2 [bug] force-added tracked payload under a diverged rule.**
+`classifyHidden` only ran when `hidden` was non-empty, so a payload
+`git add -f`'d under t1's tampered shared info/exclude never entered
+the hidden set and t2 integrated it. `observeIdentity` now checks the
+canonical shared file against its pinned snapshot on EVERY
+observation: pinned + diverged ⇒ dirty-unobservable regardless of the
+hidden set (the tamper binds into every identity of the activation;
+absent≡empty normalized so a no-file restore measures clean; a
+byte-identical template restore measures clean). When hidden paths
+exist the W11-A3 content binding is preserved (full edited-path
+content + snapshot fold into the forced-unobservable digest — two
+payloads under one hidden path still move it). Pinned end-to-end
+(test/host-schedule-merge.test.ts cycle-4 F2: exact c3 MECH2 force-add
+shape ⇒ t2 fails closed, payload never at tip, zero merges) and by
+the audit probes (probe-f2-forceadd 3/3, probe-f2-redo 9/9 incl.
+operator-restore). Two fixture restores updated to byte-identical
+pinned-bytes restores (accept-identity (e), W11-A3) — an empty file
+is not the git-init template bytes.
+
+**F3 [minor] construct-conflict retry branch was dead.**
+`doMergeAct` maps P12 conflict→refused (raw kept as `p12Status`), so
+both the `:427` reason-gate clause and the later branch were
+unreachable on the mapped status. The clause and branch now gate on
+the raw shape (`p12Status === 'conflict'` + `stage === 'construct'`
++ `conflict:paths:` reason): a construct conflict rebuild-retests
+under a fresh identity (bounded ≤3), clears when the head moves
+(identical-change convergence — clean work no longer lost), halts
+honestly when persistent; same-file overlap remains exactly-one-done.
+Pinned at compose level (persistent ⇒ 4 dispatches + halt with
+retryOf chain; clearing ⇒ integrated-after-rebuild-retest:1). Audit
+probe C7 now exhausts at 4.
+
 ## 2026-12-13 — scheduled-closeout cycle 3 (ember implement-audit fixes): merge rebuild-retest, gitdir-keyed info/exclude pin, dirty-adoption refusal, repoPath fail-fast
 
 Cycle-3 audit (`audit-closeout-c3.md`: 3 bugs + 2 minors, all reproduced

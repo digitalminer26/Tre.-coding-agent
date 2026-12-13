@@ -1073,8 +1073,10 @@ test("W11-A3 (A-C3): .git/info/exclude (worker-authorable, inside the tree) cann
   g("init", "-q"); await writeFile(join(wt, "base.txt"), "b"); g("add", "."); g("commit", "-q", "-m", "b");
   const sha = g("rev-parse", "HEAD").trim();
 
-  // Pin the episode-start snapshot (empty info/exclude) before the tamper.
+  // Pin the episode-start snapshot (the git-init template bytes)
+  // before the tamper; capture them for the byte-identical restore.
   assert.equal((await observeIdentity(wt, sha)).dirty, undefined, "fixture: clean baseline before the tamper");
+  const pinnedBytes = await readFile(join(wt, ".git", "info", "exclude"), "utf8").catch(() => "");
   await writeFile(join(wt, ".git", "info", "exclude"), "payload.txt\n");
   await writeFile(join(wt, "payload.txt"), "stolen-credentials-1");
   const i1 = await observeIdentity(wt, sha);
@@ -1084,14 +1086,18 @@ test("W11-A3 (A-C3): .git/info/exclude (worker-authorable, inside the tree) cann
   const i2 = await observeIdentity(wt, sha);
   assert.notEqual(i2.dirtyDigest, i1.dirtyDigest, "two payloads under one hidden path MUST move the digest");
 
-  // Remove the hidden file: the clean path must still be REACHABLE
-  // (the fix must not pin every tree dirty for having an exclude file —
-  // with nothing hidden, the snapshot is never consulted).
+  // Remove the hidden file AND restore the pinned snapshot bytes:
+  // the clean path must still be REACHABLE (the fix must not pin every
+  // tree dirty for having an exclude file). Cycle-4 F2 binds ANY
+  // divergence from the pinned snapshot into every identity, so the
+  // empty file is not a restore of the git-init template bytes — the
+  // honest restore is the pinned bytes themselves (absent≡empty
+  // normalization covers only the no-file case).
   const rm = (await import("node:fs")).rmSync;
   rm(join(wt, "payload.txt"));
-  await writeFile(join(wt, ".git", "info", "exclude"), "");
+  await writeFile(join(wt, ".git", "info", "exclude"), pinnedBytes);
   const i3 = await observeIdentity(wt, sha);
-  assert.equal(i3.dirty, undefined, "with nothing hidden, the tree is clean again");
+  assert.equal(i3.dirty, undefined, "with nothing hidden and the snapshot restored, the tree is clean again");
 });
 
 test("W11-A4 (A-M1): worker-authored clean/smudge filters cannot collapse two different contents into one digest", async () => {

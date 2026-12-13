@@ -1081,6 +1081,125 @@ test("F5 trigger: eligibility is fail-closed — NO port or a trigger-less decla
   assert.equal(m2.calls.length, 0, "an integration block without trigger:'on-finish' merges NOTHING");
 });
 
+// ── Cycle-4 F1/F3: rebuild-retest discriminator windows ─────────────────────
+//
+// F1 (audit c4): the gate-denied retry discriminator was bare existence —
+// ANY acked `-merge-` outcome anywhere in the journal re-enabled a
+// rebuild-retest after a bare gate denial, including a pre-seeded/stale
+// sibling merge from before this dispatch (the A1b live-attack surface in
+// every multi-task/resumed episode). The discriminator is now the
+// sup-intent window: only an acked merge appended AFTER this dispatch's
+// own sup-intent proves the parents moved under this candidate.
+// F3 (audit c4): the pre-intent construct-conflict retry branch gated on
+// the MAPPED status being 'conflict', but doMergeAct maps P12 conflict →
+// refused (raw preserved as p12Status) — the branch was dead. It now
+// gates on the raw p12Status, so a construct conflict rebuild-retests
+// under a fresh identity (bounded ≤3), then halts honestly.
+
+const C4_EP = "ep-c4disc";
+const c4Cfg = (): SupervisorConfig => cfgBase({
+  episodeId: C4_EP, taskId: "t2",
+  acceptance: { spec: { dod: "done" } }, integration: { trigger: "on-finish" },
+});
+const c4Accept = { evaluate: () => ({ verdict: "complete", remainingWork: [], reasons: [] }) };
+const c4Seed = (seq: number, task: string): string => `a-${C4_EP}-${task}-merge-${seq}`;
+/** A stale acked sibling merge outcome (decision-outcome, acked, -merge-). */
+const c4AckedSibling = (seq: number): Rec => ({
+  schema: "tre-supervisor/1", kind: "decision-outcome", id: `${c4Seed(seq, "t1")}#o${seq}`, ts: 1,
+  episodeId: C4_EP, taskId: "t1", actionId: c4Seed(seq, "t1"), acked: true, progress: "none", notes: "executed",
+});
+
+test("cycle-4 F1: pre-seeded stale acked sibling + gate-denied ⇒ HALT at 1 dispatch (no stale-window retry)", async () => {
+  const f = mkFakes({ exitCode: 0 });
+  // Pre-seed BEFORE the loop runs: the stale record sits ahead of this
+  // dispatch's sup-intent in the journal — it cannot prove the parents
+  // moved under THIS candidate (audit c4 probe C2 shape).
+  f.jrec.push(c4AckedSibling(0));
+  const calls: object[] = [];
+  const m = mergePortFn([
+    { status: "gate-failed", stage: "gate", reason: "gate-denied", actionId: c4Seed(0, "t2"), evidenceRefs: ["candidate:abc"] },
+    { status: "merged", stage: "advance", actionId: c4Seed(1, "t2"), evidenceRefs: [] },
+  ], calls);
+  const res = await run(c4Cfg(), f, { planRecovery: planRecovery as (i: object) => object }, { accept: c4Accept as never, merge: m.port });
+  assert.equal(res.stopped, "halt", "bare gate denial halts — the stale acked record must not re-arm the retry");
+  assert.equal(res.detail, "integration-refused");
+  assert.equal(calls.length, 1, "exactly one dispatch — never re-dispatched on a stale window");
+  assert.equal(openIntents(f.jrec as never).length, 0, "intent pairing closed on the halt");
+});
+
+test("cycle-4 F1: sibling acked appended DURING this dispatch + gate-denied ⇒ rebuild-retest (concurrency preserved)", async () => {
+  const f = mkFakes({ exitCode: 0 });
+  const calls: object[] = [];
+  let n = 0;
+  const port = {
+    integrate: async (req: object) => {
+      calls.push(req); n += 1;
+      if (n === 1) {
+        // The concurrent winner lands INSIDE this dispatch's window —
+        // after our sup-intent, before our gate verdict returns.
+        f.jrec.push(c4AckedSibling(0));
+        return { status: "gate-failed", stage: "gate", reason: "gate-denied", actionId: c4Seed(0, "t2"), evidenceRefs: ["candidate:abc"] };
+      }
+      return { status: "merged", stage: "advance", actionId: c4Seed(1, "t2"), evidenceRefs: [] };
+    },
+  };
+  const res = await run(c4Cfg(), f, { planRecovery: planRecovery as (i: object) => object }, { accept: c4Accept as never, merge: port as never });
+  assert.equal(res.stopped, "accepted-finish", "in-window concurrent acked merge proves contention collateral — rebuild-retest");
+  assert.equal(res.detail, "integrated-after-rebuild-retest:1");
+  assert.equal(calls.length, 2, "initial dispatch + one bounded retry");
+  assert.equal((calls[1] as Rec).retryOf, c4Seed(0, "t2"), "retry carries the spent identity (fresh executionSeq downstream)");
+  assert.equal(openIntents(f.jrec as never).length, 0, "intent pairing closed on both dispatches");
+});
+
+test("cycle-4 F1: bare gate-denied with NO acked sibling ⇒ HALT at 1 dispatch (A1b pin)", async () => {
+  const f = mkFakes({ exitCode: 0 });
+  const calls: object[] = [];
+  const m = mergePortFn([
+    { status: "gate-failed", stage: "gate", reason: "gate-denied", actionId: c4Seed(0, "t2"), evidenceRefs: ["candidate:abc"] },
+    { status: "merged", stage: "advance", actionId: c4Seed(1, "t2"), evidenceRefs: [] },
+  ], calls);
+  const res = await run(c4Cfg(), f, { planRecovery: planRecovery as (i: object) => object }, { accept: c4Accept as never, merge: m.port });
+  assert.equal(res.stopped, "halt");
+  assert.equal(calls.length, 1, "no acked merge anywhere — the denial is the gate's own verdict, never retested");
+  assert.equal(openIntents(f.jrec as never).length, 0);
+});
+
+test("cycle-4 F3: P12 construct conflict ⇒ rebuild-retest under fresh identity, then honest halt when persistent (bounded ≤3)", async () => {
+  const f = mkFakes({ exitCode: 0 });
+  const calls: object[] = [];
+  // Real P12 shape (merge.ts:781): raw status 'conflict', stage
+  // 'construct', reason 'conflict:paths:<paths>'. doMergeAct maps the
+  // raw status to 'refused' and preserves it as p12Status — the retry
+  // classifier must gate on the RAW status (audit c4 F3: the mapped-
+  // status gate made the claimed retry condition dead code).
+  const m = mergePortFn([0, 1, 2, 3].map((seq) => ({
+    status: "conflict", stage: "construct", reason: "conflict:paths:shared.txt",
+    actionId: c4Seed(seq, "t2"), evidenceRefs: ["parents:aaa,bbb"],
+  })), calls);
+  const res = await run(c4Cfg(), f, { planRecovery: planRecovery as (i: object) => object }, { accept: c4Accept as never, merge: m.port });
+  assert.equal(res.stopped, "halt", "a persistent construct conflict exhausts the bound and halts honestly");
+  assert.equal(res.detail, "integration-refused");
+  assert.equal(calls.length, 4, "initial dispatch + 3 bounded retries — the construct-conflict branch actually fires");
+  assert.deepEqual(calls.slice(1).map((c) => (c as Rec).retryOf), [c4Seed(0, "t2"), c4Seed(1, "t2"), c4Seed(2, "t2")],
+    "retryOf chain advances through spent ids — a spent identity is never re-issued");
+  assert.equal(openIntents(f.jrec as never).length, 0, "intent pairing closed on every dispatch");
+});
+
+test("cycle-4 F3: construct conflict that CLEARS on retry ⇒ integrated-after-rebuild-retest (identical-change convergence shape)", async () => {
+  const f = mkFakes({ exitCode: 0 });
+  const calls: object[] = [];
+  const m = mergePortFn([
+    { status: "conflict", stage: "construct", reason: "conflict:paths:shared.txt", actionId: c4Seed(0, "t2"), evidenceRefs: ["parents:aaa,bbb"] },
+    { status: "merged", stage: "advance", actionId: c4Seed(1, "t2"), evidenceRefs: [] },
+  ], calls);
+  const res = await run(c4Cfg(), f, { planRecovery: planRecovery as (i: object) => object }, { accept: c4Accept as never, merge: m.port });
+  assert.equal(res.stopped, "accepted-finish", "the conflict cleared once the head moved — clean work is not lost");
+  assert.equal(res.detail, "integrated-after-rebuild-retest:1");
+  assert.equal(calls.length, 2, "initial conflict + one rebuild-retest to executed");
+  assert.equal((calls[1] as Rec).retryOf, c4Seed(0, "t2"));
+  assert.equal(openIntents(f.jrec as never).length, 0);
+});
+
 test("F4 isolation: intentScope namespaces actionIds — sanitized, and two activations never collide", async () => {
   const sA = scripted(planOf("nudge"), planOf("hold"));
   const fA = mkFakes({ exitCode: 1 });

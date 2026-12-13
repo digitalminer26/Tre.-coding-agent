@@ -424,7 +424,13 @@ export async function runSupervisorEpisode(cfg: SupervisorConfig, ports: Compose
     if (res.status !== 'refused' && res.status !== 'failed' && res.status !== 'conflict' && res.status !== 'gate-failed') return false;
     const reason = str(res.reason, 240);
     if (reason === undefined) return false;
-    if (!REBUILD_REASONS.has(reason) && !reason.startsWith('gate-threw:') && !(res.status === 'conflict' && reason.startsWith('conflict:paths:'))) return false;
+    // Cycle-4 F3: a P12 construct conflict arrives with MAPPED status
+    // 'refused' (doMergeAct preserves the raw status as `p12Status`), so
+    // the conflict:paths: clause must accept the raw shape too — gating
+    // on the mapped status alone made the construct-conflict retry
+    // branch below unreachable (audit c4 probe C7).
+    const rawConflict = res.status === 'conflict' || str(res.p12Status, 32) === 'conflict';
+    if (!REBUILD_REASONS.has(reason) && !reason.startsWith('gate-threw:') && !(rawConflict && reason.startsWith('conflict:paths:'))) return false;
     const seed = str(res.actionId, 256);
     if (seed === undefined) return false;
     const journaled = await journaledNoEffectParents(seed);
@@ -458,16 +464,16 @@ export async function runSupervisorEpisode(cfg: SupervisorConfig, ports: Compose
     // the denial was measured on a stale tree (e.g. a slow gate under
     // parallel load whose worktree materialization raced the winner's
     // CAS) and says nothing about the fresh candidate. The
-    // discriminator is the episode-head parent: if the result's
-    // `episodeHead` DIFFERS from the head the retry would resolve
-    // against now... the loop cannot resolve heads itself — the
-    // journal is the authority it reads. What the loop CAN prove from
-    // the journal: a concurrent acked merge outcome for this episode
-    // landed BETWEEN this dispatch's P12 intent window and now (the
-    // winner's acked `#o` record sits after this actionId's first
-    // record), i.e. the parents moved under this candidate. That
-    // shape rebuilds; a gate denial with NO intervening acked merge
-    // (A1b: single task, no concurrent winner) halts honestly.
+    // loop cannot resolve heads itself — the journal is the authority
+    // it reads. What the loop CAN prove from the journal: a concurrent
+    // acked merge outcome for this episode landed BETWEEN this
+    // dispatch's sup-intent record and now (cycle-4 F1: the winner's
+    // acked `#o` record sits AFTER this dispatch's sup-intent index),
+    // i.e. the parents moved under this candidate. That shape
+    // rebuilds; a gate denial with NO such in-window acked merge
+    // (A1b: single task, no concurrent winner — or only a STALE
+    // pre-seeded acked sibling from before this dispatch) halts
+    // honestly.
     // `gate-threw`/`gate-timeout` need no such proof — the adapter
     // produced no verdict at all (docs/16 §2 step 5: "gate threw:
     // nothing happened → replayable with a new candidate identity").
@@ -483,27 +489,35 @@ export async function runSupervisorEpisode(cfg: SupervisorConfig, ports: Compose
     if (p12 === 'gate-failed' && stage === 'gate' && reason === 'gate-denied') {
       try {
         if (typeof ports.journal.read !== 'function') return false;
+        // Cycle-4 F1: the discriminator is CONCURRENCY, not bare
+        // existence. The scan is bounded to acked merge outcomes
+        // appended AFTER this dispatch's own sup-intent record (the
+        // `pendingIntentId` the loop journaled before dispatching) —
+        // a winner that landed INSIDE this dispatch's window moved
+        // the parents under this candidate. A pre-seeded/stale acked
+        // sibling merge from BEFORE that intent (a prior activation,
+        // an earlier task in this episode) proves nothing about this
+        // candidate and must NOT re-arm a rebuild-retest after a bare
+        // gate denial — that is the A1b live-attack surface in every
+        // multi-task/resumed episode (audit c4 probe C2). No journaled
+        // sup-intent on record ⇒ no provable window ⇒ halt honestly.
+        const supIntentId = pendingIntentId;
+        if (supIntentId === undefined) return false;
         const read = await ports.journal.read();
         const recs = (read as { records?: unknown })?.records;
         if (!Array.isArray(recs)) return false;
-        // A gate denial is PRE-intent (no journal footprint under the
-        // seed), so "after the seed" cannot order the window. The
-        // discriminator is existence: a concurrent acked merge outcome
-        // (winner's `#o`, same episode, NOT this seed) anywhere in the
-        // journal at retry-decision time proves the parents moved under
-        // this candidate. A1b (single task) has no such record → false.
-        // A stale acked record from a PRIOR activation of this task
-        // cannot satisfy this either: its actionId differs but its
-        // episodeId matches — the seed exclusion plus the same-
-        // activation retry bound (≤3, all within this loop's dispatch
-        // sequence) keep the window to this activation's dispatches.
-        let winnerAcked = false;
-        for (const raw of recs) {
-          const r = raw as Record<string, unknown> | undefined;
-          if (r?.actionId === seed) continue;
-          if (r?.kind === 'decision-outcome' && r.acked === true && typeof r.actionId === 'string' && (r.actionId as string).includes('-merge-') && r.episodeId === cfg.episodeId) { winnerAcked = true; break; }
+        let windowStart = -1;
+        for (let i = recs.length - 1; i >= 0; i -= 1) {
+          const r = recs[i] as Record<string, unknown> | undefined;
+          if (r?.kind === 'decision-intent' && r.actionId === supIntentId) { windowStart = i; break; }
         }
-        return winnerAcked;
+        if (windowStart < 0) return false;
+        for (let i = windowStart + 1; i < recs.length; i += 1) {
+          const r = recs[i] as Record<string, unknown> | undefined;
+          if (r?.actionId === seed) continue;
+          if (r?.kind === 'decision-outcome' && r.acked === true && typeof r.actionId === 'string' && (r.actionId as string).includes('-merge-') && r.episodeId === cfg.episodeId) return true;
+        }
+        return false;
       } catch { return false; }
     }
     return false;

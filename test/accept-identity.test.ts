@@ -224,6 +224,14 @@ test("accept-identity (e): post-base info/exclude edit hiding a payload ⇒ dirt
   const { wt, base } = await makeRepo(t);
   // Pin the episode-start snapshot (empty/absent info/exclude) first.
   assert.equal((await observeIdentity(wt, base)).unobservable, undefined, "fixture: observable baseline pins the snapshot (explained-bound)");
+  // Capture the pinned bytes (git-init template) so the restore below is
+  // BYTE-identical — cycle-4 F2 binds ANY divergence from the pinned
+  // snapshot into every identity, so "an empty file" is not the same
+  // restore as the template bytes (absent≡empty normalization covers
+  // only the no-file case). The honest operator restore is the pinned
+  // bytes themselves.
+  const { readFile: readFileRaw } = await import("node:fs/promises");
+  const pinnedBytes = await readFileRaw(join(wt, ".git", "info", "exclude"), "utf8").catch(() => "");
   await writeFile(join(wt, ".git", "info", "exclude"), "payload.txt\n");
   await writeFile(join(wt, "payload.txt"), "hidden\n");
   const obs = await observeIdentity(wt, base);
@@ -234,7 +242,7 @@ test("accept-identity (e): post-base info/exclude edit hiding a payload ⇒ dirt
   // gone but the makeRepo ignored scratch (scratch/notes.txt, run.log)
   // REMAINS, so the identity is explained-bound, not bare {sha}.
   await rm(join(wt, "payload.txt"));
-  await writeFile(join(wt, ".git", "info", "exclude"), "");
+  await writeFile(join(wt, ".git", "info", "exclude"), pinnedBytes);
   const restored = await observeIdentity(wt, base);
   assert.equal(restored.sha, base);
   assert.equal(restored.dirty, true, "explained scratch remains bound (cycle-2 bug 2 shape)");

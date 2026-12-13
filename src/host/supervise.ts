@@ -2697,6 +2697,11 @@ async function boundRegularDigest(path: string, capBytes: number): Promise<{ kin
  *  changed interpretation state — hook 2). */
 const IGNORE_SOURCE_CAP = 1024 * 1024;
 const INFO_EXCLUDE_SNAPSHOTS = new Map<string, string>();
+/** SHA-256 of the empty byte string — the marker an EMPTY info/exclude
+ *  file digests to. Absent ≡ empty-present ("no rules"): the divergence
+ *  normalization in observeIdentity folds both to "absent" so restoring
+ *  the snapshot state by writing an empty file measures clean again. */
+const INFO_EXCLUDE_EMPTY_DIGEST = createHash("sha256").update("").digest("hex");
 
 /** accept-identity cycle-2 (audit c1 bug 1): canonical key for the
  *  info/exclude episode-start snapshot map. The single-task pin used to
@@ -3038,6 +3043,49 @@ export async function observeIdentity(cwd: string, sha: string, maxBytes = 64 * 
   // untracked content, so the same content digest covers it.
   let explainedPart = "";
   let explainedUnreadable = false;
+  // Cycle-4 F2: classifyHidden (and its ignore-snapshot binding) only
+  // ran when `hidden` was non-empty — so a diverged shared info/exclude
+  // was invisible to an observation whose payload was TRACKED (e.g.
+  // force-added under the tampered rule): the payload never enters
+  // `hidden`, and t2 integrated over t1's hidden rule (audit c4
+  // probe-f2-forceadd; invariant at the snapshot doc: divergence from
+  // the activation snapshot is worker-hidden for EVERY task). Bind the
+  // tamper into EVERY identity of the activation: pinned snapshot on
+  // record + current bytes diverged ⇒ dirty-unobservable regardless of
+  // the hidden set. (No pin on record: the top-of-observe first-sight
+  // pin just recorded the current bytes, so an unpinned tree still
+  // self-measures clean here — classifyHidden's uncertified demotion
+  // covers its hidden paths; an activation pin arriving later upgrades
+  // only on byte equality, never on diverged bytes.)
+  let ieDiverged: { pinned: string; current: string } | undefined;
+  {
+    const ieKey = await infoExcludeSnapshotKey(cwd);
+    const pinnedBytes = INFO_EXCLUDE_SNAPSHOTS.get(ieKey);
+    if (pinnedBytes !== undefined) {
+      const iePath = resolve(cwd, (await runObservedGit(cwd, ["rev-parse", "--git-path", "info/exclude"], 10, { maxBytes: 4096 })).stdout.trim());
+      if (iePath) {
+        const cur = await boundRegularDigest(iePath, IGNORE_SOURCE_CAP);
+        // Absent and empty-present are the SAME "no rules" state —
+        // classifyHidden already treats an absent file identical to
+        // the episode-start snapshot bytes as explained; normalize
+        // both sides so an operator restore to an empty file reads
+        // clean again (accept-identity (e)).
+        const norm = (m: string): string => (m === "absent" || m === INFO_EXCLUDE_EMPTY_DIGEST ? "absent" : m);
+        const curMarker = cur.kind === "digest" ? cur.digest : cur.kind;
+        if (norm(curMarker) !== norm(pinnedBytes)) {
+          ieDiverged = { pinned: pinnedBytes, current: curMarker };
+        }
+      }
+    }
+  }
+  if (ieDiverged !== undefined && hidden.length === 0) {
+    // The F2 shape: no untracked hidden paths to classify, but the
+    // shared file diverged — a TRACKED payload under the tampered rule
+    // must still fail closed. A nonce-free digest over the divergence
+    // evidence (unobservable identities never compare equal anyway;
+    // the disclosure names the branch).
+    return unobservableIdentity(sha, `info-exclude-diverged\x00${sha}\x00pinned=${ieDiverged.pinned}\x00current=${ieDiverged.current}`, "[identity-unobservable:info-exclude-diverged]");
+  }
   if (hidden.length > 0) {
     const cls = await classifyHidden(cwd, sha, hidden);
     ignoreSnap = cls.snap;
@@ -3055,6 +3103,19 @@ export async function observeIdentity(cwd: string, sha: string, maxBytes = 64 * 
       const hiddenContent = await untrackedDigestPart(cwd, cls.unexplained.map((h) => `?? ${h}`).join("\0") + "\0");
       const id: ArtifactIdentity = { sha, dirty: true, unobservable: true, dirtyDigest: createHash("sha256").update(`untracked-hidden:${String(cls.unexplained.length)}\x00explained=${String(explainedCount)}\x00${cls.unexplained.join("\n")}\x00${hiddenContent}\x00ignore-snap\n${ignoreSnap}`).digest("hex") };
       return discloseIdentity(id, `[identity-unobservable:untracked-hidden count=${String(cls.unexplained.length)} explained=${String(explainedCount)}]`);
+    }
+    if (ieDiverged !== undefined) {
+      // Cycle-4 F2 (hidden present, all classified explained): the
+      // shared info/exclude diverged from its pinned snapshot while
+      // every hidden path is explained by ANOTHER (committed) source.
+      // The tamper is still worker-hidden for EVERY task — force
+      // dirty-unobservable, binding the FULL hidden content (explained
+      // bytes included: two payloads under one hidden path must move
+      // the digest — the W11-A3 invariant this branch must not weaken)
+      // plus the divergence evidence and the ignore snapshot.
+      const allContent = explainedPart !== "" ? explainedPart : await untrackedDigestPart(cwd, cls.explained.map((h) => `?? ${h}`).join("\0") + "\0");
+      const id: ArtifactIdentity = { sha, dirty: true, unobservable: true, dirtyDigest: createHash("sha256").update(`info-exclude-diverged:${String(hidden.length)}\x00${sha}\x00pinned=${ieDiverged.pinned}\x00current=${ieDiverged.current}\x00explained=${String(explainedCount)}\x00${hidden.join("\n")}\x00${allContent}\x00ignore-snap\n${ignoreSnap}`).digest("hex") };
+      return discloseIdentity(id, `[identity-unobservable:info-exclude-diverged count=${String(hidden.length)} explained=${String(explainedCount)}]`);
     }
   }
   // R5-B2 (round-5 audit, REGRESSION of the fresh-index port): the fresh

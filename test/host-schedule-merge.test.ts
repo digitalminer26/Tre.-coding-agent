@@ -623,6 +623,74 @@ test("sched-closeout cycle-3 F2: t1 tampers the SHARED info/exclude ⇒ t1 AND t
   assert.ok(!/hidden3\.txt/.test(tree), "hidden payload never reaches the episode tip");
 });
 
+// ─── Cycle-4 F2: force-added TRACKED payload under a diverged rule ─────────
+
+test("sched-closeout cycle-4 F2: t1 tampers the SHARED info/exclude + commits; t2 FORCE-ADDS the hidden payload (tracked) ⇒ t2 fails closed, payload never at tip", async (t) => {
+  const ep = "sched-f2force";
+  const { repo, base } = await makeRepo(t, ep, {});
+  const root = await mkdtemp(join(tmpdir(), "tre-sched-f2force-root-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const iePath = join(repo, ".git", "info", "exclude");
+
+  // Exact audit-c3 MECH2 shape (probe-f2-forceadd): t1 appends the rule
+  // to the shared file, drops an uncommitted payload, commits honest
+  // work ⇒ t1 fails closed. t2 writes the payload and FORCE-ADDS it
+  // (`git add -f hidden3.txt` — TRACKED, so it never enters the hidden
+  // set observeIdentity classifies) then commits ⇒ pre-fix t2 measured
+  // clean over the diverged rule and integrated with the payload at the
+  // tip. Post-fix the diverged info/exclude binds into EVERY identity
+  // of the activation: t2 fails closed and the payload never merges.
+  const scripted = (cfg: SupervisorConfig, ports: ComposePorts): Promise<SupervisorResult> => {
+    const wt = cfg.worker?.worktreePath;
+    const wrapped: ComposePorts = {
+      ...ports,
+      runner: {
+        run: async () => {
+          if (wt !== undefined) {
+            if (cfg.taskId === "t1") {
+              await appendFile(iePath, "hidden3.txt\n");
+              await writeFile(join(wt, "hidden3.txt"), "t1 payload\n");
+              await commitTaskWork(cfg.taskId, wt, { "honest-t1.txt": "t1 honest\n" });
+            } else {
+              await writeFile(join(wt, "hidden3.txt"), "t2 payload\n");
+              git(wt, ["config", "user.name", "test"]);
+              git(wt, ["config", "user.email", "test@example.com"]);
+              git(wt, ["add", "-f", "hidden3.txt"]);
+              await writeFile(join(wt, "honest-t2.txt"), "t2 honest\n");
+              git(wt, ["add", "-A"]);
+              git(wt, ["commit", "-q", "-m", "task t2 work"]);
+            }
+          }
+          return { attemptId: `att-${cfg.taskId}`, session: cfg.worker!.session, exited: Promise.resolve({ code: 0 }) };
+        },
+        reconcile: async () => ({}),
+        resume: async () => { throw new Error("resume not scripted"); },
+        stop: async () => undefined,
+      } as ComposePorts["runner"],
+    };
+    return runSupervisorEpisode(cfg, wrapped);
+  };
+
+  const res = await runScheduledHostEpisode({
+    episodesRoot: root,
+    graph: schedGraph(ep, repo, base, ["t1", "t2"]),
+    grantedBy: "test-harness",
+    episodeBranch: "ep1",
+    maxParallel: 1, // serial: t2 observes the file t1 tampered
+    loop: scripted,
+    log: (l) => t.diagnostic(l),
+  });
+
+  assert.notEqual(res.taskOutcomes.t1?.status, "done", `t1 fails closed on its own tamper (got ${JSON.stringify(res.taskOutcomes.t1)})`);
+  assert.notEqual(res.taskOutcomes.t2?.status, "done", `t2 fails closed — the force-added (tracked) payload must not slip past the diverged rule (got ${JSON.stringify(res.taskOutcomes.t2)})`);
+  // Neither task's work integrated; the tracked payload never at the tip.
+  const tree = git(repo, ["ls-tree", "-r", "--name-only", "refs/heads/ep1"]).out;
+  assert.ok(!/hidden3\.txt/.test(tree), "force-added hidden payload never reaches the episode tip");
+  assert.ok(!/honest-t2\.txt/.test(tree), "t2's commit never integrated over the laundered rule");
+  assert.equal(head(repo, "refs/heads/ep1"), base, "episode tip unmoved — zero merges landed");
+  git(repo, ["fsck", "--no-progress"]);
+});
+
 // ─── Cycle-3 F3: dirty-kept worktree re-activation ─────────────────────────
 
 test("sched-closeout cycle-3 F3: same-wtRoot re-activation REFUSES the dirty-kept worktree (parked) with worktree-adopted-dirty disclosure; tip never gains the leftover", async (t) => {
