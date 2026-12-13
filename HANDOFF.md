@@ -412,6 +412,11 @@ unaffected. Enabling later is two files + a uid decision; attesting
 the owner's own shared uid with eyes open is a legitimate posture
 (the mechanism verifies equality honestly; dedication is the
 deployment's recorded assertion).
+Correction (2026-12-13): that "Until then" posture was superseded
+the same day — provisioning completed on this host (tresvc/502,
+attestation verified live; see the DONE block at the head of this
+section). The sentences above are retained as the pre-provisioning
+record; read them as history, not current state.
 
 **NEXT (buildable):** provider coverage evidence fetching (§14.13.4a
 session queries behind the coverage door — turns seam assertions
@@ -484,6 +489,12 @@ unprovisioned host); Step-9 runtime isolation remains guardrail-zone
 (human commits). The buildable orchestrator wiring (Steps 1-5,
 provider-session door, P13 minting) is complete; what's left is the
 owner uid/provisioning decision, not code.
+Correction (2026-12-13): the provisioning half of that REMAINING line
+is stale — host provisioning completed the same day (tresvc/502;
+see "2026-12-12 — G3/G4 arc complete; host provisioning DONE" above
+and "2026-12-12 — Host provisioning complete (tresvc/502)" below).
+The attestation conjunct no longer refuses on this host; the
+Step-9 guardrail-zone half remains.
 
 ## 2026-12-10 — G3-0 audit T1 (freshness-first, clean)
 
@@ -840,7 +851,9 @@ Increment 1 lands:
   inventory rows).
 - Tests: 17 pins in test/findings-norms.test.ts; closed-set count
   updated; full gate green at commit.
-Deferred (later increments, per .tre/delegation/g2/plan.md):
+Deferred (later increments; plan pointer
+[.tre/delegation/g2/plan.md is gone with the dir — plan history in
+this G2 arc's sections below instead]):
 dispatch-record pin freezing + freshness gate, refusal+derived-
 filing protocol, atomic successor groups/group-plan substrate,
 P13 norm-ratification blocker, production NormGate caller wiring
@@ -5194,7 +5207,11 @@ is produced (constant memory, NO cap, no stored copy).
   chunk full digest + withheld digest on timeout). Both verified to FAIL
   on pre-W6 code. Gate: 2404 pass / 0 fail / 14 skipped.
 
-## W5 audit of W4 (commit 214329b): two fail-opens in the identity digest
+## 2026-12-10 — W5 audit of W4 (commit 214329b): two fail-opens in the identity digest
+Correction (2026-12-13): date prepended for the newest-first
+chronology — `214329b` carries a 2026-11-07 commit date but was
+recorded in the 2026-12-10 W-series sequence (between the W6 and W4
+fix rounds); the undated title broke the date-ordered scan.
 
 - **W5-A1 (major): truncated tracked diff hashed as a prefix.** A tracked
   edit whose diff header sat past the 64 MiB cap left the digest
@@ -6882,7 +6899,14 @@ then the TUI `/episode` surface (Step C).
 ## 2026-12-13 — Fleet observability Phase A: `/fleet` landed (docs/23 §4)
 
 On-demand read-only fleet view over the P5 engine — no new writers, no
-schema change, no worker-loop change. `src/fleet/fleet-status.ts`
+schema change, no worker-loop change.
+Correction (2026-12-13): the reader later moved to
+`src/tui/fleet-status.ts` (`9653f18`, Fleet Phase A audit-fix cycle 1 —
+see the 2026-12-13 audit-fix sections near the top of this file); the
+`src/fleet/fleet-status.ts` path below is the landing-time location
+(`bf69882`), kept as history.
+
+`src/fleet/fleet-status.ts`
 scans `~/.tre/episodes` with bounded never-throwing readers (32 MiB
 scan budget, 1 MiB JSON cap, 512 KiB session-tail window, 64-episode /
 64-task caps with disclosure rows), folds each task session through
