@@ -1,3 +1,34 @@
+## 2026-12-13 — accept-identity: W11-A3 narrowed to worker-hidden payloads (explained-ignore policy + reason disclosure)
+
+`observeIdentity`'s W11-A3 branch counted EVERY exclude-blind path as
+hidden dirt — on this repo 7,318 legitimately ignored paths
+(`.scratch/`, probe corpora) made the identity deterministically
+`{dirty, unobservable}`, so `complete` was unreachable in any repo with
+ignored files. **Policy:** hidden paths are classified by their
+DECIDING ignore source (`git check-ignore -v -z --stdin` under the
+observed pins). EXPLAINED = source byte-identical to the base snapshot
+(committed `.gitignore` blob at the observation's HEAD sha, compared
+content-addressed; or `info/exclude` unchanged from the episode-start
+snapshot pinned per-worktree in `INFO_EXCLUDE_SNAPSHOTS` —
+`runHostEpisode` at activation, `observeIdentity` on first sight).
+WORKER-HIDDEN = any divergence (post-base edit/addition, symlinked /
+unreadable / oversize source — read no-follow, 1 MiB cap) → the old
+fail-closed return, now also binding the ignore-source snapshot into
+the digest so mid-episode tampering moves the identity. Explained
+scratch never moves a dirty digest; a clean tree with ignored files
+returns bare `{sha}`. **Disclosure:** unobservable identities minted by
+this branch (and the submodule-blind clean branch) carry a
+`[identity-unobservable:<branch> count=N explained=M]` evidence.jsonl
+line via `collectAcceptanceEvidence` (WeakMap-keyed — the evaluator's
+closed identity shape is untouched). All other fail-closed branches
+(attributes, fresh index, flags, staged, write-tree, diff, submodule)
+unchanged. Tests: `test/accept-identity.test.ts` (8: (a) clean+ignored
+⇒ complete end-to-end, (a2) pinned info/exclude, (b/b2) post-base
+hiding, (c) dirty-but-observable, (d) disclosure line, (e) info/exclude
+tamper, (f) symlinked source never followed); W11-A3 fixture in
+`host-supervise.test.ts` corrected to the post-snapshot tamper shape
+with rationale.
+
 ## 2026-12-13 — Fleet Phase C-lite (docs/23 §6): ephemeral live markers lift the post-toolResult unknown residue
 
 Phase C-lite lands the worker-side liveness side-channel the measured

@@ -1544,16 +1544,25 @@ export const EMPTY_TREE_OID = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
  *  `truncated: true` fails the observation closed. Display/gate-log
  *  callers keep the 16 KiB tail (a truncated LOG is a display issue;
  *  a truncated IDENTITY is a soundness one). */
-export function runShell(cmd: string, cwd: string, timeoutS = 60, opts?: { env?: NodeJS.ProcessEnv; maxBytes?: number; hashStdout?: boolean }): Promise<ShellResult> {
+export function runShell(cmd: string, cwd: string, timeoutS = 60, opts?: { env?: NodeJS.ProcessEnv; maxBytes?: number; hashStdout?: boolean; stdin?: string }): Promise<ShellResult> {
   const maxBytes = opts?.maxBytes; // undefined = legacy 16KiB tail mode
   const hashMode = opts?.hashStdout === true; // W6: digest-only capture
   return new Promise((res) => {
     let child;
     try {
-      child = spawn("/bin/sh", ["-c", cmd], { cwd, stdio: ["ignore", "pipe", "pipe"], detached: true, ...(opts?.env !== undefined ? { env: opts.env } : {}) });
+      child = spawn("/bin/sh", ["-c", cmd], { cwd, stdio: [opts?.stdin !== undefined ? "pipe" : "ignore", "pipe", "pipe"], detached: true, ...(opts?.env !== undefined ? { env: opts.env } : {}) });
     } catch (e) {
       res({ code: -1, stdout: "", stderr: String((e as Error)?.message ?? e), cause: "spawn-error" });
       return;
+    }
+    // accept-identity: host-supplied stdin (NUL-joined path lists for
+    // `git check-ignore --stdin -z`) — argv would hit E2BIG / shell-quoting
+    // limits on the 7k+-path ignored corpora this observation now handles.
+    // Written host-side, then EOF; a write error (child exited early) is
+    // swallowed — the close handler reports the child's real cause.
+    if (opts?.stdin !== undefined && child.stdin) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(opts.stdin, "utf8");
     }
     let stdout = "";
     let stderr = "";
@@ -1609,6 +1618,14 @@ export function runShell(cmd: string, cwd: string, timeoutS = 60, opts?: { env?:
         finish({ code: -1, stdout: maxBytes !== undefined ? "" : stdout, stderr: stderr + "\n(gate timeout: process group SIGKILLed)", cause: "timeout" }, true);
       }
     }, Math.max(1, timeoutS) * 1000);
+    if (!child.stdout || !child.stderr) {
+      // Defensive: spawn types the streams nullable once stdin is
+      // conditionally piped; a null stream here is a spawn-shape fault
+      // (fail closed, never a silent empty observation).
+      try { child.kill("SIGKILL"); } catch { /* already gone */ }
+      finish({ code: -1, stdout: "", stderr: "spawn-shape: stdout/stderr stream unavailable", cause: "spawn-error" });
+      return;
+    }
     if (hashMode) {
       // W6: digest-only capture — bytes flow into the hash and are
       // dropped; stdout is never accumulated (constant memory for a
@@ -1750,7 +1767,7 @@ export function shellQuote(a: string): string {
  *  minimal env (`GIT_ENV`) as the policy gate — the W1-era gate and
  *  observation inherited DIFFERENT things, so they could disagree about
  *  the same tree (the "clean gate passed @ dirty identity" shape). */
-export async function runObservedGit(repo: string, args: string[], timeoutS = 30, opts?: { maxBytes?: number; hashStdout?: boolean; envExtra?: Record<string, string> } | number): Promise<ShellResult> {
+export async function runObservedGit(repo: string, args: string[], timeoutS = 30, opts?: { maxBytes?: number; hashStdout?: boolean; envExtra?: Record<string, string>; stdin?: string } | number): Promise<ShellResult> {
   // W7-A1 (audit of W6): the 4th param USED to be a bare `maxBytes`
   // number. A stale/untyped JS caller still passing a number would have
   // it treated as an OPTIONS OBJECT — i.e. `maxBytes` silently undefined
@@ -1758,7 +1775,7 @@ export async function runObservedGit(repo: string, args: string[], timeoutS = 30
   // the W4-A1 blindness (PROVEN: 27300-byte status came back as 16384,
   // with `truncated` NOT set, so nothing failed closed). Coerce instead:
   // a numeric 4th arg is a maxBytes request, never a silent downgrade.
-  const o: { maxBytes?: number; hashStdout?: boolean; envExtra?: Record<string, string> } = typeof opts === "number" ? { maxBytes: opts } : (opts ?? {});
+  const o: { maxBytes?: number; hashStdout?: boolean; envExtra?: Record<string, string>; stdin?: string } = typeof opts === "number" ? { maxBytes: opts } : (opts ?? {});
   const pinned = [
     "git",
     // P9 audit cycle-2 F1: replacement refs (refs/replace/*) REDIRECT
@@ -1828,7 +1845,7 @@ export async function runObservedGit(repo: string, args: string[], timeoutS = 30
   // minimal GIT_ENV — the base stays minimal, only the named extras
   // are appended.
   const env = o.envExtra !== undefined ? { ...GIT_ENV, ...o.envExtra } : GIT_ENV;
-  return runShell(pinned.map(shellQuote).join(" "), repo, timeoutS, { env, ...(o.maxBytes !== undefined ? { maxBytes: o.maxBytes } : {}), ...(o.hashStdout !== undefined ? { hashStdout: o.hashStdout } : {}) });
+  return runShell(pinned.map(shellQuote).join(" "), repo, timeoutS, { env, ...(o.maxBytes !== undefined ? { maxBytes: o.maxBytes } : {}), ...(o.hashStdout !== undefined ? { hashStdout: o.hashStdout } : {}), ...(o.stdin !== undefined ? { stdin: o.stdin } : {}) });
 }
 
 /** Observe the working tree's identity: HEAD sha + a digest of tracked
@@ -2514,7 +2531,209 @@ async function observeStatusFresh(cwd: string, maxBytes: number, fresh: FreshObs
   return { ok: true, porcelain: st.stdout };
 }
 
+/** accept-identity (2026-12-13): per-evaluation disclosure for an
+ *  identity observation, keyed by the identity OBJECT (WeakMap — never a
+ *  property on the identity: the evaluator's closed declared shape and
+ *  the journal schema project declared keys only, so a reason field on
+ *  the identity would silently evaporate at the durable boundary).
+ *  `collectAcceptanceEvidence` reads it and writes the evidence.jsonl
+ *  line; operators see the branch + counts without reverse-engineering a
+ *  digest. Absent = nothing to disclose (clean / fully-measured dirty). */
+const identityDisclosures = new WeakMap<ArtifactIdentity, string>();
+
+/** Read bounded, no-follow: SHA-256 a regular file's bytes, or null when
+ *  the file is not a plain regular file within the cap. lstat first
+ *  (a symlink is REFUSED outright — never followed, hook 2: the link
+ *  target's bytes are a different file's say-so), then open + re-stat
+ *  the HANDLE (a swap between lstat and open cannot widen what is read
+ *  past the cap) and stream at constant memory. ENOENT → "absent"
+ *  (distinct from unreadable: absence is a legitimate snapshot state;
+ *  EACCES/ELOOP/oversize/non-regular are fail-closed nulls). */
+async function boundRegularDigest(path: string, capBytes: number): Promise<{ kind: "absent" } | { kind: "digest"; digest: string } | { kind: "unreadable" }> {
+  let lst: Awaited<ReturnType<typeof lstat>>;
+  try { lst = await lstat(path); }
+  catch (e) { return (e as NodeJS.ErrnoException)?.code === "ENOENT" ? { kind: "absent" } : { kind: "unreadable" }; }
+  if (lst.isSymbolicLink() || !lst.isFile() || lst.size > capBytes) return { kind: "unreadable" };
+  try {
+    const fh = await open(path, "r");
+    try {
+      const st = await fh.stat();
+      if (!st.isFile() || st.size > capBytes) return { kind: "unreadable" };
+      const h = createHash("sha256");
+      const buf = Buffer.alloc(64 * 1024);
+      let pos = 0;
+      for (;;) {
+        const { bytesRead } = await fh.read(buf, 0, Math.min(64 * 1024, st.size - pos), pos);
+        h.update(buf.subarray(0, bytesRead));
+        pos += bytesRead;
+        if (bytesRead === 0 || pos >= st.size) break;
+      }
+      return { kind: "digest", digest: h.digest("hex") };
+    } finally { await fh.close(); }
+  } catch { return { kind: "unreadable" }; }
+}
+
+/** accept-identity (2026-12-13) — classify the exclude-blind "other"
+ *  paths that porcelain did not report (`hidden`): EXPLAINED (an ignore
+ *  rule that pre-dates this observation's BASE) vs WORKER-HIDDEN (an
+ *  ignore source that differs from the base snapshot).
+ *
+ *  Policy (the W11-A3 intent, narrowed to its actual threat):
+ *  - EXPLAINED: every deciding ignore source, at its deciding path, is
+ *    IDENTICAL to the base snapshot — a committed `.gitignore` whose
+ *    worktree bytes equal the blob at `sha` (the observation's HEAD,
+ *    which is `graph.policy.baseCommit` when HEAD has not moved — see
+ *    collectAcceptanceEvidence), or an `$GIT_DIR/info/exclude` that is
+ *    ABSENT or byte-identical to the snapshot taken at episode start.
+ *    Legitimate ignored scratch (build output, probe corpora) under a
+ *    committed rule is explained by definition and must not poison
+ *    identity — the pre-fix branch counted 7,318 such paths on this
+ *    repo and made `complete` unreachable on any clean tree.
+ *  - WORKER-HIDDEN: any deciding source differs from the base (a
+ *    .gitignore edited/added post-base, an info/exclude that is present
+ *    but not byte-identical to the episode-start snapshot, a symlink /
+ *    unreadable / oversize source), OR the classification itself cannot
+ *    be completed (check-ignore failed/truncated/malformed, blob
+ *    unreadable, deciding source not in the snapshot set).
+ *    Fail closed exactly as W11-A3 did — content-bound digest, never
+ *    comparable.
+ *
+ *  Base-snapshot definition: HEAD-committed `.gitignore` blobs AT `sha`
+ *  (content-addressed — no episode state needed, mid-episode tampering
+ *  moves the comparison the moment worktree bytes diverge) plus the
+ *  info/exclude snapshot in `INFO_EXCLUDE_SNAPSHOTS` (taken by
+ *  runHostEpisode at episode start; also written by observeIdentity
+ *  itself on first sight — see its comment). Sources are read
+ *  no-follow and size-capped (1 MiB, mirroring attributesObservable);
+ *  never followed symlinks.
+ *
+ *  Mechanism: `git check-ignore -v -z --no-index --stdin` under the
+ *  observed pins (which disable the GLOBAL excludes file — the one
+ *  source a worker cannot own — while `$GIT_DIR/info/exclude` and
+ *  per-directory .gitignore files stay active, exactly the two sources
+ *  this classifier binds). The -v -z envelope gives
+ *  `<source>\0<linenum>\0<pattern>\0<path>\0` per ignored path (probe
+ *  verified on git 2.54): the SOURCE decides explained-vs-hidden.
+ *  Paths check-ignore does not list are NOT ignored by any active
+ *  source — a porcelain-vs-others disagreement of that shape is
+ *  unexplained (fail closed: the envelope is the only honest
+ *  explanation).
+ *
+ *  Returns the unexplained subset + the explained count + the base
+ *  snapshot markers bound into the observation (`snap`): per-source
+ *  {path → digest|absent|unreadable} for every source consulted, plus
+ *  info/exclude. The caller folds `snap` into its digests so mid-episode
+ *  tampering moves the identity even when the hidden set is empty-
+ *  explained (a post-base rule edit with no payload yet is still a
+ *  changed interpretation state — hook 2). */
+const IGNORE_SOURCE_CAP = 1024 * 1024;
+const INFO_EXCLUDE_SNAPSHOTS = new Map<string, string>();
+
+type IgnoreSnap = { kind: "absent" } | { kind: "digest"; digest: string } | { kind: "unreadable" };
+
+/** accept-identity: take (but never overwrite) the episode-start
+ *  info/exclude snapshot for `cwd`. Called at the TOP of every
+ *  observeIdentity — NOT lazily inside classifyHidden: a baseline
+ *  observation with an empty hidden set never classifies, and a lazy
+ *  pin would then snapshot the TAMPERED bytes as the base when the
+ *  payload later appears (probe: clean baseline → info/exclude edit →
+ *  clean identity — the W11-A3 exploit reopened). First sight pins;
+ *  runHostEpisode pins even earlier (before any worker runs). */
+async function pinInfoExcludeSnapshot(cwd: string): Promise<void> {
+  if (INFO_EXCLUDE_SNAPSHOTS.has(cwd)) return;
+  const r = await runObservedGit(cwd, ["rev-parse", "--git-path", "info/exclude"], 10, { maxBytes: 4096 });
+  if (r.code !== 0 || r.stdout.trim() === "") return;
+  const cur = await boundRegularDigest(resolve(cwd, r.stdout.trim()), IGNORE_SOURCE_CAP);
+  INFO_EXCLUDE_SNAPSHOTS.set(cwd, cur.kind === "digest" ? cur.digest : cur.kind);
+}
+
+async function classifyHidden(cwd: string, sha: string, hidden: string[]): Promise<{ unexplained: string[]; explainedCount: number; snap: string; failReason?: string }> {
+  const fail = (reason: string): { unexplained: string[]; explainedCount: number; snap: string; failReason: string } => ({ unexplained: [...hidden], explainedCount: 0, snap: `classify-failed:${reason}`, failReason: reason });
+  // (1) check-ignore over the hidden set — stdin, -z envelope.
+  const input = hidden.map((h) => `${h}\0`).join("");
+  const ci = await runObservedGit(cwd, ["check-ignore", "-v", "-z", "--no-index", "--stdin"], 30, { maxBytes: 64 * 1024 * 1024, stdin: input });
+  if (ci.code !== 0 && ci.code !== 1) return fail(`check-ignore-failed:code=${ci.code}`);
+  if (ci.truncated) return fail("check-ignore-truncated");
+  const fields = ci.stdout.split("\0");
+  // Trailing NUL ⇒ final empty field. Each record is exactly 4 fields.
+  if (fields.length > 0 && fields[fields.length - 1] === "") fields.pop();
+  if (fields.length % 4 !== 0) return fail("check-ignore-envelope-malformed");
+  const deciding = new Map<string, string>(); // path → source (git-relative spelling)
+  for (let i = 0; i < fields.length; i += 4) {
+    const src = fields[i] ?? ""; const path = fields[i + 3] ?? "";
+    if (path === "" || src === "") return fail("check-ignore-envelope-malformed");
+    deciding.set(path, src);
+  }
+  // (2) Base snapshot for every deciding source + info/exclude.
+  const snapLines: string[] = [];
+  const sourceState = new Map<string, IgnoreSnap>();
+  const infoExcludePath = resolve(cwd, (await runObservedGit(cwd, ["rev-parse", "--git-path", "info/exclude"], 10, { maxBytes: 4096 })).stdout.trim());
+  const snapInfoExclude = async (): Promise<{ snap: IgnoreSnap; episodeStart: string }> => {
+    const cur = await boundRegularDigest(infoExcludePath, IGNORE_SOURCE_CAP);
+    let episodeStart = INFO_EXCLUDE_SNAPSHOTS.get(cwd) ?? "";
+    if (episodeStart === "") {
+      // First sight in this process: pin the current bytes as the
+      // episode-start snapshot. The episode-start pin is written by
+      // runHostEpisode before any worker runs; this fallback only
+      // covers out-of-episode callers (tests, probes) where the first
+      // observation IS the start. A later divergence from this pin
+      // still fails closed (a tamper after first sight is caught).
+      episodeStart = cur.kind === "digest" ? cur.digest : cur.kind;
+      INFO_EXCLUDE_SNAPSHOTS.set(cwd, episodeStart);
+    }
+    return { snap: cur, episodeStart };
+  };
+  const { snap: ieSnap, episodeStart: ieStart } = await snapInfoExclude();
+  snapLines.push(`info-exclude:${ieSnap.kind === "digest" ? ieSnap.digest : ieSnap.kind}:episode-start=${ieStart}`);
+  const sourceExplained = async (src: string): Promise<boolean> => {
+    const hit = sourceState.get(src);
+    if (hit !== undefined) return hit.kind === "digest";
+    let st: IgnoreSnap;
+    try {
+      if (src === ".git/info/exclude" || src.endsWith("/info/exclude")) {
+        st = ieSnap.kind === "absent"
+          ? { kind: "absent" }
+          : ieSnap.kind === "digest" && ieSnap.digest === ieStart ? ieSnap : { kind: "unreadable" };
+      } else {
+        // Committed .gitignore at the base blob (content-addressed).
+        const work = await boundRegularDigest(join(cwd, src), IGNORE_SOURCE_CAP);
+        if (work.kind !== "digest") { st = work; }
+        else {
+          const blob = await runObservedGit(cwd, ["rev-parse", `${sha}:${src}`], 10, { maxBytes: 4096 });
+          const blobSha = blob.code === 0 && !blob.truncated ? blob.stdout.trim() : "";
+          if (blobSha === "") { st = { kind: "unreadable" }; }
+          else {
+            const cat = await runObservedGit(cwd, ["cat-file", "blob", blobSha], 15, { maxBytes: IGNORE_SOURCE_CAP });
+            if (cat.code !== 0 || cat.truncated) { st = { kind: "unreadable" }; }
+            else {
+              const want = createHash("sha256").update(cat.stdout, "utf8").digest("hex");
+              st = work.digest === want ? { kind: "digest", digest: work.digest } : { kind: "unreadable" };
+            }
+          }
+        }
+      }
+    } catch { st = { kind: "unreadable" }; }
+    sourceState.set(src, st);
+    snapLines.push(`${src}:${st.kind === "digest" ? st.digest : st.kind}`);
+    return st.kind === "digest";
+  };
+  const unexplained: string[] = [];
+  let explainedCount = 0;
+  for (const h of hidden) {
+    const src = deciding.get(h);
+    if (src === undefined) { unexplained.push(h); continue; }
+    if (await sourceExplained(src)) explainedCount += 1;
+    else unexplained.push(h);
+  }
+  unexplained.sort();
+  return { unexplained, explainedCount, snap: snapLines.sort().join("\n") };
+}
+
 export async function observeIdentity(cwd: string, sha: string, maxBytes = 64 * 1024 * 1024): Promise<ArtifactIdentity> {
+  // accept-identity: pin the episode-start info/exclude snapshot on
+  // EVERY observation's first sight (see pinInfoExcludeSnapshot) —
+  // before any early return below can skip it.
+  await pinInfoExcludeSnapshot(cwd);
   // MG-C5-F1 (round-2 audit cycle 1): a non-empty `$GIT_DIR/info/attributes`
   // is a highest-precedence conversion source that GIT_ATTR_SOURCE cannot
   // override and the layout digest cannot falsify (unchanged bytes pass).
@@ -2596,7 +2815,13 @@ export async function observeIdentity(cwd: string, sha: string, maxBytes = 64 * 
   // NO exclude sources unless asked (`--exclude-standard` or explicit
   // `--exclude*`), so it lists every untracked file regardless of
   // .gitignore/info/exclude. Anything it sees that porcelain did not is
-  // HIDDEN dirt: fail closed, disclosing the hidden paths' digest.
+  // EXCLUDE-HIDDEN dirt: fail closed, disclosing the hidden paths' digest.
+  // accept-identity (2026-12-13): NARROWED — hidden paths EXPLAINED by a
+  // pre-base ignore source (committed .gitignore at `sha`, or an
+  // info/exclude unchanged from episode start) are legitimate ignored
+  // scratch and no longer poison identity (classifyHidden binds the
+  // source CONTENTS into the observation, so a post-base edit still
+  // moves it). Unexplained hidden paths fail closed EXACTLY as before.
   const othersAll = await runObservedGit(cwd, ["ls-files", "--others", "-z"], 10, { maxBytes });
   if (othersAll.code !== 0) {
     return { sha, dirty: true, unobservable: true, dirtyDigest: createHash("sha256").update(`ls-files-others-failed:code=${othersAll.cause}:${othersAll.code}\x00${othersAll.stderr.slice(-2048)}`).digest("hex") };
@@ -2614,12 +2839,29 @@ export async function observeIdentity(cwd: string, sha: string, maxBytes = 64 * 
     if (!porcelainUntracked.has(rec)) hidden.push(rec);
   }
   hidden.sort();
+  // accept-identity: classify explained (pre-base ignore source) vs
+  // worker-hidden (post-base source). The ignore-source snapshot is
+  // bound into EVERY return below when hidden paths exist: a mid-episode
+  // tamper with an ignore source moves the identity even before it hides
+  // a payload, and a clean return requires the snapshot to match the
+  // base (hook 2: tampering moves the identity).
+  let ignoreSnap = "";
+  let explainedCount = 0;
   if (hidden.length > 0) {
-    // Hidden untracked content is DIRTY by definition — and the digest
-    // binds the hidden files' PATHS *and* CONTENT (streamed), so two
-    // different payloads under one hidden path never collide either.
-    const hiddenContent = await untrackedDigestPart(cwd, hidden.map((h) => `?? ${h}`).join("\0") + "\0");
-    return { sha, dirty: true, unobservable: true, dirtyDigest: createHash("sha256").update(`untracked-hidden:${String(hidden.length)}\x00${hidden.join("\n")}\x00${hiddenContent}`).digest("hex") };
+    const cls = await classifyHidden(cwd, sha, hidden);
+    ignoreSnap = cls.snap;
+    explainedCount = cls.explainedCount;
+    if (cls.unexplained.length > 0) {
+      // Worker-hidden untracked content is DIRTY+UNOBSERVABLE by
+      // definition — and the digest binds the hidden paths, their
+      // CONTENT (streamed), AND the ignore-source snapshot, so two
+      // different payloads under one hidden path — or one payload under
+      // two different hiding rules — never collide either.
+      const hiddenContent = await untrackedDigestPart(cwd, cls.unexplained.map((h) => `?? ${h}`).join("\0") + "\0");
+      const id: ArtifactIdentity = { sha, dirty: true, unobservable: true, dirtyDigest: createHash("sha256").update(`untracked-hidden:${String(cls.unexplained.length)}\x00explained=${String(explainedCount)}\x00${cls.unexplained.join("\n")}\x00${hiddenContent}\x00ignore-snap\n${ignoreSnap}`).digest("hex") };
+      identityDisclosures.set(id, `[identity-unobservable:untracked-hidden count=${String(cls.unexplained.length)} explained=${String(explainedCount)}]`);
+      return id;
+    }
   }
   // R5-B2 (round-5 audit, REGRESSION of the fresh-index port): the fresh
   // index compares HEAD against the WORKTREE, so a staged divergence whose
@@ -2656,8 +2898,19 @@ export async function observeIdentity(cwd: string, sha: string, maxBytes = 64 * 
       // closed with the discriminator, never {sha}.
       const subBlind = await submoduleBlindnessCheck(cwd);
       if (subBlind !== "") {
-        return { sha, dirty: true, unobservable: true, dirtyDigest: createHash("sha256").update(`submodule-blind-clean:${subBlind}\x00${sha}`).digest("hex") };
+        const id: ArtifactIdentity = { sha, dirty: true, unobservable: true, dirtyDigest: createHash("sha256").update(`submodule-blind-clean:${subBlind}\x00${sha}\x00ignore-snap\n${ignoreSnap}`).digest("hex") };
+        identityDisclosures.set(id, `[identity-unobservable:submodule-blind-clean:${subBlind}]`);
+        return id;
       }
+      // accept-identity: explained hidden paths (pre-base ignore
+      // sources) do NOT block the clean return — but ONLY with an empty
+      // dirty digest, i.e. the clean {sha}. The ignore-snapshot binding
+      // lives on the dirty path below (a tampered source there moves
+      // the digest); on the clean path a post-base source edit is
+      // itself tracked dirt (a modified .gitignore is porcelain dirt /
+      // staged divergence) and an info/exclude edit with explained
+      // paths means some path was newly hidden → unexplained above.
+      void explainedCount;
       return { sha };
     }
   }
@@ -2787,7 +3040,7 @@ export async function observeIdentity(cwd: string, sha: string, maxBytes = 64 * 
     sha,
     dirty: true,
     ...(partialMeasurement ? { unobservable: true as const } : {}),
-    dirtyDigest: createHash("sha256").update(`porcelain-all\n${dirty.porcelain}\x00index-tree\n${indexPart}\x00diff-binary-head\n${diffPart}\x00untracked\n${untrackedPart}${flaggedContent.length > 0 ? `\x00index-flags\n${flaggedContent.sort().join("\n")}` : ""}${subPart !== "" ? `\x00submodule-state\n${subPart}` : ""}`).digest("hex"),
+    dirtyDigest: createHash("sha256").update(`porcelain-all\n${dirty.porcelain}\x00index-tree\n${indexPart}\x00diff-binary-head\n${diffPart}\x00untracked\n${untrackedPart}${flaggedContent.length > 0 ? `\x00index-flags\n${flaggedContent.sort().join("\n")}` : ""}${subPart !== "" ? `\x00submodule-state\n${subPart}` : ""}${ignoreSnap !== "" ? `\x00ignore-explained=${String(explainedCount)}\x00ignore-snap\n${ignoreSnap}` : ""}`).digest("hex"),
   };
   } finally {
     await rm(fresh.dir, { recursive: true, force: true }).catch(() => {});
@@ -2813,6 +3066,22 @@ export async function collectAcceptanceEvidence(o: AcceptEvidenceOptions): Promi
   const preIdentity: ArtifactIdentity = head.code === 0 && head.stdout.trim() !== ""
     ? await observeIdentity(cwd, head.stdout.trim())
     : current;
+  // accept-identity (2026-12-13) reason disclosure: when the observed
+  // identity is unobservable, the BRANCH + counts ride an evidence.jsonl
+  // line (the observation's own appendEvidence seam) so operators never
+  // reverse-engineer a digest to learn why `complete` was unreachable.
+  // The disclosure is keyed by the identity object observeIdentity minted
+  // (identityDisclosures) — the evaluator's declared identity shape is
+  // closed and stays untouched (no invented verdicts/keys). Only the
+  // PRE-gate identity is disclosed here; a post-gate unobservable is
+  // visible through the gate line's [identity-changed-post-gate] marker
+  // plus its own disclosure on the NEXT collection (the loop re-collects).
+  if (preIdentity.unobservable === true) {
+    const disclosed = identityDisclosures.get(preIdentity);
+    if (disclosed !== undefined) {
+      await appendEvidence(o.epPath, preIdentity.sha, disclosed);
+    }
+  }
 
   const gates: GateResult[] = [];
   const artifacts: ArtifactEvidence[] = [];
@@ -4125,6 +4394,23 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
   try {
 
   await createEpisodeLayout(root, graph.episodeId, graph); // idempotent
+
+  // accept-identity (2026-12-13): pin the episode-start info/exclude
+  // snapshot under the task's worktree key BEFORE any worker runs — the
+  // base from which classifyHidden judges "unchanged" (a mid-episode
+  // edit then fails closed as worker-hidden). Best-effort: an unreadable
+  // tree leaves the pin to observeIdentity's first-sight fallback, and a
+  // provisioned per-task worktree (linked worktree sharing this gitdir's
+  // info/exclude) resolves to the same key through rev-parse.
+  if (opts.worktreePath !== undefined) {
+    try {
+      const ie = await runObservedGit(opts.worktreePath, ["rev-parse", "--git-path", "info/exclude"], 10, { maxBytes: 4096 });
+      if (ie.code === 0 && ie.stdout.trim() !== "") {
+        const cur = await boundRegularDigest(resolve(opts.worktreePath, ie.stdout.trim()), IGNORE_SOURCE_CAP);
+        INFO_EXCLUDE_SNAPSHOTS.set(opts.worktreePath, cur.kind === "digest" ? cur.digest : cur.kind);
+      }
+    } catch { /* first-sight fallback in classifyHidden covers it */ }
+  }
 
   const task = graph.tasks.find((t) => t.id === opts.taskId);
   if (task === undefined) throw new Error(`host: task ${JSON.stringify(opts.taskId)} not in graph ${graph.episodeId}`);

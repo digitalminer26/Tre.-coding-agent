@@ -1061,12 +1061,20 @@ test("W11-A3 (A-C3): .git/info/exclude (worker-authorable, inside the tree) cann
   // --others` with NO exclude sources applied: anything it sees that
   // porcelain did not is hidden dirt — fail closed, digest binding the
   // hidden paths AND their content.
+  // accept-identity (2026-12-13) fixture correction: an info/exclude
+  // present at FIRST observation is the episode-start snapshot and its
+  // ignored paths are EXPLAINED by policy (legitimate scratch); only a
+  // POST-snapshot edit is worker-hidden. The fixture therefore observes
+  // once (pinning the empty snapshot) BEFORE writing the rule — the
+  // tamper shape, not the pre-seeded shape.
   const root = await mkdtemp(join(tmpdir(), "tre-host-excl-"));
   const wt = join(root, "wt"); await mkdir(wt);
   const g = (...a: string[]) => execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...a], { cwd: wt, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
   g("init", "-q"); await writeFile(join(wt, "base.txt"), "b"); g("add", "."); g("commit", "-q", "-m", "b");
   const sha = g("rev-parse", "HEAD").trim();
 
+  // Pin the episode-start snapshot (empty info/exclude) before the tamper.
+  assert.equal((await observeIdentity(wt, sha)).dirty, undefined, "fixture: clean baseline before the tamper");
   await writeFile(join(wt, ".git", "info", "exclude"), "payload.txt\n");
   await writeFile(join(wt, "payload.txt"), "stolen-credentials-1");
   const i1 = await observeIdentity(wt, sha);
@@ -1077,7 +1085,8 @@ test("W11-A3 (A-C3): .git/info/exclude (worker-authorable, inside the tree) cann
   assert.notEqual(i2.dirtyDigest, i1.dirtyDigest, "two payloads under one hidden path MUST move the digest");
 
   // Remove the hidden file: the clean path must still be REACHABLE
-  // (the fix must not pin every tree dirty for having an exclude file).
+  // (the fix must not pin every tree dirty for having an exclude file —
+  // with nothing hidden, the snapshot is never consulted).
   const rm = (await import("node:fs")).rmSync;
   rm(join(wt, "payload.txt"));
   await writeFile(join(wt, ".git", "info", "exclude"), "");
