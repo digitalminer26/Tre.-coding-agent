@@ -119,6 +119,15 @@ install() {
     exit 1
   fi
 
+  # --- canonicalize DEST the same way HERE was resolved (cd + pwd) ---
+  # $HOME may contain ".." or symlink components (e.g. $TMPDIR/../T), which
+  # made HERE != DEST lexically even when they are the same directory —
+  # the "move" below then removed the tree onto itself. Resolve the parent
+  # and append the basename so the comparison is apples-to-apples.
+  DEST_PARENT=$(dirname "$DEST")
+  mkdir -p "$DEST_PARENT"
+  DEST="$(cd "$DEST_PARENT" && pwd)/$(basename "$DEST")"
+
   # --- if the caller passed a different DEST, move the tree there ---
   if [ "$HERE" != "$DEST" ]; then
     echo "==> moving extracted tree: $HERE -> $DEST"
