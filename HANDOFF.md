@@ -1,3 +1,31 @@
+## 2026-12-13 — Audit-file cleanup (commit a5e10c1): repo 618 MB → ~1.7 MB in docs/audits
+
+"Clean audit files properly." Untracked + deleted the 951 generated
+r21 probe-INPUT `.md` copies (~679 KB each, 645 MB, git-tracked) under
+`docs/audits/probes-r21-*` — they are byte-regenerable from the still-tracked
+harnesses (`run.py`/`run.cjs`, kept) applied to `docs/11`-class specs, and
+every finding is pinned in `docs/audits/audit-r21-findings.md` + named
+regression tests; per-probe verdicts (`.err`/`.stderr`, all <4 KB) and the
+small `probes-r21-c15sweep/` representative inputs stay tracked (that dir
+is cited by name in audit-r21-findings.md:189). Also untracked+deleted
+`.tre/audit-doc/` (doc21 cycle logs) and `.tre/scratch-qwen7/` (no refs
+anywhere). Kept as durable evidence: all verdict/review `.md`/`.txt` under
+`docs/audits/`, the r21 prompts, `p7-probes/`, `.mcp-audit-cycle{1,2,3}.md`,
+`AUDIT.md`, and the `.tre/audit15{d,e}`/`audit-confirm` probe harnesses
+(cited live by HANDOFF + docs/22 + docs/09). Deleted dead scratch:
+`.terra-audit/r3copy` (10 GB clone — PID dead, clean tree, only
+fmd-reg-* litter), `.terra-work/g1s6-worker` (645 MB; its 2 untracked
+draft files archived to `~/.tre/retired-scratch/g1s6-worker/` first),
+7 root `fmd-reg-*` dirs. `.gitignore` += `docs/audits/probes-r21-*/`
+and `fmd-reg-*/` (driver SIGKILL litter). NOT done on purpose:
+`git gc --aggressive --prune=now` — `.git` is only ~11 MB packed (the
+corpora compress; history rewrite unasked-for). Gate: quality-check
+12/12 + tsc green on the staged set; the 5 failing unit tests are
+pre-existing/environmental (py_compile blocked from
+`~/Library/Caches` by the sandbox; P5/P7 fleet guards tripped by the
+LIVE fleet-phase-a worker's untracked `src/fleet/fleet-status.ts`,
+not in this commit).
+
 ## 2026-12-12 — Fleet observability design (docs/23) — Phase A via supervised episode
 
 Owner-decided strategy (fleet view, TUI-first, configurable scope,
