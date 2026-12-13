@@ -1181,22 +1181,26 @@ export class FleetObserver {
       // Cheap pre-checks before parsing anything: byte cap from stat,
       // count cap needs the per-worker histogram — parse seq+workerId
       // once and reuse for the suffix computation.
-      // accept-fix [bug]: malformed/torn lines are SKIPPED before counting
-      // or selecting — previously a torn "{" line counted as a supervisor
-      // envelope and could be retained in the rotated suffix (proven:
-      // seq-1, "{", seq-2 with cap 1 retained "{" + seq-2). A line that
-      // does not parse as a JSON object is not an envelope and never
-      // survives rotation.
+      // accept-fix [bug] + c1 minor: non-envelope lines are SKIPPED before
+      // counting or selecting — previously a torn "{" line (and, after the
+      // JSON-object gate, valid-JSON garbage like {"foo":1} or
+      // {"seq":99,"schema":"tre-fleet/1"}) counted as a supervisor envelope
+      // and could be retained in the rotated suffix (proven: seq-1, "{",
+      // seq-2 with cap 1 retained "{" + seq-2; {"foo":1} retained alongside
+      // seq1). Membership now requires parseFleetEnvelope-shaped fields —
+      // schema "tre-fleet/1", episodeId, workerId, seq, ts, workerState,
+      // stale, source, event — exactly the rows this class appends. The
+      // stream is a regenerable projection, so dropping a near-miss row
+      // loses nothing durable. (The seq high-water scan in nextSeq keeps
+      // its looser shape on purpose: a dropped foreign seq must never be
+      // reissued, but it also never joins the suffix.)
       const parsed: ({ seq: number; workerId: string } | null)[] = [];
       let anyBad = false;
       for (const line of lines) {
         try {
-          const p = JSON.parse(line) as unknown;
-          if (typeof p !== "object" || p === null || Array.isArray(p)) throw new Error("not an object");
-          const rec = p as { seq?: unknown; workerId?: unknown };
-          const seq = typeof rec.seq === "number" && Number.isSafeInteger(rec.seq) ? rec.seq : -1;
-          const workerId = typeof rec.workerId === "string" && rec.workerId.length > 0 ? rec.workerId : "supervisor";
-          parsed.push({ seq, workerId });
+          parseFleetEnvelope(JSON.parse(line) as unknown);
+          const rec = JSON.parse(line) as { seq: number; workerId: string };
+          parsed.push({ seq: rec.seq, workerId: rec.workerId });
         } catch {
           anyBad = true;
           parsed.push(null);
@@ -1224,7 +1228,7 @@ export class FleetObserver {
       let keptBytes = 0;
       for (let i = lines.length - 1; i >= 0; i--) {
         const entry = parsed[i]!;
-        if (entry === null) continue; // torn/malformed: never selected (accept-fix)
+        if (entry === null) continue; // non-envelope (torn/malformed/foreign): never selected (accept-fix)
         const line = lines[i]!;
         const lineBytes = Buffer.byteLength(line, "utf-8") + 1; // + newline
         const workerId = entry.workerId;

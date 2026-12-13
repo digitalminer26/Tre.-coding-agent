@@ -2784,11 +2784,15 @@ export async function collectAcceptanceEvidence(o: AcceptEvidenceOptions): Promi
   // 2. Policy gate — the ONE deterministic check the host can run itself
   //    (docs/18 §0.1: the host adds no policy; the gate command is the
   //    graph's grant). Evidence: the appended run record.
-  //    Unsupported-criteria disclosure (accept-fix minor): semantic
-  //    criteria and non-policy-gate requiredChecks the host cannot fund
-  //    here are NOT silently mapped to a gate — the evaluator refuses them
-  //    (uncertain criterion:/check: remaining work); the gate evidence line
-  //    discloses the gap at collection time.
+  //    Unsupported-criteria disclosure (accept-fix, c1 minor): every
+  //    criterion/check the host did not itself run as the policy gate is
+  //    disclosed here — semantic criteria, deterministic criteria whose
+  //    id is not a gate the host ran (acceptanceSpecFrom maps every graph
+  //    criterion to kind:"deterministic", so the common `phase-b-wired`
+  //    case is exactly this), and non-policy-gate requiredChecks. They are
+  //    NOT silently mapped to a gate — the evaluator refuses them
+  //    (uncertain criterion:/check: remaining work, never complete); the
+  //    gate evidence line discloses the gap at collection time.
   //    W1-M3: timeoutS is VALIDATED (a NaN/huge value fired setTimeout
   //    immediately or overflowed); exec runs with a MINIMAL env (no
   //    inherited secrets) in the task's tree, and the unscored-ness of
@@ -2823,8 +2827,16 @@ export async function collectAcceptanceEvidence(o: AcceptEvidenceOptions): Promi
       ? { sha: gateRanAt.sha, dirty: true, unobservable: true, dirtyDigest: createHash("sha256").update(`post-gate-head-unobservable:${randomUUID()}`).digest("hex") }
       : await observeIdentity(cwd, post.stdout.trim());
     const changed = gateRanAt.sha !== postGate.sha || (gateRanAt.dirtyDigest ?? "") !== (postGate.dirtyDigest ?? "");
+    // accept-fix c1 minor: disclose every criterion/check this gate run
+    // did NOT fund. The policy gate's row is gateId "policy-gate", so a
+    // criterion funds only when id === "policy-gate" AND kind is
+    // deterministic (evaluator EV7: id IS gate id). acceptanceSpecFrom
+    // maps every graph criterion to deterministic, so filtering on kind
+    // alone omitted the common non-policy-gate case (e.g. criteria=
+    // ["phase-b-wired"]) — id must be checked too. Non-required criteria
+    // are disclosed as well: the host still ran no gate for them.
     const unsupported = [
-      ...spec.criteria.filter((c) => c.kind !== "deterministic").map((c) => `criterion:${c.id}`),
+      ...spec.criteria.filter((c) => !(c.id === "policy-gate" && c.kind === "deterministic")).map((c) => `criterion:${c.id}`),
       ...spec.requiredChecks.filter((c) => c !== "policy-gate").map((c) => `check:${c}`),
     ];
     const ref = await appendEvidence(o.epPath, gateRanAt.sha, `gate ${JSON.stringify(gateCmd)} exit=${r.cause === "exit" ? r.code : r.cause}${changed ? " [identity-changed-post-gate]" : ""}${postLookupFailed ? ` [post-gate-observation-failed:code=${post.cause}:${post.code}]` : ""}${unsupported.length > 0 ? ` [unsupported-by-host-gate:${unsupported.join(",")}]` : ""}\n${r.stdout.slice(-2048)}\n${r.stderr.slice(-2048)}`);
@@ -4189,10 +4201,7 @@ export async function runHostEpisode(opts: HostEpisodeOptions): Promise<HostEpis
   // refresh() runs fire-and-forget — never awaited on the loop's path.
   // watchWorker rides the existing ingestSession points (piggyback: the
   // ledger ingest stays FIRST and authoritative; the fleet watch is the
-  // observation of the same session files). processRunning comes from the
-  // runner's known liveness — positive confirmation only (I3): true while
-  // the host knows a worker process is up, undefined (never false) when
-  // unobserved; nobody here asserts death from silence.
+  // observation of the same session files).
   // accept-fix doc minors: (a) processRunning hint — every fleetRefresh()
   // call site below omits the argument (undefined), so no positive
   // liveness is asserted from this path; supply it only from a
@@ -5513,6 +5522,12 @@ export async function runScheduledHostEpisode(opts: HostScheduleEpisodeOptions):
     // refreshes on the steer-poll cadence, unwatch on scheduler terminal
     // (the onLiveSet projection below), decisions interleaved at the
     // journal-append seam. `fleet: false` = no observer, no file.
+    // accept-fix c1 doc minor: same caveats as the single-task activation
+    // — every fleetRefresh() here omits processRunning (undefined, no
+    // positive liveness asserted; supply it only from a trustworthy
+    // per-worker source, never inferred), and the built-in FIFO bodyQueue
+    // (tail.ts) is what makes an awaited final refresh drain queued
+    // bodies — a custom factory must preserve that ordering.
     const fleetObserver: FleetObserverLike | null = (() => {
       if (opts.fleet === false) return null;
       try {

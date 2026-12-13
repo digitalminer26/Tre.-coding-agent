@@ -599,6 +599,34 @@ test("accept-fix [bug]: rotation skips torn/malformed lines before counting or s
   assert.deepEqual(parsed.map((r) => r.seq), [1], "only the valid newest envelope survives cap 1");
 });
 
+test("accept-fix c1 [minor]: rotation drops valid-JSON non-envelopes, keeps only parseFleetEnvelope-shaped rows", async () => {
+  // Audit accept-fix c1 minor: {"foo":1} and {"seq":99,...} without a
+  // workerId parsed as JSON objects, were bucketed as supervisor
+  // envelopes, and could survive rotation consuming the cap budget.
+  // Suffix membership now requires the parseFleetEnvelope shape.
+  const dir = await freshDir();
+  const sess = join(dir, "w1.jsonl");
+  const e = (id: string) => JSON.stringify({ type: "message", id, message: { role: "assistant", content: [{ type: "text", text: "z" }] } });
+  await writeFile(sess, `${e("m1")}\n`);
+  const obs = new FleetObserver(dir, { maxEnvelopesPerWorker: 1 });
+  obs.watchWorker("w1", sess);
+  await obs.refresh({ now: 1000 }); // seq 0
+  const stream = join(dir, "events", "fleet.jsonl");
+  await appendLine(stream, '{"foo":1}');
+  await appendLine(stream, '{"seq":99,"schema":"tre-fleet/1"}');
+  await appendLine(sess, e("m2"));
+  const out = await obs.refresh({ now: 2000 }); // seq 1, triggers rotation
+  assert.equal(out.length, 1);
+  const raw = await readFile(stream, "utf-8");
+  const kept = raw.split("\n").filter((l) => l.trim() !== "");
+  assert.ok(!kept.includes('{"foo":1}'), `foreign object must not survive rotation: ${raw}`);
+  assert.ok(!kept.includes('{"seq":99,"schema":"tre-fleet/1"}'), `schema/seq-only near-miss must not survive rotation: ${raw}`);
+  const parsed = kept.map((l) => JSON.parse(l) as Record<string, unknown>);
+  // Both parses must succeed: a surviving foreign row would throw here.
+  assert.deepEqual(parsed.map((r) => r.seq), [1], "only the valid newest envelope survives cap 1");
+  for (const r of parsed) parseFleetEnvelope(r); // every survivor is envelope-shaped
+});
+
 test("tail cap: unwatchWorker drops the slot and its offset state; re-watch starts clean", async () => {
   const dir = await freshDir();
   const sess = join(dir, "w1.jsonl");

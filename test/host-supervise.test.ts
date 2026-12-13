@@ -516,6 +516,42 @@ test("accept-fix [bug]: failed post-gate HEAD lookup never falsely completes (un
   assert.match(evidence, /post-gate-observation-failed/, "observation failure disclosed in evidence");
 });
 
+test("accept-fix c1 [minor]: non-policy-gate criteria/checks disclosed in gate evidence (not just semantic kind)", async () => {
+  // Audit accept-fix c1 minor: acceptanceSpecFrom maps EVERY graph
+  // criterion to kind:"deterministic", so the old suffix filter
+  // (kind !== "deterministic") omitted the common case — criteria=
+  // ["phase-b-wired"] with a passing gate disclosed NOTHING while the
+  // verdict stayed uncertain. The suffix must name every criterion/check
+  // the host did not run as its policy gate (id !== "policy-gate"),
+  // including non-required criteria; a policy-gate criterion stays out.
+  const root = await mkdtemp(join(tmpdir(), "tre-host-unsupported-"));
+  const graph: EpisodeGraph = {
+    schema: "tre-graph/1", episodeId: "ep-unsupported", goal: "g",
+    tasks: [{ id: "t1", persona: "w", promptRef: "p", dependsOn: [], acceptance: { criteria: ["phase-b-wired", "policy-gate"], requiredChecks: ["extra-check"], artifacts: [] } }],
+    policy: { gate: { cmd: "true" } },
+  };
+  await mkdir(join(root, "eps"), { recursive: true });
+  const ev = await collectAcceptanceEvidence({ graph, taskId: "t1", epPath: join(root, "eps") });
+  const evidence = await readFile(join(root, "eps", "acceptance", "evidence.jsonl"), "utf8");
+  assert.match(evidence, /\[unsupported-by-host-gate:criterion:phase-b-wired/, `non-policy-gate criterion disclosed (evidence: ${evidence.slice(-500)})`);
+  assert.match(evidence, /unsupported-by-host-gate:[^\]]*check:extra-check/, "non-policy-gate requiredCheck disclosed");
+  assert.ok(!evidence.includes("unsupported-by-host-gate:criterion:policy-gate"), "the funded policy-gate criterion is NOT disclosed as unsupported");
+  // Disclosure only — the evaluator still refuses the unfunded criterion.
+  const verdict = evaluate(ev);
+  assert.equal(verdict.verdict, "uncertain", `unfunded criterion stays uncertain: ${JSON.stringify(verdict)}`);
+  assert.ok(verdict.remainingWork.includes("criterion:phase-b-wired"), `remaining names the unfunded criterion: ${JSON.stringify(verdict.remainingWork)}`);
+  // A graph whose only criterion IS the policy gate discloses nothing.
+  const graph2: EpisodeGraph = {
+    schema: "tre-graph/1", episodeId: "ep-unsupported2", goal: "g",
+    tasks: [{ id: "t1", persona: "w", promptRef: "p", dependsOn: [], acceptance: { criteria: ["policy-gate"], requiredChecks: [], artifacts: [] } }],
+    policy: { gate: { cmd: "true" } },
+  };
+  await mkdir(join(root, "eps2"), { recursive: true });
+  await collectAcceptanceEvidence({ graph: graph2, taskId: "t1", epPath: join(root, "eps2") });
+  const evidence2 = await readFile(join(root, "eps2", "acceptance", "evidence.jsonl"), "utf8");
+  assert.ok(!evidence2.includes("unsupported-by-host-gate"), `policy-gate-only criteria disclose nothing: ${evidence2.slice(-300)}`);
+});
+
 test("accept-fix [minor]: host gate env carries explicit TMPDIR + PYTHONPYCACHEPREFIX outside the tree", async () => {
   const root = await mkdtemp(join(tmpdir(), "tre-host-gateenv-"));
   const graph: EpisodeGraph = {

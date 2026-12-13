@@ -1,3 +1,28 @@
+## 2026-12-13 — accept-fix cycle 2 (ember, audit-c1 minors): disclosure covers the common case, rotation requires envelope shape, stale fleet docs deleted
+
+Fixes the 3 minors from `.tre/implement-audit/accept-fix/audit-c1.md` on
+baseline ed8a5ee, no disputes. **(1) Unsupported-criteria disclosure**
+(`src/host/supervise.ts` `collectAcceptanceEvidence`): the
+`[unsupported-by-host-gate:...]` suffix now names every criterion the host
+did not fund — filter is `!(id === "policy-gate" && kind === "deterministic")`
+instead of `kind !== "deterministic"` (acceptanceSpecFrom maps every graph
+criterion to deterministic, so `criteria=["phase-b-wired"]` previously
+disclosed nothing while staying uncertain); comment at the gate block
+aligned; pinned by a test asserting the suffix, verdict uncertain, and
+policy-gate-only silence. **(2) Rotation membership**
+(`src/fleet/tail.ts` `enforceCap`): suffix membership now requires
+`parseFleetEnvelope` shape (schema/episodeId/workerId/seq/ts/workerState/
+stale/source/event) — valid-JSON non-envelopes (`{"foo":1}`,
+`{"seq":99,"schema":"tre-fleet/1"}`) are dropped as non-envelopes instead
+of bucketed as supervisor; the looser seq high-water scan in `nextSeq`
+is unchanged on purpose (a foreign seq is never reissued but never joins
+the suffix); pinned by a test. **(3) Stale docs** (`src/host/supervise.ts`):
+deleted the "processRunning comes from the runner's known liveness" line
+(nothing supplies it at any fleetRefresh call site) and mirrored the
+processRunning/FIFO caveats briefly on the scheduled activation.
+**Gate:** `PYTHONPYCACHEPREFIX=$TMPDIR/pycache-fix npm test` — exit 0,
+4693 tests, 4679 pass, 0 fail, 14 skipped (quality-check + tsc + suite).
+
 ## 2026-12-13 — Fleet Phase A audit-fix cycle 2 (9653f18 findings): every session candidate confined
 
 Fixes the 4 findings from the cycle-2 audit (`.tre/implement-audit/fleet-phase-a/audit-c2.md`)
