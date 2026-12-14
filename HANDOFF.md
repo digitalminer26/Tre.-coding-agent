@@ -1,3 +1,30 @@
+## 2026-12-13 — Adversarial hardening cycles 7–16 LANDED (`cd9b4ff`): convergence-closes docs/24 save path (matrix-verified) after ≤2-minors bar proved insufficient
+
+Challenge ("run measure / audit even if minimal findings"): the ≤2-minors bar had been
+met at cycle 6, yet cycles 7-15 found REAL defects each time — usually inside the
+previous fix. Hardened under a convergence discipline (classify DEFECT/DECISION/TEST-GAP;
+closure needs zero major DEFECTs + prior-fix recheck + enumerated invariant sweep;
+surface frozen after c15):
+- **Consent binding**: form records open-time state (missing/parseable/unparseable) +
+  raw-byte sha256 fingerprints (parseable AND unparseable); any byte change since open
+  refuses (full 3×3 open×save matrix). Torn-read-proof fd snapshot (open→fstat→read→
+  fstat→path-verify, ≤3 retries); opener single-snapshot (`deriveOpenState`).
+- **Race-safe writer**: stat-identity (dev/ino/size/mtime) re-verified + symlink lstat
+  immediately pre-rename; temp stays 0o600 until commit (captured mode applied AFTER
+  rename); wx-exclusive temp; foreign stale temps preserved. Signed-off residual:
+  adversarial same-user racer in the final check→rename instant (no lockfile — DECISION).
+- **Secret hygiene, completed**: parse errors AND loader validation errors sanitized
+  (anchored prefix + schema-vocabulary allowlist; values never shown; covers file-
+  prefilled form fields too); setup-flow messages never interpolate catalog-derived
+  strings (ids included — F-C14-1 14-site audit); saver+loader refuse id⊇apiKey
+  self-copies (≥8-char bound; ids are labels — DECISION in §2.6); unknown root/entry
+  properties + literal `__proto__` survive saves.
+- **Closure**: Terra cycle 16 = 1 minor TEST-GAP → pin strengthened (genuine renameSync
+  EACCES proves stranded temp stays 0o600). Convergence matrix:
+  `.tre/delegation/first-run-setup/logs/convergence-matrix.md`. Gate 4836/4822/0
+  (script-verified at `cd9b4ff`). Residual owner decision unchanged: driven TTY/Ink
+  harness (helper pins + real-Session capture substitute).
+
 ## 2026-12-13 — docs/24 first-run setup LANDED (`532641b`): interactive `tre.` boots degraded (placeholder model) + `/models-setup` in-TUI form instead of exit-2 when no endpoint is configured
 
 Orchestrated episode (Ember 1.1 implementer/tester waves + gpt-6.1-terra auditor ×6 cycles):
