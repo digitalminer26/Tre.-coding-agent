@@ -9,7 +9,7 @@
  */
 import { QUIET_ON_SUCCESS_TOOLS, guardEvidenceNote, guardRetryNote, lengthEndNote, loopStopNote, type AgentEvent, type AgentMessage, type ModelConfig, type ProgressKind, type SubtaskInfo, type Usage, type WorkerStatus } from "../types.js";
 import { SUMMARY_MARKER, defaultCompactionReserve, estimateMessageTokens } from "../context/compact.js";
-import { validateModelForSave } from "../config/models.js";
+import { sanitizeLoaderErrorMessage, validateModelForSave } from "../config/models.js";
 import { renderEditDiff } from "./diff.js";
 import { itemLines } from "./lines.js";
 import { OPENROUTER_PROVIDER } from "./model-prices.js";
@@ -1478,7 +1478,26 @@ export const MODELS_SETUP_APIS = ["openai-completions", "openai-responses"] as c
 /** The `auth` picker's rows: "" = unset, then chatgpt-oauth. */
 export const MODELS_SETUP_AUTHS = ["", "chatgpt-oauth"] as const;
 
+/** C11-1: the on-disk file state this form was OPENED against. The
+ *  banner opt-in (docs/24 §2.5) consents only to overwriting the file AS
+ *  SEEN AT OPEN — a "missing" open must not silently overwrite a file
+ *  created meanwhile, and an "unparseable" open consents only to the
+ *  exact bytes fingerprint (`openedUnparseableSha`) it showed. */
+export type ModelsSetupOpenedState = "missing" | "unparseable" | "parseable";
+
 export interface ModelsSetup {
+  /** C11-1: open-time on-disk state (see ModelsSetupOpenedState). */
+  openedState?: ModelsSetupOpenedState;
+  /** C11-1: sha256 hex of the raw bytes seen at open when
+   *  openedState==="unparseable" (null otherwise). */
+  openedUnparseableSha?: string | null;
+  /** C13-1: sha256 hex of the raw bytes seen at open when
+   *  openedState==="parseable". The merge refuses any byte change
+   *  since open (a concurrent edit — incl. to the opened entry itself
+   *  or a candidate-id entry appearing — must never be clobbered by
+   *  this stale form). Undefined = legacy callers keep prior
+   *  semantics. */
+  openedParseableSha?: string | null;
   fields: Record<ModelsSetupField, string>;
   cursor: number;
   /** True while the `api` row shows its two-row picker (enter opens/confirms). */
@@ -1561,6 +1580,9 @@ export function modelsSetupOpen(
   banner?: string,
   originalId?: string,
   originalEntryIdless?: boolean,
+  openedState?: ModelsSetupOpenedState,
+  openedUnparseableSha?: string | null,
+  openedParseableSha?: string | null,
 ): TuiState {
   const p = modelsSetupPrefill(prefill, banner);
   const orig = originalId !== undefined ? originalId : (typeof prefill?.id === "string" && prefill.id !== "" ? prefill.id : undefined);
@@ -1572,6 +1594,12 @@ export function modelsSetupOpen(
       hasTypedKey: p.hasTypedKey, typedKeyLen: p.typedKeyLen,
       ...(orig !== undefined ? { originalId: orig } : {}),
       ...(originalEntryIdless === true ? { originalEntryIdless: true } : {}),
+      // C11-1: record the open-time file state + (for unparseable) the
+      // sha256 fingerprint of the bytes seen — the banner opt-in only
+      // ever consented to THAT file state.
+      ...(openedState !== undefined ? { openedState } : {}),
+      ...(openedUnparseableSha !== undefined ? { openedUnparseableSha } : {}),
+      ...(openedParseableSha !== undefined ? { openedParseableSha } : {}),
       error: null, banner,
     },
   };
@@ -1699,21 +1727,24 @@ export function modelsSetupCandidate(ms: ModelsSetup): Record<string, unknown> {
  * the driver as `modelsSetupSave` (the form closes; the driver merges,
  * writes atomically, hot-swaps — see run.tsx). Null when closed.
  */
-export function setupSubmit(s: TuiState): { state: TuiState; save: { model: ModelConfig; maskedKey: boolean; hasTypedKey: boolean; originalId?: string; originalEntryIdless?: boolean } | null } | null {
+export function setupSubmit(s: TuiState): { state: TuiState; save: { model: ModelConfig; maskedKey: boolean; hasTypedKey: boolean; originalId?: string; originalEntryIdless?: boolean; openedState?: ModelsSetupOpenedState; openedUnparseableSha?: string | null; openedParseableSha?: string | null } | null } | null {
   const ms = s.modelsSetup;
   if (!ms) return null;
   let model: ModelConfig;
   try {
     model = validateModelForSave(modelsSetupCandidate(ms));
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    // C13-4: route through the pure sanitizer — PREFILLED fields carry
+    // file content (a secret pasted as the api value echoes in the
+    // loader's got-value); the field is named, the value never.
+    const msg = sanitizeLoaderErrorMessage(err instanceof Error ? err.message : String(err));
     return { state: msWith(s, { error: msg }), save: null };
   }
   return {
     state: { ...s, modelsSetup: null },
     // C2-5: thread the opened-against entry id so the driver's merge
     // replaces THAT entry (rename-aware), not the candidate-id entry.
-    save: { model, maskedKey: ms.maskedKey, hasTypedKey: ms.hasTypedKey, ...(ms.originalId !== undefined ? { originalId: ms.originalId } : {}), ...(ms.originalEntryIdless === true ? { originalEntryIdless: true as const } : {}) },
+    save: { model, maskedKey: ms.maskedKey, hasTypedKey: ms.hasTypedKey, ...(ms.originalId !== undefined ? { originalId: ms.originalId } : {}), ...(ms.originalEntryIdless === true ? { originalEntryIdless: true as const } : {}), ...(ms.openedState !== undefined ? { openedState: ms.openedState } : {}), ...(ms.openedUnparseableSha !== undefined ? { openedUnparseableSha: ms.openedUnparseableSha } : {}), ...(ms.openedParseableSha !== undefined ? { openedParseableSha: ms.openedParseableSha } : {}) },
   };
 }
 
@@ -1726,6 +1757,8 @@ export function setupSubmit(s: TuiState): { state: TuiState; save: { model: Mode
  * block. Hidden while an approval is pending.
  */
 export function modelsSetupMenu(state: TuiState, width: number): { line: string; selected: boolean }[] {
+  // (C11-2 note: `banner`/`error` entering state are already sanitized
+  // by the driver — modelsSetupMenu renders state verbatim by design.)
   const ms = state.modelsSetup;
   if (!ms || state.approval !== null) return [];
   const rows: { line: string; selected: boolean }[] = [];

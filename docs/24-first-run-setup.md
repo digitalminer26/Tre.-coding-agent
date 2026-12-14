@@ -58,8 +58,8 @@ Requirements:
   `/models-setup`") at startup and in the bottom context field.
 - A malformed-but-present file (valid JSON, blank `baseUrl`) boots degraded
   with the form **prefilled** from `readActiveModelLenient`. A file that is
-  not JSON at all also boots degraded, with an error note in the form (the
-  strict loader's parse error quoted), so the user can see *why* it failed.
+  not JSON at all also boots degraded, with an error note in the form (a
+  snippet-free sanitized parse note (parser class/position only — never file content), so the user can see *why* it failed without secrets leaking into state.
 
 ### §2.2 `/models-setup` form + atomic writer
 
@@ -79,8 +79,10 @@ state machine already owns picker anatomy for `/models`).
 Validation is **the same validation as the strict loader**: the form runs
 `normalizeModel`-equivalent checks (which will be exported from
 `src/config/models.ts` as a pure function if not already) and surfaces the
-loader's own error messages inline (e.g. `models[0].api must be
-"openai-completions" or "openai-responses"`). A rejected form **writes
+loader's own error messages inline **sanitized** (banner/validation wording
+is snippet-free and field-path-only; values are never shown — a loader
+message is reduced to its schema field path, and anything outside the
+schema vocabulary falls back to a generic template). A rejected form **writes
 nothing**.
 
 On save:
@@ -90,12 +92,40 @@ On save:
    form is editing only the active model — see §2.5 for multi-model).
 2. Write **atomically**: write to `<path>.tmp-<pid>` in the same directory,
    `fsync`, `rename` over the target. A failure (e.g. read-only home) surfaces
-   in the form; the TUI does not crash.
-3. Hot-swap: the driver callback (see §2.3) re-loads the catalog from disk
+   in the form; the TUI does not crash. A **symlink target is refused**
+   outright (before any temp is created) — `rename` would replace the link
+   itself and orphan the real catalog. Unknown top-level properties and
+   unknown keys on the replaced entry are preserved verbatim (including a
+   literal `__proto__` key, collected on a null-prototype object so it is a
+   real own property, never a prototype set).
+3. **Concurrent-change detection (stat identity)**: the save captures a
+   stat fingerprint (`dev`/`ino`/`size`/`mtimeMs`) at read time and the
+   writer re-stats immediately before the rename — a mismatch refuses the
+   save with the stale-target error and nothing is written. The read
+   itself is fd-based (open once, `fstat` the fd, read through the same
+   fd, **re-`fstat` after the read** (pre/post-read fstat stability), verify
+   the path still names that file by its **full stat** (not just `dev`/`ino`);
+   retry ≤3, then refuse), so
+   the returned bytes and fingerprint always describe one file object — a
+   concurrent atomic replacement between read and stat cannot pair old
+   bytes with the new file's fingerprint. Honest residual: this detects
+   concurrent writers between the verified read and the pre-rename
+   checks ("changed since our verified read"); it is not a proof against
+   an adversarial same-user racer landing anywhere in the final
+   pre-rename check sequence (symlink lstat → fingerprint re-stat →
+   rename) — a symlink swapped in between the gate's own lstat and stat
+   checks, pointing at the fingerprinted inode, would pass both.
+4. Hot-swap: the driver callback (see §2.3) re-loads the catalog from disk
    via `loadModelsFile`, resolves the new default, swaps `model` (through the
    existing `resolveSwitchedModel` path), re-seeds the state fields, rebuilds
    the system prompt, clears the degraded banner. The same hot-swap path is
    offered after a manual edit while degraded (re-open the form → it re-reads).
+5. **Setup-flow messages never interpolate catalog-derived strings** — no
+   model ids (the `default` pointer, entry ids, candidate ids, prefill
+   values) appear in success items, refusals, or error text; only schema
+   field names and launch-config paths are interpolated. (A file-derived id
+   can equal or contain an `apiKey`; copying it would land the secret in
+   the transcript/session JSONL — §2.6.)
 
 ### §2.3 Hot-swap + degraded turn guard
 
@@ -137,8 +167,19 @@ The form configures **one** model (the active/default). If the existing
 catalog has other models, the form's save **preserves** the non-active entries
 and only replaces/inserts the configured one (identified by id). This is the
 conservative choice: a first-run setup must never destroy an existing
-catalog. If the current file is unparseable JSON, the save overwrites it
-(the parse error was shown in the form; the user opted in by saving).
+catalog. Save consent is bound to the OPEN-time state, not to whatever the
+file has become by save time, and the opener is a **single-snapshot open**:
+one stable fd-protocol read supplies both the parse/prefill/banner
+derivation and the open-time fingerprints (an opener that cannot stabilize
+within the bounded retries refuses to open, surfacing an info item and
+opening no form). An unparseable-open form may overwrite only exact
+sha256-matched bytes (the banner opt-in consented to those bytes); a
+missing-open form refuses any file that appeared since open; a
+parseable-open form refuses **any** byte change since open — including an
+edit to the opened entry itself (same-entry concurrent edits are never
+clobbered) — as well as the file becoming unparseable or missing. In every
+changed-since-open case the save refuses and the user reopens
+`/models-setup`.
 
 ### §2.6 Secret handling
 
@@ -152,6 +193,11 @@ catalog. If the current file is unparseable JSON, the save overwrites it
 - Prefill: an existing `apiKey` is shown masked (`sk-or-…1234` last-4), and
   saving with the masked placeholder untouched **preserves** the on-disk key
   rather than writing dots. Typing a new key replaces it.
+- Model ids are labels shown in the UI and session metadata — never put
+  secrets in an id; the saver refuses id⊇apiKey self-copies (C15-2: the
+  shared validation core rejects an entry whose `id` contains its own
+  `apiKey` (both non-empty, key length ≥ 8), so neither tre. nor a
+  hand-edited catalog can load with the key riding every id surface).
 - A test asserts the key substring appears in **none** of: session entries,
   `state` snapshots, `tui.json`. (One real capture test, not a grep.)
 
@@ -217,11 +263,24 @@ New/updated (`test/`):
 ## §6 Risks
 
 - **Weakening fail-closed parse**: mitigated by calling the loader's own
-  validation (§2.2) — the form cannot produce JSON the loader would reject.
+  validation (§2.2) — the form cannot produce JSON the loader would reject,
+  and loader messages reach state/transcript only sanitized (field path
+  only, values never).
 - **Placeholder leaking to the wire**: mitigated by the §2.3 turn guard +
   a test counting streamFn invocations.
 - **Secret in transcript**: §2.6 capture test is the pin; form state is
   transient and excluded from persistence by construction (verify against
-  `saveTuiConfig` field list).
+  `saveTuiConfig` field list). Setup-flow messages never interpolate
+  catalog-derived strings (model ids included) — schema field names and
+  launch paths only (§2.2.5).
 - **`/restart` interplay**: restart relaunches with the same args; if the
   file is still missing it degrades again — acceptable and expected.
+- **Concurrent catalog writers**: a second tre. session or an editor
+  replacing `models.json` (temp+rename) during a save is detected by the
+  stat-identity fingerprint (captured fd-side at read, re-checked before
+  rename) and the save is refused rather than overwriting — except an
+  adversarial same-user racer anywhere in the final pre-rename check
+  sequence, which is undetectable in principle (see §2.2).
+- **Symlink target**: `models.json` as a symlink is refused at save time
+  (the link and its target are left untouched) rather than silently
+  replaced by the rename.

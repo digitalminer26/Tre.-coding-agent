@@ -13,7 +13,7 @@
  * Swapping endpoints = editing models.json; the wire layer stays one code
  * path (per-model quirks live in `compat`).
  */
-import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import type { ModelConfig } from "../types.js";
@@ -26,6 +26,54 @@ const BAD_HEADER_VALUE_RE = /[\u0000-\u001f\u007f]/;
 export interface ModelsFile {
   default: string;
   models: ModelConfig[];
+}
+
+/**
+ * C7-1 — save-side widening: the writer serializes whatever object it is
+ * given, so a merged save may carry unknown top-level properties preserved
+ * verbatim from the raw on-disk parse (keys other than `default`/`models`
+ * — future/tooling keys the loader ignores). Loader-facing code must use
+ * the plain `ModelsFile` above (parseModelsFile reads only its known
+ * shape and strips extras in memory); only the write path uses this type.
+ */
+export type ModelsFileWithExtras = ModelsFile | (ModelsFile & Record<string, unknown>);
+
+/**
+ * C7-2 — stat-identity fingerprint of the save target, captured at READ
+ * time. `dev`+`ino` identify the file object; `size`+`mtimeMs` catch
+ * in-place rewrites of the same inode. Compared by `sameStatFingerprint`.
+ */
+export interface StatFingerprint {
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+}
+
+/**
+ * Capture the target's stat fingerprint (null = missing). Follows symlinks
+ * like the writer used to — the symlink refusal (C7-3) is enforced
+ * separately in `saveModelsFileAtomic`, so a fingerprint taken on a
+ * symlink target still describes the referenced file; non-ENOENT errors
+ * propagate to the caller.
+ */
+export function statTarget(path: string): StatFingerprint | null {
+  try {
+    const s = statSync(path);
+    return { dev: s.dev, ino: s.ino, size: s.size, mtimeMs: s.mtimeMs };
+  } catch (err) {
+    if ((err as { code?: unknown } | null)?.code === "ENOENT") return null;
+    throw err;
+  }
+}
+
+/** Fingerprint equality: null===null (still missing); null vs present differs. */
+export function sameStatFingerprint(
+  a: StatFingerprint | null,
+  b: StatFingerprint | null,
+): boolean {
+  if (a === null || b === null) return a === b;
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
 }
 
 export function parseModelsFile(raw: string): ModelsFile {
@@ -87,6 +135,23 @@ function normalizeModelCore(
     maxTokens: needNum("maxTokens"),
   };
   if (typeof o.apiKey === "string") model.apiKey = o.apiKey;
+  // C15-2 (docs/24 §2.6): an id that EQUALS or CONTAINS its own apiKey
+  // makes every id surface (picker, bottom field, session metadata) a
+  // secret carrier — downstream state copies reloaded.default verbatim.
+  // Refuse the self-copy in the SHARED core so saver and loader agree
+  // fail-closed (a hand-crafted id⊇apiKey catalog now fails to load
+  // with the setup guide). Bound: both non-empty strings and
+  // apiKey.length >= 8 — shorter keys are exempt (a 1–7 char substring
+  // check would refuse ordinary ids degenerately); a >=8-char key
+  // cannot plausibly appear in an id by accident. Message is
+  // sanitized-schema style (field path only; neither value is named).
+  if (
+    typeof model.id === "string" && model.id !== "" &&
+    typeof model.apiKey === "string" && model.apiKey.length >= 8 &&
+    model.id.includes(model.apiKey)
+  ) {
+    throw new Error(`${prefix}.id must not contain the apiKey`);
+  }
   // headers: a plain object of valid HTTP header name → value. Names must be
   // RFC 9110 token characters and values must not contain control
   // characters — undici's fetch REJECTS such entries at request time with an
@@ -149,6 +214,40 @@ function normalizeModel(m: unknown, i: number): ModelConfig {
 }
 
 /**
+ * C7-2 + C9-1 — the writer's pre-rename safety gate, run immediately
+ * before `renameSync`: (a) lstat-refuse a symlink NOW at the target
+ * (statTarget follows links, so a symlink swapped in after the entry
+ * lstat — even one pointing at the very inode we fingerprinted — must
+ * not slip past the C7-3 refusal); (b) fingerprint-compare against the
+ * stat captured at read time — a concurrent writer (another tre.
+ * session / editor) that landed between our read and this rename must
+ * not be silently overwritten. ENOENT on the lstat = still missing:
+ * the fingerprint compare (expectedStat null) adjudicates. TOCTOU
+ * honesty: this detects concurrent WRITERS (the realistic threat); it
+ * is NOT a proof against an adversarial same-user racer — the
+ * check→rename window can be stretched by scheduling, and no duration
+ * is guaranteed.
+ */
+export function assertSafePreRenameTarget(path: string, expected: StatFingerprint | null): void {
+  let linkNow = false;
+  try { linkNow = lstatSync(path).isSymbolicLink(); }
+  catch (err) {
+    if ((err as { code?: unknown } | null)?.code !== "ENOENT") throw err;
+  }
+  if (linkNow) {
+    throw new Error(
+      `models-setup: refusing to write through symlink ${path} — replace the symlink with the real file or point --models at the target`,
+    );
+  }
+  const now = statTarget(path);
+  if (!sameStatFingerprint(expected, now)) {
+    throw new Error(
+      "models-setup: models.json changed on disk during save — reopen /models-setup",
+    );
+  }
+}
+
+/**
  * docs/24 §2.2 — save-path validation for the `/models-setup` form: runs
  * the SAME checks as `normalizeModel` (required fields, api enum, headers
  * shape, promptCaching boolean, compactionReserve rule) and returns the
@@ -160,6 +259,39 @@ function normalizeModel(m: unknown, i: number): ModelConfig {
  */
 export function validateModelForSave(m: unknown): ModelConfig {
   return normalizeModelCore(m, 0, { strictNumeric: true, cfgPrefix: "models.json: models[0]" });
+}
+
+/**
+ * C13-4/C13-5 — sanitize a loader validation message for display in TUI
+ * form state/transcript (pure; message-in/string-out). Loader messages
+ * embed got-values (invalid api/promptCaching carrying a secret) —
+ * NEVER copied. Defense-in-depth (C13-5):
+ *  (a) ANCHORED: a field path is extracted ONLY at the message PREFIX —
+ *      loader messages begin `models.json: models[<n>].<field>`, so a
+ *      `models[0].…` token inside a got-value (`got "models[0].SECRET"`)
+ *      mid-message never matches.
+ *  (b) ALLOWLIST: the extracted path must consist solely of schema
+ *      vocabulary — `models[<digits>]` plus dot-segments each in the
+ *      known field set (REQUIRED_FIELDS + OPTIONAL_FIELDS + the
+ *      `compat.promptCaching` leaf). Anything else → generic template.
+ * Everything else is a fixed template; the field (when allowlisted) is
+ * named, its value never. No I/O, no side effects.
+ */
+const LOADER_FIELD_VOCAB = new Set<string>([
+  "id", "provider", "baseUrl", "api", "contextWindow", "maxTokens",
+  "apiKey", "auth", "temperature", "headers", "compat", "compactionReserve",
+  "promptCaching",
+]); // mirrors REQUIRED_FIELDS + OPTIONAL_FIELDS + compat.promptCaching (declared below)
+export function sanitizeLoaderErrorMessage(msg: string): string {
+  const GENERIC = "models-setup: existing catalog failed validation (invalid catalog) — fix models.json, then reopen /models-setup";
+  const m = /^models\.json:\s+(models\[\d+\][\w.[\]]*)/.exec(msg);
+  if (m === null) return GENERIC;
+  const field = m[1]!;
+  const segs = field.split(".");
+  const head = /^models\[\d+\]$/.exec(segs[0]!);
+  if (head === null || segs.length < 2) return GENERIC;
+  if (!segs.slice(1).every((s) => LOADER_FIELD_VOCAB.has(s))) return GENERIC;
+  return `models-setup: existing catalog failed validation (${field}) — fix models.json, then reopen /models-setup`;
 }
 
 /**
@@ -176,14 +308,56 @@ export function validateModelForSave(m: unknown): ModelConfig {
  * concurrent replacement during the write window is refused rather
  * than silently adopted).
  */
-export function saveModelsFileAtomic(path: string, file: ModelsFile): string {
+export function saveModelsFileAtomic(
+  path: string,
+  file: ModelsFileWithExtras,
+  opts?: {
+    expectedStat?: StatFingerprint | null;
+    /** C11-3 TEST-SEAM ONLY (production callers pass nothing): invoked
+     *  right after the temp is written+fsynced+closed, BEFORE the
+     *  pre-rename gate. The temp is 0o600 here (C10-1) and stays 0o600
+     *  through the rename (C15-1): the captured mode is applied to the
+     *  COMMITTED target only AFTER a successful rename. A test
+     *  observing the temp mode here pins the gate-before-chmod
+     *  ordering. */
+    onTempWritten?: (tmp: string) => void;
+    /** C12-4 TEST-SEAM ONLY (production callers pass nothing): invoked
+     *  immediately BEFORE assertSafePreRenameTarget (gate entry) — a
+     *  test stats the temp mode there (== 0o600, C12-4) and may
+     *  sabotage the target to force the rename itself to fail
+     *  (F-C15-1). The temp is never chmodded before the rename
+     *  (C15-1), so a rename failure leaves no widened secret temp. */
+    onBeforeGate?: (tmp: string) => void;
+  },
+): string {
+  // C7-3: refuse a symlink target BEFORE creating anything — renameSync
+  // would REPLACE the link itself and orphan the real catalog. statSync
+  // follows links (mode read above stays valid), so the check is lstat.
+  try {
+    if (lstatSync(path).isSymbolicLink()) {
+      throw new Error(
+        `models-setup: refusing to write through symlink ${path} — replace the symlink with the real file or point --models at the target`,
+      );
+    }
+  } catch (err) {
+    if ((err as { code?: unknown } | null)?.code === "ENOENT") { /* fresh create */ }
+    else throw err;
+  }
   const dir = dirname(path);
   mkdirSync(dir, { recursive: true });
   const tmp = `${path}.tmp-${process.pid}`;
   const body = JSON.stringify(file, null, 2) + "\n";
   // F5: preserve an existing target's mode (e.g. a restrictive 0o600);
-  // fresh files are 0o600 (apiKeys live here). `wx` refuses to truncate a
-  // stale temp. Note: if chmod fails we still write, but at 0o600 temp mode.
+  // fresh files are 0o600 (apiKeys live here). The mode is CAPTURED here
+  // but APPLIED only to the COMMITTED target AFTER a successful rename
+  // (C10-1/C15-1): the temp carries secrets from the moment it is
+  // written, so it stays 0o600 through the gate AND the rename —
+  // chmodding the temp to an observed mode before the rename would
+  // expose a new apiKey in a secret-bearing temp that a later failure
+  // (gate refusal OR rename failure) leaves behind only until the
+  // catch unlinks it. Post-rename, a chmod failure leaves the safer
+  // 0o600 and must NOT fail the save. `wx` refuses to truncate a stale
+  // temp.
   let mode = 0o600;
   try { mode = statSync(path).mode & 0o777; } catch { /* fresh create */ }
   let fd: number | undefined;
@@ -198,8 +372,24 @@ export function saveModelsFileAtomic(path: string, file: ModelsFile): string {
     fsyncSync(fd);
     closeSync(fd);
     fd = undefined;
-    try { chmodSync(tmp, mode); } catch { /* keep 0o600 */ }
+    // C11-3 test seam (see opts doc): fires here — temp written, mode
+    // still the wx 0o600, gate not yet run.
+    if (opts?.onTempWritten !== undefined) opts.onTempWritten(tmp);
+    // C7-2 lost-update guard + C9-1 symlink re-check: see
+    // assertSafePreRenameTarget (exported for direct pinning). The gate
+    // and the rename both run with the temp still at 0o600 (C10-1/
+    // C15-1): on refusal — or on a rename failure — the temp is still
+    // 0o600 when unlinked, never secret-exposed. The captured mode is
+    // applied to the committed target only after the rename lands.
+    if (opts !== undefined && "expectedStat" in opts) {
+      if (opts.onBeforeGate !== undefined) opts.onBeforeGate(tmp);
+      assertSafePreRenameTarget(path, opts.expectedStat ?? null);
+    }
     renameSync(tmp, path);
+    // C15-1: best-effort post-commit mode restore — a failure leaves
+    // the safer 0o600 the rename just committed and must NOT fail the
+    // save (outside the try, so it can never trigger the temp unlink).
+    try { chmodSync(path, mode); } catch { /* keep committed 0o600 */ }
   } catch (err) {
     if (fd !== undefined) {
       try { closeSync(fd); } catch { /* best-effort */ }

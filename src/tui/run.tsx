@@ -28,6 +28,7 @@
  * feedback lands as an info item, and the run continues untouched).
  */
 import React from "react";
+import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 const constantsO_RDONLY = constants.O_RDONLY;
@@ -90,6 +91,7 @@ import {
   subtasksBusyArmed,
   subtasksPollTick,
   type ModelsSetup,
+  type ModelsSetupOpenedState,
   type TuiItem,
   type TuiState,
 } from "./state.js";
@@ -103,7 +105,7 @@ import { ActiveWork } from "./active-work.js";
 import { estimatePromptOverheadTokens } from "../context/compact.js";
 import { pruneWorkerDir, readWorkerStatuses } from "../cli/workers.js";
 import { canonicalSessionPath, readSubtasks, subtaskDir, subtaskKey } from "../tools/subtask.js";
-import { loadModelsFile, parseModelsFile, readActiveModelLenient, resolveModel, saveModelsFileAtomic, validateModelForSave, type ModelsFile } from "../config/models.js";
+import { loadModelsFile, parseModelsFile, readActiveModelLenient, resolveModel, sameStatFingerprint, sanitizeLoaderErrorMessage, saveModelsFileAtomic, statTarget, validateModelForSave, type ModelsFile, type ModelsFileWithExtras, type StatFingerprint } from "../config/models.js";
 import { makeTelegramBridge, TELEGRAM_POLL_MS } from "./telegram.js";
 import type { SteeringQueue } from "../loop/agent-loop.js";
 import type { SteerEntry } from "../types.js";
@@ -125,6 +127,120 @@ const NULL_SINKS: PrintSinks = {
   out: { write: () => true },
   err: { write: () => true },
 };
+
+/** C11-1 — sha256 hex fingerprint of raw catalog bytes (exact, no
+ *  stat-size/mtime collisions). Exported for pinning. */
+export function sha256Hex(raw: string): string {
+  return createHash("sha256").update(raw, "utf8").digest("hex");
+}
+
+/** C14-1 — setup-flow redaction rule (docs/24 §2.6): setup-flow
+ *  messages NEVER interpolate catalog-derived strings (model ids — the
+ *  `default` pointer, entry ids, candidate ids, prefill values): a
+ *  file-derived id can EQUAL or CONTAIN an `apiKey`, and copying it into
+ *  an item/error lands the secret in the transcript/session JSONL.
+ *  Only schema field names and launch-config paths are interpolated.
+ *  Pins: F-C13-3 (inherit), F-C14-1 (success/stale/rename/prefill). */
+
+/**
+ * C11-2 — sanitize a JSON.parse / loader parse error for display in TUI
+ * state (banner, form error, refusal messages). V8 parse messages can
+ * embed SOURCE SNIPPETS (position context) — a malformed `apiKey` line
+ * would leak the secret into state/transcript. This helper NEVER copies
+ * any substring of the message that could be file content: it keeps
+ * only (a) whether it was a SyntaxError (the parse-error CLASS) and
+ * (b) a numeric position ("position N" / "line L column C") extracted
+ * by regex from digits. Everything else is a fixed, snippet-free
+ * template. Pure; exported for pinning (F-C11-2).
+ */
+export function sanitizeParseError(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  const isSyntax = err instanceof SyntaxError || /SyntaxError/.test(msg);
+  const pos = /position\s+(\d+)/i.exec(msg)?.[1]
+    ?? ((): string | undefined => {
+      const lc = /line\s+(\d+)\s+column\s+(\d+)/i.exec(msg);
+      return lc ? `line ${lc[1]} column ${lc[2]}` : undefined;
+    })();
+  if (isSyntax) {
+    return pos !== undefined
+      ? `models.json is not valid JSON (parse error at ${pos.startsWith("line") ? pos : `position ${pos}`}) — the file will be overwritten only if you save; fix it or remove it`
+      : "models.json is not valid JSON (parse error) — the file will be overwritten only if you save; fix it or remove it";
+  }
+  // Non-parse loader errors (missing file, schema errors): keep NO raw
+  // text — loader messages can embed config values (ids, got-values).
+  // A missing file surfaces as ENOENT; name that class only.
+  if (/ENOENT|no such file/i.test(msg)) {
+    return "models.json could not be read (missing file) — saving creates it";
+  }
+  return "models.json could not be loaded (parse error) — fix it or remove it, then reopen /models-setup";
+}
+
+/** C15-4 — derive the open-time state + fingerprints from ONE opener
+ *  snapshot (`readExistingForSaveWithStat` output): banner basis,
+ *  `openedState`, and the parseable/unparseable sha are all computed
+ *  from the SAME bytes. Exported for pinning (F-C15-4); `openModelsSetup`
+ *  calls this exactly once (grep-visible single call site) and the
+ *  refused-open path (unreadable/unstable snapshot) never reaches it —
+ *  so no form, and no `modelsSetup`, can derive from mismatched bytes.
+ *  Pure: no I/O. */
+export function deriveOpenState(snapshot: { raw: string | undefined; rawBytes: Buffer | undefined }): {
+  openedState: ModelsSetupOpenedState;
+  openedUnparseableSha: string | null;
+  openedParseableSha: string | null;
+  banner: string | undefined;
+} {
+  const openedText = snapshot.raw;
+  const openedBytes = snapshot.rawBytes;
+  const openedMissing = openedText === undefined;
+  let banner: string | undefined;
+  let shapeOk = false;
+  if (!openedMissing) {
+    try {
+      const parsedJson: unknown = JSON.parse(openedText!);
+      shapeOk = parsedJson !== null && typeof parsedJson === "object" && !Array.isArray(parsedJson) &&
+        Array.isArray((parsedJson as Record<string, unknown>).models);
+      // Parses but is not a catalog-shaped root: the opener's old
+      // invalid-catalog banner (prefill===null case), derived here
+      // from the same bytes so banner + fingerprint cannot disagree.
+      if (!shapeOk) banner = sanitizeParseError(new Error("models.json: invalid catalog"));
+    } catch (err) { banner = sanitizeParseError(err); }
+  }
+  // Missing (no bytes): the banner names the missing-file class only
+  // (sanitizeParseError over a fixed ENOENT error never copies content).
+  if (openedMissing) banner = sanitizeParseError(new Error("ENOENT: no such file or directory"));
+  let openedState: ModelsSetupOpenedState;
+  let openedUnparseableSha: string | null = null;
+  let openedParseableSha: string | null = null;
+  if (openedMissing) {
+    openedState = "missing";
+  } else if (banner === undefined || shapeOk) {
+    // JSON.parse succeeded (valid catalog root, or the odd-shape case
+    // whose banner is the invalid-catalog template): parseable-open.
+    openedState = "parseable";
+    openedParseableSha = sha256BufferHex(openedBytes!);
+  } else {
+    openedState = "unparseable";
+    openedUnparseableSha = sha256BufferHex(openedBytes!);
+  }
+  return { openedState, openedUnparseableSha, openedParseableSha, banner };
+}
+
+/** C12-3 — sha256 over RAW BYTES (never the decoded string: distinct
+ *  malformed byte sequences can decode to identical JS strings and
+ *  would collide under utf8 hashing). Exported for pinning. */
+export function sha256BufferHex(buf: Buffer): string {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+/** C12-2/C13-4/C13-5 — sanitize a loader (non-SyntaxError) validation
+ *  error over FILE content for display in TUI state/transcript. Thin
+ *  wrapper over the pure shared `sanitizeLoaderErrorMessage`
+ *  (config/models.ts — used by BOTH run.tsx and state.ts): anchored
+ *  prefix extraction + schema-vocabulary allowlist; got-values never
+ *  copied. */
+export function sanitizeLoaderError(err: unknown): string {
+  return sanitizeLoaderErrorMessage(err instanceof Error ? err.message : String(err));
+}
 
 /**
  * The session file's size in bytes for /stats — the DRIVER does the I/O
@@ -655,6 +771,21 @@ export interface TuiRunOptions {
  *      throw with the loader's message: silently dropping it would
  *      destroy that config on a save the user believes preserved it.
  */
+/**
+ * C7-1 — the ModelConfig fields the candidate builder/validator emits.
+ * On replace, the validated candidate overlays ONLY these known fields
+ * onto a shallow copy of the existing raw entry: candidate-absent known
+ * fields are DELETED from the copy (editable-blank=omit clears on disk;
+ * `apiKey` absence is governed by the attach rules below, already applied
+ * to `cand`), and unknown entry keys survive untouched. `headers`/`compat`
+ * are known fields — inheritance (rule (e)) sets them on `cand` before
+ * this overlay, so an inherited value correctly wins/stays.
+ */
+const KNOWN_MODEL_FIELDS = [
+  "id", "provider", "baseUrl", "api", "contextWindow", "maxTokens",
+  "compactionReserve", "temperature", "apiKey", "headers", "compat", "auth",
+] as const;
+
 export function mergeModelsForSave(args: {
   existingRaw: string | undefined;
   candidate: ModelConfig;
@@ -662,7 +793,23 @@ export function mergeModelsForSave(args: {
   typedKey?: string | null;
   originalId?: string;
   originalEntryIdless?: boolean;
-}): ModelsFile {
+  /** C11-1: the open-time file state recorded in the form. Undefined =
+   *  legacy callers (tests / older forms) — the pre-C11 semantics
+   *  below apply unchanged. */
+  openedState?: ModelsSetupOpenedState;
+  /** C11-1: sha256 hex of the bytes seen at open when the file was
+   *  unparseable. Null/undefined = form opened missing/parseable. */
+  openedUnparseableSha?: string | null;
+  /** C12-3: raw bytes of existingRaw (bytes from the fd read) — the
+   *  open-consent hash is over THESE, not the decoded string. */
+  existingRawBytes?: Buffer;
+  /** C13-1: sha256 hex of the raw bytes seen at open when
+   *  openedState==="parseable". A byte change since open refuses the
+   *  save BEFORE candidate-id replacement/inherit (a concurrent edit —
+   *  incl. the opened entry itself, C13-2 — is never clobbered by this
+   *  stale form). Undefined = legacy callers keep prior semantics. */
+  openedParseableSha?: string | null;
+}): ModelsFileWithExtras {
   // C5-1: the form was OPENED against an existing catalog entry that
   // carries no usable id. Without a marker, the candidate-id lookup
   // below would replace whichever SIBLING carries the entered id
@@ -695,18 +842,89 @@ export function mergeModelsForSave(args: {
         "models-setup: the catalog this form was opened against no longer exists — reopen /models-setup",
       );
     }
+    // C11-1(b): opened unparseable but the file is now GONE — the file
+    // changed since open (the banner opt-in consented to THAT bytes,
+    // not to its disappearance); refuse with the stale message.
+    if (args.openedState === "unparseable") {
+      throw new Error(
+        "models-setup: models.json changed since this form opened (it was unparseable when this form opened and is now missing) — reopen /models-setup",
+      );
+    }
+    // C12-1: opened PARSEABLE (no originalId — id-less/no-prefill open)
+    // but the file is now MISSING — the catalog the form edited from
+    // vanished; fresh-insert consent was only for missing-at-open.
+    if (args.openedState === "parseable") {
+      throw new Error(
+        "models-setup: models.json became missing since this form opened — reopen /models-setup",
+      );
+    }
     return { default: cand.id, models: [cand] };
+  }
+  // C11-1(a): opened against a MISSING file and a file now EXISTS (any
+  // content) — the consent was for a fresh create, not for overwriting
+  // whatever appeared meanwhile. Refuse BEFORE any parse/shape path
+  // (parseable files would otherwise hit the merge-preserve rules
+  // against a catalog the user never saw in this form).
+  if (args.openedState === "missing") {
+    throw new Error(
+      "models-setup: models.json appeared since this form opened — reopen /models-setup",
+    );
   }
   let parsed: unknown;
   try { parsed = JSON.parse(args.existingRaw); }
   catch (err) {
     if (args.originalId !== undefined) {
-      const msg = err instanceof Error ? err.message : String(err);
+      // C11-2: sanitize — never embed the raw parser message (it can
+      // carry a source snippet with secret values).
       throw new Error(
-        `models-setup: the catalog this form was opened against is no longer parseable (${msg}) — reopen /models-setup`,
+        `models-setup: the catalog this form was opened against is no longer parseable (${sanitizeParseError(err)}) — reopen /models-setup`,
       );
     }
-    return { default: cand.id, models: [cand] }; // F1(d) banner opt-in
+    // C12-1: opened PARSEABLE (no originalId) but now UNPARSEABLE — the
+    // banner never showed this file; stale refusal regardless of ids.
+    if (args.openedState === "parseable") {
+      throw new Error(
+        `models-setup: models.json became unparseable since this form opened (${sanitizeParseError(err)}) — reopen /models-setup`,
+      );
+    }
+    // C11-1(b/c): opened unparseable — proceed ONLY when the current
+    // bytes are byte-identical to what the banner showed (sha match);
+    // any different bytes (incl. a different unparseable file) is the
+    // stale refusal. openedState undefined = legacy banner opt-in
+    // (pre-C11 callers keep F1(d) semantics).
+    if (args.openedState === "unparseable" &&
+        (args.openedUnparseableSha == null || (args.existingRawBytes !== undefined ? sha256BufferHex(args.existingRawBytes) : sha256Hex(args.existingRaw)) !== args.openedUnparseableSha)) {
+      throw new Error(
+        "models-setup: models.json changed since this form opened — reopen /models-setup",
+      );
+    }
+    return { default: cand.id, models: [cand] }; // F1(d) banner opt-in (sha-matched, or legacy)
+  }
+  // C11-1(b): opened unparseable but the file now PARSES — different
+  // bytes by definition (unparseable ≠ parseable); the opt-in never
+  // consented to overwriting a now-valid catalog sight-unseen.
+  if (args.openedState === "unparseable") {
+    throw new Error(
+      "models-setup: models.json changed since this form opened — reopen /models-setup",
+    );
+  }
+  // C13-1/C13-2 + C15-3: parseable-open fingerprint FIRST — the file
+  // must be BYTE-identical to what the form opened against. The
+  // fingerprint needs only the bytes, so it precedes the root-shape
+  // validation: a changed file whose new shape is ALSO invalid refuses
+  // with the fingerprint wording ("reopen") rather than the shape
+  // wording ("fix or remove") — the user never consented to these
+  // bytes, so the stale-form refusal is the honest one (F-C15-3).
+  // Checked BEFORE any candidate-id/originalId replacement or
+  // inheritance: a concurrent edit (an unseen candidate-id entry
+  // appearing, or the opened entry itself edited externally) refuses,
+  // concurrent bytes intact. Legacy callers (openedParseableSha
+  // undefined) keep prior semantics.
+  if (args.openedState === "parseable" && args.openedParseableSha !== undefined && args.openedParseableSha !== null &&
+      (args.existingRawBytes !== undefined ? sha256BufferHex(args.existingRawBytes) : sha256Hex(args.existingRaw)) !== args.openedParseableSha) {
+    throw new Error(
+      "models-setup: models.json changed since this form opened — reopen /models-setup",
+    );
   }
   const root = (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed))
     ? parsed as Record<string, unknown> : null;
@@ -726,7 +944,7 @@ export function mergeModelsForSave(args: {
     replacedIdx = rawEntries.findIndex((m) => m.id === args.originalId);
     if (replacedIdx < 0) {
       throw new Error(
-        `models-setup: the model "${args.originalId}" this form was opened against no longer exists — reopen /models-setup`,
+        "models-setup: the model this form was opened against no longer exists — reopen /models-setup",
       );
     }
   } else {
@@ -740,7 +958,7 @@ export function mergeModelsForSave(args: {
     const clashIdx = rawEntries.findIndex((m) => m.id === cand.id);
     if (clashIdx >= 0 && clashIdx !== replacedIdx) {
       throw new Error(
-        `models-setup: cannot rename "${args.originalId}" to "${cand.id}" — another model already uses id "${cand.id}" (pick a different id)`,
+        "models-setup: cannot save under that id — another model already uses id (pick a different id)",
       );
     }
   }
@@ -768,9 +986,8 @@ export function mergeModelsForSave(args: {
       (cand as unknown as Record<string, unknown>)[k] = inherited as never;
       try { validateModelForSave(cand); }
       catch (err) {
-        const loaderMsg = err instanceof Error ? err.message : String(err);
         throw new Error(
-          `models-setup: existing "${k}" for "${cand.id}" is invalid (${loaderMsg}) — fix models.json or remove the field, then retry`,
+          `models-setup: existing "${k}" is invalid (${sanitizeLoaderError(err)}) — fix models.json or remove the field, then retry`,
         );
       }
     }
@@ -781,11 +998,33 @@ export function mergeModelsForSave(args: {
   catch { throw new Error("models-setup: candidate failed validation after merge"); }
 
   // C2-2: unrelated entries round-trip RAW untouched (valid AND invalid);
-  // the replaced entry becomes the validated candidate; INSERT appends.
+  // INSERT appends the validated candidate. C7-1: on REPLACE, start from a
+  // shallow copy of the existing raw entry, then overlay the candidate's
+  // KNOWN fields — candidate-absent known fields are deleted from the copy
+  // (blank=omit), unknown entry keys survive untouched.
   const out: unknown[] = rawEntries.slice();
-  if (replacedIdx >= 0) out[replacedIdx] = cand;
-  else out.push(cand);
-  return { default: cand.id, models: out as ModelConfig[] };
+  if (replacedIdx >= 0) {
+    const mergedEntry: Record<string, unknown> = { ...existingRawEntry };
+    const candRec = cand as unknown as Record<string, unknown>;
+    for (const k of KNOWN_MODEL_FIELDS) {
+      if (candRec[k] !== undefined) mergedEntry[k] = candRec[k];
+      else delete mergedEntry[k];
+    }
+    out[replacedIdx] = mergedEntry;
+  } else out.push(cand);
+  // C7-1 ROOT: preserve every unknown top-level property verbatim; the
+  // merge's `default`/`models` override. (The loader ignores extras —
+  // strictValidateMerged only needs to not-throw; preservation is on disk.)
+  // C8-2: null-prototype collection — an ordinary `rootExtras[k] = …`
+  // assignment of "__proto__" hits the Object.prototype setter and the
+  // key VANISHES (no own property, no JSON output). A null-proto object
+  // has no setter, so the key is a real own property and spreads /
+  // JSON.stringifies like any other (F-C8-2).
+  const rootExtras: Record<string, unknown> = Object.create(null);
+  for (const k of Object.keys(root)) {
+    if (k !== "default" && k !== "models") rootExtras[k] = root[k];
+  }
+  return { ...rootExtras, default: cand.id, models: out as ModelConfig[] };
 }
 
 /**
@@ -825,6 +1064,115 @@ export function readExistingForSave(
     const msg = err instanceof Error ? err.message : String(err);
     throw new Error(`could not read ${path}: ${msg}`);
   }
+}
+
+/**
+ * C7-2 + C8-1 — like `readExistingForSave`, but ALSO captures the target's
+ * stat fingerprint so the bytes and the fingerprint describe the SAME
+ * file object.
+ *
+ * C7-2 read the bytes by path and then statted by path: a concurrent
+ * atomic replacement (write-temp+rename — the standard editor/tre.
+ * pattern) landing between the two calls paired OLD bytes with the NEW
+ * file's fingerprint, and the writer's pre-rename re-stat then PASSED
+ * against the new file — our rename silently overwrote the concurrent
+ * catalog (torn fingerprint).
+ *
+ * C8-1 fd protocol (per attempt, ≤3): open the target ONCE (`openSync`
+ * "r") → `fstatSync(fd)` → fingerprint (from the FD, never the path) →
+ * read all bytes THROUGH THE SAME fd → verify the PATH still identifies
+ * the same file object (`statSync(path)` dev/ino === fstat dev/ino). A
+ * replacement between open and verify moves the path to a new inode:
+ * the verify mismatches and the WHOLE sequence retries against the
+ * current file — so the returned bytes and fingerprint always describe
+ * one file. If the path never stabilizes within the attempt bound, the
+ * read refuses with the stale-target error (the writer's message) and
+ * nothing is written. Seam fns (open/fstat/read/stat, path-based and
+ * fd-based alike) are injectable for tests; the defaults are the real
+ * fs calls.
+ *
+ * ENOENT semantics preserved (missing → undefined bytes + null
+ * fingerprint; an existence race — ENOENT at verify, success at open —
+ * is one more unstable attempt). Non-ENOENT errors refuse as before
+ * (named-path error). The fd is closed on every path.
+ *
+ * Remaining window, stated exactly: between the PATH VERIFY here and the
+ * writer's rename, across the whole save, another writer may still
+ * replace the target — the C7-2 pre-rename re-stat detects any change
+ * since this verified read (compared against this fingerprint) whenever
+ * it lands before that re-stat. The invariant this fixes is "changed
+ * since our verified read", not a proof against an adversarial same-user
+ * racer in the final re-stat→rename instant (models.ts writer comment).
+ */
+export function readExistingForSaveWithStat(
+  path: string,
+  seams: {
+    openFn?: (p: string) => number;
+    fstatFn?: (fd: number) => StatFingerprint;
+    readFdFn?: (fd: number) => string | Buffer;
+    statFn?: (p: string) => StatFingerprint | null;
+    closeFn?: (fd: number) => void;
+  } = {},
+): { raw: string | undefined; rawBytes: Buffer | undefined; stat: StatFingerprint | null } {
+  const openFn = seams.openFn ?? ((p: string) => openSync(p, "r"));
+  const fstatFn = seams.fstatFn ?? ((fd: number) => {
+    const s = fstatSync(fd);
+    return { dev: s.dev, ino: s.ino, size: s.size, mtimeMs: s.mtimeMs };
+  });
+  const readFdFn = seams.readFdFn ?? ((fd: number) => readFileSync(fd));
+  const statFn = seams.statFn ?? ((p: string) => statTarget(p));
+  const closeFn = seams.closeFn ?? ((fd: number) => closeSync(fd));
+  const stale = () =>
+    new Error("models-setup: models.json changed on disk during save — reopen /models-setup");
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let fd: number;
+    try {
+      fd = openFn(path);
+    } catch (err) {
+      const code = (err as { code?: unknown } | null)?.code;
+      if (code === "ENOENT") {
+        // Missing at open. Confirm with a path stat: still null →
+        // genuinely missing (fresh-catalog semantics; the writer's
+        // expectedStat=null gate refuses if a file appears before our
+        // rename). Present → the file appeared between open and stat
+        // (existence race): retry the whole sequence against it.
+        let now: StatFingerprint | null;
+        try { now = statFn(path); } catch (serr) {
+          const smsg = serr instanceof Error ? serr.message : String(serr);
+          throw new Error(`could not read ${path}: ${smsg}`);
+        }
+        if (now === null) return { raw: undefined, rawBytes: undefined, stat: null };
+        continue;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`could not read ${path}: ${msg}`);
+    }
+    try {
+      // C13-7: fingerprint the fd BEFORE the read AND again AFTER it —
+      // an IN-PLACE rewrite (same inode, different bytes) during the
+      // read yields torn bytes unless the pre/post fstats differ. The
+      // PATH verify compares the FULL path stat (dev/ino/size/mtimeMs),
+      // not just dev/ino. Any mismatch retries the bounded loop.
+      const fp = fstatFn(fd);
+      const rawVal = readFdFn(fd);
+      const fpAfter = fstatFn(fd);
+      const rawBytes = Buffer.isBuffer(rawVal) ? rawVal : Buffer.from(String(rawVal), "utf8");
+      const now = statFn(path);
+      if (now !== null && sameStatFingerprint(fp, fpAfter) && sameStatFingerprint(fp, now)) {
+        return { raw: rawBytes.toString("utf8"), rawBytes, stat: fp };
+      }
+      // Path moved/vanished, or the fd's file changed in-place during
+      // the read: the bytes may not describe one version — retry whole.
+    } catch (err) {
+      const code = (err as { code?: unknown } | null)?.code;
+      if (code === "ENOENT") continue; // vanished mid-read/stat: unstable
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`could not read ${path}: ${msg}`);
+    } finally {
+      try { closeFn(fd); } catch { /* best-effort */ }
+    }
+  }
+  throw stale();
 }
 
 /**
@@ -906,12 +1254,16 @@ export function prefillEntryForActive(
 }
 
 /**
- * C4-4 — the opener error text for the prefill refusal above (the form
- * must open NOTHING; the caller surfaces this as an item). Pure,
- * exported for the helper-level pin.
+ * C4-4 + C14-1 — the opener error text for the prefill refusal above
+ * (the form must open NOTHING; the caller surfaces this as an item).
+ * Pure, exported for the helper-level pin. C14-1: the active id is
+ * NEVER interpolated (file-derived — see the redaction rule above
+ * `sha256Hex`); only the launch-config path is named. `activeId`
+ * kept for signature stability (callers/tests); deliberately unused.
  */
 export function prefillRefusalText(activeId: string, modelsPath: string): string {
-  return `models-setup: the active model "${activeId}" is not in ${modelsPath} (removed externally?) — reopen after fixing the catalog`;
+  void activeId;
+  return `models-setup: the active model is not in ${modelsPath} (removed externally?) — reopen after fixing the catalog`;
 }
 
 export async function runTui(opts: TuiRunOptions): Promise<number> {
@@ -1824,21 +2176,41 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
     // was the boot seed). A CONFIGURED live model removed from disk
     // mid-session refuses the open with an error item and opens NOTHING
     // (saving a silently-fallback form would edit the wrong model).
+    // C13-6: ONE stable snapshot at open \u2014 the fd-protocol read
+    // (readExistingForSaveWithStat) supplies BOTH the parse/prefill/
+    // banner derivation AND the opened*Sha fingerprints, so banner +
+    // fingerprint always describe the same bytes. Unstable after the
+    // bounded retries (or otherwise unreadable) => REFUSE TO OPEN with
+    // an info item (no form, no fingerprint to go stale).
+    let snapshot: { raw: string | undefined; rawBytes: Buffer | undefined; stat: StatFingerprint | null };
+    try {
+      snapshot = readExistingForSaveWithStat(opts.modelsPath);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const text = /changed on disk during save/.test(msg)
+        ? "models-setup: models.json changed while opening \u2014 reopen /models-setup"
+        : "models-setup: models.json could not be read \u2014 fix it, then reopen /models-setup";
+      return { ...base, items: [...base.items, { kind: "info", text }] };
+    }
+    const openedText = snapshot.raw;
     let rawEntries: Record<string, unknown>[] | undefined;
     let catalogDefault: string | undefined;
-    try {
-      const rawText = readFileSync(opts.modelsPath, "utf8");
-      const parsedJson: unknown = JSON.parse(rawText);
-      if (parsedJson !== null && typeof parsedJson === "object" && !Array.isArray(parsedJson)) {
-        const root = parsedJson as Record<string, unknown>;
-        if (Array.isArray(root.models)) {
-          rawEntries = root.models.filter(
-            (m): m is Record<string, unknown> => m !== null && typeof m === "object" && !Array.isArray(m),
-          );
-          if (typeof root.default === "string") catalogDefault = root.default;
+    let parsedRoot: Record<string, unknown> | null = null;
+    if (openedText !== undefined) {
+      try {
+        const parsedJson: unknown = JSON.parse(openedText);
+        if (parsedJson !== null && typeof parsedJson === "object" && !Array.isArray(parsedJson)) {
+          const root = parsedJson as Record<string, unknown>;
+          if (Array.isArray(root.models)) {
+            parsedRoot = root;
+            rawEntries = root.models.filter(
+              (m): m is Record<string, unknown> => m !== null && typeof m === "object" && !Array.isArray(m),
+            );
+            if (typeof root.default === "string") catalogDefault = root.default;
+          }
         }
-      }
-    } catch { rawEntries = undefined; }
+      } catch { rawEntries = undefined; }
+    }
     const { entry: picked, missingActiveId } = rawEntries !== undefined
       ? prefillEntryForActive(rawEntries, model.id, catalogDefault, base.degraded === true)
       : { entry: undefined, missingActiveId: undefined };
@@ -1850,33 +2222,42 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
     }
     let prefill: Partial<ModelConfig> | null;
     if (picked !== undefined) {
-      // The picked raw entry, projected like readActiveModelLenient does
-      // (REQUIRED+OPTIONAL fields only — mergeModelsForSave re-reads the
-      // raw entry for masked-key/inherit at save time; unknown keys on an
-      // unrelated entry are preserved by the merge either way).
       prefill = picked as Partial<ModelConfig>;
+    } else if (parsedRoot !== null) {
+      // Lenient projection FROM THE SNAPSHOT (readActiveModelLenient
+      // semantics over the same bytes \u2014 no second read).
+      const arr = parsedRoot.models as unknown[];
+      if (arr.length === 0) {
+        prefill = {};
+      } else {
+        const asRec = (x: unknown): Record<string, unknown> =>
+          x !== null && typeof x === "object" ? (x as Record<string, unknown>) : {};
+        const first = asRec(arr[0]);
+        const wanted = typeof parsedRoot.default === "string"
+          ? parsedRoot.default
+          : typeof first.id === "string" ? first.id : undefined;
+        const match = wanted !== undefined ? arr.find((x) => asRec(x).id === wanted) : undefined;
+        const m = asRec(match ?? first);
+        const out: Record<string, unknown> = {};
+        for (const f of KNOWN_MODEL_FIELDS) if (m[f] !== undefined) out[f] = m[f];
+        prefill = out as Partial<ModelConfig>;
+      }
     } else {
-      prefill = readActiveModelLenient(opts.modelsPath);
+      prefill = null; // missing or unparseable snapshot
     }
-    let banner: string | undefined;
-    if (prefill === null) {
-      try { loadModelsFile(opts.modelsPath); }
-      catch (err) { banner = err instanceof Error ? err.message : String(err); }
-    }
+    // C15-4: open-state + fingerprints + banner come from the SINGLE
+    // derivation over THIS snapshot (deriveOpenState — one call).
+    // C11-1/C13-1: ENOENT => missing; JSON.parse fails => unparseable
+    // (+ sha); otherwise parseable (+ sha). The banner is surfaced
+    // only on the null-prefill (missing/unparseable) open, as before.
+    const derived = deriveOpenState(snapshot);
+    const { openedState, openedUnparseableSha, openedParseableSha } = derived;
+    const banner = prefill === null ? derived.banner : undefined;
     typedSetupKey = null;
-    // C2-5/C3-5: thread the PREFILLED entry's id as the ORIGINAL id (the
-    // entry this form edits) so a rename replaces THAT entry.
-    // C5-1: distinguish the three open states — (a) prefilled entry with
-    // a usable (non-blank string) id -> originalId; (b) prefilled entry
-    // EXISTS but its id is missing/blank/non-string -> the idless marker
-    // (the merge refuses; a candidate-id lookup would overwrite a
-    // sibling); (c) no entry at all -> neither (fresh insert). The
-    // picked-entry existence (not the lenient fallback's shape) decides
-    // (b): `picked !== undefined` is the existing-entry witness.
     const usableId = typeof prefill?.id === "string" && prefill.id.trim() !== "" ? prefill.id : undefined;
     const originalId = usableId;
     const originalEntryIdless = picked !== undefined && usableId === undefined;
-    return modelsSetupOpen(base, prefill, banner, originalId, originalEntryIdless);
+    return modelsSetupOpen(base, prefill, banner, originalId, originalEntryIdless, openedState, openedUnparseableSha, openedParseableSha);
   };
 
   // Submit: merge-preserve against the on-disk catalog (parseable →
@@ -1899,7 +2280,7 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
   let typedSetupKey: string | null = null;
 
   const saveModelsSetup = (
-    save: { model: ModelConfig; maskedKey: boolean; hasTypedKey: boolean; originalId?: string; originalEntryIdless?: boolean },
+    save: { model: ModelConfig; maskedKey: boolean; hasTypedKey: boolean; originalId?: string; originalEntryIdless?: boolean; openedState?: ModelsSetupOpenedState; openedUnparseableSha?: string | null; openedParseableSha?: string | null },
     priorForm: ModelsSetup | null | undefined,
   ): void => {
     const path = opts.modelsPath!;
@@ -1923,8 +2304,13 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
     // an unreadable-but-existing catalog must never be overwritten with a
     // single-model file. The prior form is restored with the error inline.
     let existingRaw: string | undefined;
+    let existingRawBytes: Buffer | undefined;
+    let readStat: StatFingerprint | null = null;
     try {
-      existingRaw = readExistingForSave(path);
+      const got = readExistingForSaveWithStat(path);
+      existingRaw = got.raw;
+      existingRawBytes = got.rawBytes;
+      readStat = got.stat;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const restored = priorForm ? { ...priorForm, error: msg } : priorForm;
@@ -1935,13 +2321,19 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
       });
       return;
     }
-    let merged: ModelsFile;
+    let merged: ModelsFileWithExtras;
     try {
       merged = mergeModelsForSave({
-        existingRaw, candidate: save.model, maskedKey: save.maskedKey,
+        existingRaw, existingRawBytes, candidate: save.model, maskedKey: save.maskedKey,
         typedKey: save.hasTypedKey ? typedKey : null,
         originalId: save.originalId,
         originalEntryIdless: save.originalEntryIdless,
+        // C11-1: thread the form's open-time state/fingerprint so the
+        // merge refuses a file that changed since open (missing→appeared,
+        // unparseable→different bytes) instead of overwriting sight-unseen.
+        openedState: save.openedState,
+        openedUnparseableSha: save.openedUnparseableSha,
+        openedParseableSha: save.openedParseableSha,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1959,8 +2351,7 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
     try {
       strictValidateMerged(merged);
     } catch (err) {
-      const loaderMsg = err instanceof Error ? err.message : String(err);
-      const msg = `merged catalog would not load: ${loaderMsg}`;
+      const msg = sanitizeLoaderError(err);
       const restored = priorForm ? { ...priorForm, error: msg } : priorForm;
       setStateNow({
         ...state,
@@ -1971,7 +2362,7 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
     }
     let writtenBody: string;
     try {
-      writtenBody = saveModelsFileAtomic(path, merged);
+      writtenBody = saveModelsFileAtomic(path, merged, { expectedStat: readStat });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const restored = priorForm ? { ...priorForm, error: `failed to write ${path}: ${msg}` } : priorForm;
@@ -2004,7 +2395,7 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
       }
       reloaded = parseModelsFile(onDisk);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = sanitizeLoaderError(err);
       const restored = priorForm ? { ...priorForm, error: `saved file would not reload: ${msg}` } : priorForm;
       setStateNow({
         ...state,
@@ -2023,7 +2414,7 @@ export async function runTui(opts: TuiRunOptions): Promise<number> {
     const next = switched ?? { ...state, modelsSetup: null, models: toCatalog(reloaded) };
     setStateNow({
       ...next,
-      items: [...next.items, { kind: "info", text: `models-setup: saved ${reloaded.default} to ${path} (active)` }],
+      items: [...next.items, { kind: "info", text: `models-setup: saved to ${path} (active)` }],
     });
     const nm = resolveSwitchedModel(reloaded, reloaded.default);
     if (nm !== null) {
