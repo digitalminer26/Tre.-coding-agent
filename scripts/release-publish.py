@@ -147,6 +147,103 @@ sha256: {sha}
 """
 
 
+NODE_GATE_BEGIN = "# >>> installer-node-gate v1 >>>"
+NODE_GATE_END = "# <<< installer-node-gate v1 <<<"
+
+
+def load_node_gate_block(gate_path=None):
+    """Read the shared node-gate block (single source of truth, D2).
+
+    scripts/installer-node-gate.sh is the one canonical copy. The
+    generated one-command installer embeds the marker-delimited block
+    verbatim because it runs BEFORE extraction and cannot source the
+    file. A missing/unmarked snippet FAILS the release build — a
+    silent fallback would reintroduce exactly the drift the marker
+    exists to prevent.
+    """
+    if gate_path is None:
+        gate_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "installer-node-gate.sh")
+    try:
+        with open(gate_path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError as e:
+        die(f"cannot read installer node gate {gate_path}: {e} "
+            "(scripts/installer-node-gate.sh is required — no silent fallback)")
+    begin = text.find(NODE_GATE_BEGIN)
+    end = text.find(NODE_GATE_END)
+    if begin < 0 or end < 0 or end < begin:
+        die(f"installer node gate {gate_path} lacks the v1 marker block "
+            f"({NODE_GATE_BEGIN!r} ... {NODE_GATE_END!r}) — refusing to generate a "
+            "drifted installer")
+    return text[begin:end + len(NODE_GATE_END)]
+
+
+def build_installer_text(repo, tag, asset_name, gate_block=None):
+    """Render the generated one-command installer shell script.
+
+    Download + extract flow unchanged; the inline node check is
+    replaced by the shared node-gate block (same logic as
+    install-tre.sh). TRE_WITH_NODE=1 is the only opt-in that may
+    bootstrap Node.js pre-extraction (D1) — into ~/.tre/node, never
+    via sudo, never implicitly.
+    """
+    if gate_block is None:
+        gate_block = load_node_gate_block()
+    return f"""#!/bin/sh
+# One-command installer for tre. {tag}. Requires Node.js >= 20.
+set -eu
+REPO={repo!r}
+TAG={tag!r}
+ASSET={asset_name!r}
+BASE="https://github.com/$REPO/releases/download/$TAG"
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT HUP INT TERM
+{gate_block}
+
+NODE_BOOTSTRAP_VERSION="v22.14.0"
+_node_ok=0
+_node_found="not found"
+if command -v node >/dev/null 2>&1; then
+  _node_found=$(node --version 2>/dev/null || echo "unknown")
+  _node_major=$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)
+  case "$_node_major" in
+    ''|*[!0-9]*) _node_major=0 ;;
+  esac
+  if [ "$_node_major" -ge 20 ]; then
+    _node_ok=1
+  fi
+fi
+if [ "$_node_ok" -ne 1 ] && [ "${{TRE_WITH_NODE:-}}" = "1" ]; then
+  if ! node_bootstrap "$NODE_BOOTSTRAP_VERSION"; then
+    echo "ERROR: Node.js bootstrap failed." >&2
+    node_gate_hints ">= 20" "$_node_found"
+    exit 2
+  fi
+  _node_found=$(node --version 2>/dev/null || echo "unknown")
+  _node_major=$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)
+  case "$_node_major" in
+    ''|*[!0-9]*) _node_major=0 ;;
+  esac
+  if [ "$_node_major" -ge 20 ]; then
+    _node_ok=1
+  fi
+fi
+if [ "$_node_ok" -ne 1 ]; then
+  echo "ERROR: Node.js >= 20 is required (found: $_node_found)." >&2
+  node_gate_hints ">= 20" "$_node_found"
+  exit 2
+fi
+if command -v curl >/dev/null 2>&1; then curl -fL "$BASE/$ASSET" -o "$TMP/$ASSET"
+elif command -v wget >/dev/null 2>&1; then wget -O "$TMP/$ASSET" "$BASE/$ASSET"
+else echo "ERROR: curl or wget is required to download the bundle" >&2; exit 1; fi
+DEST="$HOME/.tre/tre"
+mkdir -p "$DEST"
+tar xzf "$TMP/$ASSET" -C "$DEST" --strip-components=1
+"$DEST/install-tre.sh" install
+"""
+
+
 def main():
     args = sys.argv[1:]
     if len(args) < 2:
@@ -167,26 +264,7 @@ def main():
     body = release_body(repo, tag, asset_name, installer_name, sha)
     installer_path = os.path.join(os.path.dirname(os.path.abspath(tarball)), installer_name)
     with open(installer_path, "w", encoding="utf-8") as installer:
-        installer.write(f'''#!/bin/sh
-# One-command installer for tre. {tag}. Requires Node.js >= 20.
-set -eu
-REPO={repo!r}
-TAG={tag!r}
-ASSET={asset_name!r}
-BASE="https://github.com/$REPO/releases/download/$TAG"
-TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT HUP INT TERM
-command -v node >/dev/null 2>&1 || {{ echo "ERROR: Node.js >= 20 is required" >&2; exit 1; }}
-MAJOR=$(node -p 'process.versions.node.split(".")[0]')
-[ "$MAJOR" -ge 20 ] || {{ echo "ERROR: Node.js >= 20 is required (found $(node --version))" >&2; exit 1; }}
-if command -v curl >/dev/null 2>&1; then curl -fL "$BASE/$ASSET" -o "$TMP/$ASSET"
-elif command -v wget >/dev/null 2>&1; then wget -O "$TMP/$ASSET" "$BASE/$ASSET"
-else echo "ERROR: curl or wget is required to download the bundle" >&2; exit 1; fi
-DEST="$HOME/.tre/tre"
-mkdir -p "$DEST"
-tar xzf "$TMP/$ASSET" -C "$DEST" --strip-components=1
-"$DEST/install-tre.sh" install
-''')
+        installer.write(build_installer_text(repo, tag, asset_name))
     os.chmod(installer_path, 0o755)
 
     token = get_token()

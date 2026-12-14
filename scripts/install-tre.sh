@@ -7,8 +7,13 @@
 #
 # Usage:
 #   ./install-tre.sh                show the extract command + all steps (no action)
-#   ./install-tre.sh install [DIR]  actually deploy: extract to DIR (default
-#                                   ~/.tre/tre) and put `tre.` on PATH
+#   ./install-tre.sh install [DIR] [--with-node]
+#                                   actually deploy: extract to DIR (default
+#                                   ~/.tre/tre) and put `tre.` on PATH.
+#                                   --with-node (or TRE_WITH_NODE=1) opts in
+#                                   to downloading Node.js from nodejs.org
+#                                   into ~/.tre/node when node is missing
+#                                   or too old (D1; default OFF, offline).
 #
 # Requirements: a Node.js runtime (>= 20; >= 22 recommended). No network, no
 # npm, no GitHub, no build step — everything is in the tarball.
@@ -16,6 +21,26 @@ set -eu
 
 ME=$(basename "$0")
 TARBALL_HINT="tre-coding-agent-*-offline.tgz"
+
+# --- shared node gate (single source of truth, D2) ---
+# installer-node-gate.sh ships next to this script in the tarball (see
+# build-offline-tarball.sh step 5). If it is missing the bundle is
+# incomplete: fail loudly rather than silently install without hints.
+# The generated one-command installer embeds the identical
+# marker-delimited block (release-publish.py); a drift-pin test asserts
+# the two copies stay byte-identical.
+NODE_GATE_FILE="$(dirname "$0")/installer-node-gate.sh"
+if [ ! -f "$NODE_GATE_FILE" ]; then
+  echo "ERROR: installer-node-gate.sh not found next to $ME: $NODE_GATE_FILE" >&2
+  echo "       The bundle is incomplete — re-extract the full tarball, then retry." >&2
+  exit 1
+fi
+# shellcheck disable=SC1090
+. "$NODE_GATE_FILE"
+
+# Pinned LTS for the opt-in bootstrap (D1). Bump deliberately; the
+# checksum is verified against nodejs.org's published SHASUMS256.txt.
+NODE_BOOTSTRAP_VERSION="v22.14.0"
 
 show() {
   cat <<'EOF'
@@ -89,18 +114,58 @@ install() {
   DEST="${1:-$HOME/.tre/tre}"
   echo "==> deploying tre. offline bundle to: $DEST"
 
-  # --- prerequisite: node ---
-  if ! command -v node >/dev/null 2>&1; then
+  # --- prerequisite: node (shared gate; see installer-node-gate.sh) ---
+  # Exit 2 (not 1) for a missing/too-old node: it is a user-actionable
+  # environment problem with a printed fix, distinct from a broken
+  # bundle/install (exit 1). --with-node / TRE_WITH_NODE=1 is the ONLY
+  # opt-in that may bootstrap a runtime; it never runs implicitly (D1).
+  _with_node=0
+  [ "${TRE_WITH_NODE:-}" = "1" ] && _with_node=1
+  case " ${*:2} " in
+    *" --with-node "*) _with_node=1 ;;
+  esac
+
+  _node_ok=0
+  _node_found="not found"
+  if command -v node >/dev/null 2>&1; then
+    _node_found=$(node --version 2>/dev/null || echo "unknown")
+    _node_major=$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)
+    case "$_node_major" in
+      ''|*[!0-9]*) _node_major=0 ;;
+    esac
+    if [ "$_node_major" -ge 20 ]; then
+      _node_ok=1
+    fi
+  fi
+
+  if [ "$_node_ok" -ne 1 ] && [ "$_with_node" -eq 1 ]; then
+    echo "==> --with-node: bootstrapping Node.js $NODE_BOOTSTRAP_VERSION into \$HOME/.tre/node ..."
+    if node_bootstrap "$NODE_BOOTSTRAP_VERSION"; then
+      # Re-run the version check against the freshly bootstrapped node
+      # (node_bootstrap already prepended its bin/ to PATH).
+      _node_found=$(node --version 2>/dev/null || echo "unknown")
+      _node_major=$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)
+      case "$_node_major" in
+        ''|*[!0-9]*) _node_major=0 ;;
+      esac
+      if [ "$_node_major" -ge 20 ]; then
+        _node_ok=1
+      fi
+    else
+      echo "ERROR: Node.js bootstrap failed." >&2
+      node_gate_hints ">= 20" "$_node_found"
+      exit 2
+    fi
+  fi
+
+  if [ "$_node_ok" -ne 1 ]; then
     echo "ERROR: node not found. Install Node.js >= 20 (>= 22 recommended) first." >&2
     echo "       This bundle has no Node runtime of its own." >&2
-    exit 1
+    node_gate_hints ">= 20" "$_node_found"
+    exit 2
   fi
-  NODE_MAJOR=$(node -p 'process.versions.node.split(".")[0]')
-  echo "==> node $(node --version) detected"
-  if [ "$NODE_MAJOR" -lt 20 ]; then
-    echo "ERROR: Node >= 20 required (found $(node --version))." >&2
-    exit 1
-  fi
+  NODE_MAJOR=$_node_major
+  echo "==> node $_node_found detected"
   if [ "$NODE_MAJOR" -lt 22 ]; then
     echo "note: Node >= 22 recommended (ink declares engines >= 22);"
     echo "      Node 20 works (EBADENGINE warnings only)."
@@ -208,37 +273,76 @@ install() {
   # --- PATH symlink ---
   BINDIR="$HOME/.local/bin"
   mkdir -p "$BINDIR"
+  # D4: `ln -sf TARGET LINK` where LINK is an existing DIRECTORY silently
+  # creates LINK/<basename of TARGET> instead of replacing LINK — a
+  # misinstall that leaves `tre.` unresolvable. Refuse and tell the
+  # user the exact removal command; never rm -rf a user's directory.
+  # A symlink (even dangling) or a regular file is safely replaced.
+  if [ -d "$BINDIR/tre." ] && [ ! -L "$BINDIR/tre." ]; then
+    echo "ERROR: $BINDIR/tre. is a directory — refusing to overwrite it." >&2
+    echo "       Remove it yourself, then re-run the installer:" >&2
+    echo "         rm -rf $BINDIR/tre." >&2
+    exit 1
+  fi
   ln -sf "$DEST/dist/src/cli/main.js" "$BINDIR/tre."
+  if [ ! -x "$BINDIR/tre." ]; then
+    echo "ERROR: symlink $BINDIR/tre. -> $DEST/dist/src/cli/main.js does not resolve to an executable." >&2
+    echo "       Check that $DEST/dist/src/cli/main.js exists and is executable (chmod +x)." >&2
+    exit 1
+  fi
   echo "==> symlink: $BINDIR/tre. -> $DEST/dist/src/cli/main.js"
   case ":$PATH:" in
     *":$BINDIR:"*) : ;;
     *)
-      # Pick the user's interactive shell rc. $SHELL (the login shell) is
-      # inherited even when this script is launched via `sh`, so it beats
-      # the ZSH_VERSION/BASH_VERSION check — those are empty under `sh`,
-      # which would misfile the line into ~/.profile (unread by zsh).
-      RC=""
-      case "${SHELL:-}" in
-        *zsh*)  RC="$HOME/.zshrc" ;;
-        *bash*) RC="$HOME/.bashrc" ;;
-        *)
-          if [ -n "${ZSH_VERSION:-}" ]; then
-            RC="$HOME/.zshrc"
-          elif [ -n "${BASH_VERSION:-}" ]; then
-            RC="$HOME/.bashrc"
-          else
-            RC="$HOME/.profile"
-          fi
-          ;;
-      esac
-      if [ -f "$RC" ] && grep -F "$BINDIR" "$RC" >/dev/null 2>&1; then
-        echo "note: $RC already mentions $BINDIR — if 'tre.' is still not"
-        echo "      found, check that line reads: export PATH=\"$BINDIR:\$PATH\""
+      # D3 fish: fish does not source ~/.profile/.zshrc for PATH; the
+      # durable store is the universal variable fish_user_paths, set
+      # via fish_config. Guard on the current value so re-runs never
+      # append a duplicate entry.
+      if command -v fish >/dev/null 2>&1; then
+        _fish_paths=$(fish -c 'echo $fish_user_paths' 2>/dev/null || echo "")
+        case " $_fish_paths " in
+          *" $BINDIR "*) : ;;
+          *)
+            fish -c "fish_config env set -U fish_user_paths $BINDIR \$fish_user_paths" 2>/dev/null \
+              || fish -c 'fish_config env set -U fish_user_paths ~/.local/bin $fish_user_paths'
+            echo "==> added: $BINDIR to fish_user_paths (fish_config)"
+            ;;
+        esac
+        echo "==> for THIS shell:  export PATH=\"$BINDIR:\$PATH\"  (or: set -gx PATH $BINDIR \$PATH)"
       else
-        printf '\nexport PATH="%s:$PATH"\n' "$BINDIR" >> "$RC"
-        echo "==> added: export PATH=\"$BINDIR:\$PATH\"  (to $RC)"
+        # Pick the user's interactive shell rc. $SHELL (the login shell) is
+        # inherited even when this script is launched via `sh`, so it beats
+        # the ZSH_VERSION/BASH_VERSION check — those are empty under `sh`,
+        # which would misfile the line into ~/.profile (unread by zsh).
+        RC=""
+        case "${SHELL:-}" in
+          *zsh*)  RC="$HOME/.zshrc" ;;
+          *bash*) RC="$HOME/.bashrc" ;;
+          *)
+            # An explicit non-zsh/bash login $SHELL (e.g. /bin/sh) wins
+            # over the execution shell's version vars — macOS /bin/sh
+            # is bash-as-sh and would otherwise misfile into ~/.bashrc.
+            # Version vars are only a fallback when $SHELL is unset.
+            if [ -n "${SHELL:-}" ]; then
+              RC="$HOME/.profile"
+            elif [ -n "${ZSH_VERSION:-}" ]; then
+              RC="$HOME/.zshrc"
+            elif [ -n "${BASH_VERSION:-}" ]; then
+              RC="$HOME/.bashrc"
+            else
+              RC="$HOME/.profile"
+            fi
+            ;;
+        esac
+        if [ -f "$RC" ] && grep -F "$BINDIR" "$RC" >/dev/null 2>&1; then
+          echo "note: $RC already mentions $BINDIR — if 'tre.' is still not"
+          echo "      found, check that line reads: export PATH=\"$BINDIR:\$PATH\""
+        else
+          printf '\nexport PATH="%s:$PATH"\n' "$BINDIR" >> "$RC"
+          echo "==> added: export PATH=\"$BINDIR:\$PATH\"  (to $RC)"
+        fi
+        echo "==> for THIS shell:  export PATH=\"$BINDIR:\$PATH\""
       fi
-      echo "==> for THIS shell:  export PATH=\"$BINDIR:\$PATH\""
       ;;
   esac
 
@@ -252,6 +356,20 @@ install() {
 
 case "${1:-show}" in
   show|"") show ;;
-  install) install "${2:-}" ;;
-  *) echo "usage: $ME [show | install [DEST]]" >&2; exit 2 ;;
+  install)
+    # install [DEST] [--with-node]: DEST is optional and --with-node may
+    # appear in either position. Normalize here so install() sees a
+    # clean [DEST] plus a trailing --with-node it can scan for.
+    _dest=""
+    _extra=""
+    for _a in "$@"; do
+      case "$_a" in
+        install) : ;;
+        --with-node) _extra="--with-node" ;;
+        *) if [ -z "$_dest" ]; then _dest="$_a"; fi ;;
+      esac
+    done
+    install "$_dest" $_extra
+    ;;
+  *) echo "usage: $ME [show | install [DEST] [--with-node]]" >&2; exit 2 ;;
 esac

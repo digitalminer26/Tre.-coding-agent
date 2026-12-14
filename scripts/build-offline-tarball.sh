@@ -16,7 +16,9 @@
 # The build machine needs: node + npm (any version >= 20), and either a warm
 # npm cache (offline build) or network access (fallback). It does NOT touch
 # the repo's node_modules, src/, or dist/ (staging happens in a temp dir;
-# `npm run build` runs only if dist/ is missing/stale).
+# `npm run build` runs unconditionally before staging (D5: the old
+# mtime freshness comparison silently shipped stale dist/ when file
+# timestamps disagreed with source edit times).
 set -eu
 
 REPO="${1:-$HOME/projects/Tre.-coding-agent}"
@@ -31,6 +33,10 @@ if [ ! -f "$INSTALL_SH" ]; then
   echo "ERROR: install-tre.sh not found next to this script: $INSTALL_SH" >&2
   exit 1
 fi
+if [ ! -f "$SCRIPT_DIR/installer-node-gate.sh" ]; then
+  echo "ERROR: installer-node-gate.sh not found next to this script: $SCRIPT_DIR/installer-node-gate.sh" >&2
+  exit 1
+fi
 cd "$REPO"
 
 VERSION=$(node -p 'require("./package.json").version')
@@ -42,17 +48,18 @@ echo "==> repo:    $REPO"
 echo "==> version: $VERSION"
 echo "==> out:     $TARBALL"
 
-# --- 1. ensure dist/ exists and is current (dist/ is gitignored, so a fresh
-#        clone has none; build if missing, trust it otherwise) ---
+# --- 1. build unconditionally before staging (D5) ---
+# The old mtime comparison (src newer than dist?) silently shipped a
+# stale dist/ whenever timestamps disagreed (touched-but-unedited
+# sources, clock skew, copied trees). Always build: tsc is cheap next
+# to the rest of the packaging, and a fresh build is the only proof
+# that dist/ matches src/. The dist-exists check stays just to name
+# the failure clearly if the build did not produce the entrypoint.
+echo "==> running npm run build (tsc) — unconditional, no mtime trust"
+npm run build --silent
 if [ ! -f dist/src/cli/main.js ]; then
-  echo "==> dist/ missing — running npm run build (tsc)"
-  npm run build --silent
-fi
-NEWEST_SRC=$(find src -name '*.ts' -exec stat -f %m {} \; 2>/dev/null | sort -n | tail -1)
-NEWEST_DIST=$(find dist -name '*.js' -exec stat -f %m {} \; 2>/dev/null | sort -n | tail -1)
-if [ -n "$NEWEST_SRC" ] && [ -n "$NEWEST_DIST" ] && [ "$NEWEST_SRC" -gt "$NEWEST_DIST" ]; then
-  echo "==> src/ newer than dist/ — rebuilding"
-  npm run build --silent
+  echo "ERROR: dist/src/cli/main.js still missing after npm run build" >&2
+  exit 1
 fi
 
 # --- 2. staging dir (repo's node_modules is never touched) ---
@@ -97,9 +104,12 @@ node -e '
   fs.writeFileSync(p, JSON.stringify(j, null, 2) + "\n");
 ' "$STAGE/staging"
 
-# --- 5. embed the target-side deploy script ---
+# --- 5. embed the target-side deploy scripts ---
+# install-tre.sh sources installer-node-gate.sh from its own directory
+# (the shared node gate, D2); both must ship at the package root.
 cp "$INSTALL_SH" "$STAGE/staging/install-tre.sh"
 chmod +x "$STAGE/staging/install-tre.sh"
+cp "$SCRIPT_DIR/installer-node-gate.sh" "$STAGE/staging/installer-node-gate.sh"
 
 # --- 6. tar with the package/ prefix that `npm i <tarball>` expects ---
 cp -R "$STAGE/staging/." "$STAGE/pkgroot/package/"
