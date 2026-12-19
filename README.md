@@ -196,9 +196,14 @@ the offset (`~/.tre/telegram/last_update_id`) is machine-level, shared by
 every helper invocation, and Telegram allows only one `getUpdates` consumer
 per bot — never open two sessions on the same bot config, and never put the
 same bot on two machines. To **send** without a live session (the driver
-only exists while its session runs), use the skill's send flow: write
-`~/.tre/telegram/out.txt`, then `python3
-~/.tre/agent/skills/telegram/telegram.py send <file>`.
+only exists while its session runs), use the skill's send flow with a
+unique file per send:
+
+```bash
+f="$HOME/.tre/telegram/out.$$.txt"
+printf '%s\n' "<message text>" > "$f"
+python3 ~/.tre/agent/skills/telegram/telegram.py send "$f"
+```
 
 ## Releasing
 
